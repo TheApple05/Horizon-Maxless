@@ -1,0 +1,147 @@
+use horizon_world::registry::BlockRegistry;
+
+macro_rules! block_palette {
+    ($($variant:ident => $id:literal),+ $(,)?) => {
+        #[derive(Copy, Clone, Eq, PartialEq)]
+        pub enum Block { $($variant),+ }
+        const NAMES: &[&str] = &[$(concat!("minecraft:", $id)),+];
+    };
+}
+block_palette! {
+    Air => "air", Bedrock => "bedrock", Stone => "stone", Deepslate => "deepslate",
+    Andesite => "andesite", Tuff => "tuff", Calcite => "calcite", Moss => "moss_block",
+    Grass => "grass_block", Dirt => "dirt", Podzol => "podzol", Snow => "snow_block",
+    Sand => "sand", Sandstone => "sandstone", Gravel => "gravel", Water => "water",
+    OakLog => "oak_log", BirchLog => "birch_log", SpruceLog => "spruce_log",
+    ShortGrass => "short_grass", Fern => "fern", Poppy => "poppy",
+    Dandelion => "dandelion", Cornflower => "cornflower", OxeyeDaisy => "oxeye_daisy",
+    Mushroom => "red_mushroom", Glow => "shroomlight", Amethyst => "amethyst_block",
+    Cluster => "amethyst_cluster",
+    Bricks => "stone_bricks", MossyBricks => "mossy_stone_bricks", Cobble => "cobblestone",
+    Coal => "coal_ore", Copper => "copper_ore", Iron => "iron_ore",
+    Gold => "deepslate_gold_ore", Lapis => "deepslate_lapis_ore",
+    Redstone => "deepslate_redstone_ore", Diamond => "deepslate_diamond_ore",
+}
+
+pub struct Materials {
+    blocks: Vec<u32>,
+    // Trunks generate in world space, so leaves on either side of a chunk
+    // boundary start at the correct distance from the supporting wood.
+    leaves: [[u32; 6]; 3],
+}
+
+#[derive(Clone, Copy)]
+pub enum Tree {
+    Oak,
+    Birch,
+    Spruce,
+}
+
+impl Tree {
+    pub fn trunk(self) -> Block {
+        match self {
+            Tree::Oak => Block::OakLog,
+            Tree::Birch => Block::BirchLog,
+            Tree::Spruce => Block::SpruceLog,
+        }
+    }
+}
+
+impl Materials {
+    pub fn load(registry: &BlockRegistry) -> crate::Result<Self> {
+        let blocks = NAMES
+            .iter()
+            .map(|&name| {
+                registry
+                    .default_state(name)
+                    .map(|s| s.0)
+                    .ok_or_else(|| format!("Maxless terrain needs block {name}"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut leaves = [[0; 6]; 3];
+        for (row, name) in leaves.iter_mut().zip([
+            "minecraft:oak_leaves",
+            "minecraft:birch_leaves",
+            "minecraft:spruce_leaves",
+        ]) {
+            for (i, state) in row.iter_mut().enumerate() {
+                let distance = (i + 1).to_string();
+                *state = registry
+                    .id_by_properties(
+                        name,
+                        &[
+                            ("distance", distance.as_str()),
+                            ("persistent", "false"),
+                            ("waterlogged", "false"),
+                        ],
+                    )
+                    .ok_or_else(|| format!("Maxless terrain needs {name} at distance {distance}"))?
+                    .0;
+            }
+        }
+        Ok(Self { blocks, leaves })
+    }
+
+    #[inline]
+    pub fn id(&self, block: Block) -> u32 {
+        self.blocks[block as usize]
+    }
+
+    pub fn leaf(&self, species: Tree, distance: i32) -> u32 {
+        self.leaves[species as usize][(distance.clamp(1, 6) - 1) as usize]
+    }
+
+    #[cfg(test)]
+    pub fn for_test() -> Self {
+        Self {
+            blocks: (0..NAMES.len() as u32).collect(),
+            leaves: std::array::from_fn(|t| {
+                std::array::from_fn(|i| (NAMES.len() + t * 6 + i) as u32)
+            }),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub enum Biome {
+    Plains,
+    Meadow,
+    Forest,
+    Birch,
+    Taiga,
+    Beach,
+    Ocean,
+    Peaks,
+    LushCaves,
+    DripstoneCaves,
+    Stony,
+}
+const BIOMES: [&str; 11] = [
+    "minecraft:plains",
+    "minecraft:meadow",
+    "minecraft:forest",
+    "minecraft:birch_forest",
+    "minecraft:taiga",
+    "minecraft:beach",
+    "minecraft:ocean",
+    "minecraft:frozen_peaks",
+    "minecraft:lush_caves",
+    "minecraft:dripstone_caves",
+    "minecraft:stony_peaks",
+];
+
+pub struct BiomeIds([u16; BIOMES.len()]);
+impl BiomeIds {
+    pub fn load(biomes: &crate::biome::Biomes) -> Self {
+        Self(BIOMES.map(|name| biomes.id(name)))
+    }
+
+    pub fn id(&self, biome: Biome) -> u16 {
+        self.0[biome as usize]
+    }
+
+    #[cfg(test)]
+    pub fn for_test() -> Self {
+        Self(std::array::from_fn(|i| i as u16))
+    }
+}
