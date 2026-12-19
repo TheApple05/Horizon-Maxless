@@ -28,6 +28,7 @@ impl Game<'_> {
                 return Err("Maxless origin changed without a teleport".into());
             }
             remote.maxless_origin = Some(origin);
+            self.sync_maxless_command_y();
         } else {
             remote.maxless_pending = Some((change, origin));
         }
@@ -106,6 +107,7 @@ impl Game<'_> {
             remote.ghast_dismount = None;
             remote.viewed.clear();
         }
+        self.sync_maxless_command_y();
         // Normal packet ingress replaces these temporary columns with the
         // authoritative snapshots, including all block entities and heightmaps.
         for chunk in overlap {

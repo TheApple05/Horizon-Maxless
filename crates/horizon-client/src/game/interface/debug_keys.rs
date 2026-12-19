@@ -1004,16 +1004,24 @@ impl Game<'_> {
         if let Some(tag) = tag {
             description.push_str(&horizon_client::snbt::to_snbt(tag));
         }
+        let y = self.remote_y_origin().map_or_else(
+            || pos[1].to_string(),
+            |origin| horizon_client::maxless::global_y(origin, f64::from(pos[1]), 0),
+        );
         self.set_clipboard(&format!(
-            "/setblock {} {} {} {description}",
-            pos[0], pos[1], pos[2]
+            "/setblock {} {y} {} {description}",
+            pos[0], pos[2]
         ));
     }
     /// `KeyboardHandler.copyCreateEntityCommand`: the data without its UUID
     /// or position.
     fn copy_create_entity_command(&mut self, kind: &str, pos: Vec3, tag: Option<Tag>) {
         use horizon_core::java_number::format_fixed2 as f2;
-        let mut command = format!("/summon {kind} {} {} {}", f2(pos.x), f2(pos.y), f2(pos.z));
+        let y = self.remote_y_origin().map_or_else(
+            || f2(pos.y),
+            |origin| horizon_client::maxless::global_y(origin, pos.y, 2),
+        );
+        let mut command = format!("/summon {kind} {} {y} {}", f2(pos.x), f2(pos.z));
         if let Some(mut tag) = tag {
             if let Tag::Compound(c) = &mut tag {
                 for key in ["UUID", "Pos"] {

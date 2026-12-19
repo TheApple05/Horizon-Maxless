@@ -5,7 +5,8 @@ use horizon_core::nbt::Tag;
 use std::{fmt, sync::Arc};
 
 pub use horizon_client_core::registries::{
-    CustomCompletionAction, Registries, RegistryIds, modify_custom_completions,
+    CustomCompletionAction, Registries, RegistryIds, VerticalCoordinateError, VerticalCoordinates,
+    modify_custom_completions,
 };
 pub use horizon_core::game_mode::GameMode;
 
@@ -834,7 +835,48 @@ fn parse_local(reader: &mut Reader) -> CmdResult<Coordinates> {
     }
     Ok(Coordinates::Local(v))
 }
-fn parse_world(reader: &mut Reader, block: bool, center: bool) -> CmdResult<Coordinates> {
+/// Keep the original digits until the game has subtracted its world origin.
+/// Reading either an i32 or a double first would lose valid positions.
+pub(super) fn parse_vertical(
+    reader: &mut Reader,
+    block: bool,
+    axis: &dyn VerticalCoordinates,
+) -> CmdResult<Coord> {
+    let start = reader.cursor;
+    let text = reader.read_number_text();
+    let kind = if block { "int" } else { "double" };
+    if text.is_empty() {
+        return Err(CommandError::tr_at(
+            &format!("parsing.{kind}.expected"),
+            &[],
+            reader,
+        ));
+    }
+    match axis.local_y(text, block) {
+        Ok(value) => Ok(Coord {
+            relative: false,
+            value,
+        }),
+        Err(error) => {
+            reader.cursor = start;
+            Err(match error {
+                VerticalCoordinateError::Outside => {
+                    CommandError::tr_at("argument.pos.outofworld", &[], reader)
+                }
+                VerticalCoordinateError::Invalid => {
+                    CommandError::tr_at(&format!("parsing.{kind}.invalid"), &[&text], reader)
+                }
+            })
+        }
+    }
+}
+
+fn parse_world(
+    reader: &mut Reader,
+    block: bool,
+    center: bool,
+    projection: Option<&dyn VerticalCoordinates>,
+) -> CmdResult<Coordinates> {
     let start = reader.cursor;
     let mut c = [Coord {
         relative: false,
@@ -852,7 +894,13 @@ fn parse_world(reader: &mut Reader, block: bool, center: bool) -> CmdResult<Coor
             }
             reader.skip();
         }
-        *slot = if block {
+        *slot = if i == 1
+            && let Some(axis) = projection
+            && reader.can_read()
+            && !matches!(reader.peek(), '^' | '~')
+        {
+            parse_vertical(reader, block, axis)?
+        } else if block {
             parse_coord_int(reader)?
         } else {
             parse_coord_double(reader, center && i != 1)?
@@ -880,10 +928,11 @@ fn suggest_coordinates(
     reg: &Registries,
     ty: &ArgType,
     relevant: bool,
+    projection: Option<&dyn VerticalCoordinates>,
 ) {
     let remaining = builder.remaining().to_owned();
     let three = matches!(ty, ArgType::BlockPos | ArgType::Vec3 { .. });
-    let coords: [String; 3] = if remaining.starts_with('^') {
+    let mut coords: [String; 3] = if remaining.starts_with('^') {
         ["^".into(), "^".into(), "^".into()]
     } else if let (true, Some(t)) = (relevant, reg.target_block) {
         [t[0].to_string(), t[1].to_string(), t[2].to_string()]
@@ -892,9 +941,15 @@ fn suggest_coordinates(
     } else {
         ["~".into(), "~".into(), "~".into()]
     };
+    if three
+        && let Some(axis) = projection
+        && let Ok(y) = coords[1].parse::<f64>()
+    {
+        coords[1] = axis.global_y(y, if relevant { 0 } else { 2 });
+    }
     let valid = |text: &str| {
         let mut r = Reader::new(text);
-        ty.parse(&mut r, reg).is_ok()
+        ty.parse_projected(&mut r, reg, projection).is_ok()
     };
     let mut result: Vec<String> = Vec::new();
     let [x, y, z] = &coords;
@@ -1443,6 +1498,15 @@ fn check_bounds<T: PartialOrd + fmt::Display>(
 
 impl ArgType {
     pub fn parse(&self, reader: &mut Reader, reg: &Registries) -> CmdResult<Arg> {
+        self.parse_projected(reader, reg, reg.y_projection(None))
+    }
+
+    pub(super) fn parse_projected(
+        &self,
+        reader: &mut Reader,
+        reg: &Registries,
+        projection: Option<&dyn VerticalCoordinates>,
+    ) -> CmdResult<Arg> {
         let start = reader.cursor;
         Ok(match self {
             ArgType::Bool => Arg::Bool(reader.read_boolean()?),
@@ -1527,7 +1591,9 @@ impl ArgType {
                     while reader.can_read() {
                         if reader.peek() == '@' {
                             let at = reader.cursor;
-                            if let Err(e) = super::selector::parse(reader, reg, true) {
+                            if let Err(e) =
+                                super::selector::parse_projected(reader, reg, true, projection)
+                            {
                                 let key = e.key.as_str();
                                 if key != "argument.entity.selector.missing"
                                     && key != "argument.entity.selector.unknown"
@@ -1545,7 +1611,8 @@ impl ArgType {
                 Arg::Str(s)
             }
             ArgType::Entity { single, players } => {
-                let s = super::selector::parse(reader, reg, reg.permission >= 2)?;
+                let s =
+                    super::selector::parse_projected(reader, reg, reg.permission >= 2, projection)?;
                 // Vanilla rewinds to the very start of the input for these.
                 if s.limit > 1 && *single {
                     reader.cursor = 0;
@@ -1566,14 +1633,14 @@ impl ArgType {
                 if reader.can_read() && reader.peek() == '^' {
                     Arg::Coords(parse_local(reader)?)
                 } else {
-                    Arg::Coords(parse_world(reader, true, false)?)
+                    Arg::Coords(parse_world(reader, true, false, projection)?)
                 }
             }
             ArgType::Vec3 { center } => {
                 if reader.can_read() && reader.peek() == '^' {
                     Arg::Coords(parse_local(reader)?)
                 } else {
-                    Arg::Coords(parse_world(reader, false, *center)?)
+                    Arg::Coords(parse_world(reader, false, *center, projection)?)
                 }
             }
             ArgType::Rotation => {
@@ -1777,7 +1844,12 @@ impl ArgType {
             }
             ArgType::GameProfile => {
                 if reader.can_read() && reader.peek() == '@' {
-                    let s = super::selector::parse(reader, reg, reg.permission >= 2)?;
+                    let s = super::selector::parse_projected(
+                        reader,
+                        reg,
+                        reg.permission >= 2,
+                        projection,
+                    )?;
                     if s.include_entities {
                         return Err(CommandError::tr_at("argument.player.entities", &[], reader));
                     }
@@ -1867,7 +1939,12 @@ impl ArgType {
             }
             ArgType::ScoreHolder { multiple } => {
                 if reader.can_read() && reader.peek() == '@' {
-                    let sel = super::selector::parse(reader, reg, reg.permission >= 2)?;
+                    let sel = super::selector::parse_projected(
+                        reader,
+                        reg,
+                        reg.permission >= 2,
+                        projection,
+                    )?;
                     if !*multiple && sel.limit > 1 {
                         return Err(CommandError::tr_at("argument.entity.toomany", &[], reader));
                     }
@@ -2136,10 +2213,18 @@ impl ArgType {
         &self,
         builder: &mut SuggestionsBuilder,
         reg: &Registries,
-        context: &Context,
+        _context: &Context,
         _name: &str,
     ) {
-        let _ = context;
+        self.suggest_projected(builder, reg, reg.y_projection(None));
+    }
+
+    pub(super) fn suggest_projected(
+        &self,
+        builder: &mut SuggestionsBuilder,
+        reg: &Registries,
+        projection: Option<&dyn VerticalCoordinates>,
+    ) {
         match self {
             ArgType::Bool => builder.suggest_matching(["true", "false"]),
             ArgType::Entity { players, .. } => {
@@ -2149,12 +2234,12 @@ impl ArgType {
                 if !players {
                     names.extend(reg.selected_entities.iter().cloned());
                 }
-                super::selector::suggest(builder, reg, &|b| {
+                super::selector::suggest_projected(builder, reg, projection, &|b| {
                     b.suggest_matching(names.iter().map(String::as_str))
                 });
             }
-            ArgType::BlockPos => suggest_coordinates(builder, reg, self, true),
-            ArgType::Vec3 { .. } => suggest_coordinates(builder, reg, self, false),
+            ArgType::BlockPos => suggest_coordinates(builder, reg, self, true, projection),
+            ArgType::Vec3 { .. } => suggest_coordinates(builder, reg, self, false, projection),
             // RotationArgument and AngleArgument have no suggestions.
             ArgType::Rotation | ArgType::Angle => {}
             ArgType::Item => super::item::suggest_stack(builder, reg),
@@ -2181,7 +2266,7 @@ impl ArgType {
             }
             ArgType::GameProfile => {
                 let players = reg.players.clone();
-                super::selector::suggest(builder, reg, &|b| {
+                super::selector::suggest_projected(builder, reg, projection, &|b| {
                     b.suggest_matching(players.iter().map(String::as_str))
                 });
             }
@@ -2222,7 +2307,7 @@ impl ArgType {
             ArgType::ScoreHolder { .. } => {
                 // ScoreHolderArgument.SUGGEST_SCORE_HOLDERS.
                 let players = reg.players.clone();
-                super::selector::suggest(builder, reg, &|b| {
+                super::selector::suggest_projected(builder, reg, projection, &|b| {
                     b.suggest_matching(players.iter().map(String::as_str))
                 });
             }
@@ -2273,8 +2358,8 @@ impl ArgType {
                     suggest_resources(builder, known, "");
                 }
             }
-            ArgType::Vec2 { .. } => suggest_coordinates(builder, reg, self, false),
-            ArgType::ColumnPos => suggest_coordinates(builder, reg, self, true),
+            ArgType::Vec2 { .. } => suggest_coordinates(builder, reg, self, false, None),
+            ArgType::ColumnPos => suggest_coordinates(builder, reg, self, true, None),
             ArgType::Name(list) => {
                 let names = match *list {
                     "datapacks_enabled" => reg.datapacks_enabled.clone(),

@@ -1130,12 +1130,53 @@ impl Dispatcher {
             None => arguments,
         }
     }
+    /// A redirect starts a fresh argument context. Carry the dimension chosen
+    /// by `execute in` through further modifiers and nested `run` commands.
+    fn redirected_y<'a>(
+        &self,
+        context: &Context,
+        target: usize,
+        reg: &'a Registries,
+        current: Option<&'a dyn args::VerticalCoordinates>,
+    ) -> Option<&'a dyn args::VerticalCoordinates> {
+        if reg.vertical_coordinates.is_some()
+            && self.nodes[target].name() == "execute"
+            && context.has("in")
+            && let Some(Arg::Resource(id)) = context.get("dimension")
+        {
+            return reg.y_projection(Some(id));
+        }
+        current
+    }
+
+    /// A clone's two boxes can refer to different dimensions.
+    fn position_y<'a>(
+        &self,
+        context: &Context,
+        name: &str,
+        reg: &'a Registries,
+        current: Option<&'a dyn args::VerticalCoordinates>,
+    ) -> Option<&'a dyn args::VerticalCoordinates> {
+        if reg.vertical_coordinates.is_some() && context.has("clone") {
+            let dimension = match name {
+                "begin" | "end" => context.get("sourceDimension"),
+                "destination" => context.get("targetDimension"),
+                _ => None,
+            };
+            if let Some(Arg::Resource(id)) = dimension {
+                return reg.y_projection(Some(id));
+            }
+        }
+        current
+    }
+
     fn parse_node(
         &self,
         node: usize,
         reader: &mut Reader,
         context: &mut Context,
         reg: &Registries,
+        projection: Option<&dyn args::VerticalCoordinates>,
     ) -> CmdResult<()> {
         let start = reader.cursor;
         match &self.nodes[node].kind {
@@ -1156,7 +1197,19 @@ impl Dispatcher {
                 Err(e)
             }
             NodeKind::Argument { name, ty } => {
-                let value = ty.parse(reader, reg)?;
+                let axis = if projection.is_some()
+                    && name == "location"
+                    && (context.has("teleport")
+                        || context.has("tp")
+                        || self.nodes[context.root].name() == "teleport")
+                {
+                    // Teleport can change the window. Its executor reads the
+                    // original token, including destinations outside this frame.
+                    None
+                } else {
+                    self.position_y(context, name, reg, projection)
+                };
+                let value = ty.parse_projected(reader, reg, axis)?;
                 let range = (start, reader.cursor);
                 context.args.push(ParsedArg {
                     name: name.clone(),
@@ -1175,10 +1228,11 @@ impl Dispatcher {
         cursor: usize,
         so_far: &Context,
         reg: &Registries,
-        level: u8,
+        projection: Option<&dyn args::VerticalCoordinates>,
         depth: usize,
         visits: &mut usize,
     ) -> ParseResults {
+        let level = reg.permission;
         if depth >= MAX_PARSE_DEPTH || *visits > MAX_PARSE_VISITS {
             // A crafted command nested through `execute … run` (which redirects
             // back to the root) recurses here per level; stop before it
@@ -1209,7 +1263,7 @@ impl Dispatcher {
             let mut context = so_far.clone();
             let mut reader = original.clone();
             let parsed = self
-                .parse_node(child, &mut reader, &mut context, reg)
+                .parse_node(child, &mut reader, &mut context, reg, projection)
                 .and_then(|()| {
                     if reader.can_read() && reader.peek() != ' ' {
                         Err(CommandError::tr_at(
@@ -1239,7 +1293,7 @@ impl Dispatcher {
                         reader.cursor,
                         &child_context,
                         reg,
-                        level,
+                        self.redirected_y(&context, target, reg, projection),
                         depth + 1,
                         visits,
                     );
@@ -1257,7 +1311,7 @@ impl Dispatcher {
                     reader.cursor,
                     &context,
                     reg,
-                    level,
+                    projection,
                     depth + 1,
                     visits,
                 ));
@@ -1303,7 +1357,7 @@ impl Dispatcher {
             start,
             &context,
             reg,
-            reg.permission,
+            reg.y_projection(None),
             0,
             &mut visits,
         );
@@ -1377,6 +1431,16 @@ impl Dispatcher {
         permission: u8,
     ) -> (Range, Vec<Suggestion>, bool) {
         let (parent, start, context) = parse.context.suggestion_context(cursor);
+        let mut projection = reg.y_projection(None);
+        if reg.vertical_coordinates.is_some() {
+            let mut scope = &parse.context;
+            while !std::ptr::eq(scope, context)
+                && let Some(next) = scope.child.as_deref()
+            {
+                projection = self.redirected_y(scope, next.root, reg, projection);
+                scope = next;
+            }
+        }
         let start = start.min(cursor);
         let truncated = &parse.input[..cursor.min(parse.input.len())];
         let mut all = Vec::new();
@@ -1397,7 +1461,11 @@ impl Dispatcher {
                 }
                 NodeKind::Argument { ty, name } => match &self.nodes[child].suggests {
                     Some(provider) => provider.suggest(&mut builder, reg, &parse.context),
-                    None => ty.suggest(&mut builder, reg, context, name),
+                    None => ty.suggest_projected(
+                        &mut builder,
+                        reg,
+                        self.position_y(context, name, reg, projection),
+                    ),
                 },
                 NodeKind::Root => {}
             }

@@ -846,6 +846,7 @@ impl Game<'_> {
     }
     /// Registry contents for argument parsing (built when a world opens).
     pub(super) fn build_registries(&mut self) {
+        self.sync_maxless_command_y();
         let permission = owner_permission(self.allow_commands());
         let reg = &mut self.ui.registries;
         reg.permission = permission;

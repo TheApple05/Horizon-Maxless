@@ -27,6 +27,21 @@ pub struct CommandSender {
     /// Their account name.
     pub name: String,
 }
+/// Optional conversion at the command boundary for worlds with a moving
+/// simulation origin. The gameplay layer owns the absolute number format.
+pub trait VerticalCoordinates: std::fmt::Debug + Send + Sync {
+    /// An explicit dimension (e.g. `execute in`), or the source's own dimension.
+    fn applies(&self, dimension: Option<&str>) -> bool;
+    fn local_y(&self, text: &str, block: bool) -> Result<f64, VerticalCoordinateError>;
+    fn global_y(&self, local: f64, decimals: usize) -> String;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VerticalCoordinateError {
+    Invalid,
+    Outside,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Registries {
     /// Permission level of the command source.
@@ -98,6 +113,8 @@ pub struct Registries {
     /// `ClientSuggestionProvider.getAbsoluteCoordinates`: the exact point of
     /// that block hit, each coordinate as `%.2f` (`Locale.ROOT`).
     pub target_point: Option<[String; 3]>,
+    /// None in ordinary worlds. Target coordinates above remain local.
+    pub vertical_coordinates: Option<std::sync::Arc<dyn VerticalCoordinates>>,
     /// Every registry's element and tag ids (`minecraft:item` -> ...), as
     /// the server's registry access and reloadable registries hold them.
     pub by_registry: BTreeMap<String, RegistryIds>,
@@ -191,6 +208,12 @@ pub fn modify_custom_completions(
     }
 }
 impl Registries {
+    pub fn y_projection(&self, dimension: Option<&str>) -> Option<&dyn VerticalCoordinates> {
+        self.vertical_coordinates
+            .as_deref()
+            .filter(|axis| axis.applies(dimension))
+    }
+
     /// `ClientSuggestionProvider.getCustomTabSuggestions`: what chat (not a
     /// command) completes, the online players' names with the server's custom
     /// completions, each once.

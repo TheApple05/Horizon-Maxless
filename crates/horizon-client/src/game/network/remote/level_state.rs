@@ -303,6 +303,7 @@ impl Game<'_> {
             self.initialize_entity(Holder::Player(profile), "minecraft:player");
         }
         self.finish_remote_level();
+        self.sync_maxless_command_y();
     }
 
     /// `ClientChunkCache.Storage.inRange`: within the storage around the
