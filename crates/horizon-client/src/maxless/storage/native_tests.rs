@@ -56,7 +56,7 @@ fn a_mined_out_section_stays_air_and_missing_sections_get_their_new_terrain() {
         }
         chunk
     };
-    Store::create(dir.path()).unwrap();
+    create_test_store(dir.path()).unwrap();
     let write = Store::with_generator(dir.path(), BigInt::ZERO, generate).unwrap();
     assert!(write.load_chunk(0, 0, &context()).unwrap().is_none());
     let mut column = generate(0, 0);
@@ -107,7 +107,7 @@ fn a_mined_out_section_stays_air_and_missing_sections_get_their_new_terrain() {
 #[test]
 fn queued_edits_and_entity_movement_survive_retiring_the_originating_save() {
     let dir = tempfile::tempdir().unwrap();
-    Store::create(dir.path()).unwrap();
+    create_test_store(dir.path()).unwrap();
     let (registry, biomes) = resources();
     let view = |origin: i32| {
         let store = Store::with_generator(dir.path(), origin.into(), Chunk::empty).unwrap();
@@ -180,7 +180,7 @@ fn queued_edits_and_entity_movement_survive_retiring_the_originating_save() {
 #[test]
 fn native_fallback_after_a_bad_read_cannot_replace_the_corrupt_column() {
     let dir = tempfile::tempdir().unwrap();
-    Store::create(dir.path()).unwrap();
+    create_test_store(dir.path()).unwrap();
     let (registry, biomes) = resources();
     let store = Arc::new(Store::with_generator(dir.path(), 0.into(), Chunk::empty).unwrap());
     let save =
@@ -221,7 +221,7 @@ fn native_fallback_after_a_bad_read_cannot_replace_the_corrupt_column() {
 #[test]
 fn a_roof_alone_can_affect_an_unvisited_column_and_mined_air_replaces_it() {
     let dir = tempfile::tempdir().unwrap();
-    Store::create(dir.path()).unwrap();
+    create_test_store(dir.path()).unwrap();
     let (registry, biomes) = resources();
     let context = || BackendContext {
         registry,
@@ -235,7 +235,8 @@ fn a_roof_alone_can_affect_an_unvisited_column_and_mined_air_replaces_it() {
     let observed = boundary.clone();
     let below = Store::with_loader(
         dir.path(),
-        origin.clone(),
+        0,
+        &test_window(origin.clone()),
         448,
         move |chunk, missing, intervals| {
             fill_missing(chunk, missing, |x, z| {
@@ -295,7 +296,7 @@ fn a_roof_alone_can_affect_an_unvisited_column_and_mined_air_replaces_it() {
 #[test]
 fn sparsely_edited_sky_uses_the_exact_upper_slab_and_rejects_corrupt_geometry() {
     let dir = tempfile::tempdir().unwrap();
-    Store::create(dir.path()).unwrap();
+    create_test_store(dir.path()).unwrap();
     let (registry, biomes) = resources();
     let context = || BackendContext {
         registry,
@@ -313,13 +314,19 @@ fn sparsely_edited_sky_uses_the_exact_upper_slab_and_rejects_corrupt_geometry() 
             &[((-7, 23), BackendRecord::Chunk(&roof, context(), None))],
         )
         .unwrap();
-    let below = Store::with_loader(dir.path(), origin, 4415, |chunk, missing, overrides| {
-        assert_eq!(overrides.len(), 24);
-        assert_eq!(overrides[0].0, 252);
-        assert_eq!(overrides[23].0, 275);
-        assert_eq!(overrides[23].1.get(crate::chunk::index(3, 15, 2)), 1);
-        fill_missing(chunk, missing, Chunk::empty)
-    })
+    let below = Store::with_loader(
+        dir.path(),
+        0,
+        &test_window(origin),
+        4415,
+        |chunk, missing, overrides| {
+            assert_eq!(overrides.len(), 24);
+            assert_eq!(overrides[0].0, 252);
+            assert_eq!(overrides[23].0, 275);
+            assert_eq!(overrides[23].1.get(crate::chunk::index(3, 15, 2)), 1);
+            fill_missing(chunk, missing, Chunk::empty)
+        },
+    )
     .unwrap();
     assert!(below.load_chunk(-7, 23, &context()).unwrap().is_some());
     assert!(below.load_chunk(-7, 24, &context()).unwrap().is_none());
@@ -339,7 +346,7 @@ fn sparsely_edited_sky_uses_the_exact_upper_slab_and_rejects_corrupt_geometry() 
 #[test]
 fn a_pending_snapshot_keeps_its_own_edits_but_loads_the_roof_from_disk() {
     let dir = tempfile::tempdir().unwrap();
-    Store::create(dir.path()).unwrap();
+    create_test_store(dir.path()).unwrap();
     let (registry, biomes) = resources();
     let context = || BackendContext {
         registry,
@@ -356,15 +363,21 @@ fn a_pending_snapshot_keeps_its_own_edits_but_loads_the_roof_from_disk() {
             &[((2, 3), BackendRecord::Chunk(&roof, context(), None))],
         )
         .unwrap();
-    let store = Store::with_loader(dir.path(), 0.into(), 320, |chunk, missing, overrides| {
-        fill_missing(chunk, missing, |_, _| {
-            panic!("pending blocks supersede the database")
-        })?;
-        assert_eq!(overrides.len(), 1);
-        assert_eq!(overrides[0].0, 20);
-        assert_eq!(overrides[0].1.get(crate::chunk::index(7, 0, 5)), 1);
-        Ok(())
-    })
+    let store = Store::with_loader(
+        dir.path(),
+        0,
+        &test_window(0.into()),
+        320,
+        |chunk, missing, overrides| {
+            fill_missing(chunk, missing, |_, _| {
+                panic!("pending blocks supersede the database")
+            })?;
+            assert_eq!(overrides.len(), 1);
+            assert_eq!(overrides[0].0, 20);
+            assert_eq!(overrides[0].1.get(crate::chunk::index(7, 0, 5)), 1);
+            Ok(())
+        },
+    )
     .unwrap();
     let mut earlier = Chunk::empty(2, 3);
     earlier.set(1, 74, 2, 1);

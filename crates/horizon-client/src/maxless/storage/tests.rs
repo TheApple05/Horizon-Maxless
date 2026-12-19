@@ -5,7 +5,7 @@ use tempfile::TempDir;
 
 fn create() -> TempDir {
     let dir = tempfile::tempdir().unwrap();
-    Store::create(dir.path()).unwrap();
+    create_test_store(dir.path()).unwrap();
     dir
 }
 
@@ -89,12 +89,69 @@ fn loading_requires_the_original_database_and_supported_format() {
     let attempt = || Store::with_generator(dir.path(), BigInt::ZERO, Chunk::empty);
     assert!(attempt().is_err());
     assert!(!dir.path().join("maxless/terrain.sqlite3").exists());
-    Store::create(dir.path()).unwrap();
-    assert!(Store::create(dir.path()).is_err());
+    create_test_store(dir.path()).unwrap();
+    assert!(create_test_store(dir.path()).is_err());
     assert!(Store::with_generator(dir.path(), 1.into(), Chunk::empty).is_err());
     let db = connect(&dir.path().join("maxless/terrain.sqlite3")).unwrap();
-    db.execute_batch("PRAGMA user_version = 42").unwrap();
+    db.execute_batch("PRAGMA user_version = 1").unwrap();
     assert!(attempt().is_err());
+}
+
+#[test]
+fn world_identity_rejects_recipe_and_seed_changes_but_allows_travel_and_new_spawns() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut frame = test_window(BigInt::ZERO);
+    frame.settings.floor = Some(-(BigInt::from(1) << 299usize));
+    frame.settings.ceiling = Some(BigInt::from(1) << 331usize);
+    Store::create(dir.path(), i64::MIN, &frame).unwrap();
+    frame.origin = BigInt::from(1) << 201usize;
+    frame.spawn_origin = (-128).into();
+    let saved = Window::from_tag(&frame.to_tag()).unwrap();
+    Store::verify_world(dir.path(), i64::MIN, &saved).unwrap();
+    assert!(Store::verify_world(dir.path(), 0, &saved).is_err());
+    let mut changed = saved.clone();
+    changed.settings.spacing = 512;
+    assert!(Store::verify_world(dir.path(), i64::MIN, &changed).is_err());
+    changed = saved.clone();
+    changed.settings.structures = false;
+    assert!(Store::verify_world(dir.path(), i64::MIN, &changed).is_err());
+    changed = saved.clone();
+    changed.settings.floor = None;
+    assert!(Store::verify_world(dir.path(), i64::MIN, &changed).is_err());
+    changed = saved.clone();
+    changed.settings.ceiling = None;
+    assert!(Store::verify_world(dir.path(), i64::MIN, &changed).is_err());
+    Store::verify_world(dir.path(), i64::MIN, &saved).unwrap();
+}
+
+#[test]
+fn substituting_another_database_with_the_same_seed_is_rejected_before_writing() {
+    let first = create();
+    let second = tempfile::tempdir().unwrap();
+    let mut other = test_window(BigInt::ZERO);
+    other.world_id[11] ^= 0x80;
+    Store::create(second.path(), 0, &other).unwrap();
+    let database = |dir: &TempDir| dir.path().join(DIRECTORY).join(FILE);
+    fs::copy(database(&second), database(&first)).unwrap();
+    assert!(Store::with_generator(first.path(), 0.into(), Chunk::empty).is_err());
+    Store::verify_world(first.path(), 0, &other).unwrap();
+}
+
+#[test]
+fn missing_or_corrupt_identity_is_never_reinitialized() {
+    let dir = create();
+    let frame = test_window(0.into());
+    let db = connect(&dir.path().join(DIRECTORY).join(FILE)).unwrap();
+    db.execute("UPDATE world SET identity=zeroblob(16)", [])
+        .unwrap();
+    assert!(Store::verify_world(dir.path(), 0, &frame).is_err());
+    db.execute("DELETE FROM world", []).unwrap();
+    assert!(Store::with_generator(dir.path(), 0.into(), Chunk::empty).is_err());
+    assert!(Store::create(dir.path(), 0, &frame).is_err());
+    let count: i64 = db
+        .query_row("SELECT count(*) FROM world", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(count, 0);
 }
 
 #[test]

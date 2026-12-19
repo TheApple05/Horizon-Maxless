@@ -5,7 +5,7 @@
 //! step therefore reuses two slabs without a scan, a copy, or any renaming.
 //! SaveDir is still responsible for pending writes and the lifetime of its
 //! snapshots. Flush the old window before admitting another writer to its slabs.
-use super::terrain::Terrain;
+use super::{Window, terrain::Terrain};
 use crate::{
     Result,
     chunk::{Chunk, Light, Section},
@@ -30,7 +30,7 @@ mod slabs;
 #[cfg(test)]
 mod tests;
 
-const FORMAT: i32 = 1;
+const FORMAT: i32 = 2;
 const APPLICATION: i32 = i32::from_be_bytes(*b"HMX1");
 const DIRECTORY: &str = "maxless";
 const FILE: &str = "terrain.sqlite3";
@@ -107,10 +107,69 @@ fn connect(path: &Path) -> Result<Connection> {
     Ok(db)
 }
 
+/// The exact generator recipe belongs to the stored blocks. Position and
+/// spawn can change independently, but replacing the seed, the world ID or
+/// any part of the generator must never combine two incompatible terrains.
+fn identity(seed: i64, window: &Window) -> Result<Vec<u8>> {
+    let recipe = Window {
+        origin: BigInt::ZERO,
+        spawn_origin: BigInt::ZERO,
+        ..window.clone()
+    };
+    let tag = nbt::Tag::compound([
+        ("DataVersion", nbt::Tag::Int(horizon_world::DATA_VERSION)),
+        ("Seed", nbt::Tag::Long(seed)),
+        ("Recipe", recipe.to_tag()),
+    ]);
+    Ok(nbt::write_named(
+        &NamedTag {
+            name: "".into(),
+            tag,
+        },
+        Limits::saved(),
+    )?)
+}
+
+fn verified_connection(path: &Path, seed: i64, window: &Window) -> Result<Connection> {
+    let db = connect(path)?;
+    let application: i32 = db.query_row("PRAGMA application_id", [], |r| r.get(0))?;
+    let version: i32 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    let mode: String = db.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
+    if (application, version) != (APPLICATION, FORMAT) || mode != "wal" {
+        return Err(format!("unsupported or damaged Maxless store at {}", path.display()).into());
+    }
+    let matches: bool = db.query_row(
+        "SELECT EXISTS (SELECT 1 FROM world WHERE id=1 AND identity=?1)",
+        [identity(seed, window)?],
+        |row| row.get(0),
+    )?;
+    if !matches {
+        return Err("Maxless world ID, seed, version or generator mismatch. Restore the complete world from backup.".into());
+    }
+    db.prepare("SELECT kind, bottom, x, z, payload FROM slabs LIMIT 0")?;
+    Ok(db)
+}
+
+#[cfg(test)]
+fn test_window(origin: BigInt) -> Window {
+    Window {
+        world_id: [0x42; 16],
+        origin,
+        spawn_origin: BigInt::ZERO,
+        settings: Default::default(),
+    }
+}
+
+#[cfg(test)]
+fn create_test_store(root: &Path) -> Result<()> {
+    Store::create(root, 0, &test_window(BigInt::ZERO))
+}
+
 impl Store {
     /// Called once, before publishing the metadata of a new world. A second
     /// create, including on an unknown or damaged file, must never overwrite it.
-    pub fn create(world_root: &Path) -> Result<()> {
+    pub fn create(world_root: &Path, seed: i64, window: &Window) -> Result<()> {
+        let identity = identity(seed, window)?;
         let dir = world_root.join(DIRECTORY);
         fs::create_dir_all(&dir)?;
         let path = dir.join(FILE);
@@ -129,23 +188,35 @@ impl Store {
                 z INTEGER NOT NULL,
                 payload BLOB NOT NULL,
                 PRIMARY KEY(kind, bottom, x, z)
-             ) WITHOUT ROWID, STRICT;",
+             ) WITHOUT ROWID, STRICT;
+             CREATE TABLE world (
+                id INTEGER PRIMARY KEY CHECK(id=1),
+                identity BLOB NOT NULL
+             ) STRICT;",
         )?;
+        tx.execute("INSERT INTO world VALUES (1,?1)", [identity])?;
         tx.pragma_update(None, "application_id", APPLICATION)?;
         tx.pragma_update(None, "user_version", FORMAT)?;
         tx.commit()?;
         Ok(())
     }
 
+    /// Validate on world entry even when the Overworld hasn't opened yet.
+    pub fn verify_world(world_root: &Path, seed: i64, window: &Window) -> Result<()> {
+        verified_connection(&world_root.join(DIRECTORY).join(FILE), seed, window).map(drop)
+    }
+
     pub fn open(
         world_root: &Path,
-        origin: BigInt,
+        seed: i64,
+        window: &Window,
         terrain: Arc<Terrain>,
         tables: Arc<LightTables>,
     ) -> Result<Self> {
         Self::with_loader(
             world_root,
-            origin,
+            seed,
+            window,
             terrain.sky_probe_end(),
             move |chunk, missing, above| {
                 fill_missing(chunk, missing, |x, z| terrain.base_column(x, z))?;
@@ -161,38 +232,35 @@ impl Store {
         origin: BigInt,
         generate: impl Fn(i32, i32) -> Chunk + Send + Sync + 'static,
     ) -> Result<Self> {
-        Self::with_loader(world_root, origin, TOP - 1, move |chunk, missing, _| {
-            fill_missing(chunk, missing, &generate)
-        })
+        Self::with_loader(
+            world_root,
+            0,
+            &test_window(origin),
+            TOP - 1,
+            move |chunk, missing, _| fill_missing(chunk, missing, &generate),
+        )
     }
 
     fn with_loader(
         world_root: &Path,
-        origin: BigInt,
+        seed: i64,
+        window: &Window,
         sky_end: i32,
         restore: impl Fn(&mut Chunk, [bool; COUNT], Overrides) -> Result<()> + Send + Sync + 'static,
     ) -> Result<Self> {
-        if &origin % HEIGHT != BigInt::ZERO {
+        let origin = &window.origin;
+        if origin % HEIGHT != BigInt::ZERO {
             return Err("misaligned Maxless window origin".into());
         }
         let path = world_root.join(DIRECTORY).join(FILE);
-        let writer = connect(&path)?;
-        let application: i32 = writer.query_row("PRAGMA application_id", [], |r| r.get(0))?;
-        let version: i32 = writer.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        let mode: String = writer.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
-        if (application, version) != (APPLICATION, FORMAT) || mode != "wal" {
-            return Err(
-                format!("unsupported or damaged Maxless store at {}", path.display()).into(),
-            );
-        }
-        writer.prepare("SELECT kind, bottom, x, z, payload FROM slabs LIMIT 0")?;
+        let writer = verified_connection(&path, seed, window)?;
         // Bind these BigInts once per window. The reader needs only the
         // active slots and the short interval to the next daylight plane.
         // This temporary table has no rows for old windows or distant worlds.
-        let key = |y: i32| (&origin + y).to_signed_bytes_be();
+        let key = |y: i32| (origin + y).to_signed_bytes_be();
         let keys = std::array::from_fn(|i| key(BOTTOM + i as i32 * HEIGHT));
         let above: Vec<_> = (TOP..=sky_end).step_by(HEIGHT as usize).map(key).collect();
-        let reader = connect(&path)?;
+        let reader = verified_connection(&path, seed, window)?;
         reader.execute_batch(
             "CREATE TEMP TABLE frame (slot INTEGER PRIMARY KEY, bottom BLOB NOT NULL)",
         )?;
