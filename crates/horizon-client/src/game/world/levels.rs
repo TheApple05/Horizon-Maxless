@@ -572,6 +572,8 @@ pub(super) struct TickTiming {
 #[derive(Default)]
 pub(super) struct Levels {
     pub(super) parked: HashMap<Dim, Parked>,
+    pub(super) maxless_trip: Option<super::maxless_game::Trip>,
+    pub(super) maxless_respawn: Option<u32>,
     /// The levels whose open the mods heard (`native_level_load`), each to
     /// be told closed once.
     heard_open: Vec<Dim>,
@@ -690,6 +692,8 @@ impl Levels {
     /// Clear every parked level and dimensions recorded as heard open.
     pub(super) fn clear(&mut self) {
         self.parked.clear();
+        self.maxless_trip = None;
+        self.maxless_respawn = None;
         self.heard_open.clear();
         self.requested_saves.clear();
         self.runtime.clear();
@@ -990,6 +994,10 @@ impl Game<'_> {
 
     /// A new level for `dim`, opened from the save (`MinecraftServer.createLevels`).
     pub(super) fn open_level(&self, dim: Dim) -> Result<Parked> {
+        self.open_level_in_frame(dim, self.level.maxless.as_ref())
+    }
+
+    pub(super) fn open_level_in_frame(&self, dim: Dim, window: Option<&horizon_client::maxless::Window>) -> Result<Parked> {
         // A level a mod opened has the seed and generator it asked for.
         let (generate, seed) = match self.runtime_terrain(dim) {
             Some((generate, seed)) => (Some(generate), seed),
@@ -1014,6 +1022,7 @@ impl Game<'_> {
             generate.as_ref(),
             Some(&self.save),
             self.level.world_gen_settings.as_ref(),
+            window,
         )?;
         save.install_profession_snapshot(self.stations().professions.clone());
         self.share_emergency(&streaming);
@@ -1303,7 +1312,7 @@ impl Game<'_> {
     }
 
     /// Exchange the level in place with `p`.
-    fn swap_level(&mut self, p: &mut Parked) {
+    pub(super) fn swap_level(&mut self, p: &mut Parked) {
         use std::mem::swap;
         swap(&mut self.world, &mut p.world);
         // The carrier first-use gate belongs to the world, not the
@@ -1428,6 +1437,9 @@ impl Game<'_> {
             }
             p.idle = 0;
             let left = std::mem::replace(&mut self.dim, target);
+            if self.level.maxless.is_some() {
+                self.sync_maxless_command_y();
+            }
             self.levels.parked.insert(left, p);
             // Switch the hub's active dimension before `apply_settings()` so
             // `dedicated_streaming_radius()` checks guests in `target`, not `left`.
@@ -1818,6 +1830,9 @@ impl Game<'_> {
         result?;
         // The levels mods asked to open or close: now that no level is in the middle of a tick.
         self.apply_runtime_levels();
+        if server && running == Some(true) && self.level.maxless.is_some() {
+            self.tick_maxless()?;
+        }
         let closed = {
             let _span = horizon_client::spans::guard("close_idle_levels");
             self.close_idle_levels()

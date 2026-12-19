@@ -296,6 +296,8 @@ pub fn apply(guest: &mut Guest, level: &Level, prototypes: &crate::item_data::It
         crate::item_data::clean_stack(&mut stack, prototypes);
         stack
     };
+    guest.maxless_origin.clone_from(&level.maxless_player_origin);
+    guest.maxless_respawn_origin.clone_from(&level.maxless_respawn_origin);
     if let Some(p) = level.position {
         guest.place(p);
     }
@@ -772,6 +774,8 @@ pub fn store(guest: &Guest, level: &mut Level, vehicle: Option<Tag>) {
         .motion
         .as_ref()
         .map(|p| p.spawn_extra_particles_on_fall);
+    level.maxless_player_origin.clone_from(&guest.maxless_origin);
+    level.maxless_respawn_origin.clone_from(&guest.maxless_respawn_origin);
     level.position = Some(guest.position);
     level.dimension = guest.dimension.to_string();
     level.rotation = [guest.yaw, guest.pitch];

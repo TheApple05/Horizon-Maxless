@@ -107,6 +107,7 @@ pub mod file_id;
 pub mod fire_render;
 pub mod first_person;
 pub mod flatgen;
+pub mod maxless;
 pub mod fluid_tooltip;
 pub mod furnace;
 pub mod game_mode_switcher;

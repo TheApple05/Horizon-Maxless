@@ -3963,6 +3963,13 @@ impl Game<'_> {
             return;
         };
         host.hub.place_new_player_with(conn, &mut ctx, !defer);
+        if let Some(window) = &self.level.maxless
+            && self.dim == super::Dim::Overworld
+            && let Some(i) = host.hub.guests.iter().position(|guest| guest.conn == conn)
+        {
+            host.hub.update_guest(conn, |g| g.maxless_origin = Some(window.origin.clone()));
+            host.hub.maxless_origin(i, &window.origin.to_string());
+        }
         self.send_or_hold_initial_tree(conn, defer);
         self.bind_player_attachments(conn, false);
         if elsewhere && let Err(e) = self.enter_level(back) {

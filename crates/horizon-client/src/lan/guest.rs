@@ -794,6 +794,10 @@ pub struct Guest {
     /// Interned (`horizon_core::LevelName`): it reads as a `str`, and comparing two players' levels
     /// compares two ids, not two heap strings, on the per-player passes of a crowd.
     pub dimension: horizon_core::LevelName,
+    /// Immutable origin paired with the local Pos in this player's disk record.
+    pub maxless_origin: Option<crate::maxless::BigInt>,
+    /// Paired with the player's bed or forced respawn point, not current Pos.
+    pub maxless_respawn_origin: Option<crate::maxless::BigInt>,
     /// The open block container, if any.
     pub menu: Option<super::menu::Menu>,
     pub next_window: i32,
@@ -1264,6 +1268,8 @@ impl Guest {
             hidden_command_paths: Vec::new(),
             abilities: Default::default(),
             dimension: "minecraft:overworld".into(),
+            maxless_origin: None,
+            maxless_respawn_origin: None,
             menu: None,
             next_window: 0,
             menu_generation: menu_generation(),

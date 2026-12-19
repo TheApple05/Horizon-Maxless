@@ -15,6 +15,12 @@ impl Game<'_> {
         if !host.hub.guests[i].dead {
             return;
         }
+        // A respawn point's local Y must be resolved in the frame in which it
+        // was saved. Change frames between ticks, before vanilla checks the bed.
+        if self.maxless_respawn_needed(conn).is_some() {
+            self.levels.maxless_respawn = Some(conn);
+            return;
+        }
         // A player of a resident region respawns in it, when the respawn point is in the region's level: the
         // chunks round the world spawn are theirs to load (the split, merge or hand-off that follows takes the
         // player to the region that has them). A respawn point in another level is a trip between levels: the

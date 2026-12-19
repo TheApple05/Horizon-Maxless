@@ -19,6 +19,7 @@ pub(crate) struct Options {
     pub(super) developer_single_player: bool,
     pub(super) creative: bool,
     pub(super) test_terrain: bool,
+    pub(super) maxless: Option<horizon_client::maxless::Settings>,
     /// `--pregen`: enable the command even when the saved Extras switch is off.
     pub(super) pregen: bool,
     /// `--warm-cache`: load what a start loads, write its cache files and quit.
@@ -211,6 +212,7 @@ impl Options {
             developer_single_player: false,
             creative: false,
             test_terrain: false,
+            maxless: None,
             pregen: false,
             prepare_caches: false,
             frames: None,
@@ -263,7 +265,7 @@ impl Options {
                 Argument::Switch(arg) => match arg.as_str() {
                     "--help" | "-h" => {
                         println!(
-                            "Horizon — Minecraft Java Edition {} in Rust\n\n  --resources PATH        Prepared resources (horizon-prepare)\n  --render-distance N     Chunks, 2..128 (default 12)\n  --world NAME            World folder under saves/ (default \"New World\")\n  --seed N                World seed for new worlds (default random)\n  --width N, --height N   Window size (default 1280 x 720)\n  --creative              Creative mode (default survival)\n  --test-terrain          Simple test terrain instead of vanilla generation\n  --game-tests            Enable test-only mod content (or HORIZON_GAME_TESTS=1/true)\n  --frames N              Exit after N frames (testing)\n  --world-frames N        Exit after N frames drawn in the world (testing)\n  --smoke-report PATH     Write a JSON report on exit\n  --benchmark SCENARIO    Run a benchmark (standard, village, forest, ocean, mountain, travel, ab:SWITCH), write its report to benchmarks/ and quit\n  --profile               With --benchmark: also write a performance capture that embeds the report\n  --benchmark-set S=V     With --benchmark travel: set gpu-culling, section-cull, section-sides or section-draws\n  --control               Accept horizon-ctl commands on a local socket\n  --control-socket PATH   Control socket path (default $XDG_RUNTIME_DIR/horizon-control.sock)\n  --server HOST[:PORT]    Join a multiplayer server (offline mode) at start\n  --quickPlaySingleplayer WORLD  Open this world of saves/ at start, only if it exists (vanilla's)\n  --quickPlayMultiplayer HOST[:PORT]  The same as --server (vanilla's name)\n  --name NAME             Player name for multiplayer (default: generated once, kept in horizon-player.txt)\n  --session-file PATH     Signed-in account from the launcher (read once, then deleted)\n  --session-stdin         The same account as JSON on standard input\n  --game-dir DIR          Game folder: saves, options.txt, packs, mods (default: the working directory)\n  --home DIR              Logs and crash reports (default $HORIZON_HOME, else the platform data folder)\n  --player-dir DIR        This player's own files when several play in one game folder: options.txt, logs, horizon-player.txt, servers.dat, screenshots\n  --fullscreen            Open the window fullscreen\n  --launch-api            Print the Launch API version and options as JSON (docs/api/launch.md)\n  --gpu-diag              Print GPU/backend diagnostics as JSON and exit\n  --dev-mod PATH          A content mod (.hmod or folder) to develop: always on\n  --pregen                Add Horizon's /pregen command (docs/pregeneration.md)\n  --warm-cache        Write the startup caches in the game folder (.horizon-cache) and quit\n\nSubcommands:\n  convert WORLD --into native|anvil [--resources DIR] [--verify] [--keep-staging]\n                          Experimental: convert a closed world between Anvil and native chunk storage\n\nControls: mouse look, WASD move, Space jump, Left Shift sneak, Left Ctrl sprint,\nleft click break, right click place/use, 1-9/scroll hotbar, E inventory,\nQ drop, F3 debug, Esc pause.",
+                            "Horizon — Minecraft Java Edition {} in Rust\n\n  --resources PATH        Prepared resources (horizon-prepare)\n  --render-distance N     Chunks, 2..128 (default 12)\n  --world NAME            World folder under saves/ (default \"New World\")\n  --seed N                World seed for new worlds (default random)\n  --width N, --height N   Window size (default 1280 x 720)\n  --creative              Creative mode (default survival)\n  --maxless               Create a vertically unbounded Overworld (new worlds only)\n  --maxless-spacing N     Sky terrain spacing, 128..4096 (default 256)\n  --maxless-floor Y       Optional bedrock floor at Y <= 0\n  --maxless-ceiling Y     Optional bedrock ceiling at Y >= 128\n  --test-terrain          Simple test terrain instead of vanilla generation\n  --game-tests            Enable test-only mod content (or HORIZON_GAME_TESTS=1/true)\n  --frames N              Exit after N frames (testing)\n  --world-frames N        Exit after N frames drawn in the world (testing)\n  --smoke-report PATH     Write a JSON report on exit\n  --benchmark SCENARIO    Run a benchmark (standard, village, forest, ocean, mountain, travel, ab:SWITCH), write its report to benchmarks/ and quit\n  --profile               With --benchmark: also write a performance capture that embeds the report\n  --benchmark-set S=V     With --benchmark travel: set gpu-culling, section-cull, section-sides or section-draws\n  --control               Accept horizon-ctl commands on a local socket\n  --control-socket PATH   Control socket path (default $XDG_RUNTIME_DIR/horizon-control.sock)\n  --server HOST[:PORT]    Join a multiplayer server (offline mode) at start\n  --quickPlaySingleplayer WORLD  Open this world of saves/ at start, only if it exists (vanilla's)\n  --quickPlayMultiplayer HOST[:PORT]  The same as --server (vanilla's name)\n  --name NAME             Player name for multiplayer (default: generated once, kept in horizon-player.txt)\n  --session-file PATH     Signed-in account from the launcher (read once, then deleted)\n  --session-stdin         The same account as JSON on standard input\n  --game-dir DIR          Game folder: saves, options.txt, packs, mods (default: the working directory)\n  --home DIR              Logs and crash reports (default $HORIZON_HOME, else the platform data folder)\n  --player-dir DIR        This player's own files when several play in one game folder: options.txt, logs, horizon-player.txt, servers.dat, screenshots\n  --fullscreen            Open the window fullscreen\n  --launch-api            Print the Launch API version and options as JSON (docs/api/launch.md)\n  --gpu-diag              Print GPU/backend diagnostics as JSON and exit\n  --dev-mod PATH          A content mod (.hmod or folder) to develop: always on\n  --pregen                Add Horizon's /pregen command (docs/pregeneration.md)\n  --warm-cache        Write the startup caches in the game folder (.horizon-cache) and quit\n\nSubcommands:\n  convert WORLD --into native|anvil [--resources DIR] [--verify] [--keep-staging]\n                          Experimental: convert a closed world between Anvil and native chunk storage\n\nControls: mouse look, WASD move, Space jump, Left Shift sneak, Left Ctrl sprint,\nleft click break, right click place/use, 1-9/scroll hotbar, E inventory,\nQ drop, F3 debug, Esc pause.",
                             horizon_core::VANILLA_VERSION
                         );
                         return Ok(None);
@@ -281,6 +283,7 @@ impl Options {
                     "--session-stdin" => o.session_stdin = true,
                     "--developer-single-player" => o.developer_single_player = true,
                     "--creative" => o.creative = true,
+                    "--maxless" => { o.maxless.get_or_insert_default(); }
                     "--test-terrain" => o.test_terrain = true,
                     "--no-pause" => o.no_pause = true,
                     "--offscreen" => o.offscreen = true,
@@ -336,6 +339,9 @@ impl Options {
                     // A launcher shows the error to the player: it names the option.
                     let read = || -> Result<()> {
                         match arg.as_str() {
+                            "--maxless-floor" => o.maxless.get_or_insert_default().floor = Some(horizon_client::maxless::integer(&value)?),
+                            "--maxless-ceiling" => o.maxless.get_or_insert_default().ceiling = Some(horizon_client::maxless::integer(&value)?),
+                            "--maxless-spacing" => o.maxless.get_or_insert_default().spacing = value.parse()?,
                             "--resources" => o.resources = value.into(),
                             "--render-distance" | "--radius" => {
                                 o.distance = value.parse()?;
@@ -427,6 +433,15 @@ impl Options {
         }
         if o.benchmark_profile && o.benchmark.is_none() {
             return Err("--profile needs --benchmark".into());
+        }
+        if let Some(settings) = &o.maxless {
+            settings.validate()?;
+            if o.world.is_none() && o.quick_play.is_none() && o.dedicated.is_none() {
+                o.world = Some("Maxless".to_owned());
+            }
+            if o.test_terrain || o.convert.is_some() || o.server.is_some() {
+                return Err("--maxless needs a local world without --test-terrain or conversion".into());
+            }
         }
         o.validate_developer_single_player()?;
         Ok(Some(o))

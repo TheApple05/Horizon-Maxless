@@ -3744,6 +3744,10 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
                 *self.rules.get_mut() = Some(RulesScreen::for_creation(&rules));
                 Action::None
             }
+            (Mode::Create { options, creative, .. }, Some(26)) if options.is_maxless() => {
+                options.press(26, creative);
+                Action::None
+            }
             // CreateBuffetWorldScreen for the single-biome preset.
             (
                 Mode::Create {

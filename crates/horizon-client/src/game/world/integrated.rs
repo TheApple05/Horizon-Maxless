@@ -586,6 +586,9 @@ impl Game<'_> {
             }),
         };
         let mut options = self.options.clone();
+        // A launch option applies only to the requested world. Subsequent
+        // title-screen choices and existing saves use their own recipe.
+        self.options.maxless = None;
         // A server without a console: no local player, no window, no control socket.
         // Compatibility for gameplay checks outside startup/world loading.
         options.dedicated = Some(Vec::new());

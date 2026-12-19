@@ -218,6 +218,7 @@ impl LaunchArguments {
                 | "--session-stdin"
                 | "--creative"
                 | "--test-terrain"
+                | "--maxless"
                 | "--no-pause"
                 | "--offscreen"
                 | "--headless"

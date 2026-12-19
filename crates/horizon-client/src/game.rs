@@ -6533,6 +6533,7 @@ impl Game<'_> {
         // The ride the player's file names, once the vehicle is in the world.
         self.pending_vehicle = level.root_vehicle;
         self.level = level;
+        self.sync_maxless_command_y();
         self.cmds.waypoint_icons.clear();
         if let Some(icon) = Self::waypoint_icon_from_saved(self.level.player_extra.as_ref()) {
             self.cmds

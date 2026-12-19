@@ -190,6 +190,12 @@ impl Game<'_> {
                 return Ok(Some(position));
             }
         }
+        if let Some(window) = &self.level.maxless {
+            let terrain = horizon_client::maxless::terrain::Terrain::new(
+                self.level.seed, 0.into(), self.pack.assets.registry, world_biomes!(self), &window.settings,
+            )?;
+            return Ok(Some([0, terrain.surface(0, 0) + 1, 0]));
+        }
         let ((ox, oz), height) = match self.spawn_origin {
             Some(origin) => origin,
             None => *self.spawn_origin.insert(self.spawn_origin()?),
@@ -391,6 +397,23 @@ impl Game<'_> {
                 finder.retry();
                 *state = Some(finder);
                 return Err((x >> 4, z >> 4));
+            }
+            // A second surface can be an island or the configured ceiling.
+            // On the starting meadow, prefer the nearby supported ground.
+            if self.level.maxless.is_some()
+                && self.dim == super::Dim::Overworld
+                && let SpawnCandidate::Column(x, z) = candidate
+            {
+                let c = self.spawn_columns();
+                for d in 0..=16 {
+                    for y in [suggestion[1] + d, suggestion[1] - d] {
+                        if c.top_face_full(x, y - 1, z) && !c.has_fluid(x, y, z)
+                            && self.player_fits([x, y, z]) {
+                            return Ok(bottom_center([x, y, z]));
+                        }
+                    }
+                }
+                continue;
             }
             match candidate {
                 SpawnCandidate::Column(x, z) => {

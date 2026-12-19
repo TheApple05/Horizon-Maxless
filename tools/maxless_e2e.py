@@ -1,0 +1,261 @@
+#!/usr/bin/env python3
+"""Exercise an actual game binary in an isolated home via Horizon's control interface."""
+import argparse
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import time
+from contextlib import contextmanager
+from decimal import Decimal
+
+def run(args):
+    exe = ".exe" if os.name == "nt" else ""
+    client, ctl = [args.bins.resolve() / (name + exe) for name in ("horizon-client", "horizon-ctl")]
+    resources = args.resources.resolve()
+    out = args.out.resolve()
+    out.mkdir(exist_ok=False, parents=True)
+    game = out / "game"
+    game.mkdir()
+    report = dict(mode=args.mode, seed=args.seed, distance=args.distance, observations=[])
+    def record(name, **fields):
+        report['observations'].append(dict(name=name, **fields))
+        (out/'report.json').write_text(json.dumps(report, indent=2), encoding='utf8')
+        print(name, json.dumps(fields)[:400], flush=True)
+
+    @contextmanager
+    def launch(name, *options):
+        home = Path(tempfile.mkdtemp(prefix=name+'-', dir=out))
+        env = os.environ.copy()
+        for field in ('HORIZON_HOME','HORIZON_LAUNCHER_HOME','XDG_DATA_HOME','XDG_CONFIG_HOME',
+                      'HORIZON_LAUNCHER_TRASH','HORIZON_LAUNCHER_CLIPBOARD','HORIZON_LAUNCHER_DESKTOP'):
+            (home / field).mkdir()
+            env[field] = str(home / field)
+        env.update(HORIZON_NO_AUDIO='1', HORIZON_LAUNCHER_NO_SELF_UPDATE='1',
+                   HORIZON_TEST_LOOPBACK='1', RUST_MIN_STACK='16777216')
+        endpoint = home / 'control.json'
+        cmd = [client, '--game-dir', game, '--resources', resources, '--offscreen',
+               '--control-socket', endpoint, '--width', '1280', '--height', '720',
+               '--world', 'Test', '--seed', str(args.seed), '--creative',
+               '--render-distance', str(args.distance), '--name','MaxlessTest', *options]
+        start = time.perf_counter()
+        with (home/'runtime.log').open('wb') as log:
+            process = subprocess.Popen(cmd, cwd=game, env=env, stdout=log, stderr=log)
+            def call(*words, timeout=120):
+                command = [ctl, '--socket', endpoint, *map(str, words)]
+                result = subprocess.run(command, cwd=game, env=env, capture_output=True, timeout=timeout)
+                lines = result.stdout.decode('utf8').strip().splitlines()
+                if not lines:
+                    raise RuntimeError(f"{words}: no result, exit {result.returncode} ({home})")
+                answer = json.loads(lines[-1])
+                if result.returncode or 'error' in answer:
+                    raise RuntimeError(f"{words}: {answer}")
+                return answer
+            try:
+                deadline = time.monotonic()+180
+                while not endpoint.exists():
+                    if process.poll() is not None or time.monotonic() > deadline:
+                        raise RuntimeError(f"Startup failed, see {home}")
+                    time.sleep(.2)
+                call("wait-for","loaded","--timeout","150",timeout=170)
+                elapsed = time.perf_counter()-start
+                status = call('status')
+                record(name, startup_seconds=elapsed, chunks=status.get("chunks"),
+                       player=status.get("player"), screen=status.get("screen"))
+                if args.mode != 'maxless':
+                    assert 'global_y' not in status['player']
+                else:
+                    assert 'global_y' in status['player']
+                yield call, process
+            finally:
+                if process.poll() is None:
+                    try:
+                        if endpoint.exists():
+                            call('quit',timeout=60)
+                        process.wait(timeout=60)
+                    except (RuntimeError,subprocess.TimeoutExpired):
+                        if process.poll() is None:
+                            process.terminate()
+                            process.wait(timeout=30)
+                        raise
+                if process.returncode:
+                    raise RuntimeError(f"Game exited with {process.returncode}, see {home}")
+                record(name+'-shutdown', exit_code=process.returncode)
+
+    def settle(call, timeout=45):
+        limit = time.monotonic()+timeout
+        while True:
+            status = call('status')
+            if status.get("chunks",0) and not status.get("pending_chunks",0) and not status.get("terrain_loading"):
+                return status
+            if time.monotonic() > limit:
+                raise RuntimeError(f"Streaming did not settle, {status.get('streaming')}")
+            call('wait', 8)
+
+    def capture(call, name):
+        call('screenshot', out/(name+'.png'))
+        if not (out/(name+'.png')).is_file():
+            raise RuntimeError('Missing capture '+name)
+
+    def measure(call, process, name):
+        status = settle(call)
+        def cpu_seconds():
+            if os.name != 'nt':
+                return None
+            import ctypes
+            from ctypes import wintypes
+            values = [ctypes.c_uint64() for _ in range(4)]
+            if ctypes.windll.kernel32.GetProcessTimes(wintypes.HANDLE(int(process._handle)),
+                                                      *(ctypes.byref(v) for v in values)):
+                return (values[2].value + values[3].value) / 10_000_000
+            return None
+        cpu_start = cpu_seconds()
+        start = time.perf_counter()
+        bench = call('bench',args.seconds)
+        elapsed = time.perf_counter() - start
+        cpu_end = cpu_seconds()
+        cpu_cores = None if cpu_start is None or cpu_end is None else (cpu_end - cpu_start) / elapsed
+        rss = None
+        if os.name == 'nt':
+            import ctypes
+            from ctypes import wintypes
+            class Memory(ctypes.Structure):
+                _fields_ = [('cb',wintypes.DWORD),('faults',wintypes.DWORD)] + [
+                    (key, ctypes.c_size_t) for key in ('peak','resident','a','b','c','d','e','f')]
+            counters = Memory()
+            counters.cb = ctypes.sizeof(counters)
+            if ctypes.windll.psapi.GetProcessMemoryInfo(wintypes.HANDLE(int(process._handle)),
+                                                        ctypes.byref(counters),counters.cb):
+                rss = counters.resident
+        gpu = None
+        if shutil.which('nvidia-smi'):
+            smi = subprocess.run(['nvidia-smi','--query-gpu=memory.used,utilization.gpu',
+                                  '--format=csv,noheader,nounits'],capture_output=True,text=True)
+            if smi.returncode == 0:
+                gpu = smi.stdout.strip()
+        record(name, chunks=status['chunks'], pending=status['pending_chunks'],
+               rss_bytes=rss, cpu_cores=cpu_cores, system_gpu_mib_percent=gpu, stats=bench)
+
+    with launch('first', *(['--maxless'] if args.mode=='maxless' else [])) as (call, process):
+        call('command','time set noon')
+        call('command','weather clear')
+        call('look',-38,15)
+        call('wait',25)
+        measure(call,process,'spawn')
+        capture(call,'spawn')
+        if args.mode != 'maxless':
+            return
+        call('command','gamemode spectator')
+        call('wait',10)
+        def teleport(y, name):
+            start = time.perf_counter()
+            call('command','tp @s 0.5 '+str(y)+' 0.5')
+            for _ in range(60):
+                call('wait',3)
+                player=call('status')['player']
+                if abs(Decimal(player['global_y'])-Decimal(y)) < Decimal('0.001'):
+                    break
+            else:
+                raise AssertionError((name,y,player,call('chat-log')))
+            took = time.perf_counter()-start
+            state=settle(call)
+            record(name, to=str(y), arrival_seconds=took, settled_seconds=time.perf_counter()-start,
+                   player=state['player'], chunks=state['chunks'])
+            return state['player']
+        def block(x, absolute_y, z, expected):
+            origin = int(call('status')['player']['origin_y'])
+            local_y = absolute_y - origin
+            assert -64 <= local_y < 320, (absolute_y, origin)
+            for _ in range(10):
+                got=call('block',x,local_y,z)
+                if got['block'] == 'minecraft:'+expected:
+                    return got
+                call('wait',3)
+            raise AssertionError((absolute_y, expected, got, call('messages',6)))
+
+        # This marker lies in the overlap, survives the return trip, then leaves
+        # the resident window altogether. Query by local Y through the raw probe.
+        first = teleport('210.25','marker-site')
+        assert first['origin_y'] == '0', first
+        call('command','setblock ~1 ~ ~ diamond_block')
+        block(1,210,0,'diamond_block')
+        teleport('224.25','upper')
+        block(1,210,0,'diamond_block')
+        call('command','setblock ~1 ~-14 ~ gold_block')
+        block(1,210,0,'gold_block')
+        teleport('31.75','lower')
+        teleport('210.25','revisit')
+        block(1,210,0,'gold_block')
+        record('overlap-marker', block='gold_block')
+        for y,name in [('2147483648.25','high'),
+                       ('-9223372036854775808.25','deep'),('18446744073709551616.125','distant')]:
+            player=teleport(y,name)
+            if name in ('high','deep','distant'):
+                measure(call,process,name+'-bench')
+                capture(call,name)
+        # A switch from spectator to creative exercises block collision and
+        # stable standing at an altitude the wire format alone cannot hold.
+        call('command','fill ~-1 ~-1 ~-1 ~1 ~-1 ~1 smooth_stone')
+        call('command','fill ~-1 ~ ~-1 ~1 ~2 ~1 air')
+        call('command','setblock ~1 ~ ~ emerald_block')
+        block(1,2**64,0,'emerald_block')
+        call('command','gamemode creative')
+        call('wait',25)
+        grounded = call('status')['player']
+        assert abs(Decimal(grounded['global_y'])-Decimal(2**64)) < Decimal('0.001'), grounded
+        assert grounded['on_ground'], grounded
+        record('collision', player=grounded)
+        call('key','f3','tap')
+        call('wait',4)
+        capture(call,'debug')
+        call('key','f3','tap')
+        call('save')
+    with launch('reopen') as (call, process):
+        status=settle(call)
+        assert Decimal(status['player']['global_y']) == Decimal(2**64),status['player']
+        block(1,2**64,0,'emerald_block')
+        record('recovered', player=status['player'])
+        call('command','gamemode spectator')
+        call('wait',8)
+        teleport('210.25','return-home')
+        block(1,210,0,'gold_block')
+        teleport('100','center')
+        start=teleport('222.5','below-threshold')
+        assert int(start['origin_y']) == 0, start
+        call('key','space','down')
+        try:
+            call('wait',14)
+        finally:
+            call('key','space','up')
+        call('wait',15)
+        shifted=settle(call)['player']
+        assert int(shifted['origin_y']) == 128 and Decimal(shifted['global_y']) > 224, shifted
+        block(1,210,0,'gold_block')
+        record('flight', player=shifted)
+        call('command','tp @s 0.5 161.5 0.5')
+        call('wait',20)
+        call('key','shift','down')
+        try:
+            call('wait',14)
+        finally:
+            call('key','shift','up')
+        call('wait',15)
+        descended=settle(call)['player']
+        assert int(descended['origin_y']) == 0 and Decimal(descended['global_y']) < 160, descended
+        block(1,210,0,'gold_block')
+        record('descent', player=descended)
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for flag in ('bins','resources','out'):
+        parser.add_argument('--'+flag, type=Path,required=True)
+    parser.add_argument('--mode',choices=['baseline','vanilla','maxless'],required=True)
+    parser.add_argument('--seed',type=int,default=671233)
+    parser.add_argument('--distance',type=int,default=5)
+    parser.add_argument('--seconds',type=int,default=8)
+    run(parser.parse_args())
+
+if __name__=='__main__':
+    main()

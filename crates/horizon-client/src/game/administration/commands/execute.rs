@@ -104,7 +104,7 @@ pub(in crate::game) struct ExecState {
     /// Function IDs in execution order, with the active frame last.
     pub functions: Vec<String>,
     pub prepared_function: Option<super::super::functions::PreparedFunctionCall>,
-    /// Original input for the active parsed mod command, including any execute prefix.
+    /// Original input for mod commands and exact Maxless coordinates, including any execute prefix.
     pub native_command_input: Option<String>,
     /// The leaf text of the mod command whose `run_mod_command` listeners run
     /// (`ServerHost::mod_command_raw`).
@@ -512,7 +512,7 @@ impl Game<'_> {
         let parse = d.parse(line, &self.ui.registries);
         let (ctx, _) = parse.executable()?;
         let ctx = ctx.clone();
-        let input = (ctx.command == Some("native_mod_command")).then_some(parse.input);
+        let input = (ctx.command == Some("native_mod_command") || self.level.maxless.is_some()).then_some(parse.input);
         let saved = std::mem::replace(&mut self.exec.native_command_input, input);
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.with_source(source, |g| g.run_chain(&parse.context, &ctx))

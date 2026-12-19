@@ -1,0 +1,60 @@
+use super::*;
+
+#[test]
+fn exact_teleports_round_trip_without_global_floats() {
+    let w = Window::new(Settings::default()).unwrap();
+    for (input, floor, printed) in [
+        ("-0.25", "-1", "-0.250"),
+        ("-.5", "-1", "-0.500"),
+        ("3.", "3", "3.000"),
+        (".5", "0", "0.500"),
+        ("-128", "-128", "-128.000"),
+        ("-9223372036854775808.25", "-9223372036854775809", "-9223372036854775808.250"),
+        ("18446744073709551616.125", "18446744073709551616", "18446744073709551616.125"),
+        ("340282366920938463463374607431768211457", "340282366920938463463374607431768211457", "340282366920938463463374607431768211457.000"),
+    ] {
+        let (block, fraction) = split_y(input).unwrap();
+        let (origin, offset) = w.locate(&block).unwrap();
+        assert!((64..192).contains(&offset));
+        assert_eq!(read_origin(&origin.to_string()).unwrap(), origin);
+        let local = f64::from(offset) + fraction;
+        assert_eq!(global_y(&origin, local, 0), floor);
+        assert_eq!(global_y(&origin, local, 3), printed);
+    }
+}
+
+#[test]
+fn natural_motion_keeps_position_across_both_edges_and_reversals() {
+    let mut w = Window::new(Settings::default()).unwrap();
+    assert!(w.recenter(32.0).is_none());
+    assert!(w.recenter(223.999).is_none());
+    let (base, local) = w.recenter(224.375).unwrap();
+    assert_eq!((base.clone(), local), (128.into(), 96.375));
+    w.origin = base;
+    assert!(w.recenter(local - 0.5).is_none());
+    let (base, local) = w.recenter(31.75).unwrap();
+    assert_eq!((base.clone(), local), (0.into(), 159.75));
+    w.origin = base;
+    assert_eq!(w.recenter(-0.25), Some(((-128).into(), 127.75)));
+    let (base, local) = w.recenter(-481.25).unwrap();
+    assert_eq!((base, local), ((-640).into(), 158.75));
+}
+
+#[test]
+fn settings_survive_save_and_malformed_coordinates_are_rejected() {
+    let mut w = Window::new(Settings {
+        floor: Some((-512).into()), ceiling: Some(1024.into()), spacing: 384, structures: false,
+    }).unwrap();
+    w.origin = (-128).into();
+    assert_eq!(Window::from_tag(&w.to_tag()).unwrap(), w);
+    assert!(w.locate(&(-512).into()).is_err());
+    assert!(w.locate(&1024.into()).is_err());
+    assert!(w.locate(&(-511).into()).is_ok());
+    assert!(w.locate(&1023.into()).is_ok());
+    for bad in ["", "+", "--10", "1e9", "NaN", ".", "0.-1", "0.0000000000001", "1.2.3", "0_0"] {
+        assert!(split_y(bad).is_err(), "{bad}");
+    }
+    assert!(integer(&"1".repeat(INPUT_DIGITS + 1)).is_err());
+    assert!(read_origin("-127").is_err());
+    assert!(Window::from_tag(&Tag::Int(1)).is_err());
+}

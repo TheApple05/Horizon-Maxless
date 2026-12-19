@@ -293,7 +293,7 @@ impl Game<'_> {
                 }
             };
             let ctx = ctx.clone();
-            game.exec.native_command_input = (id == "native_mod_command").then_some(parse.input);
+            game.exec.native_command_input = (id == "native_mod_command" || game.level.maxless.is_some()).then_some(parse.input);
             let result = game.run_chain(&parse.context, &ctx);
             let ok = result.is_ok();
             if let Err(e) = result {
@@ -2355,9 +2355,23 @@ impl Game<'_> {
             self.feedback(message);
             return Ok(targets.len() as i32);
         }
-        let pos = self
+        let mut pos = self
             .position_arg(ctx, "location")
             .unwrap_or(self.source_position());
+        let frame = if self.source_level() == Dim::Overworld {
+            self.level.maxless.as_ref()
+        } else { None };
+        let destination = if let Some(frame) = frame {
+            let raw = self.exec.native_command_input.as_deref().and_then(|input| {
+                let a = ctx.args.iter().find(|a| a.name == "location")?;
+                input.get(a.range.0..a.range.1)?.split_ascii_whitespace().nth(1)
+            });
+            let relative_y = !matches!(ctx.get("location"), Some(Arg::Coords(Coordinates::World(c))) if !c[1].relative);
+            let (origin, local) = frame.destination(raw, pos[1], relative_y)
+                .map_err(|_| err("commands.teleport.invalidPosition", &[]))?;
+            pos[1] = local;
+            Some((origin.clone(), origin != frame.origin))
+        } else { None };
         if !(-30_000_000.0..30_000_000.0).contains(&pos[0])
             || !(-30_000_000.0..30_000_000.0).contains(&pos[2])
             || !(-20_000_000.0..20_000_000.0).contains(&pos[1])
@@ -2438,6 +2452,29 @@ impl Game<'_> {
                     }
                 }))
             });
+            if let Some((origin, true)) = &destination {
+                let conn = match t {
+                    Target::Player => self.lan_acting,
+                    Target::Guest(conn) => Some(conn),
+                    _ => None,
+                }.ok_or_else(|| err("commands.teleport.invalidPosition", &[]))?;
+                if targets.len() != 1 || self.levels.maxless_trip.is_some()
+                    || self.dim != Dim::Overworld || self.regions.worker
+                    || self.fake_blocks(mod_api::FakeEffect::ChangeDimension)
+                    || !(-30_000_000.0..30_000_000.0).contains(&pos[0])
+                    || !(-30_000_000.0..30_000_000.0).contains(&pos[2])
+                    || !(0.0..256.0).contains(&pos[1])
+                {
+                    return Err(err("commands.teleport.invalidPosition", &[]));
+                }
+                self.levels.maxless_trip = Some(super::maxless_game::Trip {
+                    conn,
+                    origin: origin.clone(),
+                    position: pos,
+                    rotation,
+                });
+                continue;
+            }
             // `TeleportCommand.getRelatives` keeps the direction bits across
             // levels (`Relative.direction`; only `Relative.position` is dropped
             // there), so a relative destination carries the motion of its axes.
@@ -2460,6 +2497,10 @@ impl Game<'_> {
             self.tp_lands(t);
         }
         let [x, y, z] = pos.map(|v| Text::literal(format_double(v)));
+        let y = match destination {
+            Some((origin, _)) => Text::literal(horizon_client::maxless::global_y(&origin, pos[1], 6)),
+            None => y,
+        };
         let message = if targets.len() == 1 {
             Text::translate(
                 "commands.teleport.success.location.single",
@@ -3647,6 +3688,9 @@ impl Game<'_> {
         let old_angle = self.level.world_spawn_angle;
         let moved_level = self.level.spawn_dimension() != level.id();
         let old = self.level.world_spawn.replace(pos);
+        if let Some(window) = &mut self.level.maxless && level == Dim::Overworld {
+            window.spawn_origin.clone_from(&window.origin);
+        }
         self.level.world_spawn_angle = rot;
         self.level.world_spawn_dimension = Some(level.id().to_string());
         // The acting body's spawn square follows the spawn it just moved.

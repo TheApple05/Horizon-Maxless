@@ -116,7 +116,9 @@ pub fn start<G>(
     // Splitscreen's app, until its crate registers it (spec #14206).
     game::split::register();
     // horizon-extras (docs/forking.md): without the feature, no Horizon Settings or Mods page.
-    if !cfg!(feature = "horizon-extras") {
+    if cfg!(feature = "horizon-extras") {
+        let _ = horizon_client::maxless::REGISTER_PRESET.set(());
+    } else {
         horizon_client::options_ui::HORIZON_EXTRAS
             .store(false, std::sync::atomic::Ordering::Relaxed);
     }

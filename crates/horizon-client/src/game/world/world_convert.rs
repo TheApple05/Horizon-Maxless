@@ -60,6 +60,9 @@ pub(super) fn run(vanilla_root: &Path, options: &Options, convert: &ConvertOptio
         mods.jar_side,
     )?;
 
+    if convert.world.join("maxless").try_exists()? {
+        return Err("The Anvil/native converter cannot represent Maxless worlds".into());
+    }
     let level = Level::read(&convert.world);
     let enabled_features = level
         .as_ref()

@@ -375,6 +375,14 @@ impl Store {
 }
 
 impl Backend for Store {
+    fn procedural_base(&self) -> bool {
+        true
+    }
+
+    fn attach_to_pending(&self, chunk: &mut Chunk, ctx: &BackendContext<'_>) -> Result<()> {
+        Store::attach_to_pending(self, chunk, ctx)
+    }
+
     fn storage_failure(&self) -> Option<&str> {
         self.failure.get().map(String::as_str)
     }

@@ -49,6 +49,7 @@ pub struct WorldOptions {
     pub commands: Option<bool>,
     /// The world preset the world is created with.
     pub world_type: crate::save::WorldPreset,
+    pub maxless: crate::maxless::Settings,
     /// The biome the single-biome preset fixes (`CreateBuffetWorldScreen`'s
     /// choice), `minecraft:plains` until another is picked.
     pub single_biome: String,
@@ -118,6 +119,7 @@ impl Default for WorldOptions {
             difficulty: 2,
             commands: None,
             world_type: crate::save::WorldPreset::Normal,
+            maxless: Default::default(),
             single_biome: "minecraft:plains".into(),
             flat_settings: None,
             structures: true,
@@ -198,7 +200,12 @@ impl WorldOptions {
                 .position(|d| *d == level.difficulty)
                 .unwrap_or(2),
             commands: Some(commands),
-            custom_preset: preset.filter(|_| vanilla_preset.is_none()),
+            custom_preset: if level.maxless.is_some() {
+                Some(crate::maxless::PRESET.to_owned())
+            } else {
+                preset.filter(|_| vanilla_preset.is_none())
+            },
+            maxless: level.maxless.as_ref().map(|w| w.settings.clone()).unwrap_or_default(),
             preset_dimensions,
             restored_preset,
             world_type: vanilla_preset.unwrap_or(generation.preset),
@@ -407,6 +414,17 @@ impl WorldOptions {
     pub fn bonus_chest(&self) -> bool {
         !self.hardcore && self.bonus_chest
     }
+    pub fn is_maxless(&self) -> bool {
+        self.preset_id() == crate::maxless::PRESET && crate::maxless::REGISTER_PRESET.get().is_some()
+            && !self.presets.contains_key(crate::maxless::PRESET)
+    }
+
+    pub(super) fn next_spacing(&self, step: i32) -> u32 {
+        let choices = [128, 192, 256, 384, 512, 768, 1024, 2048, 4096];
+        let index = choices.iter().position(|n| *n == self.maxless.spacing).unwrap_or(2);
+        choices[(index as i32 + step.signum()).rem_euclid(choices.len() as i32) as usize]
+    }
+
     pub fn world_gen(&self) -> crate::save::WorldGen {
         crate::save::WorldGen {
             preset: self.world_type,
@@ -458,6 +476,7 @@ impl WorldOptions {
                 // single-biome preset's own.
                 self.single_biome = "minecraft:plains".into();
             }
+            26 if self.is_maxless() => self.maxless.spacing = self.next_spacing(step),
             27 => self.structures = !self.structures,
             28 => self.bonus_chest = !self.bonus_chest,
             _ => {}
@@ -666,8 +685,10 @@ pub(super) fn buttons(
                 gx + 160.0,
                 gy,
                 150.0,
-                tr("selectWorld.customizeType"),
-                (editors_ready && super::preset_editors::editor(o.preset_id()).is_some())
+                if o.is_maxless() {
+                    labelled("horizon.maxless.spacing", o.maxless.spacing.to_string())
+                } else { tr("selectWorld.customizeType") },
+                o.is_maxless() || (editors_ready && super::preset_editors::editor(o.preset_id()).is_some())
                     || (o.custom_preset.is_none()
                         && matches!(
                             o.world_type,
@@ -791,12 +812,15 @@ pub(super) fn button_narration(
         24 => cycle(on_off(!o.commands(creative))).hint(tr("selectWorld.allowCommands.info")),
         25 => {
             let n = cycle(super::preset_editors::preset_label(o.cycled_preset(1)));
-            if o.custom_preset.is_none() && o.world_type == crate::save::WorldPreset::Amplified {
+            if o.is_maxless() {
+                n.hint(tr("generator.maxless.terrain.info"))
+            } else if o.custom_preset.is_none() && o.world_type == crate::save::WorldPreset::Amplified {
                 n.hint(tr("generator.minecraft.amplified.info"))
             } else {
                 n
             }
         }
+        26 if o.is_maxless() => cycle(o.next_spacing(1).to_string()).hint(tr("horizon.maxless.spacing.info")),
         27 => switch(
             "selectWorld.mapFeatures",
             Some("selectWorld.mapFeatures.info"),
@@ -1052,6 +1076,8 @@ impl Title {
             0 if over(gx, gy + 97.0, 210.0) => {
                 Some(Text::translate("selectWorld.allowCommands.info", &[]))
             }
+            1 if o.is_maxless() && over(gx, gy, 150.0) => Some(Text::translate("generator.maxless.terrain.info", &[])),
+            1 if o.is_maxless() && over(gx + 160., gy, 150.) => Some(Text::translate("horizon.maxless.spacing.info", &[])),
             // WorldTab: the Amplified preset's help text on the type button.
             1 if o.custom_preset.is_none()
                 && o.world_type == crate::save::WorldPreset::Amplified

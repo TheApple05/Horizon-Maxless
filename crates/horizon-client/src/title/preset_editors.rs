@@ -200,6 +200,15 @@ impl WorldOptions {
                 all_presets
             }
         };
+        // Keep explicit pack registry entries intact. The built-in Maxless
+        // type uses normal dimension stems and supplies its own terrain.
+        if crate::maxless::REGISTER_PRESET.get().is_some()
+            && !self.preset_order.iter().any(|id| id == crate::maxless::PRESET)
+            && !self.presets.contains_key(crate::maxless::PRESET)
+            && let Some(normal) = self.preset_order.iter().position(|id| id == "minecraft:normal")
+        {
+            self.preset_order.insert(normal + 1, crate::maxless::PRESET.to_owned());
+        }
         // The cycle tag controls choices, not which saved settings can be kept.
         if self.restored_preset.is_none()
             && self.preset_id() != crate::save::WorldPreset::Debug.id()
@@ -229,6 +238,10 @@ impl WorldOptions {
             return;
         }
         let id = self.cycled_preset(step).to_owned();
+        if id == crate::maxless::PRESET {
+            self.world_type = crate::save::WorldPreset::Normal;
+            self.flat_settings = None;
+        }
         self.custom_preset = if let Some(preset) = crate::save::WorldPreset::of_id(&id) {
             self.world_type = preset;
             None

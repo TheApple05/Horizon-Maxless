@@ -237,6 +237,12 @@ impl WorldRequest {
             ..Level::default()
         });
         let mut level = level;
+        super::maxless_game::prepare(&save_root, &mut level, created, options)?;
+        if created && let Some(o) = create.filter(|o| o.is_maxless()) {
+            let mut settings = o.maxless.clone();
+            settings.structures = o.structures;
+            level.maxless = Some(horizon_client::maxless::Window::new(settings)?);
+        }
         // `IntegratedServer.setSingleplayerProfile`: a world older Horizon builds made
         // under the offline profile moves its owner to the account at open — the player
         // file, its `UUID` and level.dat's `singleplayer_uuid`. Its entities follow as
@@ -343,12 +349,11 @@ impl WorldRequest {
         // Choose storage before the first metadata write: native worlds reserve
         // level.dat for their guard. Generation below reads the selected data
         // packs and features from the world's real metadata in either format.
-        horizon_client::save::prepare_world_storage(
-            &save_root,
-            &mut level,
-            created,
-            std::env::var("HORIZON_NATIVE_CHUNKS").is_ok_and(|value| value == "1"),
-        )?;
+        let native = level.maxless.is_none() && std::env::var("HORIZON_NATIVE_CHUNKS").is_ok_and(|value| value == "1");
+        horizon_client::save::prepare_world_storage(&save_root, &mut level, created, native)?;
+        if created && level.maxless.is_some() {
+            horizon_client::maxless::storage::Store::create(&save_root)?;
+        }
         // Persist new metadata on the worker too, before publishing the world, and before
         // the generation below reads the world's data pack selection and features from it:
         // a new world's `DataPacks` (Create World's `DataPackConfig`, which `WorldLoader`
@@ -420,6 +425,7 @@ impl WorldRequest {
             None,
             None,
             level.world_gen_settings.as_ref(),
+            level.maxless.as_ref(),
         )?;
         drop(streaming_step);
         streaming.radius = if options.execution_role.is_dedicated_server() {
@@ -1300,6 +1306,7 @@ pub(super) fn make_streaming(
     runtime: Option<&super::runtime_levels::Generate>,
     same_world: Option<&SaveDir>,
     gen_settings: Option<&horizon_core::nbt::Tag>,
+    window: Option<&horizon_client::maxless::Window>,
 ) -> Result<(
     Streaming,
     Arc<SaveDir>,
@@ -1307,7 +1314,19 @@ pub(super) fn make_streaming(
     horizon_core::identifier::Identifier,
 )> {
     let (seed, feature_seed_salt) = (seeds.world_seed, seeds.feature_seed_salt);
-    let mut save = SaveDir::for_world(world_root, dim.id(), shape)?;
+    let mut maxless = None;
+    let mut save = if let Some(window) = window.filter(|_| dim == Dim::Overworld) {
+        use horizon_client::maxless::{storage::Store, terrain::Terrain};
+        if shape != horizon_client::chunk::LevelShape::OVERWORLD {
+            return Err("Maxless requires the standard Overworld dimension type".into());
+        }
+        let terrain = Arc::new(Terrain::new(seed, window.origin.clone(), pack.assets.registry, &biomes, &window.settings)?);
+        let store = Store::open(world_root, window.origin.clone(), terrain.clone(), pack.context.light.clone())?;
+        maxless = Some(terrain);
+        SaveDir::with_backend(horizon_client::save::dimension_dir(world_root, dim.id()), shape, Arc::new(store))
+    } else {
+        SaveDir::for_world(world_root, dim.id(), shape)?
+    };
     save.enable_trusted_fluid_load();
     if let Some(tables) = same_world.and_then(|open| open.tables.get()) {
         let _ = save.tables.set(Arc::clone(tables));
@@ -1447,7 +1466,21 @@ pub(super) fn make_streaming(
     if flat.is_some() || flat_vanilla.is_some() {
         register_flat_sea_level();
     }
-    let (mut streaming, generator_type) = if let Some(generate) =
+    let (mut streaming, generator_type) = if let Some(inner) = maxless {
+        (
+            Streaming::new(
+                Arc::new(Persistent {
+                    inner,
+                    save: save.clone(),
+                    registry: pack.assets.clone(),
+                    biomes: biomes.clone(),
+                }),
+                pack.context_with(biomes.clone()),
+                res.threads(),
+            ),
+            horizon_core::identifier::Identifier::parse("maxless:terrain")?,
+        )
+    } else if let Some(generate) =
         runtime.filter(|generate| !matches!(generate, super::runtime_levels::Generate::Stem(_)))
     {
         // A level a mod opened with the default layers or with air alone.
