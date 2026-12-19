@@ -1744,7 +1744,12 @@ impl Game<'_> {
     fn data_name(&self, r: &DataRef) -> Text {
         match r {
             DataRef::Entity(t) => self.target_name(*t),
-            DataRef::Block(p) => Text::literal(format!("{}, {}, {}", p[0], p[1], p[2])),
+            DataRef::Block(p) => Text::literal(format!(
+                "{}, {}, {}",
+                p[0],
+                self.command_block_y(p[1]),
+                p[2]
+            )),
             DataRef::Storage(id) => Text::literal(id.clone()),
         }
     }
@@ -1757,7 +1762,7 @@ impl Game<'_> {
                 "commands.data.block.modified",
                 &[
                     Text::literal(p[0].to_string()),
-                    Text::literal(p[1].to_string()),
+                    Text::literal(self.command_block_y(p[1])),
                     Text::literal(p[2].to_string()),
                 ],
             ),
@@ -1797,7 +1802,7 @@ impl Game<'_> {
                 "commands.data.block.query",
                 &[
                     Text::literal(p[0].to_string()),
-                    Text::literal(p[1].to_string()),
+                    Text::literal(self.command_block_y(p[1])),
                     Text::literal(p[2].to_string()),
                     pretty,
                 ],
@@ -1823,7 +1828,7 @@ impl Game<'_> {
                 &[
                     p,
                     Text::literal(b[0].to_string()),
-                    Text::literal(b[1].to_string()),
+                    Text::literal(self.command_block_y(b[1])),
                     Text::literal(b[2].to_string()),
                     s,
                     v,

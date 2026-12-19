@@ -3157,10 +3157,23 @@ impl Game<'_> {
         }
         self.feedback(Text::tr(
             "commands.setblock.success",
-            &[&pos[0], &pos[1], &pos[2]],
+            &[&pos[0], &self.command_block_y(pos[1]), &pos[2]],
         ));
         Ok(1)
     }
+
+    /// The player sees the same block coordinate they can pass to another
+    /// command. Block entity data itself stays in its native simulation frame.
+    fn command_block_y(&self, local: i32) -> String {
+        self.ui
+            .registries
+            .y_projection(Some(self.dim.id()))
+            .map_or_else(
+                || local.to_string(),
+                |axis| axis.global_y(f64::from(local), 0),
+            )
+    }
+
     /// `ServerLevel.updateNeighboursOnBlockSet` (`Behaviours::update_neighbours_on_block_set`) for the
     /// block now at `pos`, which replaced `old`.
     fn update_neighbours_on_block_set(&mut self, pos: [i32; 3], old: BlockStateId) -> R<()> {
