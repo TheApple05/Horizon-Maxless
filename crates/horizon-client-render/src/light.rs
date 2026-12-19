@@ -28,6 +28,7 @@ use std::{
     sync::Arc,
 };
 
+mod frame;
 const W: usize = 48;
 /// Face ID 0: empty occlusion face; 1: the full square.
 const EMPTY: u16 = 0;
@@ -274,6 +275,13 @@ impl LightTables {
         bottom & 0xF != 0
             || ((top | bottom) >= 16 && self.packed_blocked(top, bottom, Direction::Down as usize))
     }
+    /// Whether a vertical sky ray stops at this pair of states.
+    pub fn stops_sky_ray(&self, top: u32, bottom: u32) -> bool {
+        self.packed_edge_occluded(
+            self.packed_of(top as usize),
+            self.packed_of(bottom as usize),
+        )
+    }
     pub fn emission(&self, state: u32) -> u8 {
         self.cells[state as usize].emission
     }
@@ -488,6 +496,8 @@ struct RelightQueues {
     /// 14 descending level buckets (index `level - 2` for `level` in `2..=15`).
     increase: [Vec<Pos>; 14],
     sources: FxHashMap<(i32, i32), i32>,
+    frame_sources: FxHashMap<(i32, i32), frame::Runs>,
+    framed: bool,
 }
 
 impl RelightQueues {
@@ -497,6 +507,8 @@ impl RelightQueues {
             cleared: Vec::new(),
             increase: std::array::from_fn(|_| Vec::new()),
             sources: FxHashMap::default(),
+            frame_sources: FxHashMap::default(),
+            framed: false,
         }
     }
 
@@ -516,6 +528,10 @@ impl RelightQueues {
             if bucket.capacity() > MAX_BUCKET_CAPACITY {
                 bucket.shrink_to(MAX_BUCKET_CAPACITY);
             }
+        }
+        self.frame_sources.clear();
+        if self.frame_sources.capacity() > MAX_CAPACITY {
+            self.frame_sources.shrink_to(MAX_CAPACITY);
         }
         self.sources.clear();
         if self.sources.capacity() > MAX_CAPACITY {
@@ -740,7 +756,24 @@ fn light_chunk_with_scratch(
     }
     // One extra section above the highest occupied one: block light rises
     // up to 14 blocks into it (sky light there is always 15).
-    let h = ((top_section + 1) * 16).min(sections * 16);
+    let framed = sky_light
+        && region.iter().flatten().flatten().any(|c| {
+            c.sky_frame
+                .as_ref()
+                .is_some_and(|f| top_section == sections || !f.clear_without_planes(c.min_y()))
+        });
+    let sky_light = sky_light
+        && (!framed
+            || region
+                .iter()
+                .flatten()
+                .flatten()
+                .any(|c| c.sky_frame.as_ref().is_none_or(|f| f.has_sources())));
+    let h = if framed && sky_light {
+        sections * 16
+    } else {
+        ((top_section + 1) * 16).min(sections * 16)
+    };
     let total = W * W * h;
     debug_assert!(h <= (1 << (32 - Y_SHIFT)));
 
@@ -890,7 +923,12 @@ fn light_chunk_with_scratch(
         spread(light, buckets, 0);
     }
 
-    if sky_light && h > 0 {
+    if framed && sky_light && h > 0 {
+        frame::fill(region, tables, states, light, &mut buckets[13], present, h);
+        if !buckets[13].is_empty() {
+            spread(light, buckets, 4);
+        }
+    } else if sky_light && h > 0 {
         scratch.lowest.resize(W * W, h as i32);
         let lowest = &mut scratch.lowest[..W * W];
         let mut max_lowest = 0usize;
@@ -1226,6 +1264,9 @@ pub fn update_light_layers<L: AsRef<[u8]>>(
 
 /// Resident chunks the incremental relighter reads and writes.
 pub trait LightWorld {
+    fn sky_frame(&self, _cx: i32, _cz: i32) -> Option<&crate::chunk::sky_frame::SkyFrame> {
+        None
+    }
     /// Section `s` of chunk (cx, cz), None unless the chunk is loaded and lit.
     fn section(&self, cx: i32, s: usize, cz: i32) -> Option<&Arc<Section>>;
     /// Replace the light of a section `section` returned.
@@ -1237,6 +1278,9 @@ pub trait LightWorld {
     fn dynamic_emission(&self, x: i32, y: i32, z: i32) -> Option<u8>;
 }
 impl<S: std::hash::BuildHasher> LightWorld for HashMap<(i32, i32), Arc<Chunk>, S> {
+    fn sky_frame(&self, cx: i32, cz: i32) -> Option<&crate::chunk::sky_frame::SkyFrame> {
+        self.get(&(cx, cz))?.sky_frame.as_deref()
+    }
     fn layout(&self) -> ColumnLayout {
         self.values()
             .next()
@@ -1712,9 +1756,19 @@ fn relight_region(
         sky_seeds.clear();
         sky_seeds.extend_from_slice(positions);
         queues.sources.clear();
+        queues.framed = positions
+            .iter()
+            .any(|&(x, _, z)| world.world.sky_frame(x >> 4, z >> 4).is_some());
         crate::spans::time("lt_columns", || {
             for &(x, _, z) in positions {
                 if queues.sources.contains_key(&(x, z)) {
+                    continue;
+                }
+                if queues.framed && world.world.sky_frame(x >> 4, z >> 4).is_some() {
+                    let runs = frame::resident_runs(world, tables, x, z);
+                    frame::mark_changed(world, x, z, &runs, sky_seeds);
+                    queues.frame_sources.insert((x, z), runs);
+                    queues.sources.insert((x, z), max_y);
                     continue;
                 }
                 let source = lowest_sky_source(world, tables, x, z);
@@ -1926,19 +1980,29 @@ fn relight_layer(
     crate::spans::time("lt_sources", || {
         if sky {
             for &p in &*cleared {
-                let lowest = if (p.0, p.2) == last_xz {
-                    last_lowest
-                } else {
-                    let lowest = *sources
-                        .entry((p.0, p.2))
-                        .or_insert_with(|| lowest_sky_source(world, tables, p.0, p.2));
-                    last_xz = (p.0, p.2);
-                    last_lowest = lowest;
-                    lowest
-                };
-                if p.1 >= lowest
-                    && let Some(slot_idx) = world.slot(p.0, p.1, p.2)
+                let xy = (p.0, p.2);
+                let direct = if queues.framed && world.world.sky_frame(p.0 >> 4, p.2 >> 4).is_some()
                 {
+                    queues
+                        .frame_sources
+                        .entry(xy)
+                        .or_insert_with(|| frame::resident_runs(world, tables, p.0, p.2))
+                        .iter()
+                        .any(|run| run.contains(&p.1))
+                } else {
+                    let lowest = if (p.0, p.2) == last_xz {
+                        last_lowest
+                    } else {
+                        let lowest = *sources
+                            .entry((p.0, p.2))
+                            .or_insert_with(|| lowest_sky_source(world, tables, p.0, p.2));
+                        last_xz = (p.0, p.2);
+                        last_lowest = lowest;
+                        lowest
+                    };
+                    p.1 >= lowest
+                };
+                if direct && let Some(slot_idx) = world.slot(p.0, p.1, p.2) {
                     let i = index(p.0, p.1, p.2);
                     if world.slots[slot_idx].level_at(true, i) < 15 {
                         world.slots[slot_idx].set_level_at(true, i, 15);

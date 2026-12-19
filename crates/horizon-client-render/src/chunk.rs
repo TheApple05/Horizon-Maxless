@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 pub mod block_entity;
 mod light_rows;
+pub mod sky_frame;
 pub use light_rows::NibbleRows;
 
 /// The vanilla Overworld's column, which every dimension's chunks hold for
@@ -963,6 +964,8 @@ pub struct Chunk {
     /// The minimum block Y of `sections[0]` (the layout's when it was made).
     min_y: i32,
     pub sections: Vec<Arc<Section>>,
+    /// Optional world-space daylight boundaries of a rolling vertical frame.
+    pub sky_frame: Option<Arc<sky_frame::SkyFrame>>,
     /// `Heightmap.Types.WORLD_SURFACE` per column (`z << 4 | x`): one above
     /// the highest non-air block, or the column's minimum Y. Built on the first read; a
     /// `set` that can move a column's surface marks that column, found again on its next read.
@@ -1116,6 +1119,7 @@ impl Chunk {
             z,
             min_y: layout.min_y(),
             sections,
+            sky_frame: None,
             surface: Heights::default(),
             motion_blocking: Heights::default(),
             lit: false,
@@ -1479,8 +1483,31 @@ impl Chunk {
     pub fn light(&self, x: i32, y: i32, z: i32) -> u8 {
         match self.section_at(y) {
             Ok(section) => section.light(index(x, y, z)),
-            Err(light) => light,
+            Err(light) => self.frame_edge_light(x, y, z, light),
         }
+    }
+
+    /// Mesh padding samples one row beyond the vertical frame. Preserve the
+    /// solved boundary light there so clipped rock does not acquire a bright rim.
+    pub(crate) fn frame_edge_light(&self, x: i32, y: i32, z: i32, fallback: u8) -> u8 {
+        if let Some(frame) = &self.sky_frame {
+            if y >= self.max_y() {
+                return if frame.above(x, z).is_some() {
+                    0xf0
+                } else {
+                    self.sections
+                        .last()
+                        .map_or(0, |s| s.light(index(x, self.max_y() - 1, z)) & 0xf0)
+                };
+            }
+            if y < self.min_y {
+                return self
+                    .sections
+                    .first()
+                    .map_or(0, |s| s.light(index(x, self.min_y, z)) & 0xf0);
+            }
+        }
+        fallback
     }
     /// The section holding block height `y`, or the light of the air outside the
     /// column's sections there: none below them, full sky above.

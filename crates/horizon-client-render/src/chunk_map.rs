@@ -917,6 +917,9 @@ impl<'a> IntoIterator for &'a ChunkMap {
     }
 }
 impl crate::light::LightWorld for ChunkMap {
+    fn sky_frame(&self, cx: i32, cz: i32) -> Option<&crate::chunk::sky_frame::SkyFrame> {
+        self.get_chunk(cx, cz)?.sky_frame.as_deref()
+    }
     fn section(&self, cx: i32, s: usize, cz: i32) -> Option<&Arc<crate::chunk::Section>> {
         self.get_chunk(cx, cz)
             .filter(|c| c.lit)

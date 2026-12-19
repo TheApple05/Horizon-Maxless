@@ -1,0 +1,255 @@
+use super::*;
+use crate::chunk::sky_frame::SkyFrame;
+use crate::light::LightTables;
+use std::collections::BTreeMap;
+
+/// Maxless has one illuminated sky per island belt. The continental surface
+/// shares the first belt's sun; its daylight can enter cave mouths and shafts
+/// to this global depth. Below it, ordinary light propagation still applies.
+const LOWEST_SUN: i32 = -256;
+
+#[derive(Default)]
+pub(super) struct Daylight {
+    planes: Box<[i32]>,
+    floor: i32,
+    scan_top: i32,
+    /// Only windows that can contain geometry between our top and its sky.
+    above: Vec<(i32, Terrain)>,
+}
+
+impl Daylight {
+    pub(super) fn new(
+        seed: i64,
+        origin: &BigInt,
+        settings: &crate::maxless::Settings,
+        terrain: &Terrain,
+    ) -> Self {
+        let spacing = settings.spacing as i32;
+        let first = 230 + spacing / 2;
+        let floor = local(&BigInt::from(LOWEST_SUN), origin);
+        if floor > MAX {
+            return Self {
+                floor,
+                scan_top: MAX,
+                ..Self::default()
+            };
+        }
+        let (band, remainder) = split(&(origin + MIN - first), spacing);
+        // First plane at/above this window's bottom, including the special
+        // mainland slab that extends down from the very first island belt.
+        let mut plane = if band.sign() == Sign::Minus {
+            local(&BigInt::from(first), origin)
+        } else if remainder == 0 {
+            MIN
+        } else {
+            MIN + spacing - remainder
+        };
+        let mut planes = Vec::new();
+        while plane < MAX {
+            planes.push(plane);
+            plane += spacing;
+        }
+        if plane == MAX {
+            planes.push(plane);
+        }
+        let mut above = Vec::new();
+        let mut offset = HEIGHT as i32;
+        while offset + MIN <= plane {
+            let neighbor = Terrain::geometry(
+                seed,
+                &(origin + offset),
+                settings,
+                terrain.mat.clone(),
+                terrain.biomes.clone(),
+            );
+            let upper = MAX.min(plane - offset);
+            let can_contain_terrain = neighbor.zero + 200 >= MIN
+                || neighbor
+                    .layers
+                    .iter()
+                    .any(|l| l.datum + 130 >= MIN && l.datum - 130 <= upper);
+            let cap = (MIN..=upper).contains(&neighbor.floor)
+                || (MIN..=upper).contains(&neighbor.ceiling);
+            if (can_contain_terrain || cap) && neighbor.floor <= upper && neighbor.ceiling >= MIN {
+                above.push((offset, neighbor));
+            }
+            offset += HEIGHT as i32;
+        }
+        Self {
+            planes: planes.into_boxed_slice(),
+            floor,
+            scan_top: plane,
+            above,
+        }
+    }
+}
+
+impl Terrain {
+    /// Inclusive local block Y of the sky plane controlling the top of this
+    /// window. A value below 320 means no saved overhead sections are needed.
+    pub fn sky_probe_end(&self) -> i32 {
+        self.daylight.scan_top
+    }
+
+    /// Rebuild the transient daylight boundary after constructing a column
+    /// from absolute saved sections, using the untouched procedural terrain.
+    pub fn attach_sky(&self, chunk: &mut Chunk) {
+        self.install_sky(chunk, std::iter::empty(), |_, bottom| {
+            // These are the generated palette's non-occluding shapes. The
+            // leaves and water in this recipe attenuate direct sky.
+            !(bottom == self.mat.id(Block::Air)
+                || self.is_plant(bottom)
+                || bottom == self.mat.id(Block::Mushroom)
+                || bottom == self.mat.id(Block::Cluster))
+        });
+    }
+
+    /// Saved sections are complete replacements (including excavated air)
+    /// keyed by local section Y (the first section above this frame is 20).
+    /// The iterator may be sparse and need only span 320..=sky_probe_end().
+    pub fn attach_sky_with(
+        &self,
+        chunk: &mut Chunk,
+        tables: &LightTables,
+        overrides: impl IntoIterator<Item = (i32, Arc<Section>)>,
+    ) {
+        self.install_sky(chunk, overrides, |a, b| tables.stops_sky_ray(a, b));
+    }
+
+    fn install_sky(
+        &self,
+        chunk: &mut Chunk,
+        overrides: impl IntoIterator<Item = (i32, Arc<Section>)>,
+        occludes: impl Fn(u32, u32) -> bool,
+    ) {
+        let d = &self.daylight;
+        let mut sections = BTreeMap::new();
+        for (offset, neighbor) in &d.above {
+            let generated = neighbor.base_column(chunk.x, chunk.z);
+            for (i, section) in generated.sections.into_iter().enumerate() {
+                let sy = (offset + MIN) / 16 + i as i32;
+                if sy * 16 <= d.scan_top && !section.is_uniform(0) {
+                    sections.insert(sy, section);
+                }
+            }
+        }
+        for (sy, section) in overrides {
+            if (20..=d.scan_top.div_euclid(16)).contains(&sy) {
+                sections.insert(sy, section);
+            }
+        }
+        let incoming = if d.floor > MAX || d.scan_top == MAX {
+            [None; 256]
+        } else {
+            above_frame(&sections, d.scan_top, occludes)
+        };
+        chunk.sky_frame = Some(Arc::new(SkyFrame::new(d.planes.clone(), d.floor, incoming)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn terrain(origin: i32) -> Terrain {
+        Terrain::with_materials(
+            1337,
+            &origin.into(),
+            &crate::maxless::Settings {
+                floor: None,
+                ceiling: None,
+                spacing: 256,
+                structures: true,
+            },
+            Materials::for_test(),
+            BiomeIds::for_test(),
+        )
+    }
+
+    #[test]
+    fn saved_out_of_frame_roof_only_blocks_its_own_lanes() {
+        let t = terrain(0);
+        assert_eq!(t.sky_probe_end(), 358);
+        let mut c = t.column(0, 0);
+        assert_eq!(c.sky_frame.as_ref().unwrap().above(8, 8), Some(0));
+        let mut roof = Section::default();
+        roof.set(crate::chunk::index(8, 336, 8), 1);
+        t.install_sky(&mut c, [(21, Arc::new(roof))], |_, b| b != 0);
+        let frame = c.sky_frame.as_ref().unwrap();
+        assert_eq!(frame.above(8, 8), None);
+        assert_eq!(frame.above(9, 8), Some(0));
+    }
+
+    #[test]
+    fn excavating_an_offscreen_generated_island_reopens_the_light_path() {
+        let t = terrain(128);
+        let (x, z) = t
+            .daylight
+            .above
+            .iter()
+            .find_map(|(shift, g)| {
+                g.layers.iter().find_map(|layer| {
+                    (0..240).step_by(8).find_map(|x| {
+                        (0..240).step_by(8).find_map(|z| {
+                            let land = layer.land(x, z)?;
+                            (land.top + shift > MAX && land.top + shift < t.sky_probe_end())
+                                .then_some((x as i32, z as i32))
+                        })
+                    })
+                })
+            })
+            .unwrap();
+        let mut c = t.column(x >> 4, z >> 4);
+        assert_eq!(c.sky_frame.as_ref().unwrap().above(x, z), None);
+        let air = Arc::new(Section::default());
+        t.install_sky(
+            &mut c,
+            (20..=t.sky_probe_end() / 16).map(|sy| (sy, Arc::clone(&air))),
+            |_, b| b != 0,
+        );
+        assert_eq!(c.sky_frame.as_ref().unwrap().above(x, z), Some(0));
+    }
+}
+
+fn above_frame(
+    sections: &BTreeMap<i32, Arc<Section>>,
+    top: i32,
+    occludes: impl Fn(u32, u32) -> bool,
+) -> [Option<u32>; 256] {
+    let mut lanes = [Some(0); 256];
+    let mut next = top;
+    let row = |lanes: &mut [Option<u32>; 256], block: &dyn Fn(usize) -> u32| {
+        let mut any = false;
+        for (i, lane) in lanes.iter_mut().enumerate() {
+            if let Some(prev) = *lane {
+                let b = block(i);
+                *lane = (!occludes(prev, b)).then_some(b);
+                any |= lane.is_some();
+            }
+        }
+        any
+    };
+    for (&sy, section) in sections.iter().rev() {
+        let low = sy * 16;
+        if next > low + 15 && !row(&mut lanes, &|_| 0) {
+            return lanes;
+        }
+        let high = next.min(low + 15);
+        if section.blocks.bits() == 0 {
+            let b = section.get(0);
+            if !row(&mut lanes, &|_| b) || (high > low && !row(&mut lanes, &|_| b)) {
+                return lanes;
+            }
+        } else {
+            for y in (low..=high).rev() {
+                if !row(&mut lanes, &|i| section.get((y - low) as usize * 256 + i)) {
+                    return lanes;
+                }
+            }
+        }
+        next = low - 1;
+    }
+    if next > MAX {
+        row(&mut lanes, &|_| 0);
+    }
+    lanes
+}
