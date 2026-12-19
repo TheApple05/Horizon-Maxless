@@ -26,6 +26,10 @@ use std::sync::Arc;
 
 const MIN: i32 = -64;
 const MAX: i32 = 319;
+const MAINLAND_REACH: i32 = 200;
+const FIRST_ISLAND: i32 = 230;
+// Includes the keel below an island and the trees and biome halo above it.
+const ISLAND_REACH: i32 = 130;
 const HEIGHT: usize = (MAX - MIN + 1) as usize;
 
 pub struct Terrain {
@@ -151,7 +155,7 @@ impl Terrain {
         // the whole halo of an island and its tallest tree, even on a shift
         // whose upper or lower edge cuts through that feature.
         const HALO: i32 = 160;
-        let (start, rem) = split(&(origin + MIN - HALO - 230), spacing);
+        let (start, rem) = split(&(origin + MIN - HALO - FIRST_ISLAND), spacing);
         let mut layers = Vec::new();
         for i in 0..=(rem + MAX - MIN + 2 * HALO) / spacing {
             let index = &start + i;
@@ -162,6 +166,12 @@ impl Terrain {
             let nominal = MIN - HALO - rem + i * spacing;
             let drift = (spacing / 16).min(24);
             let datum = nominal + ((layer_seed >> 17) % (2 * drift + 1) as u64) as i32 - drift;
+            // Floor division also returns the previous belt in a long gap.
+            // Even its lowest keel, highest tree and sky biome halo are
+            // contained within 130 blocks of its displaced datum.
+            if datum + ISLAND_REACH < MIN || datum - ISLAND_REACH > MAX {
+                continue;
+            }
             layers.push(SkyLayer {
                 seed: layer_seed,
                 datum,
@@ -246,16 +256,53 @@ impl Terrain {
     }
 
     pub(super) fn base_column(&self, cx: i32, cz: i32) -> Chunk {
+        // The continental climate extends through empty sky. Only its sixteen
+        // biome sample columns can affect a frame above all mainland blocks.
+        let above_mainland = self.zero + MAINLAND_REACH < MIN;
+        if above_mainland && self.layers.is_empty() && self.floor < MIN && self.ceiling > MAX {
+            // Every section contains exactly the same air and climate. Share
+            // that section until a later block or light edit takes a copy.
+            let plane = self.sky_biomes(cx, cz);
+            let cells: [u32; 64] = std::array::from_fn(|i| plane[i % 16]);
+            let section = Section {
+                biomes: PalettedContainer::from_values(BIOME_STRATEGY, &cells),
+                ..Section::default()
+            };
+            let mut shared = [Arc::new(section)];
+            crate::chunk::share_uniform(&mut shared);
+            let mut chunk = Chunk::empty(cx, cz);
+            let [section] = shared;
+            chunk.sections.fill(section);
+            return chunk;
+        }
         let mut buf = Buffer::new(cx, cz, self.biomes.id(Biome::Plains));
         if self.floor <= MAX && self.ceiling >= MIN {
+            if above_mainland {
+                let plane = self.sky_biomes(cx, cz);
+                for cells in buf.biomes.chunks_exact_mut(16) {
+                    cells.copy_from_slice(&plane);
+                }
+            }
             let mut has_rock = false;
             for iz in 0..16 {
+                let mut cave_row = None;
                 for ix in 0..16 {
                     let (x, z) = (buf.x + ix as i64, buf.z + iz as i64);
                     let lane = iz * 16 + ix;
-                    let ground = mainland(self.seed, self.zero, x, z);
-                    has_rock |= ground.top >= MIN;
-                    self.ground_lane(&mut buf, lane, x, z, ground);
+                    if !above_mainland {
+                        let ground = mainland(self.seed, self.zero, x, z);
+                        has_rock |= ground.top >= MIN;
+                        let line = if ground.top >= MIN - 1 {
+                            Some(&cave_row.get_or_insert_with(|| self.caves.row(buf.x, z))[ix])
+                        } else {
+                            None
+                        };
+                        if self.zero > MAX + 16 {
+                            self.ground_lane::<true>(&mut buf, lane, x, z, ground, line);
+                        } else {
+                            self.ground_lane::<false>(&mut buf, lane, x, z, ground, line);
+                        }
+                    }
                     for layer in &self.layers {
                         if let Some(land) = layer.land(x, z) {
                             has_rock |= land.top >= MIN && land.bottom <= MAX;
@@ -289,17 +336,37 @@ impl Terrain {
         buf.into_chunk(cx, cz)
     }
 
-    fn ground_lane(&self, buf: &mut Buffer, lane: usize, x: i64, z: i64, land: Land) {
+    fn sky_biomes(&self, cx: i32, cz: i32) -> [u32; 16] {
+        std::array::from_fn(|i| {
+            let x = i64::from(cx) * 16 + (i % 4 * 4 + 2) as i64;
+            let z = i64::from(cz) * 16 + (i / 4 * 4 + 2) as i64;
+            u32::from(self.biomes.id(mainland(self.seed, self.zero, x, z).biome))
+        })
+    }
+
+    fn ground_lane<const DEEP: bool>(
+        &self,
+        buf: &mut Buffer,
+        lane: usize,
+        x: i64,
+        z: i64,
+        land: Land,
+        line: Option<&caves::CaveLine>,
+    ) {
         let biome_lane = (lane % 16) % 4 == 2 && (lane / 16) % 4 == 2;
         let quart = (lane / 64) * 4 + (lane % 16) / 4;
-        let line = (land.top >= MIN - 1).then(|| self.caves.line(x, z));
-        let entrance = self.entrances(land, x, z);
-        let deep = self.zero + (8.0 * noise::noise(self.seed ^ 907, x, z, 47)) as i32;
+        let entrance = !DEEP && self.entrances(land, x, z);
+        let deep = if DEEP {
+            MAX + 1
+        } else {
+            self.zero + (8.0 * noise::noise(self.seed ^ 907, x, z, 47)) as i32
+        };
         let mut previous_rock = false;
         let mut turf = true;
-        if let Some(line) = &line {
+        if let Some(line) = line {
             for y in MIN - 1..=land.top.min(MAX + 1) {
-                let sample = self.caves.sample(line, y, land.top - y, entrance);
+                let depth = if DEEP { 16 } else { land.top - y };
+                let sample = self.caves.sample(line, y, depth, entrance);
                 let i = ((y - MIN).max(0) as usize * 256) + lane;
                 if sample.open {
                     // Decorate the actual cave floor. Its voxel and the one
@@ -331,7 +398,7 @@ impl Terrain {
                     } else {
                         Block::Stone
                     };
-                    buf.blocks[i] = self.mat.id(land.block(y, stone));
+                    buf.blocks[i] = self.mat.id(if DEEP { stone } else { land.block(y, stone) });
                 }
                 previous_rock = !sample.open;
             }
@@ -348,7 +415,7 @@ impl Terrain {
             for y in (MIN + 2..=MAX).step_by(4) {
                 let biome = if y < land.top - 12 {
                     let sample = self.caves.sample(
-                        line.as_ref().expect("in rock"),
+                        line.expect("biome below the surface"),
                         y,
                         land.top - y,
                         entrance,

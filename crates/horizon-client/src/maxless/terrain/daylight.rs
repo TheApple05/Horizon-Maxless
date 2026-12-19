@@ -25,7 +25,7 @@ impl Daylight {
         terrain: &Terrain,
     ) -> Self {
         let spacing = settings.spacing as i32;
-        let first = 230 + spacing / 2;
+        let first = FIRST_ISLAND + spacing / 2;
         let floor = local(&BigInt::from(LOWEST_SUN), origin);
         if floor > MAX {
             return Self {
@@ -55,6 +55,21 @@ impl Daylight {
         let mut above = Vec::new();
         let mut offset = HEIGHT as i32;
         while offset + MIN <= plane {
+            let low = offset + MIN;
+            let high = (offset + MAX).min(plane);
+            // The source plane is half a spacing above its nominal island
+            // belt. Bounds include the belt's maximum 24 blocks of drift
+            // and the terrain/trees' 130-block envelope on either side.
+            let reach = ISLAND_REACH + (spacing / 16).min(24);
+            let nominal = low - reach + (plane - spacing / 2 - (low - reach)).rem_euclid(spacing);
+            let possible_land = low <= terrain.zero + MAINLAND_REACH
+                || (nominal <= high + reach && high + reach >= terrain.zero + FIRST_ISLAND);
+            let cap =
+                (low..=high).contains(&terrain.floor) || (low..=high).contains(&terrain.ceiling);
+            if high < terrain.floor || low > terrain.ceiling || !(possible_land || cap) {
+                offset += HEIGHT as i32;
+                continue;
+            }
             let neighbor = Terrain::geometry(
                 seed,
                 &(origin + offset),
@@ -63,14 +78,12 @@ impl Daylight {
                 terrain.biomes.clone(),
             );
             let upper = MAX.min(plane - offset);
-            let can_contain_terrain = neighbor.zero + 200 >= MIN
+            let can_contain_terrain = neighbor.zero + MAINLAND_REACH >= MIN
                 || neighbor
                     .layers
                     .iter()
-                    .any(|l| l.datum + 130 >= MIN && l.datum - 130 <= upper);
-            let cap = (MIN..=upper).contains(&neighbor.floor)
-                || (MIN..=upper).contains(&neighbor.ceiling);
-            if (can_contain_terrain || cap) && neighbor.floor <= upper && neighbor.ceiling >= MIN {
+                    .any(|l| l.datum + ISLAND_REACH >= MIN && l.datum - ISLAND_REACH <= upper);
+            if can_contain_terrain || cap {
                 above.push((offset, neighbor));
             }
             offset += HEIGHT as i32;

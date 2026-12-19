@@ -1,4 +1,4 @@
-use super::noise::{altitude_seed, blend, noise, smooth, split};
+use super::noise::{altitude_seed, at, blend, noise, smooth, split, unit};
 use num_bigint::BigInt;
 
 /// Extra samples serve the floor immediately below the resident window. The
@@ -44,6 +44,41 @@ impl Axis {
         line
     }
 
+    /// All sixteen x lanes share z and span at most two horizontal cells.
+    /// Hash each grid corner once per altitude row, keeping the same x-then-z
+    /// interpolation as a single noise sample.
+    fn fill_row(
+        &self,
+        x: i64,
+        z: i64,
+        lines: &mut [CaveLine; 16],
+        field: impl Fn(&mut CaveLine) -> &mut [f32; MAX_ROWS],
+    ) {
+        let period = self.horizontal;
+        let gx = x.div_euclid(period);
+        let gz = z.div_euclid(period);
+        let tz = smooth(z.rem_euclid(period) as f32 / period as f32);
+        let start = x.rem_euclid(period);
+        let positions: [(usize, f32); 16] = std::array::from_fn(|i| {
+            let offset = start + i as i64;
+            let cell = i64::from(offset >= period);
+            (
+                cell as usize,
+                smooth((offset - cell * period) as f32 / period as f32),
+            )
+        });
+        for (iy, &seed) in self.seeds.iter().enumerate() {
+            let corners: [[f32; 3]; 2] = std::array::from_fn(|dz| {
+                std::array::from_fn(|dx| unit(at(seed, gx + dx as i64, gz + dz as i64)))
+            });
+            for ((cell, tx), lane) in positions.iter().copied().zip(&mut *lines) {
+                let a = blend(corners[0][cell], corners[0][cell + 1], tx);
+                let b = blend(corners[1][cell], corners[1][cell + 1], tx);
+                field(lane)[iy] = blend(a, b, tz) * 2.0 - 1.0;
+            }
+        }
+    }
+
     #[inline]
     fn sample(&self, line: &[f32; MAX_ROWS], index: usize) -> f32 {
         let (i, fraction) = self.lookup[index];
@@ -56,6 +91,7 @@ pub struct Caves {
     cross: Axis,
     chamber: Axis,
 }
+#[derive(Clone, Copy, Default)]
 pub struct CaveLine {
     tunnel: [f32; MAX_ROWS],
     cross: [f32; MAX_ROWS],
@@ -89,6 +125,14 @@ impl Caves {
         }
     }
 
+    pub fn row(&self, x: i64, z: i64) -> [CaveLine; 16] {
+        let mut lines = [CaveLine::default(); 16];
+        self.tunnel.fill_row(x, z, &mut lines, |l| &mut l.tunnel);
+        self.cross.fill_row(x, z, &mut lines, |l| &mut l.cross);
+        self.chamber.fill_row(x, z, &mut lines, |l| &mut l.chamber);
+        lines
+    }
+
     pub fn sample(&self, line: &CaveLine, y: i32, depth: i32, entrance: bool) -> StoneSample {
         let index = (y - FIRST) as usize;
         let tunnel = self.tunnel.sample(&line.tunnel, index);
@@ -106,6 +150,26 @@ impl Caves {
             open,
             lush: chamber > 0.43,
             band: tunnel + 0.45 * cross,
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn horizontal_batches_match_individual_samples_across_lattice_boundaries() {
+        let caves = Caves::new(113, &-(BigInt::from(1) << 207usize));
+        for x in [-85, -64, -38, -1, 30, 67, i64::from(i32::MAX) * 16] {
+            for z in [-79, 0, 56] {
+                let row = caves.row(x, z);
+                for (dx, lane) in row.iter().enumerate() {
+                    let scalar = caves.line(x + dx as i64, z);
+                    assert_eq!(lane.tunnel, scalar.tunnel);
+                    assert_eq!(lane.cross, scalar.cross);
+                    assert_eq!(lane.chamber, scalar.chamber);
+                }
+            }
         }
     }
 }
