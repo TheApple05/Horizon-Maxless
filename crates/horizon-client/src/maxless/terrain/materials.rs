@@ -23,6 +23,7 @@ block_palette! {
     Redstone => "deepslate_redstone_ore", Diamond => "deepslate_diamond_ore",
 }
 
+#[derive(Clone)]
 pub struct Materials {
     blocks: Vec<u32>,
     // Trunks generate in world space, so leaves on either side of a chunk
@@ -130,6 +131,7 @@ const BIOMES: [&str; 11] = [
     "minecraft:stony_peaks",
 ];
 
+#[derive(Clone)]
 pub struct BiomeIds([u16; BIOMES.len()]);
 impl BiomeIds {
     pub fn load(biomes: &crate::biome::Biomes) -> Self {

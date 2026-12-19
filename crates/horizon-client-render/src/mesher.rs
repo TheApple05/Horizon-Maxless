@@ -1807,6 +1807,7 @@ impl Padded {
                     None => Source::Missing,
                     Some(c) => match c.section_at(wy) {
                         Ok(section) => Source::Section(section),
+                        Err(light) if c.sky_frame.is_some() => Source::FrameEdge(c, light),
                         Err(light) => Source::Outside(light),
                     },
                 })
@@ -1836,6 +1837,7 @@ enum Source<'a> {
     Missing,
     /// Above or below the column's sections: air with this light.
     Outside(u8),
+    FrameEdge(&'a Chunk, u8),
     Section(&'a crate::chunk::Section),
 }
 /// Fills one run of a padded row, `blocks.len()` cells from x = `x0`, starting
@@ -1857,6 +1859,12 @@ fn fill_run(
                 None => section.blocks.get_run(at, blocks),
             }
             section.light.copy_run(at, light);
+        }
+        Source::FrameEdge(chunk, fallback) => {
+            blocks.fill(0);
+            for (i, value) in light.iter_mut().enumerate() {
+                *value = chunk.frame_edge_light(x0 + i as i32, wy, z, *fallback);
+            }
         }
         Source::Outside(v) => {
             blocks.fill(0);

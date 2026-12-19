@@ -2,6 +2,7 @@
 //! has a world-space address. Shifting the local window changes only the
 //! resident slice of the world.
 mod caves;
+mod daylight;
 mod features;
 mod land;
 mod materials;
@@ -41,6 +42,7 @@ pub struct Terrain {
     geode_seeds: Vec<u64>,
     mat: Materials,
     biomes: BiomeIds,
+    daylight: daylight::Daylight,
 }
 
 struct Buffer {
@@ -122,6 +124,18 @@ impl Terrain {
         mat: Materials,
         biomes: BiomeIds,
     ) -> Self {
+        let mut terrain = Self::geometry(seed, origin, settings, mat, biomes);
+        terrain.daylight = daylight::Daylight::new(seed, origin, settings, &terrain);
+        terrain
+    }
+
+    fn geometry(
+        seed: i64,
+        origin: &BigInt,
+        settings: &super::Settings,
+        mat: Materials,
+        biomes: BiomeIds,
+    ) -> Self {
         let seed = mix(seed as u64 ^ 0x6d61_786c_6573_7301);
         let zero = local(&BigInt::from(0), origin);
         let floor = settings
@@ -176,6 +190,7 @@ impl Terrain {
             geode_seeds,
             mat,
             biomes,
+            daylight: daylight::Daylight::default(),
         }
     }
 
@@ -225,6 +240,12 @@ impl Terrain {
     }
 
     pub fn column(&self, cx: i32, cz: i32) -> Chunk {
+        let mut chunk = self.base_column(cx, cz);
+        self.attach_sky(&mut chunk);
+        chunk
+    }
+
+    pub(super) fn base_column(&self, cx: i32, cz: i32) -> Chunk {
         let mut buf = Buffer::new(cx, cz, self.biomes.id(Biome::Plains));
         if self.floor <= MAX && self.ceiling >= MIN {
             let mut has_rock = false;
@@ -417,6 +438,7 @@ impl Terrain {
             spans: Spans::new(),
             surface: None,
         };
+        let ground = mainland(self.seed, self.zero, x, z);
         let mut span = |low: i32, high: i32, block: Block, biome: Biome| {
             let edge = i32::from(block != Block::Bedrock);
             let low = low.max(MIN).max(self.floor + edge);
@@ -431,7 +453,7 @@ impl Terrain {
                 max: (high + 1) as i16,
                 state,
                 biome,
-                light: 0xf0,
+                light: if high < ground.top - 4 { 0 } else { 0xf0 },
             });
             if block == Block::Water {
                 if let Some(surface) = &mut out.surface {
@@ -446,7 +468,6 @@ impl Terrain {
                 });
             }
         };
-        let ground = mainland(self.seed, self.zero, x, z);
         span(self.floor, self.floor, Block::Bedrock, ground.biome);
         if ground.top > MAX {
             // From inside a deep cavern, distant passages should stay open.
