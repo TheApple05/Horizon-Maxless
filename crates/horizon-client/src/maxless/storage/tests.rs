@@ -281,6 +281,50 @@ fn vector(y: f64) -> Tag {
 }
 
 #[test]
+fn trader_targets_and_brain_memories_only_move_with_their_own_dimension() {
+    let dir = create();
+    let place = |dim, y| {
+        Tag::compound([
+            ("dimension", named(dim)),
+            ("pos", Tag::IntArray(vec![1, y, 3])),
+        ])
+    };
+    let entities = |y| {
+        let home = place("minecraft:overworld", y);
+        let other = place("minecraft:the_nether", 72);
+        let memories = Tag::compound([
+            ("minecraft:home", Tag::compound([("value", home.clone())])),
+            (
+                "minecraft:sniffer_explored_positions",
+                Tag::compound([("value", Tag::List(vec![home, other]))]),
+            ),
+        ]);
+        let trader = Tag::compound([
+            ("Pos", vector(f64::from(y))),
+            ("wander_target", Tag::IntArray(vec![0, y + 1, 4])),
+        ]);
+        let sniffer = Tag::compound([
+            ("Pos", vector(f64::from(y))),
+            ("Brain", Tag::compound([("memories", memories)])),
+        ]);
+        root([
+            ("Position", Tag::IntArray(vec![0, 0])),
+            ("Entities", Tag::List(vec![trader, sniffer])),
+        ])
+    };
+    let original = entities(72);
+    open(&dir, 0)
+        .write("entities", &[((0, 0), BackendRecord::Tag(&original))])
+        .unwrap();
+    let next = open(&dir, 128);
+    let shifted = read(&next, "entities");
+    assert_eq!(shifted, entities(-56));
+    next.write("entities", &[((0, 0), BackendRecord::Tag(&shifted))])
+        .unwrap();
+    assert_eq!(read(&open(&dir, 0), "entities"), original);
+}
+
+#[test]
 fn passenger_trees_follow_the_root_and_absolute_anchors_move_without_changing_velocity() {
     let dir = create();
     let rider = Tag::compound([
