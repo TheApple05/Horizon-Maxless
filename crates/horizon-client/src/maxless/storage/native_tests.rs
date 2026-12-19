@@ -1,0 +1,219 @@
+use super::*;
+use crate::biome::Biomes;
+use horizon_assets::resource_source::ResourceRoot;
+use horizon_core::nbt::Tag;
+use horizon_world::{DATA_VERSION, registry::BlockRegistry};
+
+fn resources() -> (&'static BlockRegistry, Arc<Biomes>) {
+    static REGISTRY: OnceLock<BlockRegistry> = OnceLock::new();
+    let registry = REGISTRY.get_or_init(|| {
+        BlockRegistry::from_nbt(&Tag::compound([
+            ("DataVersion", Tag::Int(DATA_VERSION)),
+            (
+                "states",
+                Tag::List(vec![
+                    Tag::String("minecraft:air".into()),
+                    Tag::String("minecraft:stone".into()),
+                ]),
+            ),
+            (
+                "defaults",
+                Tag::compound([
+                    ("minecraft:air", Tag::Int(0)),
+                    ("minecraft:stone", Tag::Int(1)),
+                ]),
+            ),
+        ]))
+        .unwrap()
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("data/minecraft/worldgen/biome");
+    fs::create_dir_all(&path).unwrap();
+    fs::write(
+        path.join("plains.json"),
+        br#"{"effects":{"water_color":0}}"#,
+    )
+    .unwrap();
+    let resources = ResourceRoot::directory(dir.path().to_owned());
+    let biomes = Biomes::load_for_server(&resources).unwrap();
+    (registry, Arc::new(biomes))
+}
+
+#[test]
+fn a_mined_out_section_stays_air_and_missing_sections_get_their_new_terrain() {
+    let (registry, biomes) = resources();
+    let dir = tempfile::tempdir().unwrap();
+    let context = || BackendContext {
+        registry,
+        biomes: &biomes,
+        tables: None,
+        shape: LevelShape::OVERWORLD,
+    };
+    let generate = |x, z| {
+        let mut chunk = Chunk::empty(x, z);
+        for y in [-64, 64, 192] {
+            chunk.set(2, y, 3, 1);
+        }
+        chunk
+    };
+    Store::create(dir.path()).unwrap();
+    let write = Store::with_generator(dir.path(), BigInt::ZERO, generate).unwrap();
+    assert!(write.load_chunk(0, 0, &context()).unwrap().is_none());
+    let mut column = generate(0, 0);
+    column.set(2, 64, 3, 0);
+    column.set(4, 319, 5, 1);
+    column.lit = true;
+    write
+        .write(
+            "region",
+            &[((0, 0), BackendRecord::Chunk(&column, context(), None))],
+        )
+        .unwrap();
+    drop(write);
+
+    let shifted = Store::with_generator(dir.path(), 128.into(), generate).unwrap();
+    let BackendChunk::Chunk(mut restored) = shifted.load_chunk(0, 0, &context()).unwrap().unwrap()
+    else {
+        panic!("expected a native column")
+    };
+    assert!(!restored.light_loaded);
+    assert_eq!(restored.get(2, -64, 3), 0);
+    assert_eq!(restored.get(2, 64, 3), 1);
+    assert_eq!(restored.get(2, 192, 3), 1);
+    assert_eq!(restored.world_surface(4, 5, |v| v == 0), 192);
+    assert_eq!(restored.world_surface(2, 3, |v| v == 0), 193);
+    restored.set(4, 191, 5, 0);
+    shifted
+        .write(
+            "region",
+            &[((0, 0), BackendRecord::Chunk(&restored, context(), None))],
+        )
+        .unwrap();
+    drop(shifted);
+
+    let original = Store::with_generator(dir.path(), BigInt::ZERO, |_, _| {
+        panic!("all slabs were saved")
+    })
+    .unwrap();
+    let BackendChunk::Chunk(back) = original.load_chunk(0, 0, &context()).unwrap().unwrap() else {
+        panic!("expected a native column")
+    };
+    assert_eq!(back.get(2, -64, 3), 1);
+    assert_eq!(back.get(2, 64, 3), 0);
+    assert_eq!(back.get(4, 319, 5), 0);
+    assert_eq!(back.world_surface(2, 3, |v| v == 0), 193);
+}
+
+#[test]
+fn queued_edits_and_entity_movement_survive_retiring_the_originating_save() {
+    let dir = tempfile::tempdir().unwrap();
+    Store::create(dir.path()).unwrap();
+    let (registry, biomes) = resources();
+    let view = |origin: i32| {
+        let store = Store::with_generator(dir.path(), origin.into(), Chunk::empty).unwrap();
+        save::SaveDir::with_backend(
+            dir.path().to_owned(),
+            LevelShape::OVERWORLD,
+            Arc::new(store),
+        )
+    };
+    let entity = |n, y: f64| {
+        Tag::compound([
+            ("id", Tag::String("minecraft:pig".into())),
+            ("UUID", Tag::IntArray(vec![0, 0, 0, n])),
+            (
+                "Pos",
+                Tag::List(
+                    [0.75, y, 0.75]
+                        .into_iter()
+                        .map(|p| Tag::Double(p.to_bits()))
+                        .collect(),
+                ),
+            ),
+        ])
+    };
+    let here = view(0);
+    let mut blocks = Chunk::empty(0, 0);
+    blocks.set(2, -31, 3, 1);
+    blocks.set(2, 112, 3, 1);
+    here.save_later(&[Arc::new(blocks)], registry, &biomes)
+        .unwrap();
+    here.save_entities_later(vec![(
+        (0, 0),
+        vec![entity(1, -30.875), entity(2, 113.25), entity(3, 200.5)],
+    )])
+    .unwrap();
+    assert_eq!(
+        here.load(0, 0, registry, &biomes).unwrap().get(2, 112, 3),
+        1
+    );
+    here.flush_durable().unwrap();
+    drop(here);
+
+    let higher = view(128);
+    let mut blocks = higher.load(0, 0, registry, &biomes).unwrap();
+    assert_eq!(blocks.get(2, -16, 3), 1);
+    assert_eq!(
+        higher.try_load_entities(0, 0).unwrap(),
+        [entity(2, -14.75), entity(3, 72.5)]
+    );
+    blocks.set(2, -16, 3, 0);
+    higher
+        .save_later(&[Arc::new(blocks)], registry, &biomes)
+        .unwrap();
+    // Remove entity 2 and move entity 3 up into a previously absent slab.
+    higher
+        .save_entities_later(vec![((0, 0), vec![entity(3, 205.25)])])
+        .unwrap();
+    higher.flush_durable().unwrap();
+    drop(higher);
+
+    let back = view(0);
+    let blocks = back.load(0, 0, registry, &biomes).unwrap();
+    assert_eq!(blocks.get(2, -31, 3), 1);
+    assert_eq!(blocks.get(2, 112, 3), 0);
+    assert_eq!(back.try_load_entities(0, 0).unwrap(), [entity(1, -30.875)]);
+    let above = view(256);
+    assert_eq!(above.try_load_entities(0, 0).unwrap(), [entity(3, 77.25)]);
+}
+
+#[test]
+fn native_fallback_after_a_bad_read_cannot_replace_the_corrupt_column() {
+    let dir = tempfile::tempdir().unwrap();
+    Store::create(dir.path()).unwrap();
+    let (registry, biomes) = resources();
+    let store = Arc::new(Store::with_generator(dir.path(), 0.into(), Chunk::empty).unwrap());
+    let save =
+        save::SaveDir::with_backend(dir.path().to_owned(), LevelShape::OVERWORLD, store.clone());
+    let mut original = Chunk::empty(0, 0);
+    original.set(3, 71, 4, 1);
+    save.save(&[Arc::new(original)], registry, &biomes).unwrap();
+    save.flush_durable().unwrap();
+    store
+        .writer
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE slabs SET payload=x'01' WHERE bottom=?1",
+            [&store.keys[1]],
+        )
+        .unwrap();
+    assert!(save.load(0, 0, registry, &biomes).is_none());
+    assert!(save.storage_failure().is_some());
+    assert!(
+        save.save_later(&[Arc::new(Chunk::empty(0, 0))], registry, &biomes)
+            .is_err()
+    );
+    assert!(save.flush_durable().is_err());
+    let raw: Vec<u8> = store
+        .reader
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT payload FROM slabs WHERE bottom=?1",
+            [&store.keys[1]],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(raw, [1]);
+}
