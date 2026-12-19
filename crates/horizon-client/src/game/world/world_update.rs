@@ -138,7 +138,10 @@ impl Game<'_> {
     }
     pub(super) fn prepare_lod(&mut self) {
         let in_world = self.renderer.is_some() && self.player.is_some() && self.title.is_none();
-        let enabled = in_world && self.far_terrain_choice().0 > 0;
+        // Far terrain is keyed by level and X/Z alone. Reusing it at another origin
+        // would draw a previous window's surface over the current landscape.
+        let enabled =
+            in_world && self.remote_y_origin().is_none() && self.far_terrain_choice().0 > 0;
         if !enabled {
             if self.lod.is_some() || self.lod_source_attempted {
                 // Turning far terrain off drops its tiles here, not through

@@ -152,6 +152,10 @@ impl Game<'_> {
             self.forget_all_remote_columns();
         }
         let r = self.remote.as_mut().unwrap();
+        r.maxless_pending = None;
+        if !same {
+            r.maxless_origin = None;
+        }
         // A Horizon server's bulk edit sends whole columns with the light
         // from before its relight; any other server's packet light is final.
         let relight_resent = r.quiet_commands;

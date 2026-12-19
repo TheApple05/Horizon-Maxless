@@ -747,7 +747,10 @@ impl Game<'_> {
                         "/execute in {} run tp @s {} {} {} {} {}",
                         self.dim.id(),
                         f2(p.position.x),
-                        f2(p.position.y),
+                        self.remote_y_origin().map_or_else(
+                            || f2(p.position.y),
+                            |origin| horizon_client::maxless::global_y(origin, p.position.y, 2),
+                        ),
                         f2(p.position.z),
                         f2(f64::from(self.yaw)),
                         f2(f64::from(self.pitch)),

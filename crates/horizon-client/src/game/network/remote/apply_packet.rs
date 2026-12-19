@@ -13,6 +13,12 @@ impl Game<'_> {
             // ClientCommonPacketListenerImpl.handlePing runs on the game
             // thread, after all preceding packets (especially teleports).
             C::Ping(p) => self.send(S::Pong(p)),
+            C::CustomPayload(p)
+                if p.channel
+                    == horizon_protocol::packets::custom_payload::MAXLESS_ORIGIN_CHANNEL =>
+            {
+                self.receive_maxless_origin(&p.data)?;
+            }
             // The server's next generation of mod registries: all of it or the connection.
             C::CustomPayload(p) if p.channel == horizon_client::datapack_net::CHANNEL => {
                 horizon_client::datapack_net::accept_chunk(&p.data)?;
@@ -345,7 +351,12 @@ impl Game<'_> {
                     );
                 }
             }
-            C::PlayerPosition(p) => self.remote_teleport(&p)?,
+            C::PlayerPosition(p) => {
+                if let Some(change) = self.remote.as_mut().and_then(|r| r.maxless_pending.take()) {
+                    self.enter_maxless_window(change, &p)?;
+                }
+                self.remote_teleport(&p)?;
+            }
             C::PlayerRotation(p) => self.remote_rotation(&p),
             C::PlayerLookAt(p) => self.remote_look_at(&p),
             // ClientCommonPacketListenerImpl.handlePostEffects.

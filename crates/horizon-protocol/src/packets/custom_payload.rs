@@ -52,6 +52,11 @@ pub const SERVERBOUND_LIMIT: usize = 32_767;
 /// ClientboundCustomPayloadPacket.MAX_PAYLOAD_SIZE in vanilla 26.3.
 pub const CLIENTBOUND_LIMIT: usize = 1_048_576;
 
+/// Column-window origins are exact decimal integers. Bound them before copying the payload,
+/// even for a negotiated engine channel (whose general-purpose discard cap does not apply).
+pub const MAXLESS_ORIGIN_CHANNEL: &str = "horizon:maxless_origin";
+pub const MAXLESS_WIRE_DIGITS: usize = 8192;
+
 /// Common payload with a directional unknown-id limit, excluding the identifier.
 /// Registered payloads use their own codec constraints, not this discard cap.
 pub struct PayloadCodec<const CLIENTBOUND: bool, const PLAY: bool>;
@@ -82,6 +87,7 @@ fn uses_registered_payload_codec(channel: &str, play: bool, clientbound: bool) -
         | crate::head_rotation_sync::CHANNEL
         | crate::map_custom_data::CHANNEL
         | crate::passage_sync::CHANNEL
+        | MAXLESS_ORIGIN_CHANNEL
         | "horizon:recipe_content"
         | "horizon:selector_tokens" => play && clientbound,
         // Configuration both ways (the capability), play clientbound only.
@@ -109,6 +115,16 @@ pub fn is_reserved_channel(channel: &str) -> bool {
 
 impl<const CLIENTBOUND: bool, const PLAY: bool> PayloadCodec<CLIENTBOUND, PLAY> {
     fn check(channel: &str, size: usize, codecs: Option<&PayloadCodecs>) -> Result<()> {
+        if channel == MAXLESS_ORIGIN_CHANNEL {
+            // One operation byte, an optional minus, and the decimal digits.
+            const LIMIT: usize = 2 + MAXLESS_WIRE_DIGITS;
+            if !PLAY || !CLIENTBOUND {
+                return Err(Error::new("Maxless origins are clientbound play data"));
+            }
+            if size > LIMIT {
+                return Err(Error::payload_too_large(channel, size, LIMIT));
+            }
+        }
         let limit = if CLIENTBOUND {
             CLIENTBOUND_LIMIT
         } else {
@@ -242,6 +258,7 @@ mod tests {
             ("horizon:passage_sync", [false, false, false, true]),
             ("horizon:passage_cross", [false, false, true, false]),
             ("horizon:player_displacement", [false, false, true, true]),
+            ("horizon:maxless_origin", [false, false, false, true]),
             ("horizon:lod", [false, true, true, true]),
             ("horizon:block_registry", [true, true, false, false]),
             ("horizon:recipe_content", [false, false, false, true]),
@@ -405,6 +422,32 @@ mod tests {
             configuration::Clientbound::decode(id, reader.rest()).unwrap(),
             packet
         );
+    }
+
+    #[test]
+    fn maxless_origin_is_only_accepted_as_bounded_clientbound_play_data() {
+        let payload = CustomPayload {
+            channel: MAXLESS_ORIGIN_CHANNEL.into(),
+            data: b"\x00-128".to_vec(),
+        };
+        assert!(is_reserved_channel(MAXLESS_ORIGIN_CHANNEL));
+        assert!(
+            play::Serverbound::CustomPayload(payload.clone())
+                .try_encode()
+                .is_err()
+        );
+        assert!(
+            configuration::Clientbound::CustomPayload(payload)
+                .try_encode()
+                .is_err()
+        );
+        let mut body = Writer::new();
+        body.string(MAXLESS_ORIGIN_CHANNEL);
+        body.bytes(b"\x00-1");
+        body.bytes(&vec![b'0'; MAXLESS_WIRE_DIGITS - 1]);
+        assert!(ClientboundPlayPayload::read(&mut Reader::new(&body.data)).is_ok());
+        body.data.push(b'0');
+        assert!(ClientboundPlayPayload::read(&mut Reader::new(&body.data)).is_err());
     }
 
     #[test]

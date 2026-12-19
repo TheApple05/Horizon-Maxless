@@ -50,6 +50,12 @@ pub(super) const DECLARATIONS: &[Declaration] = &[
         flow: Flow::Bidirectional,
         version: player_displacement::VERSION,
     },
+    Declaration {
+        phase: Phase::Play,
+        id: horizon_protocol::packets::custom_payload::MAXLESS_ORIGIN_CHANNEL,
+        flow: Flow::ToClient,
+        version: "1",
+    },
 ];
 
 /// Add the engine declarations to an installation's manifest, as optional entries.
