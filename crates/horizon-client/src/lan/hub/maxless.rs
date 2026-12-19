@@ -1,0 +1,273 @@
+//! A vertical window change keeps the overworld, player and session alive. Its
+//! local X/Z keys are reused immediately, so retire old watches and corrections
+//! before sending the next position or any replacement columns.
+use super::{C, Guest, Hub, ghost_blocks, play};
+use crate::{
+    lan::{chunk_watch, guest::ARRIVAL_GRACE, prediction::LagCredit},
+    maxless::{BigInt, read_origin},
+    raw_payloads,
+};
+use horizon_core::geometry::Vec3;
+use horizon_protocol::packets::custom_payload::{
+    CustomPayload, MAXLESS_ORIGIN_CHANNEL, MAXLESS_WIRE_DIGITS,
+};
+
+/// Version 1 of the optional, clientbound play channel. A rebase is continuous
+/// travel; a jump can be any distance, including within the current window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Change {
+    Join = 0,
+    Rebase = 1,
+    Jump = 2,
+}
+
+fn negotiated(g: &Guest) -> bool {
+    raw_payloads::negotiated(g.sender.payload_transport(), MAXLESS_ORIGIN_CHANNEL)
+}
+
+fn packet(change: Change, origin: &str) -> C {
+    let mut data = Vec::with_capacity(1 + origin.len());
+    data.push(change as u8);
+    data.extend_from_slice(origin.as_bytes());
+    C::CustomPayload(CustomPayload {
+        channel: MAXLESS_ORIGIN_CHANNEL.into(),
+        data,
+    })
+}
+
+/// Check the grammar and work bound before parsing, including on replay input.
+/// An origin must be a multiple of the 128-block translation stride.
+pub fn decode(data: &[u8]) -> Option<(Change, BigInt)> {
+    let (&kind, text) = data.split_first()?;
+    let change = match kind {
+        0 => Change::Join,
+        1 => Change::Rebase,
+        2 => Change::Jump,
+        _ => return None,
+    };
+    if text.len() > MAXLESS_WIRE_DIGITS + 1
+        || (text.strip_prefix(b"-").unwrap_or(text).starts_with(b"0") && text != b"0")
+    {
+        return None;
+    }
+    let origin = read_origin(std::str::from_utf8(text).ok()?).ok()?;
+    Some((change, origin))
+}
+
+impl Hub {
+    /// Announce an already-entered overworld without invalidating its chunks.
+    pub fn maxless_origin(&self, i: usize, origin: &str) {
+        let g = &self.guests[i];
+        if negotiated(g) {
+            g.send(&packet(Change::Join, origin));
+        }
+    }
+
+    /// Called between player turns, after the server has adopted the new window.
+    /// The teleport is absolute in local space. Normal confirmation and movement
+    /// validation still apply, including when the new local Y equals the old one.
+    pub fn maxless_shift(&mut self, i: usize, position: [f64; 3], origin: &str, keep_motion: bool) {
+        self.close_container_for(i);
+        if self.guests[i].replay.is_some() {
+            self.replay_dropped(i);
+        }
+        self.encoder.forget_cache();
+        self.clear_terrain_cache();
+        self.entities.remove(&self.config.dimension);
+        self.entity_colliders.clear();
+        if let Some(far) = self.far.as_mut() {
+            far.forget_level();
+        }
+        self.lan
+            .shared
+            .terrain
+            .retain_reveals(self.guests[i].conn, &self.config.dimension, |_| false);
+        self.guests.update(i, |g| {
+            g.sender.level_changing();
+            if g.watching || g.camera_target.is_some() {
+                g.watching = false;
+                g.camera_target = None;
+                g.send(&C::SetCamera(play::SetCamera {
+                    camera_id: g.entity_id,
+                }));
+            }
+            if let Some(vehicle) = g.vehicle {
+                // A client still mounted ignores its own position packet.
+                g.send(&C::SetPassengers(play::SetPassengers {
+                    vehicle: vehicle as i32,
+                    passengers: Vec::new(),
+                }));
+                g.stop_riding();
+            }
+            for id in g.tracker.ids() {
+                g.send(&C::RemoveEntities(play::RemoveEntities { ids: vec![id] }));
+            }
+            g.tracker.clear();
+            g.viewed.forget_views();
+            chunk_watch::unwatch_all(&mut self.chunk_watches, g);
+            if negotiated(g) {
+                let change = if keep_motion {
+                    Change::Rebase
+                } else {
+                    Change::Jump
+                };
+                g.send(&packet(change, origin));
+            } else {
+                // A stock client cannot interpret the origin. It still needs to
+                // drop columns that will now have different contents at this X/Z.
+                for &(x, z) in &g.sent_chunks {
+                    g.send(&C::ForgetLevelChunk(play::ForgetLevelChunk { pos: [x, z] }));
+                }
+            }
+            g.sent_chunks.clear();
+            g.far_sent_chunks.clear();
+            g.chunk_queue.clear();
+            g.far_queue.clear();
+            g.far_cursor = 0;
+            g.far_retry = None;
+            g.far_retry_deferred = false;
+            g.center = None;
+            g.center_sent = None;
+            g.maxless_shift_pending = true;
+            g.unsent_exempt_until = self.ticks + ARRIVAL_GRACE;
+            g.claim_blocks = ghost_blocks::ClaimBlocks::entered(&g.dimension);
+            g.collision_exclusions.clear();
+            g.corrected_blocks.get_mut().clear();
+            g.move_packet_queue.clear();
+            g.moves.clear();
+            LagCredit::park(g, self.ticks);
+            if let Some(body) = g.motion.as_deref_mut() {
+                let [x, y, z] = position;
+                body.position = Vec3::new(x, y, z);
+                body.old_position = body.position;
+                body.is_passenger = false;
+                body.history.clear();
+                body.ground.supporting_block = None;
+                if !keep_motion {
+                    body.velocity = Vec3::ZERO;
+                    body.fall_distance = 0.0;
+                    body.ground = Default::default();
+                    body.collision = Default::default();
+                }
+            }
+            if !keep_motion {
+                g.on_ground = false;
+                g.rests_on_ground = false;
+                g.horizontal_collision = false;
+                g.vertical_collision = false;
+                g.vertical_collision_below = false;
+                g.known_movement = [0.0; 3];
+            }
+        });
+        if keep_motion {
+            self.teleport_keeping_motion(i, position);
+        } else {
+            self.teleport(i, Some(position));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        lan::{Out, PlayerSender, hub::tests::hub_with_a_guest},
+        raw_payloads::{Side, Transport},
+    };
+    use horizon_protocol::buf::Reader;
+    use std::sync::{Arc, mpsc};
+
+    fn next(rx: &mpsc::Receiver<Out>) -> C {
+        let Out::Packet(bytes) = rx.try_recv().unwrap() else {
+            panic!("expected a packet");
+        };
+        let mut reader = Reader::new(&bytes);
+        C::decode(reader.varint().unwrap(), reader.rest()).unwrap()
+    }
+
+    #[test]
+    fn negotiated_rebase_preserves_motion_and_requeues_the_same_xz() {
+        use play::relative::{DELTA_X, DELTA_Y, DELTA_Z, X, Y, Z};
+        let (mut hub, _old) = hub_with_a_guest();
+        let transport = Transport::capture(Side::Server).unwrap();
+        transport
+            .accept(transport.local.manifest.entries())
+            .unwrap();
+        transport.finish_configuration().unwrap();
+        let (tx, rx) = mpsc::channel();
+        hub.guests.update(0, |g| {
+            g.sender = PlayerSender::new_with_payload_transport(tx, Arc::default(), transport);
+            g.center = Some((0, 0));
+            g.sent_chunks.insert((0, 0));
+            g.position = [0.5, 230.125, 0.5];
+        });
+        let start = "18446744073709551616";
+        hub.maxless_origin(0, start);
+        let C::CustomPayload(join) = next(&rx) else {
+            panic!("no origin")
+        };
+        assert_eq!(join.channel, MAXLESS_ORIGIN_CHANNEL);
+        assert_eq!(
+            decode(&join.data),
+            Some((Change::Join, BigInt::from(1u128 << 64)))
+        );
+        assert!(hub.guests[0].sent_chunks.contains(&(0, 0)));
+        let destination = [0.5, 102.125, 0.5];
+        hub.maxless_shift(0, destination, "18446744073709551744", true);
+        let C::CustomPayload(marker) = next(&rx) else {
+            panic!("no rebase marker")
+        };
+        assert_eq!(
+            decode(&marker.data),
+            Some((Change::Rebase, BigInt::from((1u128 << 64) + 128)))
+        );
+        let C::PlayerPosition(p) = next(&rx) else {
+            panic!("no teleport")
+        };
+        assert_eq!(p.position, destination);
+        assert_eq!(p.relatives & (X | Y | Z), 0);
+        let keep = DELTA_X | DELTA_Y | DELTA_Z;
+        assert_eq!(p.relatives & keep, keep);
+        assert_eq!(
+            hub.guests[0].awaiting_teleport,
+            Some((p.teleport, destination))
+        );
+        assert_eq!(hub.guests[0].position, destination);
+        hub.update_view(0, false);
+        assert!(hub.guests[0].chunk_queue.contains(&(0, 0)));
+    }
+
+    #[test]
+    fn unnegotiated_client_forgets_columns_without_a_private_packet_or_respawn() {
+        let (mut hub, rx) = hub_with_a_guest();
+        hub.guests.update(0, |g| {
+            g.sent_chunks.insert((-2, 3));
+        });
+        hub.maxless_origin(0, "0");
+        hub.maxless_shift(0, [0.5, 72.0, 0.5], "-128", false);
+        assert!(matches!(next(&rx), C::ForgetLevelChunk(p) if p.pos == [-2, 3]));
+        assert!(matches!(next(&rx), C::PlayerPosition(p) if p.relatives == 0));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn origin_parser_requires_canonical_aligned_bounded_decimal() {
+        assert_eq!(
+            decode(b"\x00-128"),
+            Some((Change::Join, BigInt::from(-128)))
+        );
+        assert_eq!(decode(b"\x020"), Some((Change::Jump, BigInt::from(0))));
+        for invalid in [
+            "", "-", "-0", "00", "+128", "128\n", "127", "12_800", "128.0",
+        ] {
+            assert!(decode(format!("\x01{invalid}").as_bytes()).is_none());
+        }
+        assert!(decode(&[]).is_none());
+        assert!(decode(b"\x03-128").is_none());
+        assert!(decode(b"\x00\xff").is_none());
+        let large = format!("\x01-1{}", "0".repeat(MAXLESS_WIRE_DIGITS - 1));
+        assert!(decode(large.as_bytes()).is_some());
+        assert!(decode(format!("{large}0").as_bytes()).is_none());
+    }
+}

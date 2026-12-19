@@ -259,6 +259,43 @@ fn landing_blocks_actions_as_well_as_movement_until_cleared() {
 }
 
 #[test]
+fn maxless_shift_drops_stale_digs_only_until_its_ack() {
+    let dig = |sequence| {
+        S::PlayerAction(play::PlayerAction {
+            action: 0,
+            pos: [1, 64, 0],
+            direction: 1,
+            sequence,
+        })
+    };
+    let mut hub = standing(false, vec![dig(1)]);
+    hub.guests.update(0, |g| g.loaded = true);
+    // The new window happens to put the player at the same local position.
+    hub.maxless_shift(0, [0.0, 64.0, 0.0], "4294967296", false);
+    assert!(!drain(&mut hub).iter().any(|event| matches!(event,
+        HostEvent::Packet(_, p) if matches!(&**p, S::PlayerAction(_)))));
+    assert_eq!(hub.guests[0].ack_up_to.get(), 1);
+    hub.guests.update(0, |g| {
+        g.inbox
+            .push_back(InboxItem::uncredited(S::AcceptTeleportation(
+                play::AcceptTeleportation {
+                    id: g.teleport_counter,
+                    x: 0.0,
+                    y: 64.0,
+                    z: 0.0,
+                    yaw: 0.0,
+                    pitch: 0.0,
+                },
+            )));
+        g.inbox.push_back(InboxItem::uncredited(dig(2)));
+    });
+    let mut events = drain(&mut hub);
+    events.extend(drain(&mut hub));
+    assert!(events.iter().any(|event| matches!(event,
+        HostEvent::Packet(_, p) if matches!(&**p, S::PlayerAction(d) if d.sequence == 2))));
+}
+
+#[test]
 fn landing_preserves_sprint_reports_but_blocks_other_player_commands() {
     let cmd = |action| {
         S::PlayerCommand(play::PlayerCommand {

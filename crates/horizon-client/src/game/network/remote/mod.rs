@@ -15,6 +15,7 @@ mod general;
 mod interaction_actions;
 mod interaction_prediction;
 mod level_format;
+mod maxless;
 mod raw_ingress;
 mod recipe_properties;
 mod use_item;
@@ -620,6 +621,15 @@ pub(super) struct Remote {
     pub(super) dimension: DimensionType,
     /// The level's key (`minecraft:overworld`): where its far terrain is kept.
     pub(in crate::game) level: String,
+    /// Exact Y of local zero in the server's current Maxless window. Connection-owned,
+    /// so another server, replay, or world never inherits a previous origin.
+    pub(in crate::game) maxless_origin: Option<horizon_client::maxless::BigInt>,
+    /// The origin marker and following absolute teleport can arrive in different frames.
+    /// Commit them together, before applying the new position.
+    maxless_pending: Option<(
+        horizon_client::lan::hub::maxless::Change,
+        horizon_client::maxless::BigInt,
+    )>,
     /// `level`'s key, as mods' handles name the level.
     pub(super) level_key: mod_api::DimensionKey,
     /// The level's facts from the dimension type this connection's server sent (`None` when it

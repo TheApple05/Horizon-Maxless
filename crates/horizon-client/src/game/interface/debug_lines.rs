@@ -114,12 +114,13 @@ impl Game<'_> {
                 "particle_render_stats" => d.line(format!("P: {}", self.particles.len())),
                 "player_position" | "player_section_position" => {
                     if let Some(p) = self.player.as_ref() {
-                        let mut lines = overlay::position(
+                        let mut lines = overlay::position_with_origin(
                             [p.position.x, p.position.y, p.position.z],
                             self.yaw,
                             self.pitch,
                             self.dim.id(),
                             self.streaming.forced.len(),
+                            self.remote_y_origin(),
                         );
                         let section = lines.pop().unwrap_or_default();
                         if path == "player_position" {
@@ -454,11 +455,12 @@ impl Game<'_> {
             return Vec::new();
         };
         if state {
-            overlay::state_lines(
+            overlay::state_lines_with_origin(
                 "Targeted Block",
                 pos,
                 &s.name,
                 s.properties.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+                self.remote_y_origin(),
             )
         } else {
             overlay::tag_lines(&self.items().block_tags, &s.name)
@@ -529,11 +531,12 @@ impl Game<'_> {
         };
         let (name, properties) = self.fluid_state(pos);
         if state {
-            overlay::state_lines(
+            overlay::state_lines_with_origin(
                 "Targeted Fluid",
                 pos,
                 &name,
                 properties.iter().map(|(k, v)| (*k, v.as_str())),
+                self.remote_y_origin(),
             )
         } else {
             overlay::tag_lines(&self.items().fluid_tags, &name)

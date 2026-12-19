@@ -52,6 +52,7 @@ pub(super) mod ghost_blocks;
 mod heard_packet;
 mod item_particles;
 mod joined;
+pub mod maxless;
 mod move_collision;
 mod moves;
 pub mod passage_cross;
@@ -6229,6 +6230,11 @@ impl Hub {
                 self.guests
                     .update(i, |guest| guest.last_action_tick = value);
             }
+            // Ordinary teleport validation already rejects old moves. Across
+            // an origin change, an old dig can also name an entirely different
+            // block at the same *local* coordinate. Wait for the ordered ack.
+            let shifting = self.guests[i].maxless_shift_pending;
+            let hold_actions = self.guests[i].landing || shifting;
             match packet {
                 // hasClientLoaded: these handlers ignore the player's actions until
                 // the client says the level around it is loaded (or 60 ticks pass),
@@ -6245,20 +6251,32 @@ impl Hub {
                 // gameplay actions, but preserve sprint-state reports (1 = START_SPRINTING,
                 // 2 = STOP_SPRINTING) and acknowledge discarded predicted block/item
                 // interactions so client predictions do not stay unresolved.
-                S::PlayerAction(p) if self.guests[i].landing => {
+                S::PlayerAction(p) if hold_actions => {
                     if matches!(p.action, 0..=3) {
                         self.ack(conn, p.sequence);
                     }
                 }
-                S::UseItemOn(p) if self.guests[i].landing => {
+                S::UseItemOn(p) if hold_actions => {
                     self.ack(conn, p.sequence);
                 }
-                S::UseItem(p) if self.guests[i].landing => {
+                S::UseItem(p) if hold_actions => {
                     self.ack(conn, p.sequence);
                 }
-                S::Attack(_) | S::Interact(_) | S::SpectatorAction(_) if self.guests[i].landing => {
-                }
-                S::PlayerCommand(p) if self.guests[i].landing && !matches!(p.action, 1 | 2) => {}
+                S::Attack(_) | S::Interact(_) | S::SpectatorAction(_) if hold_actions => {}
+                S::PlayerCommand(p) if hold_actions && !matches!(p.action, 1 | 2) => {}
+                S::PickItemFromBlock(_)
+                | S::PickItemFromEntity(_)
+                | S::BlockEntityTagQuery(_)
+                | S::EntityTagQuery(_)
+                | S::SignUpdate(_)
+                | S::SetCommandBlock(_)
+                | S::SetCommandMinecart(_)
+                | S::SetStructureBlock(_)
+                | S::TestInstanceBlockAction(_)
+                | S::SetTestBlock(_)
+                | S::SetJigsawBlock(_)
+                | S::JigsawGenerate(_)
+                    if shifting => {}
                 // handleAcceptTeleportPacket.
                 S::AcceptTeleportation(p) => {
                     let recording = self.recording();
@@ -6282,6 +6300,7 @@ impl Hub {
                         self.guests.update(i, |g| {
                             g.position = at;
                             g.awaiting_teleport = None;
+                            g.maxless_shift_pending = false;
                             // The prediction's replay starts again where the client now is.
                             if recording {
                                 let kept = g.awaiting_keeps_motion;
@@ -7865,6 +7884,7 @@ impl Hub {
     fn begin_landing(g: &mut Guest) {
         g.landing = true;
         g.awaiting_teleport = None;
+        g.maxless_shift_pending = false;
         g.teleport_counter = g.teleport_counter.wrapping_add(1) & 0x7FFF_FFFF;
     }
 
