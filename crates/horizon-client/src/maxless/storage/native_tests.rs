@@ -335,3 +335,57 @@ fn sparsely_edited_sky_uses_the_exact_upper_slab_and_rejects_corrupt_geometry() 
     assert!(below.load_chunk(-7, 23, &context()).is_err());
     assert!(below.storage_failure().is_some());
 }
+
+#[test]
+fn a_pending_snapshot_keeps_its_own_edits_but_loads_the_roof_from_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    Store::create(dir.path()).unwrap();
+    let (registry, biomes) = resources();
+    let context = || BackendContext {
+        registry,
+        biomes: &biomes,
+        tables: None,
+        shape: LevelShape::OVERWORLD,
+    };
+    let above = Store::with_generator(dir.path(), 384.into(), Chunk::empty).unwrap();
+    let mut roof = Chunk::empty(2, 3);
+    roof.set(7, -64, 5, 1);
+    above
+        .write(
+            "region",
+            &[((2, 3), BackendRecord::Chunk(&roof, context(), None))],
+        )
+        .unwrap();
+    let store = Store::with_loader(dir.path(), 0.into(), 320, |chunk, missing, overrides| {
+        fill_missing(chunk, missing, |_, _| {
+            panic!("pending blocks supersede the database")
+        })?;
+        assert_eq!(overrides.len(), 1);
+        assert_eq!(overrides[0].0, 20);
+        assert_eq!(overrides[0].1.get(crate::chunk::index(7, 0, 5)), 1);
+        Ok(())
+    })
+    .unwrap();
+    let mut earlier = Chunk::empty(2, 3);
+    earlier.set(1, 74, 2, 1);
+    store
+        .write(
+            "region",
+            &[((2, 3), BackendRecord::Chunk(&earlier, context(), None))],
+        )
+        .unwrap();
+    let mut pending = Chunk::empty(2, 3);
+    pending.set(4, 74, 2, 1);
+    pending.light_loaded = true;
+    pending.lit = true;
+    Arc::make_mut(&mut pending.sections[8]).light = Light::Uniform(7);
+    let raw = save::encode(&pending, registry, &biomes);
+    let mut snapshot = save::decode_saved_full(&raw, &context()).unwrap();
+    assert!(snapshot.light_loaded);
+    store.attach_to_pending(&mut snapshot, &context()).unwrap();
+    assert_eq!(snapshot.get(1, 74, 2), 0);
+    assert_eq!(snapshot.get(4, 74, 2), 1);
+    assert!(!snapshot.light_loaded);
+    assert!(!snapshot.lit);
+    assert_eq!(snapshot.sections[8].light(0), 0xf0);
+}
