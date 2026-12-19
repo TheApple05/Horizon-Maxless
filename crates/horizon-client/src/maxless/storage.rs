@@ -8,11 +8,12 @@
 use super::terrain::Terrain;
 use crate::{
     Result,
-    chunk::{Chunk, Section},
+    chunk::{Chunk, Light, Section},
     light::LightTables,
     save::{self, Backend, BackendChunk, BackendContext, BackendRecord, LevelShape},
 };
 use horizon_core::nbt::{self, Limits, NamedTag};
+use horizon_world::registry::BlockRegistry;
 use lz4_flex::block;
 use num_bigint::BigInt;
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
@@ -42,6 +43,12 @@ type Parts<T> = [Option<T>; COUNT];
 type Coord = (i32, i32);
 type Overrides = Vec<(i32, Arc<Section>)>;
 type Restore = dyn Fn(&mut Chunk, [bool; COUNT], Overrides) -> Result<()> + Send + Sync;
+
+enum Projection<'a> {
+    Records,
+    Terrain(&'a BlockRegistry),
+    Sky(&'a BlockRegistry),
+}
 
 /// The source slot is recorded with each NBT fragment. Coordinates remain
 /// untouched during a save, including the fractional position of entities.
@@ -207,6 +214,26 @@ impl Store {
         })
     }
 
+    /// A pending SaveDir snapshot already holds the authoritative blocks.
+    /// Only the daylight boundary must come from the surrounding world.
+    pub fn attach_to_pending(&self, chunk: &mut Chunk, ctx: &BackendContext<'_>) -> Result<()> {
+        self.guard(|| {
+            if ctx.shape != LevelShape::OVERWORLD || chunk.layout() != ctx.shape.column() {
+                return Err("invalid pending Maxless layout".into());
+            }
+            let (_, above) =
+                self.read("region", (chunk.x, chunk.z), Projection::Sky(ctx.registry))?;
+            chunk.lit = false;
+            chunk.light_loaded = false;
+            for section in &mut chunk.sections {
+                if !matches!(section.light, Light::Uniform(0xf0)) {
+                    Arc::make_mut(section).light = Light::Uniform(0xf0);
+                }
+            }
+            (self.restore)(chunk, [false; COUNT], above)
+        })
+    }
+
     fn check(&self) -> Result<()> {
         match self.failure.get() {
             Some(message) => Err(message.clone().into()),
@@ -228,10 +255,19 @@ impl Store {
         &self,
         folder: &str,
         key: Coord,
-        context: Option<&BackendContext<'_>>,
+        projection: Projection<'_>,
     ) -> Result<(Parts<Fragment>, Overrides)> {
         let mut parts: Parts<Fragment> = Default::default();
         let mut above = Vec::new();
+        let last = COUNT + self.above.len();
+        let (range, registry) = match projection {
+            Projection::Records => (0..COUNT, None),
+            Projection::Terrain(registry) => (0..last, Some(registry)),
+            Projection::Sky(registry) => (COUNT..last, Some(registry)),
+        };
+        if range.is_empty() {
+            return Ok((parts, above));
+        }
         let mut decode = |slot: usize, data: &[u8]| -> Result<()> {
             if slot < COUNT {
                 parts[slot] = Some(unpack(folder, key, &self.keys[slot], data)?);
@@ -239,7 +275,7 @@ impl Store {
                 let i = slot - COUNT;
                 let bottom = self.above.get(i).ok_or("invalid Maxless sky slot")?;
                 let fragment = unpack(folder, key, bottom, data)?;
-                let registry = context.ok_or("unexpected Maxless sky record")?.registry;
+                let registry = registry.ok_or("unexpected Maxless sky record")?;
                 slabs::sky_sections(
                     key,
                     fragment,
@@ -260,19 +296,20 @@ impl Store {
             // A corrupt oversized row therefore yields a type error before
             // either SQLite or Rust needs to allocate its advertised size.
             let mut query = db.prepare_cached(
-                "SELECT f.slot, CASE WHEN length(s.payload) <= ?5 THEN s.payload END
+                "SELECT f.slot, CASE WHEN length(s.payload) <= ?6 THEN s.payload END
                  FROM frame AS f CROSS JOIN slabs AS s
-                 WHERE f.slot < ?1 AND s.kind=?2 AND s.bottom=f.bottom AND s.x=?3 AND s.z=?4",
+                 WHERE f.slot >= ?1 AND f.slot < ?2 AND s.kind=?3
+                 AND s.bottom=f.bottom AND s.x=?4 AND s.z=?5",
             )?;
-            let count = COUNT
-                + if context.is_some() {
-                    self.above.len()
-                } else {
-                    0
-                };
             let maximum = HEADER + block::get_maximum_output_size(Limits::saved().max_bytes);
-            let mut rows =
-                query.query(params![count as i64, folder, key.0, key.1, maximum as i64])?;
+            let mut rows = query.query(params![
+                range.start as i64,
+                range.end as i64,
+                folder,
+                key.0,
+                key.1,
+                maximum as i64
+            ])?;
             let mut budget = Limits::saved().max_bytes;
             while let Some(row) = rows.next()? {
                 let slot = usize::try_from(row.get::<_, i64>(0)?)?;
@@ -356,7 +393,7 @@ impl Backend for Store {
             if ctx.shape != LevelShape::OVERWORLD {
                 return Err("invalid Maxless load layout".into());
             }
-            let (parts, above) = self.read("region", (x, z), Some(ctx))?;
+            let (parts, above) = self.read("region", (x, z), Projection::Terrain(ctx.registry))?;
             let missing = parts.each_ref().map(Option::is_none);
             let mut chunk = match slabs::join("region", (x, z), parts)? {
                 Some(root) => {
@@ -372,7 +409,13 @@ impl Backend for Store {
     }
 
     fn read_tag(&self, folder: &str, x: i32, z: i32) -> Result<Option<NamedTag>> {
-        self.guard(|| slabs::join(folder, (x, z), self.read(folder, (x, z), None)?.0))
+        self.guard(|| {
+            slabs::join(
+                folder,
+                (x, z),
+                self.read(folder, (x, z), Projection::Records)?.0,
+            )
+        })
     }
 
     fn write_batch(
