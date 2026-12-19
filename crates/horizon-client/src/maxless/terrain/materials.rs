@@ -25,7 +25,7 @@ block_palette! {
 
 #[derive(Clone)]
 pub struct Materials {
-    blocks: Vec<u32>,
+    blocks: [u32; NAMES.len()],
     // Trunks generate in world space, so leaves on either side of a chunk
     // boundary start at the correct distance from the supporting wood.
     leaves: [[u32; 6]; 3],
@@ -50,15 +50,13 @@ impl Tree {
 
 impl Materials {
     pub fn load(registry: &BlockRegistry) -> crate::Result<Self> {
-        let blocks = NAMES
-            .iter()
-            .map(|&name| {
-                registry
-                    .default_state(name)
-                    .map(|s| s.0)
-                    .ok_or_else(|| format!("Maxless terrain needs block {name}"))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        let mut blocks = [0; NAMES.len()];
+        for (state, name) in blocks.iter_mut().zip(NAMES) {
+            *state = registry
+                .default_state(name)
+                .ok_or_else(|| format!("Maxless terrain needs block {name}"))?
+                .0;
+        }
         let mut leaves = [[0; 6]; 3];
         for (row, name) in leaves.iter_mut().zip([
             "minecraft:oak_leaves",
@@ -95,7 +93,7 @@ impl Materials {
     #[cfg(test)]
     pub fn for_test() -> Self {
         Self {
-            blocks: (0..NAMES.len() as u32).collect(),
+            blocks: std::array::from_fn(|i| i as u32),
             leaves: std::array::from_fn(|t| {
                 std::array::from_fn(|i| (NAMES.len() + t * 6 + i) as u32)
             }),
