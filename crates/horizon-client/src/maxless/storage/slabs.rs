@@ -225,6 +225,16 @@ fn shift_array(pos: &mut [i32], delta: i32) -> Result<()> {
     Ok(())
 }
 
+fn shift_global_pos(value: &mut Tag, delta: i32) -> Result<()> {
+    if let Some(Tag::String(dim)) = value.get("dimension")
+        && dim.to_string_lossy() == "minecraft:overworld"
+        && let Some(Tag::IntArray(pos)) = value.get_mut("pos")
+    {
+        shift_array(pos, delta)?;
+    }
+    Ok(())
+}
+
 fn shift_anchors(fields: &mut Compound, delta: i32) -> Result<()> {
     for key in [
         "block_pos",
@@ -234,6 +244,7 @@ fn shift_anchors(fields: &mut Compound, delta: i32) -> Result<()> {
         "hive_pos",
         "flower_pos",
         "patrol_target",
+        "wander_target",
         "sleeping_pos",
         "bound_pos",
         "exit_portal",
@@ -251,14 +262,17 @@ fn shift_anchors(fields: &mut Compound, delta: i32) -> Result<()> {
     if let Some(Tag::Compound(brain)) = fields.get_mut(&"Brain".into())
         && let Some(Tag::Compound(memories)) = brain.get_mut(&"memories".into())
     {
-        for entry in memories.values_mut() {
-            if let Tag::Compound(entry) = entry
-                && let Some(Tag::Compound(value)) = entry.get_mut(&"value".into())
-                && let Some(Tag::String(dim)) = value.get(&"dimension".into())
-                && dim.to_string_lossy() == "minecraft:overworld"
-                && let Some(Tag::IntArray(pos)) = value.get_mut(&"pos".into())
-            {
-                shift_array(pos, delta)?;
+        for (name, entry) in memories {
+            match entry.get_mut("value") {
+                Some(Tag::List(places))
+                    if name.to_string_lossy() == "minecraft:sniffer_explored_positions" =>
+                {
+                    for place in places {
+                        shift_global_pos(place, delta)?;
+                    }
+                }
+                Some(value) => shift_global_pos(value, delta)?,
+                None => {}
             }
         }
     }
