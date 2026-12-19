@@ -1,10 +1,16 @@
 //! Move existing Horizon NBT into the slabs that own it. Only coordinates
 //! with known world-space semantics are translated. An item stack, a motion
 //! vector or a mod's private compound is not a block position.
-use super::{BOTTOM, COUNT, Coord, Fragment, HEIGHT, Parts, SECTIONS};
-use crate::{Result, save};
+use super::{BOTTOM, COUNT, Coord, Fragment, HEIGHT, Overrides, Parts, SECTIONS};
+use crate::{
+    Result,
+    chunk::{Section, block_strategy},
+    save,
+};
 use horizon_core::nbt::{Compound, NamedTag, Tag};
-use horizon_world::{DATA_VERSION, chunk_status::ChunkStatus};
+use horizon_core::paletted::PalettedContainer;
+use horizon_world::{DATA_VERSION, chunk_status::ChunkStatus, registry::BlockRegistry};
+use std::sync::Arc;
 
 const LISTS: [&str; 3] = ["block_entities", "block_ticks", "fluid_ticks"];
 
@@ -359,6 +365,82 @@ fn join_poi(fields: &mut Compound, source: usize, delta: i32, out: &mut Compound
     Ok(())
 }
 
+/// The native NBT list can arrive in any order. Require exactly one
+/// section at each address before projecting it into a different window.
+fn ordered_sections(fields: &mut Compound, source: usize) -> Result<[Tag; SECTIONS]> {
+    let mut ordered = std::array::from_fn(|_| Tag::End);
+    for section in list(fields, "sections")? {
+        let sy = section_y(&section)?;
+        if section_slot(sy)? != source {
+            return Err("section in the wrong Maxless slab".into());
+        }
+        let local = (sy - (BOTTOM >> 4)) as usize % SECTIONS;
+        if ordered[local] != Tag::End {
+            return Err("duplicate Maxless section".into());
+        }
+        ordered[local] = section;
+    }
+    if ordered.contains(&Tag::End) {
+        return Err("incomplete Maxless slab".into());
+    }
+    Ok(ordered)
+}
+
+/// Daylight only needs block states. Do not instantiate block entities,
+/// schedule ticks or import biomes from outside the view.
+/// An explicit all-air section is significant: a player removed a roof.
+pub(super) fn sky_sections(
+    key: Coord,
+    part: Fragment,
+    bottom: i32,
+    end: i32,
+    registry: &BlockRegistry,
+    out: &mut Overrides,
+) -> Result<()> {
+    validate("region", key, &part.root)?;
+    let Tag::Compound(mut fields) = part.root.tag else {
+        return Err("invalid Maxless roof".into());
+    };
+    for (i, section) in ordered_sections(&mut fields, part.source)?
+        .into_iter()
+        .enumerate()
+    {
+        let y = bottom + i as i32 * 16;
+        if y > end {
+            break;
+        }
+        let states = section.get("block_states").ok_or("missing roof blocks")?;
+        let Some(Tag::List(entries)) = states.get("palette") else {
+            return Err("missing roof palette".into());
+        };
+        let palette = entries
+            .iter()
+            .map(|tag| {
+                registry
+                    .saved_state_id(tag)
+                    .map(|id| id.0)
+                    .ok_or("unknown Maxless roof block")
+            })
+            .collect::<std::result::Result<_, _>>()?;
+        let packed = match states.get("data") {
+            Some(Tag::LongArray(words)) => {
+                Some(words.iter().map(|&v| v as u64).collect::<Vec<_>>())
+            }
+            None => None,
+            _ => return Err("invalid Maxless roof blocks".into()),
+        };
+        let blocks = PalettedContainer::from_packed(block_strategy(), palette, packed.as_deref())?;
+        out.push((
+            y >> 4,
+            Arc::new(Section {
+                blocks,
+                ..Default::default()
+            }),
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn join(folder: &str, key: Coord, parts: Parts<Fragment>) -> Result<Option<NamedTag>> {
     if parts.iter().all(Option::is_none) {
         return Ok(None);
@@ -385,25 +467,20 @@ pub(super) fn join(folder: &str, key: Coord, parts: Parts<Fragment>) -> Result<O
         };
         let delta = (slot as i32 - source as i32) * HEIGHT;
         if folder == "region" {
-            let mut seen = [false; SECTIONS];
-            for mut section in list(&mut fields, "sections")? {
-                let sy = section_y(&section)?;
-                if section_slot(sy)? != source {
-                    return Err("section in the wrong Maxless slab".into());
-                }
-                let local = (sy - (BOTTOM >> 4)) as usize % SECTIONS;
-                if std::mem::replace(&mut seen[local], true) {
-                    return Err("duplicate Maxless section".into());
-                }
+            for (i, mut section) in ordered_sections(&mut fields, source)?
+                .into_iter()
+                .enumerate()
+            {
                 if delta != 0
                     && let Tag::Compound(map) = &mut section
                 {
-                    map.insert("Y".into(), Tag::Byte((sy + (delta >> 4)) as i8));
+                    let sy = (BOTTOM >> 4) + (slot * SECTIONS + i) as i32;
+                    map.insert("Y".into(), Tag::Byte(sy as i8));
                 }
                 sections.push(section);
             }
             let marks = list(&mut fields, "PostProcessing")?;
-            if seen.contains(&false) || marks.len() != SECTIONS {
+            if marks.len() != SECTIONS {
                 return Err("incomplete Maxless slab".into());
             }
             let at = slot * SECTIONS;

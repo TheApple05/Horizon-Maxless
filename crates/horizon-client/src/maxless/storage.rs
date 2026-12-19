@@ -8,7 +8,8 @@
 use super::terrain::Terrain;
 use crate::{
     Result,
-    chunk::Chunk,
+    chunk::{Chunk, Section},
+    light::LightTables,
     save::{self, Backend, BackendChunk, BackendContext, BackendRecord, LevelShape},
 };
 use horizon_core::nbt::{self, Limits, NamedTag};
@@ -34,11 +35,13 @@ const DIRECTORY: &str = "maxless";
 const FILE: &str = "terrain.sqlite3";
 const HEIGHT: i32 = 128;
 const BOTTOM: i32 = LevelShape::OVERWORLD.min_y;
+const TOP: i32 = BOTTOM + LevelShape::OVERWORLD.height;
 const COUNT: usize = (LevelShape::OVERWORLD.height / HEIGHT) as usize;
 const SECTIONS: usize = (HEIGHT / 16) as usize;
 type Parts<T> = [Option<T>; COUNT];
 type Coord = (i32, i32);
-type Restore = dyn Fn(&mut Chunk, [bool; COUNT]) -> Result<()> + Send + Sync;
+type Overrides = Vec<(i32, Arc<Section>)>;
+type Restore = dyn Fn(&mut Chunk, [bool; COUNT], Overrides) -> Result<()> + Send + Sync;
 
 /// The source slot is recorded with each NBT fragment. Coordinates remain
 /// untouched during a save, including the fractional position of entities.
@@ -49,6 +52,8 @@ struct Fragment {
 
 pub struct Store {
     keys: [Vec<u8>; COUNT],
+    above: Vec<Vec<u8>>,
+    sky_end: i32,
     reader: Mutex<Connection>,
     writer: Mutex<Connection>,
     failure: OnceLock<String>,
@@ -66,6 +71,10 @@ fn fill_missing(
     let generated = generate(chunk.x, chunk.z);
     if generated.sections.len() != COUNT * SECTIONS {
         return Err("unexpected Maxless terrain height".into());
+    }
+    if missing.iter().all(|m| *m) {
+        *chunk = generated;
+        return Ok(());
     }
     // A freshly decoded chunk has no cached height data. Copy only
     // the missing sections, including their biomes. A saved air
@@ -121,12 +130,22 @@ impl Store {
         Ok(())
     }
 
-    pub fn open(world_root: &Path, origin: BigInt, terrain: Arc<Terrain>) -> Result<Self> {
-        Self::with_loader(world_root, origin, move |chunk, missing| {
-            fill_missing(chunk, missing, |x, z| terrain.column(x, z))?;
-            // Rebuild transient sky metadata here, even in a fully saved window.
-            Ok(())
-        })
+    pub fn open(
+        world_root: &Path,
+        origin: BigInt,
+        terrain: Arc<Terrain>,
+        tables: Arc<LightTables>,
+    ) -> Result<Self> {
+        Self::with_loader(
+            world_root,
+            origin,
+            terrain.sky_probe_end(),
+            move |chunk, missing, above| {
+                fill_missing(chunk, missing, |x, z| terrain.base_column(x, z))?;
+                terrain.attach_sky_with(chunk, &tables, above);
+                Ok(())
+            },
+        )
     }
 
     #[cfg(test)]
@@ -135,7 +154,7 @@ impl Store {
         origin: BigInt,
         generate: impl Fn(i32, i32) -> Chunk + Send + Sync + 'static,
     ) -> Result<Self> {
-        Self::with_loader(world_root, origin, move |chunk, missing| {
+        Self::with_loader(world_root, origin, TOP - 1, move |chunk, missing, _| {
             fill_missing(chunk, missing, &generate)
         })
     }
@@ -143,7 +162,8 @@ impl Store {
     fn with_loader(
         world_root: &Path,
         origin: BigInt,
-        restore: impl Fn(&mut Chunk, [bool; COUNT]) -> Result<()> + Send + Sync + 'static,
+        sky_end: i32,
+        restore: impl Fn(&mut Chunk, [bool; COUNT], Overrides) -> Result<()> + Send + Sync + 'static,
     ) -> Result<Self> {
         if &origin % HEIGHT != BigInt::ZERO {
             return Err("misaligned Maxless window origin".into());
@@ -159,12 +179,27 @@ impl Store {
             );
         }
         writer.prepare("SELECT kind, bottom, x, z, payload FROM slabs LIMIT 0")?;
+        // Bind these BigInts once per window. The reader needs only the
+        // active slots and the short interval to the next daylight plane.
+        // This temporary table has no rows for old windows or distant worlds.
+        let key = |y: i32| (&origin + y).to_signed_bytes_be();
+        let keys = std::array::from_fn(|i| key(BOTTOM + i as i32 * HEIGHT));
+        let above: Vec<_> = (TOP..=sky_end).step_by(HEIGHT as usize).map(key).collect();
         let reader = connect(&path)?;
+        reader.execute_batch(
+            "CREATE TEMP TABLE frame (slot INTEGER PRIMARY KEY, bottom BLOB NOT NULL)",
+        )?;
+        {
+            let mut add = reader.prepare("INSERT INTO frame VALUES (?1,?2)")?;
+            for (i, bottom) in keys.iter().chain(&above).enumerate() {
+                add.execute(params![i as i64, bottom])?;
+            }
+        }
         reader.execute_batch("PRAGMA query_only = ON")?;
         Ok(Self {
-            keys: std::array::from_fn(|i| {
-                (&origin + (BOTTOM + i as i32 * HEIGHT)).to_signed_bytes_be()
-            }),
+            keys,
+            above,
+            sky_end,
             reader: Mutex::new(reader),
             writer: Mutex::new(writer),
             failure: OnceLock::new(),
@@ -189,40 +224,74 @@ impl Store {
         })
     }
 
-    fn read(&self, folder: &str, key: Coord) -> Result<Parts<Fragment>> {
-        let mut blobs: Parts<Vec<u8>> = Default::default();
+    fn read(
+        &self,
+        folder: &str,
+        key: Coord,
+        context: Option<&BackendContext<'_>>,
+    ) -> Result<(Parts<Fragment>, Overrides)> {
+        let mut parts: Parts<Fragment> = Default::default();
+        let mut above = Vec::new();
+        let mut decode = |slot: usize, data: &[u8]| -> Result<()> {
+            if slot < COUNT {
+                parts[slot] = Some(unpack(folder, key, &self.keys[slot], data)?);
+            } else {
+                let i = slot - COUNT;
+                let bottom = self.above.get(i).ok_or("invalid Maxless sky slot")?;
+                let fragment = unpack(folder, key, bottom, data)?;
+                let registry = context.ok_or("unexpected Maxless sky record")?.registry;
+                slabs::sky_sections(
+                    key,
+                    fragment,
+                    TOP + i as i32 * HEIGHT,
+                    self.sky_end,
+                    registry,
+                    &mut above,
+                )?;
+            }
+            Ok(())
+        };
+        let mut blobs = Vec::new();
         {
-            // Fetch the three records in one WAL snapshot. Do not hold the
-            // connection while unpacking them or generating absent terrain.
+            // One WAL snapshot also covers the saved roofs. CROSS JOIN
+            // keeps the tiny frame on the outside of the indexed lookup.
             let db = self.reader.lock().map_err(|_| "Maxless reader poisoned")?;
             // length(BLOB) is available without materializing a large value.
             // A corrupt oversized row therefore yields a type error before
             // either SQLite or Rust needs to allocate its advertised size.
             let mut query = db.prepare_cached(
-                "SELECT bottom, CASE WHEN length(payload) <= ?7 THEN payload END FROM slabs
-                 WHERE kind=?1 AND bottom IN (?2,?3,?4) AND x=?5 AND z=?6",
+                "SELECT f.slot, CASE WHEN length(s.payload) <= ?5 THEN s.payload END
+                 FROM frame AS f CROSS JOIN slabs AS s
+                 WHERE f.slot < ?1 AND s.kind=?2 AND s.bottom=f.bottom AND s.x=?3 AND s.z=?4",
             )?;
-            let [a, b, c] = &self.keys;
+            let count = COUNT
+                + if context.is_some() {
+                    self.above.len()
+                } else {
+                    0
+                };
             let maximum = HEADER + block::get_maximum_output_size(Limits::saved().max_bytes);
-            let mut rows = query.query(params![folder, a, b, c, key.0, key.1, maximum as i64])?;
+            let mut rows =
+                query.query(params![count as i64, folder, key.0, key.1, maximum as i64])?;
+            let mut budget = Limits::saved().max_bytes;
             while let Some(row) = rows.next()? {
-                let bottom = row.get_ref(0)?.as_blob()?;
-                let slot = self
-                    .keys
-                    .iter()
-                    .position(|v| v == bottom)
-                    .ok_or("unexpected slab")?;
+                let slot = usize::try_from(row.get::<_, i64>(0)?)?;
                 let data = row.get_ref(1)?.as_blob()?;
-                blobs[slot] = Some(data.to_owned());
+                // Normally release the connection before decoding. For
+                // unusually large records, consume each slab immediately
+                // rather than buffering a whole sky interval of dense NBT.
+                if data.len() <= budget {
+                    budget -= data.len();
+                    blobs.push((slot, data.to_owned()));
+                } else {
+                    decode(slot, data)?;
+                }
             }
         }
-        let mut parts: Parts<Fragment> = Default::default();
-        for (slot, blob) in blobs.into_iter().enumerate() {
-            if let Some(data) = blob {
-                parts[slot] = Some(unpack(folder, key, &self.keys[slot], &data)?);
-            }
+        for (slot, data) in blobs {
+            decode(slot, &data)?;
         }
-        Ok(parts)
+        Ok((parts, above))
     }
 
     fn encode(
@@ -287,19 +356,23 @@ impl Backend for Store {
             if ctx.shape != LevelShape::OVERWORLD {
                 return Err("invalid Maxless load layout".into());
             }
-            let parts = self.read("region", (x, z))?;
+            let (parts, above) = self.read("region", (x, z), Some(ctx))?;
             let missing = parts.each_ref().map(Option::is_none);
-            let Some(root) = slabs::join("region", (x, z), parts)? else {
-                return Ok(None);
+            let mut chunk = match slabs::join("region", (x, z), parts)? {
+                Some(root) => {
+                    save::decode_saved_full(&root, ctx).ok_or("invalid Maxless terrain")?
+                }
+                // A roof alone changes the boundary of an unvisited column.
+                None if !above.is_empty() => Chunk::empty(x, z),
+                None => return Ok(None),
             };
-            let mut chunk = save::decode_saved_full(&root, ctx).ok_or("invalid Maxless terrain")?;
-            (self.restore)(&mut chunk, missing)?;
+            (self.restore)(&mut chunk, missing, above)?;
             Ok(Some(BackendChunk::Chunk(Box::new(chunk))))
         })
     }
 
     fn read_tag(&self, folder: &str, x: i32, z: i32) -> Result<Option<NamedTag>> {
-        self.guard(|| slabs::join(folder, (x, z), self.read(folder, (x, z))?))
+        self.guard(|| slabs::join(folder, (x, z), self.read(folder, (x, z), None)?.0))
     }
 
     fn write_batch(

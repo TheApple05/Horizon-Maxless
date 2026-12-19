@@ -217,3 +217,121 @@ fn native_fallback_after_a_bad_read_cannot_replace_the_corrupt_column() {
         .unwrap();
     assert_eq!(raw, [1]);
 }
+
+#[test]
+fn a_roof_alone_can_affect_an_unvisited_column_and_mined_air_replaces_it() {
+    let dir = tempfile::tempdir().unwrap();
+    Store::create(dir.path()).unwrap();
+    let (registry, biomes) = resources();
+    let context = || BackendContext {
+        registry,
+        biomes: &biomes,
+        tables: None,
+        shape: LevelShape::OVERWORLD,
+    };
+    let origin = -(BigInt::from(1u8) << 612usize);
+    let above = Store::with_generator(dir.path(), &origin + 384, Chunk::empty).unwrap();
+    let boundary: Arc<Mutex<Overrides>> = Arc::default();
+    let observed = boundary.clone();
+    let below = Store::with_loader(
+        dir.path(),
+        origin.clone(),
+        448,
+        move |chunk, missing, intervals| {
+            fill_missing(chunk, missing, |x, z| {
+                let mut c = Chunk::empty(x, z);
+                c.set(7, 95, 1, 1);
+                c
+            })?;
+            *observed.lock().unwrap() = intervals;
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert!(below.load_chunk(0, 0, &context()).unwrap().is_none());
+    let mut roof = Chunk::empty(0, 0);
+    for y in [-64, 63, 64, 80] {
+        roof.set(3, y, 5, 1);
+    }
+    let save = |c: &Chunk| {
+        above
+            .write(
+                "region",
+                &[((0, 0), BackendRecord::Chunk(c, context(), None))],
+            )
+            .unwrap()
+    };
+    save(&roof);
+    // The stored upper window begins exactly one block above our top.
+    // Only the light boundary should see it, never raw terrain queries.
+    assert!(below.read_tag("region", 0, 0).unwrap().is_none());
+    assert!(below.saved_chunk_positions().unwrap().is_empty());
+    let BackendChunk::Chunk(here) = below.load_chunk(0, 0, &context()).unwrap().unwrap() else {
+        panic!()
+    };
+    assert_eq!(here.get(7, 95, 1), 1);
+    assert_eq!(here.get(3, -64, 5), 0);
+    {
+        let rows = boundary.lock().unwrap();
+        assert_eq!(
+            rows.iter().map(|(y, _)| *y).collect::<Vec<_>>(),
+            (20..=28).collect::<Vec<_>>()
+        );
+        assert_eq!(rows[0].1.get(crate::chunk::index(3, 0, 5)), 1);
+        assert_eq!(rows[7].1.get(crate::chunk::index(3, 15, 5)), 1);
+        assert_eq!(rows[8].1.get(crate::chunk::index(3, 0, 5)), 1);
+    }
+    save(&Chunk::empty(0, 0));
+    assert!(below.load_chunk(0, 0, &context()).unwrap().is_some());
+    let air = boundary.lock().unwrap();
+    assert_eq!(air.len(), 9);
+    assert!(air.iter().all(|(_, s)| s.is_uniform(0)));
+
+    // No probe needed at this depth. The same upper window is invisible.
+    let at_night = Store::with_generator(dir.path(), origin, Chunk::empty).unwrap();
+    assert!(at_night.load_chunk(0, 0, &context()).unwrap().is_none());
+}
+
+#[test]
+fn sparsely_edited_sky_uses_the_exact_upper_slab_and_rejects_corrupt_geometry() {
+    let dir = tempfile::tempdir().unwrap();
+    Store::create(dir.path()).unwrap();
+    let (registry, biomes) = resources();
+    let context = || BackendContext {
+        registry,
+        biomes: &biomes,
+        tables: None,
+        shape: LevelShape::OVERWORLD,
+    };
+    let origin = BigInt::from(1u8) << 512usize;
+    let above = Store::with_generator(dir.path(), &origin + 4096, Chunk::empty).unwrap();
+    let mut roof = Chunk::empty(-7, 23);
+    roof.set(3, 319, 2, 1);
+    above
+        .write(
+            "region",
+            &[((-7, 23), BackendRecord::Chunk(&roof, context(), None))],
+        )
+        .unwrap();
+    let below = Store::with_loader(dir.path(), origin, 4415, |chunk, missing, overrides| {
+        assert_eq!(overrides.len(), 24);
+        assert_eq!(overrides[0].0, 252);
+        assert_eq!(overrides[23].0, 275);
+        assert_eq!(overrides[23].1.get(crate::chunk::index(3, 15, 2)), 1);
+        fill_missing(chunk, missing, Chunk::empty)
+    })
+    .unwrap();
+    assert!(below.load_chunk(-7, 23, &context()).unwrap().is_some());
+    assert!(below.load_chunk(-7, 24, &context()).unwrap().is_none());
+    above
+        .writer
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE slabs SET payload=x'00' WHERE bottom=?1",
+            [&above.keys[2]],
+        )
+        .unwrap();
+    assert!(below.load_chunk(-7, 23, &context()).is_err());
+    assert!(below.storage_failure().is_some());
+}
