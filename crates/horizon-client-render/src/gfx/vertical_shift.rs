@@ -107,21 +107,21 @@ mod tests {
     #[test]
     fn transfer_requires_both_halos_and_preserves_world_positions() {
         for count in [24, 40] {
-        for stride in [-8, 8] {
-            let mut moved = 0;
-            for y in 0..count {
-                let old = (-2, y, 3);
-                if let Some(key) = destination(old, stride, count) {
-                    assert_eq!(destination(key, -stride, count), Some(old));
-                    assert_eq!(key.1 * 16 + stride * 16, old.1 * 16);
-                    let block = ([old.0 * 16, y * 16 - 57, old.2 * 16], 847);
-                    let expected = ([key.0 * 16, key.1 * 16 - 57, key.2 * 16], 847);
-                    assert_eq!(shifted(&[block], stride * 16), [expected]);
-                    moved += 1;
+            for stride in [-8, 8] {
+                let mut moved = 0;
+                for y in 0..count {
+                    let old = (-2, y, 3);
+                    if let Some(key) = destination(old, stride, count) {
+                        assert_eq!(destination(key, -stride, count), Some(old));
+                        assert_eq!(key.1 * 16 + stride * 16, old.1 * 16);
+                        let block = ([old.0 * 16, y * 16 - 57, old.2 * 16], 847);
+                        let expected = ([key.0 * 16, key.1 * 16 - 57, key.2 * 16], 847);
+                        assert_eq!(shifted(&[block], stride * 16), [expected]);
+                        moved += 1;
+                    }
                 }
+                assert_eq!(moved, count - 10);
             }
-            assert_eq!(moved, count - 10);
-        }
         }
         assert!(destination((0, 8, 0), 8, 24).is_none());
         assert!(destination((0, 15, 0), -8, 24).is_none());

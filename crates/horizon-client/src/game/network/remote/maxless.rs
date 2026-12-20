@@ -366,7 +366,16 @@ mod tests {
     #[test]
     fn maxless_overlap_keeps_the_floor_in_both_directions_without_wrapping() {
         let mut old = Chunk::with_layout(-3, 1, horizon_client_lib::maxless::SHAPE.column());
-        for (y, block) in [(-192, 11), (-64, 1), (63, 2), (64, 3), (191, 4), (192, 5), (319, 6), (447, 12)] {
+        for (y, block) in [
+            (-192, 11),
+            (-64, 1),
+            (63, 2),
+            (64, 3),
+            (191, 4),
+            (192, 5),
+            (319, 6),
+            (447, 12),
+        ] {
             old.set(9, y, 15, block);
         }
         let mut up = translate(&old, 128);

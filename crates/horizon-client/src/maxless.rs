@@ -239,7 +239,12 @@ impl Window {
             .as_ref()
             .map_or(SHAPE.min_y, |b| project(b).saturating_add(1))
             .max(SHAPE.min_y);
-        let high = self.settings.ceiling.as_ref().map_or(SHAPE.max_y(), project).min(SHAPE.max_y());
+        let high = self
+            .settings
+            .ceiling
+            .as_ref()
+            .map_or(SHAPE.max_y(), project)
+            .min(SHAPE.max_y());
         (low > SHAPE.min_y || high < SHAPE.max_y()).then_some(low..high)
     }
 
@@ -321,7 +326,8 @@ pub fn projected_death(
     if from != to {
         block[1] = i32::try_from(from - to + block[1]).ok()?;
     }
-    SHAPE.contains_y(block[1])
+    SHAPE
+        .contains_y(block[1])
         .then(|| ("minecraft:overworld".to_owned(), block))
 }
 

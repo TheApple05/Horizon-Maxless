@@ -169,8 +169,7 @@ fn projection<'a>(
 ) -> Option<(Dim, i32)> {
     windows.into_iter().find_map(|(dim, base)| {
         let offset = i32::try_from(origin - base).ok()?;
-        maxless::covers(y + f64::from(offset))
-            .then_some((dim, offset))
+        maxless::covers(y + f64::from(offset)).then_some((dim, offset))
     })
 }
 

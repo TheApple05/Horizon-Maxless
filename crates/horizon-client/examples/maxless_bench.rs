@@ -116,7 +116,10 @@ fn main() -> Result<()> {
         let generated = terrain(origin + 128i32)?.column(-1, -2);
         let overlap = generated.sections.len() - 8;
         assert_eq!(generated.sections.len(), loaded.sections.len());
-        for (expected, new) in generated.sections[overlap..].iter().zip(&loaded.sections[overlap..]) {
+        for (expected, new) in generated.sections[overlap..]
+            .iter()
+            .zip(&loaded.sections[overlap..])
+        {
             assert!(
                 (0..4096).all(|k| expected.get(k) == new.get(k)),
                 "new sections differ"
