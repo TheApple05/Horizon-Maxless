@@ -106,6 +106,14 @@ impl Hub {
             g.tracker.clear();
             g.viewed.forget_views();
             chunk_watch::unwatch_all(&mut self.chunk_watches, g);
+            // Windows occupy distinct server simulation slots, all presented
+            // as one Overworld. Transfer watches only after leaving the old slot.
+            if g.dimension != self.config.dimension.as_str() {
+                g.dimension = self.config.dimension.as_str().into();
+                g.level_entered = self.ticks;
+                g.view_center = None;
+                g.clear_player_displacements();
+            }
             if negotiated(g) {
                 let change = if keep_motion {
                     Change::Rebase

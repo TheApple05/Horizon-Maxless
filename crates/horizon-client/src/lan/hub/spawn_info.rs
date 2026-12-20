@@ -56,7 +56,11 @@ impl Hub {
         };
         play::SpawnInfo {
             dimension_type,
-            dimension: level.to_owned(),
+            dimension: if g.maxless_origin.is_some() && crate::maxless::slot_name(level) {
+                "minecraft:overworld".to_owned()
+            } else {
+                level.to_owned()
+            },
             seed: horizon_core::biome::obfuscate_seed(
                 self.config
                     .level_seeds

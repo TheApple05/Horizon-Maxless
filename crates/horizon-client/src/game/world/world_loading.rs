@@ -171,6 +171,9 @@ impl WorldRequest {
         // handle (the title screen shows it); a world opened another way must not become a
         // new one with a random seed under the same name.
         horizon_client::save::require_no_conversion_journal(&save_root)?;
+        super::maxless_game::preflight(
+            &save_root, options.maxless.is_some() || create.is_some_and(|o| o.is_maxless())
+        )?;
         fall_back_to_level_dat_old_without_asking(options.execution_role, &save_root, &folder);
         if let Some(issue) = horizon_client::save::level_data_needs_recovery(&save_root) {
             let why = match issue {
@@ -349,10 +352,11 @@ impl WorldRequest {
         // Choose storage before the first metadata write: native worlds reserve
         // level.dat for their guard. Generation below reads the selected data
         // packs and features from the world's real metadata in either format.
-        let native = level.maxless.is_none() && std::env::var("HORIZON_NATIVE_CHUNKS").is_ok_and(|value| value == "1");
+        let native = level.maxless.is_none()
+            && std::env::var("HORIZON_NATIVE_CHUNKS").is_ok_and(|value| value == "1");
         horizon_client::save::prepare_world_storage(&save_root, &mut level, created, native)?;
-        if created && level.maxless.is_some() {
-            horizon_client::maxless::storage::Store::create(&save_root)?;
+        if created && let Some(window) = &level.maxless {
+            horizon_client::maxless::storage::Store::create(&save_root, level.seed, window)?;
         }
         // Persist new metadata on the worker too, before publishing the world, and before
         // the generation below reads the world's data pack selection and features from it:
@@ -1315,15 +1319,29 @@ pub(super) fn make_streaming(
 )> {
     let (seed, feature_seed_salt) = (seeds.world_seed, seeds.feature_seed_salt);
     let mut maxless = None;
-    let mut save = if let Some(window) = window.filter(|_| dim == Dim::Overworld) {
+    let mut save = if let Some(window) = window.filter(|_| {
+        dim == Dim::Overworld || horizon_client::maxless::slot_name(dim.id())
+    }) {
         use horizon_client::maxless::{storage::Store, terrain::Terrain};
         if shape != horizon_client::chunk::LevelShape::OVERWORLD {
             return Err("Maxless requires the standard Overworld dimension type".into());
         }
-        let terrain = Arc::new(Terrain::new(seed, window.origin.clone(), pack.assets.registry, &biomes, &window.settings)?);
-        let store = Store::open(world_root, window.origin.clone(), terrain.clone(), pack.context.light.clone())?;
+        let terrain = Arc::new(Terrain::new(
+            seed,
+            window.origin.clone(),
+            pack.assets.registry,
+            &biomes,
+            &window.settings,
+        )?);
+        let store = Store::open(
+            world_root,
+            seed,
+            window,
+            terrain.clone(),
+            pack.context.light.clone(),
+        )?;
         maxless = Some(terrain);
-        SaveDir::with_backend(horizon_client::save::dimension_dir(world_root, dim.id()), shape, Arc::new(store))
+        SaveDir::with_backend(window.auxiliary_dir(world_root), shape, Arc::new(store))
     } else {
         SaveDir::for_world(world_root, dim.id(), shape)?
     };

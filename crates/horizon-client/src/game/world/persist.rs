@@ -2549,7 +2549,11 @@ impl Game<'_> {
         self.spawn_loaded_entities();
         self.unique_entity_uuids();
         let held_keys: HashSet<(i32, i32)> = self.world.chunks.keys().copied().collect();
-        if !self.regions_active() {
+        // A window handoff retires the whole simulation. An entity can have
+        // crossed into a currently unheld column on the last tick. Merge that
+        // inventory too, exactly as for a closing region.
+        let retiring = terminal && self.maxless_frame(self.dim).is_some();
+        if !self.regions_active() && !retiring {
             self.regions.entities_before_save = None;
             let census = self.collect_entity_provenance(&held_keys);
             let chunks = self.entity_chunks(&held_keys, false);

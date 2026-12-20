@@ -1,17 +1,26 @@
 //! Maxless addresses terrain by absolute integer Y. Simulation, rendering and
 //! packets use a bounded local frame, never a floating-point world altitude.
 use crate::{Result, save::text};
-use horizon_core::nbt::Tag;
 use horizon_client_core::nbt_value::string;
+use horizon_core::nbt::Tag;
 pub use num_bigint::BigInt;
 use num_traits::ToPrimitive;
 
 pub mod commands;
+pub mod placement;
 pub mod storage;
 pub mod terrain;
 
 pub const SERIES: &str = "horizon_maxless_1";
 pub const PRESET: &str = "maxless:terrain";
+/// Private server cursors. Only registered slots in a Maxless game use these
+/// names. Players see the same Overworld key in packets and in player data.
+pub const SLOT_PREFIX: &str = "maxless:frame/";
+
+pub fn slot_name(id: &str) -> bool {
+    id.strip_prefix(SLOT_PREFIX)
+        .is_some_and(|s| s.parse::<u32>().is_ok_and(|n| n != 0))
+}
 pub static REGISTER_PRESET: std::sync::OnceLock<()> = std::sync::OnceLock::new();
 pub const WORLD_TAG: &str = "HorizonMaxless";
 pub const PLAYER_TAG: &str = "MaxlessOrigin";
@@ -31,7 +40,12 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { floor: None, ceiling: None, spacing: 256, structures: true }
+        Self {
+            floor: None,
+            ceiling: None,
+            spacing: 256,
+            structures: true,
+        }
     }
 }
 
@@ -42,7 +56,10 @@ impl Settings {
         }
         // Keep the starting meadow and space for a standing player.
         if self.floor.as_ref().is_some_and(|y| y > &BigInt::from(0))
-            || self.ceiling.as_ref().is_some_and(|y| y < &BigInt::from(128))
+            || self
+                .ceiling
+                .as_ref()
+                .is_some_and(|y| y < &BigInt::from(128))
         {
             return Err("Maxless bounds must include the spawn region from Y=0 through 128".into());
         }
@@ -59,6 +76,8 @@ impl Settings {
 /// window is published only after the previous writer has completed its barrier.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Window {
+    /// Identifies this save independently from the generator and the seed.
+    pub world_id: [u8; 16],
     pub origin: BigInt,
     pub spawn_origin: BigInt,
     pub settings: Settings,
@@ -67,13 +86,22 @@ pub struct Window {
 impl Window {
     pub fn new(settings: Settings) -> Result<Self> {
         settings.validate()?;
-        Ok(Self { origin: BigInt::default(), spawn_origin: BigInt::default(), settings })
+        let mut world_id = [0u8; 16];
+        getrandom::fill(&mut world_id).map_err(|e| format!("Creating Maxless world ID: {e}"))?;
+        Ok(Self {
+            world_id,
+            origin: BigInt::default(),
+            spawn_origin: BigInt::default(),
+            settings,
+        })
     }
 
     pub fn to_tag(&self) -> Tag {
-        let option = |n: &Option<BigInt>| string(&n.as_ref().map(ToString::to_string).unwrap_or_default());
+        let option =
+            |n: &Option<BigInt>| string(&n.as_ref().map(ToString::to_string).unwrap_or_default());
         Tag::compound([
             ("Generator", Tag::Int(1)),
+            ("WorldId", Tag::ByteArray(self.world_id.to_vec())),
             ("Origin", string(&self.origin.to_string())),
             ("SpawnOrigin", string(&self.spawn_origin.to_string())),
             ("Floor", option(&self.settings.floor)),
@@ -105,7 +133,31 @@ impl Window {
             },
         };
         settings.validate()?;
-        Ok(Self { settings, origin: read_origin(&field("Origin")?)?, spawn_origin: read_origin(&field("SpawnOrigin")?)? })
+        let Some(Tag::ByteArray(id)) = tag.get("WorldId") else {
+            return Err("Missing Maxless world ID".into());
+        };
+        Ok(Self {
+            world_id: id
+                .as_slice()
+                .try_into()
+                .map_err(|_| "Invalid Maxless world ID")?,
+            settings,
+            origin: read_origin(&field("Origin")?)?,
+            spawn_origin: read_origin(&field("SpawnOrigin")?)?,
+        })
+    }
+
+    /// Auxiliary data that names a whole simulation window (portal tickets,
+    /// forced columns and mod tickets) follows its address, not the reusable
+    /// server slot. A fixed-width directory name avoids Windows path limits.
+    /// The terrain, entity, POI and raid keys in SQLite use the full integer.
+    pub fn auxiliary_dir(&self, world_root: &std::path::Path) -> std::path::PathBuf {
+        use sha2::{Digest, Sha256};
+        let digest = Sha256::digest(self.origin.to_signed_bytes_be());
+        world_root
+            .join("maxless")
+            .join("windows")
+            .join(format!("{digest:x}"))
     }
 
     /// Return the frame and exact bounded Y for a destination, including at
@@ -125,20 +177,50 @@ impl Window {
 
     /// Resolve the lexical Y of an already permission-checked teleport. Keep
     /// Brigadier's local coordinates for ^ axes and offsets near the player.
-    pub fn destination(&self, raw: Option<&str>, resolved: f64, relative: bool) -> Result<(BigInt, f64)> {
+    pub fn destination(
+        &self,
+        raw: Option<&str>,
+        resolved: f64,
+        relative: bool,
+    ) -> Result<(BigInt, f64)> {
         let (mut y, fraction) = if !relative && let Some(input) = raw {
             split_y(input)?
         } else {
             if !resolved.is_finite() || resolved.abs() >= 9_007_199_254_740_992. {
                 return Err("Use an exact absolute Maxless coordinate".into());
             }
-            (BigInt::from(resolved.floor() as i64), resolved - resolved.floor())
+            (
+                BigInt::from(resolved.floor() as i64),
+                resolved - resolved.floor(),
+            )
         };
         if relative {
             y += &self.origin;
         }
         let (origin, local) = self.locate(&y)?;
         Ok((origin, f64::from(local) + fraction))
+    }
+
+    /// Creative flight and spectator movement may bypass a configured bedrock
+    /// skin. Keep the player inside that opt-in world, including in a window
+    /// whose origin cannot be represented as a float.
+    pub fn clamped_y(&self, local: f64) -> Option<f64> {
+        if !local.is_finite() {
+            return None;
+        }
+        if let Some(floor) = &self.settings.floor
+            && let Ok(edge) = i32::try_from(floor - &self.origin)
+            && local < f64::from(edge) + 1.0
+        {
+            return Some(f64::from(edge) + 1.0);
+        }
+        if let Some(ceiling) = &self.settings.ceiling
+            && let Ok(edge) = i32::try_from(ceiling - &self.origin)
+            && local >= f64::from(edge)
+        {
+            return Some(f64::from(edge) - 2.0);
+        }
+        None
     }
 
     /// Every point in the middle slab is at least 128 blocks from a window
@@ -186,7 +268,11 @@ pub fn split_y(s: &str) -> Result<(BigInt, f64)> {
     if fraction.len() > 12 || !fraction.bytes().all(|c| c.is_ascii_digit()) {
         return Err("Expected 1 to 12 fractional digits for Maxless Y".into());
     }
-    let value = if matches!(whole, "" | "-") { BigInt::default() } else { integer(whole)? };
+    let value = if matches!(whole, "" | "-") {
+        BigInt::default()
+    } else {
+        integer(whole)?
+    };
     let part = fraction.parse::<u64>()? as f64 / 10f64.powi(fraction.len() as i32);
     Ok(if whole.starts_with('-') && part > 0.0 {
         (value - 1i32, 1.0 - part)
@@ -207,8 +293,15 @@ pub fn global_y(origin: &BigInt, local: f64, decimals: usize) -> String {
     let digits = decimals.min(12);
     let scale = 10_i64.pow(digits as u32);
     let scaled = origin * scale + (local * scale as f64).round() as i64;
-    let sign = if scaled.sign() == num_bigint::Sign::Minus { "-" } else { "" };
-    let (whole, part) = (scaled.magnitude() / scale as u64, scaled.magnitude() % scale as u64);
+    let sign = if scaled.sign() == num_bigint::Sign::Minus {
+        "-"
+    } else {
+        ""
+    };
+    let (whole, part) = (
+        scaled.magnitude() / scale as u64,
+        scaled.magnitude() % scale as u64,
+    );
     format!("{sign}{whole}.{part:0digits$}")
 }
 

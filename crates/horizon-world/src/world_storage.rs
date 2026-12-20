@@ -160,6 +160,12 @@ pub fn require_no_conversion_journal(world: &Path) -> io::Result<()> {
 
 pub fn require_anvil(world: &Path, operation: &str) -> io::Result<()> {
     require_no_conversion_journal(world)?;
+    if world.join("maxless").is_dir() && world.join("maxless/terrain.sqlite3").try_exists()? {
+        return Err(io::Error::other(format!(
+            "Cannot {operation}: {} uses Maxless section storage",
+            world.display()
+        )));
+    }
     if is_native(world) {
         return Err(io::Error::other(format!(
             "Cannot {operation}: {} uses native Horizon chunk storage",

@@ -1814,7 +1814,7 @@ impl Game<'_> {
         }
         // A Maxless frame shift is a single barrier across every resident
         // Overworld column, so its level stays under one simulation owner.
-        if !region_threads_on() || (self.dim == Dim::Overworld && self.level.maxless.is_some()) {
+        if !region_threads_on() || self.maxless_frame(self.dim).is_some() {
             // The parallel tick went off with regions out: they come back, or their chunks, entities and players
             // stay frozen away from the server.
             self.land_level_residents();

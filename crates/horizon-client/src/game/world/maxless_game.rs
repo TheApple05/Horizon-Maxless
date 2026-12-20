@@ -8,12 +8,49 @@ use horizon_client::{
 use horizon_core::{geometry::Vec3, nbt::Tag};
 use std::path::Path;
 
-pub(super) fn prepare(root: &Path, level: &mut Level, created: bool, options: &Options) -> Result<()> {
-    let stored = root.join("maxless").try_exists()?;
+/// Refuse a change of storage type before any legacy migration, data fixer
+/// or fallback of level.dat can modify a pre-existing world.
+pub(super) fn preflight(root: &Path, requested: bool) -> Result<()> {
+    if requested && !root.join("maxless/terrain.sqlite3").is_file() {
+        for file in [
+            "level.dat",
+            "level.dat_old",
+            "maxless",
+            "region",
+            "dimensions",
+            "playerdata",
+        ] {
+            if root.join(file).try_exists()? {
+                return Err("Choose a new world name to create a Maxless world. The existing save was left intact.".into());
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn prepare(
+    root: &Path,
+    level: &mut Level,
+    created: bool,
+    options: &Options,
+) -> Result<()> {
+    let stored = root.join("maxless").is_dir()
+        && (root.join("maxless/terrain.sqlite3").try_exists()?
+            || root.join("maxless/terrain.sqlite3-wal").try_exists()?);
+    let orphan_marker = || {
+        save::read_current_level_dat(root).is_some_and(|header| {
+            header.get("Data").is_some_and(|data| {
+                data.get(maxless::WORLD_TAG).is_some()
+                    || data.get("MaxlessSeed").is_some()
+                    || save::text(data.get("Version").and_then(|tag| tag.get("Series"))).as_deref()
+                        == Some(maxless::SERIES)
+            })
+        })
+    };
     if created {
         if stored || root.join("level.dat").try_exists()? {
             // A missing settings record must never install a new seed over an old store.
-            if stored || options.maxless.is_some() {
+            if stored || options.maxless.is_some() || orphan_marker() {
                 return Err("Maxless world metadata is missing or unreadable".into());
             }
             return Ok(());
@@ -24,8 +61,11 @@ pub(super) fn prepare(root: &Path, level: &mut Level, created: bool, options: &O
         return Ok(());
     }
     let Some(frame) = &mut level.maxless else {
-        if stored || options.maxless.is_some() {
-            return Err("Maxless requires a new world. Choose a new world name to keep this save intact.".into());
+        if stored || options.maxless.is_some() || orphan_marker() {
+            return Err(
+                "Maxless requires a new world. Choose a new world name to keep this save intact."
+                    .into(),
+            );
         }
         return Ok(());
     };
@@ -35,14 +75,24 @@ pub(super) fn prepare(root: &Path, level: &mut Level, created: bool, options: &O
     let header = save::read_current_level_dat(root).ok_or("Missing Maxless level data")?;
     let data = header.get("Data").ok_or("Missing Maxless metadata")?;
     let series = save::text(data.get("Version").and_then(|tag| tag.get("Series")));
-    let seed = save::world_gen_settings(root).as_ref().and_then(save::world_gen_seed);
+    let seed = save::world_gen_settings(root)
+        .as_ref()
+        .and_then(save::world_gen_seed);
     if series.as_deref() != Some(maxless::SERIES)
         || seed.is_none()
         || seed.map(Tag::Long).as_ref() != data.get("MaxlessSeed")
     {
-        return Err("Maxless version or seed mismatch. Restore the complete world from backup.".into());
+        return Err(
+            "Maxless version or seed mismatch. Restore the complete world from backup.".into(),
+        );
     }
-    if options.test_terrain || options.maxless.as_ref().is_some_and(|s| s != &frame.settings && *s != maxless::Settings::default()) {
+    maxless::storage::Store::verify_world(root, seed.ok_or("Missing Maxless seed")?, frame)?;
+    if options.test_terrain
+        || options
+            .maxless
+            .as_ref()
+            .is_some_and(|s| s != &frame.settings && *s != maxless::Settings::default())
+    {
         return Err("Maxless terrain settings cannot be changed on an existing world".into());
     }
     // Pos and origin are written together. A crash between the player and
@@ -62,130 +112,385 @@ pub(super) struct Trip {
     pub(super) rotation: Option<[f32; 2]>,
 }
 
+struct Occupant {
+    conn: u32,
+    position: [f64; 3],
+    fraction: f64,
+    keep: bool,
+    rotation: Option<[f32; 2]>,
+    placed: bool,
+    dim: Dim,
+    old: BigInt,
+}
+
 impl Game<'_> {
-    pub(super) fn maxless_respawn_needed(&self, conn: u32) -> Option<BigInt> {
+    fn maxless_respawn_trip(&self, conn: u32) -> Option<Trip> {
         let frame = self.level.maxless.as_ref()?;
-        let host = self.lan.as_ref()?;
-        let guest = host.hub.guest(conn)?;
-        if !guest.dead || !guest.placed_in(Dim::Overworld.id())
-            || guest.respawn_elsewhere.as_ref().is_some_and(|p| p.0 != Dim::Overworld.id())
-            || host.hub.guests.iter().any(|g| g.conn != conn && g.placed_in(Dim::Overworld.id())) {
+        let guest = self.lan.as_ref()?.hub.guest(conn)?;
+        if !guest.dead || guest.maxless_origin.is_none() {
             return None;
         }
         let personal = guest.spawn.is_some() || guest.respawn_elsewhere.is_some();
-        let to = guest.maxless_respawn_origin.as_ref().filter(|_| personal).unwrap_or(&frame.spawn_origin);
-        (to != &frame.origin).then(|| to.clone())
+        let position = if let Some(saved) = &guest.respawn_elsewhere {
+            if saved.0 != Dim::Overworld.id() && !maxless::slot_name(&saved.0) {
+                return None;
+            }
+            let [x, y, z] = saved.1;
+            [f64::from(x) + 0.5, f64::from(y), f64::from(z) + 0.5]
+        } else {
+            guest.spawn.unwrap_or_else(|| self.world_spawn_position())
+        };
+        let origin = guest
+            .maxless_respawn_origin
+            .as_ref()
+            .filter(|_| personal)
+            .unwrap_or(&frame.spawn_origin)
+            .clone();
+        Some(Trip {
+            conn,
+            origin,
+            position,
+            rotation: None,
+        })
     }
 
-    fn maxless_revive(&mut self, conn: u32) -> Result<()> {
-        if let Some(origin) = self.maxless_respawn_needed(conn) {
-            self.enter_level(Dim::Overworld)?;
-            self.replace_maxless_window(&origin)?;
-            let world_spawn = self.world_spawn_position();
-            if let Some(host) = &mut self.lan {
-                let slot = host.hub.guests.iter().position(|g| g.conn == conn);
-                if let Some(i) = slot {
-                    let g = &host.hub.guests[i];
-                    let at = g.spawn.or_else(|| g.respawn_elsewhere.as_ref().map(|p| [
-                        f64::from(p.1[0])+0.5, f64::from(p.1[1]), f64::from(p.1[2])+0.5,
-                    ])).unwrap_or(world_spawn);
-                    host.hub.update_guest(conn, |g| g.maxless_origin = Some(origin.clone()));
-                    host.hub.maxless_shift(i, at, &origin.to_string(), false);
+    pub(super) fn maxless_respawn_needed(&self, conn: u32) -> bool {
+        let Some(target) = self.maxless_respawn_trip(conn) else {
+            return false;
+        };
+        let Some(g) = self.lan.as_ref().and_then(|host| host.hub.guest(conn)) else {
+            return false;
+        };
+        let Some(origin) = g.maxless_origin.as_ref() else {
+            return false;
+        };
+        i32::try_from(target.origin - origin).map_or(true, |d| {
+            !(-64.0..320.0).contains(&(target.position[1] + f64::from(d)))
+        })
+    }
+
+    /// Saved spawn coordinates are local to the origin paired with them, not
+    /// necessarily local to the slot selected for the respawning player.
+    pub(super) fn maxless_spawn_projection(&self, conn: u32, world: bool) -> Option<(Dim, i32)> {
+        let guest = self.lan.as_ref()?.hub.guest(conn)?;
+        let dim = Dim::from_name(guest.dimension);
+        let frame = self.maxless_frame(dim)?;
+        let origin = if world {
+            self.level.maxless.as_ref()?.spawn_origin.clone()
+        } else {
+            self.maxless_respawn_trip(conn)?.origin
+        };
+        Some((dim, i32::try_from(origin - &frame.origin).ok()?))
+    }
+
+    /// Resolve server play, command and streaming against the same signed
+    /// address. Only the primary cursor is written to level.dat.
+    pub(super) fn maxless_frame(&self, dim: Dim) -> Option<&Window> {
+        if dim == Dim::Overworld {
+            self.level.maxless.as_ref()
+        } else {
+            self.levels.maxless_windows.get(&dim)
+        }
+    }
+
+    fn refresh_maxless_guests(&mut self) {
+        let Some(frame) = &self.level.maxless else {
+            return;
+        };
+        let Some(host) = self.lan.as_mut() else {
+            return;
+        };
+        for i in 0..host.hub.guests.len() {
+            let guest = &host.hub.guests[i];
+            if !guest.placed {
+                continue;
+            }
+            let conn = guest.conn;
+            let dim = Dim::from_name(guest.dimension);
+            let current = if dim == Dim::Overworld {
+                Some(frame)
+            } else {
+                self.levels.maxless_windows.get(&dim)
+            };
+            match (current, &guest.maxless_origin) {
+                (Some(window), None) => {
+                    host.hub
+                        .update_guest(conn, |g| g.maxless_origin = Some(window.origin.clone()));
+                    host.hub.maxless_origin(i, &window.origin.to_string());
                 }
+                (None, Some(_)) => {
+                    host.hub.update_guest(conn, |g| g.maxless_origin = None);
+                }
+                _ => {}
             }
         }
-        self.guest_respawn(conn);
-        Ok(())
     }
 
     pub(super) fn tick_maxless(&mut self) -> Result<()> {
-        if let Some(conn) = self.levels.maxless_respawn.take() {
-            self.maxless_revive(conn)?;
-        }
-        // Respawn to a different dimension discards the client frame.
-        if let Some(frame) = self.level.maxless.as_ref()
-            && let Some(host) = self.lan.as_mut() {
-            for i in 0..host.hub.guests.len() {
-                let g = &host.hub.guests[i];
-                if !g.placed { continue; }
-                if g.placed_in(Dim::Overworld.id()) && g.maxless_origin.is_none() {
-                    host.hub.update_guest(g.conn, |g| g.maxless_origin = Some(frame.origin.clone()));
-                    host.hub.maxless_origin(i, &frame.origin.to_string());
-                } else if g.dimension != Dim::Overworld.id() && g.maxless_origin.is_some() {
-                    host.hub.update_guest(g.conn, |g| g.maxless_origin = None);
-                }
+        self.refresh_maxless_guests();
+        let revive = self.levels.maxless_respawn.take();
+        let mut trip = self.levels.maxless_trip.take();
+        if let Some(conn) = revive {
+            if let Some(destination) = self.maxless_respawn_trip(conn) {
+                self.place_maxless(Some(destination))?;
             }
+            if let Some(guest) = self.lan.as_ref().and_then(|h| h.hub.guest(conn)) {
+                let dim = Dim::from_name(guest.dimension);
+                self.enter_level(dim)?;
+            }
+            self.guest_respawn(conn);
         }
         let Some(host) = &self.lan else { return Ok(()) };
-        let Some(window) = self.level.maxless.as_ref() else { return Ok(()) };
-        let overworld = Dim::Overworld.id();
-        let requested = self.levels.maxless_trip.take().filter(|trip| {
-            host.hub.guest(trip.conn).is_some_and(|g| g.placed_in(overworld))
+        trip = trip.filter(|request| {
+            host.hub
+                .guest(request.conn)
+                .is_some_and(|g| g.placed && g.maxless_origin.is_some())
         });
-        let keep_motion = requested.is_none();
-        let Some(trip) = requested.or_else(|| {
-            host.hub.guests.iter().find_map(|g| {
-                if !g.placed_in(overworld) || g.health <= 0.0 || !g.client_loaded()
-                    || self.on_server_trip(g.conn) {
-                    return None;
-                }
-                let [x, y, z] = g.position;
-                let (origin, local) = window.recenter(y)?;
-                // Do not bounce two people back and forth if they straddle
-                // the preferred band but both fit inside the current one.
-                if (-32.0..288.0).contains(&y) {
-                    let dy = i32::try_from(&window.origin - &origin).ok()?;
-                    if host.hub.guests.iter().any(|other| {
-                        other.conn != g.conn && other.placed_in(overworld)
-                            && !(32.0..224.0).contains(&(other.position[1] + f64::from(dy)))
-                    }) { return None; }
-                }
-                Some(Trip { conn: g.conn, origin, position: [x, local, z], rotation: None })
-            })
-        }) else { return Ok(()) };
-        let moved = window.origin != trip.origin;
-        let mut arrival = Vec::new();
-        for (i,g) in host.hub.guests.iter().enumerate() {
-            if !g.placed_in(overworld) { continue }
-            if g.conn == trip.conn {
-                arrival.push((i, g.conn, trip.position, keep_motion));
-            } else if moved {
-                let [x,y,z] = g.position;
-                // Nearby players keep their *global* position and motion.
-                let delta = i32::try_from(&window.origin - &trip.origin).ok();
-                let Some(local_y) = delta.map(|d| y + f64::from(d)).filter(|v| (-32.0..288.0).contains(v)) else {
-                    return Ok(());
+        // No world-coordinate arithmetic, allocation or storage access on an
+        // ordinary interior tick. The queue also covers a returning player who
+        // logged out in a different window from the host.
+        let needs = trip.is_some()
+            || host.hub.guests.iter().any(|g| {
+                let Some(origin) = &g.maxless_origin else {
+                    return false;
                 };
-                arrival.push((i, g.conn, [x,local_y,z], true));
-            }
+                if !g.placed {
+                    return self.pending_spawns.iter().any(|p| p.0 == g.conn)
+                        && self
+                            .maxless_frame(Dim::from_name(g.dimension))
+                            .map(|w| &w.origin)
+                            != Some(origin);
+                }
+                let Some(frame) = self.maxless_frame(Dim::from_name(g.dimension)) else {
+                    return false;
+                };
+                g.health > 0.0
+                    && g.client_loaded()
+                    && !self.on_server_trip(g.conn)
+                    && (!(32.0..224.0).contains(&g.position[1])
+                        || frame.clamped_y(g.position[1]).is_some())
+            })
+            || self
+                .levels
+                .maxless_windows
+                .keys()
+                .any(|dim| !host.hub.guests.iter().any(|g| g.dimension == dim.id()));
+        if needs {
+            self.place_maxless(trip)?;
         }
-        let back = self.dim;
-        self.enter_level(Dim::Overworld)?;
-        if moved {
-            self.replace_maxless_window(&trip.origin)?;
-        }
-        let decimal = trip.origin.to_string();
-        for (i, conn, position, keep) in arrival {
-            if let Some(host) = &mut self.lan {
-                host.hub.update_guest(conn, |g| {
-                    g.maxless_origin = Some(trip.origin.clone());
-                    if conn == trip.conn && let Some([yaw,pitch]) = trip.rotation {
-                        g.yaw = yaw;
-                        g.head_yaw = yaw;
-                        g.pitch = pitch;
-                    }
-                });
-                host.hub.maxless_shift(i, position, &decimal, keep);
-            }
-            let [x, y, z] = position;
-            self.hold_for_chunks(conn, Vec3::new(x, y, z));
-        }
-        if back != self.dim { self.enter_level(back)?; }
         Ok(())
     }
 
+    /// Select all destinations before transferring a writer. Pending logins
+    /// participate in the same plan, preventing a stale player.dat from being
+    /// decoded against another guest's altitude.
+    fn place_maxless(&mut self, requested: Option<Trip>) -> Result<()> {
+        let Some(host) = &self.lan else { return Ok(()) };
+        let mut occupants = Vec::new();
+        let mut points = Vec::new();
+        for guest in host.hub.guests.iter() {
+            let Some(old) = &guest.maxless_origin else {
+                continue;
+            };
+            if !guest.placed && !self.pending_spawns.iter().any(|p| p.0 == guest.conn) {
+                continue;
+            }
+            let dim = Dim::from_name(guest.dimension);
+            let Some(frame) = self.maxless_frame(dim) else {
+                continue;
+            };
+            let command = requested.as_ref().filter(|t| t.conn == guest.conn);
+            let mut position = command.map_or(guest.position, |t| t.position);
+            let mut origin = command.map_or(old, |t| &t.origin);
+            let mut keep = command.is_none();
+            if command.is_none()
+                && guest.placed
+                && let Some(boundary) = frame.clamped_y(position[1])
+            {
+                origin = &frame.origin;
+                position[1] = boundary;
+                keep = false;
+            }
+            let y = position[1];
+            if !y.is_finite() || y.abs() > 30_000_000.0 {
+                return Err("Invalid local Maxless player position".into());
+            }
+            let ground = y.floor();
+            let absolute = origin + ground as i64;
+            let preference = if command.is_none() && guest.placed {
+                frame
+                    .recenter(y)
+                    .map_or_else(|| origin.clone(), |(base, _)| base)
+            } else {
+                origin.clone()
+            };
+            points.push((absolute, preference));
+            occupants.push(Occupant {
+                conn: guest.conn,
+                position,
+                fraction: y - ground,
+                keep,
+                rotation: command.and_then(|c| c.rotation),
+                placed: guest.placed,
+                dim,
+                old: old.clone(),
+            });
+        }
+        let origins = maxless::placement::arrange(&points);
+        if occupants.iter().zip(&origins).all(|(guest, origin)| {
+            guest.keep
+                && &guest.old == origin
+                && self
+                    .maxless_frame(guest.dim)
+                    .is_some_and(|w| &w.origin == origin)
+        }) && self.levels.maxless_windows.len() + 1
+            == origins
+                .iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+        {
+            return Ok(());
+        }
+        let back = self.dim;
+        let assignments = self.assign_maxless_windows(&origins)?;
+        for ((guest, (y, _)), origin) in occupants.into_iter().zip(points).zip(origins) {
+            let Occupant {
+                conn,
+                mut position,
+                fraction,
+                keep,
+                rotation,
+                placed,
+                dim,
+                old,
+            } = guest;
+            let target = assignments[&origin];
+            position[1] = f64::from(i32::try_from(y - &origin)?) + fraction;
+            if !placed {
+                if let Some(host) = self.lan.as_mut() {
+                    host.hub.update_guest(conn, |g| {
+                        g.dimension = target.id().into();
+                        g.maxless_origin = Some(origin);
+                        g.position = position;
+                        g.previous_position = position;
+                    });
+                }
+                if let Some(pending) = self.pending_spawns.iter_mut().find(|p| p.0 == conn) {
+                    pending.5 = Some(position);
+                }
+                continue;
+            }
+            if keep && origin == old && target == dim {
+                continue;
+            }
+            self.enter_level(target)?;
+            let Some(host) = self.lan.as_mut() else {
+                continue;
+            };
+            let index = host.hub.guests.iter().position(|g| g.conn == conn);
+            let Some(i) = index else { continue };
+            host.hub.update_guest(conn, |g| {
+                g.maxless_origin = Some(origin.clone());
+                if let Some([yaw, pitch]) = rotation {
+                    g.yaw = yaw;
+                    g.head_yaw = yaw;
+                    g.pitch = pitch;
+                }
+            });
+            host.hub
+                .maxless_shift(i, position, &origin.to_string(), keep);
+            self.hold_for_chunks(conn, Vec3::new(position[0], position[1], position[2]));
+        }
+        self.enter_level(if Dim::exists(back.id()) {
+            back
+        } else {
+            Dim::Overworld
+        })?;
+        Ok(())
+    }
+
+    /// Keep unchanged windows, retire all other secondary writers before
+    /// opening any overlapping reader, then publish new simulation slots. A
+    /// slot's interned name depends on the concurrent load, never the altitude.
+    fn assign_maxless_windows(
+        &mut self,
+        origins: &[BigInt],
+    ) -> Result<std::collections::BTreeMap<BigInt, Dim>> {
+        let mut assigned = std::collections::BTreeMap::new();
+        let Some(main) = &self.level.maxless else {
+            return Ok(assigned);
+        };
+        let primary = if origins.contains(&main.origin) || origins.is_empty() {
+            main.origin.clone()
+        } else {
+            origins[0].clone()
+        };
+        assigned.insert(primary.clone(), Dim::Overworld);
+        let mut close = Vec::new();
+        for (&dim, window) in &self.levels.maxless_windows {
+            if window.origin != primary && origins.contains(&window.origin) {
+                assigned.insert(window.origin.clone(), dim);
+            } else {
+                close.push(dim);
+            }
+        }
+        self.enter_level(Dim::Overworld)?;
+        for dim in close {
+            if self.levels.parked.contains_key(&dim) {
+                self.close_parked_level(dim)?;
+            }
+            self.levels.maxless_windows.remove(&dim);
+            self.spawn_wait.retain(|(level, _)| *level != dim);
+            if let Some(host) = self.lan.as_mut() {
+                host.mob_state.remove(&dim);
+            }
+            Dim::remove_extra(dim.id());
+        }
+        if self
+            .level
+            .maxless
+            .as_ref()
+            .is_some_and(|f| f.origin != primary)
+        {
+            self.replace_maxless_window(&primary)?;
+        }
+        let mut slot = 0usize;
+        for origin in origins {
+            if assigned.contains_key(origin) {
+                continue;
+            }
+            let id = loop {
+                slot += 1;
+                let name = format!("{}{slot}", maxless::SLOT_PREFIX);
+                if !Dim::exists(&name) && !self.level_shapes.has(&name) {
+                    break name;
+                }
+            };
+            Dim::add_extra(&id);
+            let dim = Dim::extra(&id).ok_or("Maxless slot registration failed")?;
+            let mut frame = self
+                .level
+                .maxless
+                .clone()
+                .ok_or("Missing Maxless settings")?;
+            frame.origin.clone_from(origin);
+            self.levels.maxless_windows.insert(dim, frame);
+            if let Err(why) = self.enter_level(dim) {
+                self.levels.maxless_windows.remove(&dim);
+                Dim::remove_extra(dim.id());
+                return Err(why);
+            }
+            assigned.insert(origin.clone(), dim);
+        }
+        Ok(assigned)
+    }
+
     fn replace_maxless_window(&mut self, origin: &BigInt) -> Result<()> {
-        let mut next = self.level.maxless.clone().ok_or("Missing Maxless settings")?;
+        let mut next = self
+            .level
+            .maxless
+            .clone()
+            .ok_or("Missing Maxless settings")?;
         next.origin.clone_from(origin);
         let started = std::time::Instant::now();
         // Finish pending writes, including entities and scheduled ticks, before
@@ -220,7 +525,12 @@ impl Game<'_> {
         self.read_raids();
         self.sync_hub_clocks();
         drop(fresh);
-        log::info!("Maxless: frame origin {} after {} columns in {:.2} ms", origin, chunks.len(), started.elapsed().as_secs_f64() * 1000.);
+        log::info!(
+            "Maxless: frame origin {} after {} columns in {:.2} ms",
+            origin,
+            chunks.len(),
+            started.elapsed().as_secs_f64() * 1000.
+        );
         Ok(())
     }
 }

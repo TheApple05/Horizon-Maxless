@@ -9,9 +9,21 @@ fn exact_teleports_round_trip_without_global_floats() {
         ("3.", "3", "3.000"),
         (".5", "0", "0.500"),
         ("-128", "-128", "-128.000"),
-        ("-9223372036854775808.25", "-9223372036854775809", "-9223372036854775808.250"),
-        ("18446744073709551616.125", "18446744073709551616", "18446744073709551616.125"),
-        ("340282366920938463463374607431768211457", "340282366920938463463374607431768211457", "340282366920938463463374607431768211457.000"),
+        (
+            "-9223372036854775808.25",
+            "-9223372036854775809",
+            "-9223372036854775808.250",
+        ),
+        (
+            "18446744073709551616.125",
+            "18446744073709551616",
+            "18446744073709551616.125",
+        ),
+        (
+            "340282366920938463463374607431768211457",
+            "340282366920938463463374607431768211457",
+            "340282366920938463463374607431768211457.000",
+        ),
     ] {
         let (block, fraction) = split_y(input).unwrap();
         let (origin, offset) = w.locate(&block).unwrap();
@@ -43,15 +55,39 @@ fn natural_motion_keeps_position_across_both_edges_and_reversals() {
 #[test]
 fn settings_survive_save_and_malformed_coordinates_are_rejected() {
     let mut w = Window::new(Settings {
-        floor: Some((-512).into()), ceiling: Some(1024.into()), spacing: 384, structures: false,
-    }).unwrap();
+        floor: Some((-512).into()),
+        ceiling: Some(1024.into()),
+        spacing: 384,
+        structures: false,
+    })
+    .unwrap();
     w.origin = (-128).into();
     assert_eq!(Window::from_tag(&w.to_tag()).unwrap(), w);
     assert!(w.locate(&(-512).into()).is_err());
+    assert_eq!(w.clamped_y(-385.0), Some(-383.0));
+    assert_eq!(w.clamped_y(1152.0), Some(1150.0));
+    assert_eq!(w.clamped_y(0.0), None);
+    let huge = BigInt::from(1) << 207usize;
+    w.settings.ceiling = Some(&huge + 200i32);
+    w.origin = huge;
+    assert_eq!(w.clamped_y(200.0), Some(198.0));
+    w.settings.ceiling = Some(1024.into());
+    w.origin = (-128).into();
     assert!(w.locate(&1024.into()).is_err());
     assert!(w.locate(&(-511).into()).is_ok());
     assert!(w.locate(&1023.into()).is_ok());
-    for bad in ["", "+", "--10", "1e9", "NaN", ".", "0.-1", "0.0000000000001", "1.2.3", "0_0"] {
+    for bad in [
+        "",
+        "+",
+        "--10",
+        "1e9",
+        "NaN",
+        ".",
+        "0.-1",
+        "0.0000000000001",
+        "1.2.3",
+        "0_0",
+    ] {
         assert!(split_y(bad).is_err(), "{bad}");
     }
     assert!(integer(&"1".repeat(INPUT_DIGITS + 1)).is_err());

@@ -1102,9 +1102,11 @@ impl Game<'_> {
             g.vehicle = guest_vehicle;
             let fell_asleep = bed.is_some() && g.bed.is_none();
             let saved_point = guest_respawn.map(|c| c.saved());
-            if let Some(window) = &self.level.maxless
-                && (g.spawn != guest_spawn || g.respawn_elsewhere != saved_point) {
-                g.maxless_respawn_origin = (guest_spawn.is_some() || saved_point.is_some()).then(|| window.origin.clone());
+            if self.level.maxless.is_some()
+                && (g.spawn != guest_spawn || g.respawn_elsewhere != saved_point)
+            {
+                g.maxless_respawn_origin = (guest_spawn.is_some() || saved_point.is_some())
+                    .then(|| g.maxless_origin.clone()).flatten();
             }
             (g.bed, g.sleep_timer, g.spawn) = (bed, guest_sleep_timer, guest_spawn);
             g.respawn_elsewhere = saved_point;

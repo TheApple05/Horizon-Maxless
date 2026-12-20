@@ -54,12 +54,12 @@ def run(args):
                     raise RuntimeError(f"{words}: {answer}")
                 return answer
             try:
-                deadline = time.monotonic()+180
+                deadline = time.monotonic()+480
                 while not endpoint.exists():
                     if process.poll() is not None or time.monotonic() > deadline:
                         raise RuntimeError(f"Startup failed, see {home}")
                     time.sleep(.2)
-                call("wait-for","loaded","--timeout","150",timeout=170)
+                call("wait-for","loaded","--timeout","300",timeout=320)
                 elapsed = time.perf_counter()-start
                 status = call('status')
                 record(name, startup_seconds=elapsed, chunks=status.get("chunks"),

@@ -8142,7 +8142,11 @@ impl Hub {
             .sync
             .id(
                 "minecraft:dimension_type",
-                self.config.levels.dimension_type(dimension),
+                if crate::maxless::slot_name(dimension) && !self.config.levels.has(dimension) {
+                    "minecraft:overworld"
+                } else {
+                    self.config.levels.dimension_type(dimension)
+                },
             )
             .unwrap_or(0);
         self.encoder

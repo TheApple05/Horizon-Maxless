@@ -572,6 +572,8 @@ pub(super) struct TickTiming {
 #[derive(Default)]
 pub(super) struct Levels {
     pub(super) parked: HashMap<Dim, Parked>,
+    /// Active secondary Overworld windows. Each owns three disjoint slabs.
+    pub(super) maxless_windows: HashMap<Dim, horizon_client::maxless::Window>,
     pub(super) maxless_trip: Option<super::maxless_game::Trip>,
     pub(super) maxless_respawn: Option<u32>,
     /// The levels whose open the mods heard (`native_level_load`), each to
@@ -692,6 +694,9 @@ impl Levels {
     /// Clear every parked level and dimensions recorded as heard open.
     pub(super) fn clear(&mut self) {
         self.parked.clear();
+        for (dim, _) in self.maxless_windows.drain() {
+            Dim::remove_extra(dim.id());
+        }
         self.maxless_trip = None;
         self.maxless_respawn = None;
         self.heard_open.clear();
@@ -994,10 +999,14 @@ impl Game<'_> {
 
     /// A new level for `dim`, opened from the save (`MinecraftServer.createLevels`).
     pub(super) fn open_level(&self, dim: Dim) -> Result<Parked> {
-        self.open_level_in_frame(dim, self.level.maxless.as_ref())
+        self.open_level_in_frame(dim, self.maxless_frame(dim))
     }
 
-    pub(super) fn open_level_in_frame(&self, dim: Dim, window: Option<&horizon_client::maxless::Window>) -> Result<Parked> {
+    pub(super) fn open_level_in_frame(
+        &self,
+        dim: Dim,
+        window: Option<&horizon_client::maxless::Window>,
+    ) -> Result<Parked> {
         // A level a mod opened has the seed and generator it asked for.
         let (generate, seed) = match self.runtime_terrain(dim) {
             Some((generate, seed)) => (Some(generate), seed),
@@ -2095,6 +2104,10 @@ impl Game<'_> {
             || (self.world_spawn_pending && dim == Dim::Overworld)
             // A new player's waiting spawn search runs there too, until it places them.
             || (!self.pending_spawns.is_empty() && dim == Dim::Overworld)
+            || (self.levels.maxless_windows.contains_key(&dim)
+                && self.pending_spawns.iter().any(|(conn, ..)| {
+                    guests.iter().any(|g| g.conn == *conn && g.dimension == dim.id())
+                }))
     }
 
     /// `ServerLevel.tick`'s `getWorldBorder().tick()` for the parked levels this server tick

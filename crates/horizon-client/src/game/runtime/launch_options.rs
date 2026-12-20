@@ -283,7 +283,9 @@ impl Options {
                     "--session-stdin" => o.session_stdin = true,
                     "--developer-single-player" => o.developer_single_player = true,
                     "--creative" => o.creative = true,
-                    "--maxless" => { o.maxless.get_or_insert_default(); }
+                    "--maxless" => {
+                        o.maxless.get_or_insert_default();
+                    }
                     "--test-terrain" => o.test_terrain = true,
                     "--no-pause" => o.no_pause = true,
                     "--offscreen" => o.offscreen = true,
@@ -339,9 +341,17 @@ impl Options {
                     // A launcher shows the error to the player: it names the option.
                     let read = || -> Result<()> {
                         match arg.as_str() {
-                            "--maxless-floor" => o.maxless.get_or_insert_default().floor = Some(horizon_client::maxless::integer(&value)?),
-                            "--maxless-ceiling" => o.maxless.get_or_insert_default().ceiling = Some(horizon_client::maxless::integer(&value)?),
-                            "--maxless-spacing" => o.maxless.get_or_insert_default().spacing = value.parse()?,
+                            "--maxless-floor" => {
+                                o.maxless.get_or_insert_default().floor =
+                                    Some(horizon_client::maxless::integer(&value)?)
+                            }
+                            "--maxless-ceiling" => {
+                                o.maxless.get_or_insert_default().ceiling =
+                                    Some(horizon_client::maxless::integer(&value)?)
+                            }
+                            "--maxless-spacing" => {
+                                o.maxless.get_or_insert_default().spacing = value.parse()?
+                            }
                             "--resources" => o.resources = value.into(),
                             "--render-distance" | "--radius" => {
                                 o.distance = value.parse()?;
@@ -440,7 +450,9 @@ impl Options {
                 o.world = Some("Maxless".to_owned());
             }
             if o.test_terrain || o.convert.is_some() || o.server.is_some() {
-                return Err("--maxless needs a local world without --test-terrain or conversion".into());
+                return Err(
+                    "--maxless needs a local world without --test-terrain or conversion".into(),
+                );
             }
         }
         o.validate_developer_single_player()?;

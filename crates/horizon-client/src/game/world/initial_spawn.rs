@@ -192,7 +192,11 @@ impl Game<'_> {
         }
         if let Some(window) = &self.level.maxless {
             let terrain = horizon_client::maxless::terrain::Terrain::new(
-                self.level.seed, 0.into(), self.pack.assets.registry, world_biomes!(self), &window.settings,
+                self.level.seed,
+                0.into(),
+                self.pack.assets.registry,
+                world_biomes!(self),
+                &window.settings,
             )?;
             return Ok(Some([0, terrain.surface(0, 0) + 1, 0]));
         }
@@ -407,8 +411,10 @@ impl Game<'_> {
                 let c = self.spawn_columns();
                 for d in 0..=16 {
                     for y in [suggestion[1] + d, suggestion[1] - d] {
-                        if c.top_face_full(x, y - 1, z) && !c.has_fluid(x, y, z)
-                            && self.player_fits([x, y, z]) {
+                        if c.top_face_full(x, y - 1, z)
+                            && !c.has_fluid(x, y, z)
+                            && self.player_fits([x, y, z])
+                        {
                             return Ok(bottom_center([x, y, z]));
                         }
                     }

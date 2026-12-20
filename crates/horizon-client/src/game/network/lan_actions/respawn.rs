@@ -11,13 +11,17 @@ impl Game<'_> {
         };
         // The guest's own bed, else the world spawn: never the host's bed.
         let world = self.world_spawn_position();
-        let spawn = host.hub.guests[i].spawn.unwrap_or(world);
+        let projection = self.maxless_spawn_projection(conn, false);
+        let mut spawn = host.hub.guests[i].spawn.unwrap_or(world);
+        if let Some((_, delta)) = projection {
+            spawn[1] += f64::from(delta);
+        }
         if !host.hub.guests[i].dead {
             return;
         }
         // A respawn point's local Y must be resolved in the frame in which it
         // was saved. Change frames between ticks, before vanilla checks the bed.
-        if self.maxless_respawn_needed(conn).is_some() {
+        if self.maxless_respawn_needed(conn) {
             self.levels.maxless_respawn = Some(conn);
             return;
         }
@@ -114,8 +118,16 @@ impl Game<'_> {
         let elsewhere = host.hub.guests[i]
             .respawn_elsewhere
             .as_ref()
-            .map(RespawnConfig::from_saved);
-        let level = elsewhere.map_or(crate::game::Dim::Overworld, |c| c.dim);
+            .map(RespawnConfig::from_saved)
+            .map(|mut c| {
+                if let Some((dim, delta)) = projection {
+                    c.dim = dim;
+                    c.pos[1] += delta;
+                }
+                c
+            });
+        let home = projection.map_or(crate::game::Dim::Overworld, |p| p.0);
+        let level = elsewhere.map_or(home, |c| c.dim);
         let spawn = elsewhere.map_or(spawn, |c| {
             [
                 f64::from(c.pos[0]) + 0.5,

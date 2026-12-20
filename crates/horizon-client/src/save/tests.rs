@@ -1,6 +1,29 @@
 use crate::mobs::spawner::SpawnDataExt;
 
 #[test]
+fn maxless_recovery_preserves_the_store_and_local_position_pair() {
+    use super::*;
+    let temp = tempfile::tempdir().unwrap();
+    let world = temp.path();
+    let db = world.join("maxless/terrain.sqlite3");
+    fs::create_dir_all(db.parent().unwrap()).unwrap();
+    fs::write(&db, b"existing terrain").unwrap();
+    assert!(dedicated_world_needs_creation(world).is_err());
+    assert!(horizon_world::world_storage::require_anvil(world, "upgrade").is_err());
+    assert_eq!(fs::read(db).unwrap(), b"existing terrain");
+    let file = world.join("players/data/player.dat");
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    for (origin, valid) in [("4294967296", true), ("-128", true), ("1", false), ("broken", false)] {
+        let data = Tag::compound([
+            ("DataVersion", Tag::Int(DATA_VERSION)),
+            ("MaxlessOrigin", Tag::String(origin.into())),
+        ]);
+        write_dat(&file, data).unwrap();
+        assert_eq!(read_player_dat(&file).is_some(), valid, "{origin}");
+    }
+}
+
+#[test]
 fn dedicated_startup_refuses_incomplete_native_worlds_before_creation() {
     use super::*;
     let temp = tempfile::tempdir().unwrap();

@@ -279,7 +279,7 @@ impl Terrain {
         if self.floor <= MAX && self.ceiling >= MIN {
             if above_mainland {
                 let plane = self.sky_biomes(cx, cz);
-                for cells in buf.biomes.chunks_exact_mut(16) {
+                for cells in buf.biomes.as_chunks_mut::<16>().0 {
                     cells.copy_from_slice(&plane);
                 }
             }

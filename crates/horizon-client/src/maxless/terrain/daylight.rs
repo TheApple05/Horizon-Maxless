@@ -160,6 +160,50 @@ impl Terrain {
     }
 }
 
+fn above_frame(
+    sections: &BTreeMap<i32, Arc<Section>>,
+    top: i32,
+    occludes: impl Fn(u32, u32) -> bool,
+) -> [Option<u32>; 256] {
+    let mut lanes = [Some(0); 256];
+    let mut next = top;
+    let row = |lanes: &mut [Option<u32>; 256], block: &dyn Fn(usize) -> u32| {
+        let mut any = false;
+        for (i, lane) in lanes.iter_mut().enumerate() {
+            if let Some(prev) = *lane {
+                let b = block(i);
+                *lane = (!occludes(prev, b)).then_some(b);
+                any |= lane.is_some();
+            }
+        }
+        any
+    };
+    for (&sy, section) in sections.iter().rev() {
+        let low = sy * 16;
+        if next > low + 15 && !row(&mut lanes, &|_| 0) {
+            return lanes;
+        }
+        let high = next.min(low + 15);
+        if section.blocks.bits() == 0 {
+            let b = section.get(0);
+            if !row(&mut lanes, &|_| b) || (high > low && !row(&mut lanes, &|_| b)) {
+                return lanes;
+            }
+        } else {
+            for y in (low..=high).rev() {
+                if !row(&mut lanes, &|i| section.get((y - low) as usize * 256 + i)) {
+                    return lanes;
+                }
+            }
+        }
+        next = low - 1;
+    }
+    if next > MAX {
+        row(&mut lanes, &|_| 0);
+    }
+    lanes
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -221,48 +265,4 @@ mod tests {
         );
         assert_eq!(c.sky_frame.as_ref().unwrap().above(x, z), Some(0));
     }
-}
-
-fn above_frame(
-    sections: &BTreeMap<i32, Arc<Section>>,
-    top: i32,
-    occludes: impl Fn(u32, u32) -> bool,
-) -> [Option<u32>; 256] {
-    let mut lanes = [Some(0); 256];
-    let mut next = top;
-    let row = |lanes: &mut [Option<u32>; 256], block: &dyn Fn(usize) -> u32| {
-        let mut any = false;
-        for (i, lane) in lanes.iter_mut().enumerate() {
-            if let Some(prev) = *lane {
-                let b = block(i);
-                *lane = (!occludes(prev, b)).then_some(b);
-                any |= lane.is_some();
-            }
-        }
-        any
-    };
-    for (&sy, section) in sections.iter().rev() {
-        let low = sy * 16;
-        if next > low + 15 && !row(&mut lanes, &|_| 0) {
-            return lanes;
-        }
-        let high = next.min(low + 15);
-        if section.blocks.bits() == 0 {
-            let b = section.get(0);
-            if !row(&mut lanes, &|_| b) || (high > low && !row(&mut lanes, &|_| b)) {
-                return lanes;
-            }
-        } else {
-            for y in (low..=high).rev() {
-                if !row(&mut lanes, &|i| section.get((y - low) as usize * 256 + i)) {
-                    return lanes;
-                }
-            }
-        }
-        next = low - 1;
-    }
-    if next > MAX {
-        row(&mut lanes, &|_| 0);
-    }
-    lanes
 }

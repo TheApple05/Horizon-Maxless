@@ -329,8 +329,15 @@ impl Game<'_> {
         self.raiding.loaded = Some(self.dim);
         self.raiding.bar_hurts.clear();
         self.raiding.homes.clear();
-        let (raids, order) = match horizon_client::save::read_saved_dat(&self.raids_path(self.dim))
-            .and_then(|tag| tag.get("data").cloned())
+        let record = if self.maxless_frame(self.dim).is_some() {
+            self.save.window_raids().unwrap_or_else(|why| {
+                log::error!("Could not load Maxless raids: {why}");
+                None
+            })
+        } else {
+            horizon_client::save::read_saved_dat(&self.raids_path(self.dim))
+        };
+        let (raids, order) = match record.and_then(|tag| tag.get("data").cloned())
         {
             Some(data) => Raids::from_nbt_unseeded(&data),
             None => (Raids::default(), Vec::new()),
@@ -364,10 +371,16 @@ impl Game<'_> {
                 horizon_core::nbt::Tag::Int(horizon_world::DATA_VERSION),
             ),
         ]);
-        if self.region_write_allowed()
-            && horizon_client::save::write_dat(&self.raids_path(dim), tag).is_ok()
-        {
-            self.raiding.raids.dirty = false;
+        if self.region_write_allowed() {
+            let saved = if self.maxless_frame(dim).is_some() {
+                self.save.save_window_raids(tag)
+            } else {
+                horizon_client::save::write_dat(&self.raids_path(dim), tag)
+            };
+            match saved {
+                Ok(()) => self.raiding.raids.dirty = false,
+                Err(why) => log::error!("Could not save raids: {why}"),
+            }
         }
         if self.region_write_allowed() {
             self.save_raid_omen_position();

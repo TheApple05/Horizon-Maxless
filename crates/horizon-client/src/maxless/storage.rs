@@ -26,6 +26,7 @@ use std::{
 
 #[cfg(test)]
 mod native_tests;
+mod raids;
 mod slabs;
 #[cfg(test)]
 mod tests;
@@ -182,7 +183,7 @@ impl Store {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch(
             "CREATE TABLE slabs (
-                kind TEXT NOT NULL CHECK(kind IN ('region','entities','poi')),
+                kind TEXT NOT NULL CHECK(kind IN ('region','entities','poi','raids')),
                 bottom BLOB NOT NULL,
                 x INTEGER NOT NULL,
                 z INTEGER NOT NULL,
@@ -415,7 +416,11 @@ impl Store {
                 save::encode_with(chunk, ctx.registry, ctx.biomes, ctx.tables, ctx.shape)
             }
         };
-        let fragments = slabs::split(folder, key, root)?;
+        let fragments = if folder == "raids" {
+            raids::split(&root)?
+        } else {
+            slabs::split(folder, key, root)?
+        };
         let mut out: Parts<Vec<u8>> = Default::default();
         for (slot, fragment) in fragments.into_iter().enumerate() {
             if let Some(fragment) = fragment {
@@ -486,11 +491,12 @@ impl Backend for Store {
 
     fn read_tag(&self, folder: &str, x: i32, z: i32) -> Result<Option<NamedTag>> {
         self.guard(|| {
-            slabs::join(
-                folder,
-                (x, z),
-                self.read(folder, (x, z), Projection::Records)?.0,
-            )
+            let parts = self.read(folder, (x, z), Projection::Records)?.0;
+            if folder == "raids" {
+                raids::join(parts)
+            } else {
+                slabs::join(folder, (x, z), parts)
+            }
         })
     }
 

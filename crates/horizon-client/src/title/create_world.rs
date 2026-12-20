@@ -205,7 +205,11 @@ impl WorldOptions {
             } else {
                 preset.filter(|_| vanilla_preset.is_none())
             },
-            maxless: level.maxless.as_ref().map(|w| w.settings.clone()).unwrap_or_default(),
+            maxless: level
+                .maxless
+                .as_ref()
+                .map(|w| w.settings.clone())
+                .unwrap_or_default(),
             preset_dimensions,
             restored_preset,
             world_type: vanilla_preset.unwrap_or(generation.preset),
@@ -415,13 +419,17 @@ impl WorldOptions {
         !self.hardcore && self.bonus_chest
     }
     pub fn is_maxless(&self) -> bool {
-        self.preset_id() == crate::maxless::PRESET && crate::maxless::REGISTER_PRESET.get().is_some()
+        self.preset_id() == crate::maxless::PRESET
+            && crate::maxless::REGISTER_PRESET.get().is_some()
             && !self.presets.contains_key(crate::maxless::PRESET)
     }
 
     pub(super) fn next_spacing(&self, step: i32) -> u32 {
         let choices = [128, 192, 256, 384, 512, 768, 1024, 2048, 4096];
-        let index = choices.iter().position(|n| *n == self.maxless.spacing).unwrap_or(2);
+        let index = choices
+            .iter()
+            .position(|n| *n == self.maxless.spacing)
+            .unwrap_or(2);
         choices[(index as i32 + step.signum()).rem_euclid(choices.len() as i32) as usize]
     }
 
@@ -687,8 +695,11 @@ pub(super) fn buttons(
                 150.0,
                 if o.is_maxless() {
                     labelled("horizon.maxless.spacing", o.maxless.spacing.to_string())
-                } else { tr("selectWorld.customizeType") },
-                o.is_maxless() || (editors_ready && super::preset_editors::editor(o.preset_id()).is_some())
+                } else {
+                    tr("selectWorld.customizeType")
+                },
+                o.is_maxless()
+                    || (editors_ready && super::preset_editors::editor(o.preset_id()).is_some())
                     || (o.custom_preset.is_none()
                         && matches!(
                             o.world_type,
@@ -814,13 +825,17 @@ pub(super) fn button_narration(
             let n = cycle(super::preset_editors::preset_label(o.cycled_preset(1)));
             if o.is_maxless() {
                 n.hint(tr("generator.maxless.terrain.info"))
-            } else if o.custom_preset.is_none() && o.world_type == crate::save::WorldPreset::Amplified {
+            } else if o.custom_preset.is_none()
+                && o.world_type == crate::save::WorldPreset::Amplified
+            {
                 n.hint(tr("generator.minecraft.amplified.info"))
             } else {
                 n
             }
         }
-        26 if o.is_maxless() => cycle(o.next_spacing(1).to_string()).hint(tr("horizon.maxless.spacing.info")),
+        26 if o.is_maxless() => {
+            cycle(o.next_spacing(1).to_string()).hint(tr("horizon.maxless.spacing.info"))
+        }
         27 => switch(
             "selectWorld.mapFeatures",
             Some("selectWorld.mapFeatures.info"),
@@ -1076,8 +1091,12 @@ impl Title {
             0 if over(gx, gy + 97.0, 210.0) => {
                 Some(Text::translate("selectWorld.allowCommands.info", &[]))
             }
-            1 if o.is_maxless() && over(gx, gy, 150.0) => Some(Text::translate("generator.maxless.terrain.info", &[])),
-            1 if o.is_maxless() && over(gx + 160., gy, 150.) => Some(Text::translate("horizon.maxless.spacing.info", &[])),
+            1 if o.is_maxless() && over(gx, gy, 150.0) => {
+                Some(Text::translate("generator.maxless.terrain.info", &[]))
+            }
+            1 if o.is_maxless() && over(gx + 160., gy, 150.) => {
+                Some(Text::translate("horizon.maxless.spacing.info", &[]))
+            }
             // WorldTab: the Amplified preset's help text on the type button.
             1 if o.custom_preset.is_none()
                 && o.world_type == crate::save::WorldPreset::Amplified

@@ -3647,6 +3647,29 @@ impl Game<'_> {
         {
             return;
         }
+        // Resolve a guest's signed address before the first collision query,
+        // ticket, entity snapshot or position packet. A distant login waits for
+        // the same between-ticks handoff as a player who flew out of range.
+        if let Some(frame) = self.level.maxless.as_ref()
+            && let Some(host) = self.lan.as_mut()
+            && let Some(g) = host.hub.guest(conn)
+            && g.dimension == super::Dim::Overworld.id()
+        {
+            let origin = g.maxless_origin.as_ref().filter(|_| known)
+                .unwrap_or(&frame.spawn_origin).clone();
+            let feet = if known { g.position } else { spawn };
+            host.hub.update_guest(conn, |g| {
+                g.maxless_origin = Some(origin.clone());
+                g.position = feet;
+                g.previous_position = feet;
+            });
+            if origin != frame.origin {
+                self.pending_spawns.push((
+                    conn, None, Vec::new(), spawn, None, Some(feet), known,
+                ));
+                return;
+            }
+        }
         if !known {
             // ServerPlayer.adjustSpawnLocation: a player new to the world
             // stands where PlayerSpawnFinder puts them, not all on one spot
@@ -3745,7 +3768,9 @@ impl Game<'_> {
                 g.head_yaw = g.yaw;
                 g.health = 20.0;
                 g.food = 20;
-                g.dimension = super::Dim::Overworld.id().into();
+                if g.maxless_origin.is_none() {
+                    g.dimension = super::Dim::Overworld.id().into();
+                }
             })
             .is_some()
     }
@@ -3849,7 +3874,14 @@ impl Game<'_> {
             if !waiting {
                 continue;
             }
-            if self.dim != super::Dim::Overworld {
+            let ready = match self.lan.as_ref().and_then(|h| h.hub.guest(conn)) {
+                Some(g) if self.level.maxless.is_some() && g.maxless_origin.is_some() => {
+                    self.dim.id() == g.dimension.as_str()
+                        && self.maxless_frame(self.dim).map(|w| &w.origin) == g.maxless_origin.as_ref()
+                }
+                _ => self.dim == super::Dim::Overworld,
+            };
+            if !ready {
                 self.pending_spawns
                     .push((conn, state, entities, spawn, renamed, chosen, returning));
                 continue;
@@ -3872,7 +3904,7 @@ impl Game<'_> {
             let missing = self.spawn_area_missing(feet);
             if !missing.is_empty() {
                 self.spawn_wait
-                    .extend(missing.into_iter().map(|chunk| (super::Dim::Overworld, chunk)));
+                    .extend(missing.into_iter().map(|chunk| (self.dim, chunk)));
                 self.pending_spawns
                     .push((conn, state, entities, spawn, renamed, Some(feet), returning));
                 continue;
@@ -3930,7 +3962,8 @@ impl Game<'_> {
             }
         }
         let mut theirs = States::default();
-        let entities = if elsewhere {
+        let entities = if elsewhere || self.level.maxless.is_some() {
+            // A window change while waiting also invalidates the join snapshot.
             // A dedicated server has no host player.
             self.lan_entities(&mut theirs, false, 0, None);
             self.lan_hook_states(&mut theirs);
@@ -3963,12 +3996,12 @@ impl Game<'_> {
             return;
         };
         host.hub.place_new_player_with(conn, &mut ctx, !defer);
-        if let Some(window) = &self.level.maxless
-            && self.dim == super::Dim::Overworld
-            && let Some(i) = host.hub.guests.iter().position(|guest| guest.conn == conn)
+        let joined = host.hub.guests.iter().position(|guest| guest.conn == conn);
+        if self.level.maxless.is_some()
+            && let Some(i) = joined
+            && let Some(origin) = &host.hub.guests[i].maxless_origin
         {
-            host.hub.update_guest(conn, |g| g.maxless_origin = Some(window.origin.clone()));
-            host.hub.maxless_origin(i, &window.origin.to_string());
+            host.hub.maxless_origin(i, &origin.to_string());
         }
         self.send_or_hold_initial_tree(conn, defer);
         self.bind_player_attachments(conn, false);

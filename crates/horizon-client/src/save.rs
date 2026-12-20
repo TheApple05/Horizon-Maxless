@@ -3913,6 +3913,22 @@ impl SaveDir {
         Self::with_optional_backend(root, shape, Some(backend))
     }
 
+    /// The Maxless backend stores one raid directory per absolute slab.
+    /// Its transaction and read-failure latch are shared with terrain.
+    pub fn window_raids(&self) -> Result<Option<Tag>> {
+        let backend = self.backend.as_ref().ok_or("Missing Maxless storage")?;
+        Ok(backend.read_tag("raids", 0, 0)?.map(|record| record.tag))
+    }
+
+    pub fn save_window_raids(&self, tag: Tag) -> Result<()> {
+        let backend = self.backend.as_ref().ok_or("Missing Maxless storage")?;
+        let root = NamedTag { name: "".into(), tag };
+        backend.write_batch("raids", &[((0, 0), BackendRecord::Tag(&root))], &mut |_, error| {
+            backend.fail_read("raids", 0, 0, error);
+        })?;
+        backend.write_status()
+    }
+
     pub fn storage_failure(&self) -> Option<&str> {
         self.backend.as_deref().and_then(Backend::storage_failure)
     }
@@ -4459,12 +4475,17 @@ impl SaveDir {
             shape: self.shape,
         };
         if let Some(record) = pending {
-            let Some(tag) = record.tag() else { return Ok(None) };
+            let Some(tag) = record.tag() else {
+                return Ok(None);
+            };
             if backend.procedural_base() {
-                let mut chunk = self.decode_full_chunk(&tag, registry, biomes)
+                let mut chunk = self
+                    .decode_full_chunk(&tag, registry, biomes)
                     .ok_or("Invalid pending procedural column")?;
                 backend.attach_to_pending(&mut chunk, &context)?;
-                if !far && self.trusted_fluid_load { intern_chunk_fluids(&chunk); }
+                if !far && self.trusted_fluid_load {
+                    intern_chunk_fluids(&chunk);
+                }
                 return Ok(Some(BackendChunk::Chunk(Box::new(chunk))));
             }
             return Ok(Some(BackendChunk::Tag((*tag).clone())));
@@ -5070,6 +5091,17 @@ pub fn try_read_dat_with_bytes(path: &Path) -> std::result::Result<(Vec<u8>, Tag
 /// `upgrade_older_world` only runs for an older level.dat (#20903).
 pub fn read_player_dat(path: &Path) -> Option<Tag> {
     let mut tag = read_dat(path)?;
+    // Treat a malformed frame marker like a broken position record. The
+    // normal reader backs it up and tries .dat_old, instead of pairing the
+    // local position with the currently loaded altitude and overwriting it.
+    for key in [crate::maxless::PLAYER_TAG, "MaxlessRespawnOrigin"] {
+        if let Some(value) = tag.get(key)
+            && text(Some(value)).is_none_or(|s| crate::maxless::read_origin(&s).is_err())
+            && path.ancestors().nth(3).is_some_and(|world| world.join("maxless/terrain.sqlite3").is_file())
+        {
+            return None;
+        }
+    }
     upgrade_player_tag(&mut tag);
     Some(tag)
 }
@@ -5222,6 +5254,9 @@ pub fn dedicated_world_needs_creation(world: &Path) -> Result<bool> {
     require_no_conversion_journal(world)?;
     let native = is_native_world(world);
     let level_dat = world.join("level.dat");
+    if world.join("maxless").is_dir() && world.join("maxless/terrain.sqlite3").try_exists()? && !level_dat.is_file() {
+        return Err(format!("{}: missing Maxless world metadata", world.display()).into());
+    }
     let has_store = has_native_store(&world.join("dimensions"), native)?;
     if native {
         if let Some(issue) = level_dat_issue(world, false) {
@@ -6727,8 +6762,11 @@ impl Level {
         let n = |t: Option<&Tag>| number(t).unwrap_or(0);
         let mut level = Self {
             rule_registry: registry,
-            maxless: data.get(crate::maxless::WORLD_TAG)
-                .map(crate::maxless::Window::from_tag).transpose().ok()?,
+            maxless: data
+                .get(crate::maxless::WORLD_TAG)
+                .map(crate::maxless::Window::from_tag)
+                .transpose()
+                .ok()?,
             name: text(data.get("LevelName")).unwrap_or_else(|| "World".into()),
             creative: n(data.get("GameType")) == 1,
             game_mode: n(data.get("GameType")) as i32,
@@ -6874,8 +6912,8 @@ impl Level {
         Some(level)
     }
     pub fn read_player(&mut self, p: &Tag) {
-        self.maxless_respawn_origin = text(p.get("MaxlessRespawnOrigin"))
-            .and_then(|s| crate::maxless::read_origin(&s).ok());
+        self.maxless_respawn_origin =
+            text(p.get("MaxlessRespawnOrigin")).and_then(|s| crate::maxless::read_origin(&s).ok());
         self.maxless_player_origin = text(p.get(crate::maxless::PLAYER_TAG))
             .and_then(|s| crate::maxless::read_origin(&s).ok());
         self.player_impulse = None;
@@ -7052,7 +7090,11 @@ impl Level {
             put(&mut p, "MaxlessRespawnOrigin", string(&origin.to_string()));
         }
         if let Some(origin) = &self.maxless_player_origin {
-            put(&mut p, crate::maxless::PLAYER_TAG, string(&origin.to_string()));
+            put(
+                &mut p,
+                crate::maxless::PLAYER_TAG,
+                string(&origin.to_string()),
+            );
         }
         let mut inventory = Vec::new();
         let mut equipment = horizon_items::equipment::Equipment::default();
@@ -7546,7 +7588,14 @@ impl Level {
                     ("Name", string(VERSION_NAME)),
                     ("Id", Tag::Int(DATA_VERSION)),
                     ("Snapshot", Tag::Byte(0)),
-                    ("Series", string(if self.maxless.is_some() { crate::maxless::SERIES } else { "main" })),
+                    (
+                        "Series",
+                        string(if self.maxless.is_some() {
+                            crate::maxless::SERIES
+                        } else {
+                            "main"
+                        }),
+                    ),
                 ]),
             ),
             ("version_history", Tag::List(history)),
@@ -8045,7 +8094,12 @@ impl<G: ChunkGenerator> ChunkGenerator for Persistent<G> {
     }
     fn proto(&self, worker: &mut G::Worker, x: i32, z: i32) -> crate::streaming::Proto {
         let mut proto = self.inner.proto(worker, x, z);
-        if self.save.backend.as_ref().is_some_and(|b| b.procedural_base()) {
+        if self
+            .save
+            .backend
+            .as_ref()
+            .is_some_and(|b| b.procedural_base())
+        {
             return proto;
         }
         if let Some(saved) = self
@@ -8151,8 +8205,15 @@ impl<G: ChunkGenerator> ChunkGenerator for Persistent<G> {
     }
     fn finish(&self, proto: crate::streaming::Proto) -> Chunk {
         let mut chunk = self.inner.finish(proto);
-        if self.save.backend.as_ref().is_some_and(|b| b.procedural_base()) {
-            chunk.entities.extend(self.save.load_entities(chunk.x, chunk.z));
+        if self
+            .save
+            .backend
+            .as_ref()
+            .is_some_and(|b| b.procedural_base())
+        {
+            chunk
+                .entities
+                .extend(self.save.load_entities(chunk.x, chunk.z));
         }
         chunk
     }

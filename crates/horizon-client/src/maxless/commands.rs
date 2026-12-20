@@ -40,12 +40,6 @@ impl VerticalCoordinates for MaxlessY {
         // spellings without changing integer syntax or the input digit budget.
         let (y, fraction) = if block {
             (integer(text).map_err(|_| Invalid)?, 0.0)
-        } else if let Some(whole) = text.strip_suffix('.') {
-            (integer(whole).map_err(|_| Invalid)?, 0.0)
-        } else if let Some(fraction) = text.strip_prefix('.').filter(|s| s.len() <= 12) {
-            split_y(&format!("0.{fraction}")).map_err(|_| Invalid)?
-        } else if let Some(fraction) = text.strip_prefix("-.").filter(|s| s.len() <= 12) {
-            split_y(&format!("-0.{fraction}")).map_err(|_| Invalid)?
         } else {
             split_y(text).map_err(|_| Invalid)?
         };
