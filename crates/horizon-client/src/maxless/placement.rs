@@ -121,17 +121,25 @@ impl Plan {
 /// fixed, every remaining cost is additive, so the second pass can find the
 /// cheapest complete assignment without sacrificing anyone's minimum.
 pub fn arrange(positions: &[(BigInt, BigInt)]) -> Plan {
-    search(positions, false).expect("a tiling covers the integer line")
+    search(positions, false, positions.len()).expect("a tiling covers the integer line")
 }
 
 /// A server can place players only in windows it can save. Restrict both
 /// passes before ranking candidates, so a non-writable but otherwise better
 /// choice cannot take precedence over the current legal placement.
 pub fn arrange_writable(positions: &[(BigInt, BigInt)]) -> Option<Plan> {
-    search(positions, true)
+    search(positions, true, positions.len())
 }
 
-fn search(positions: &[(BigInt, BigInt)], writable: bool) -> Option<Plan> {
+/// Entries at and after `fixed` name midpoints of windows holding a vehicle
+/// for another dimension. Their preferred origin is mandatory for both
+/// passes. With two such windows a small intervening gap can be infeasible
+/// until a pending arrival releases its source.
+pub fn arrange_with_reservations(positions: &[(BigInt, BigInt)], fixed: usize) -> Option<Plan> {
+    search(positions, true, fixed)
+}
+
+fn search(positions: &[(BigInt, BigInt)], writable: bool, fixed: usize) -> Option<Plan> {
     if positions.is_empty() {
         return Some(Plan {
             origins: Vec::new(),
@@ -153,7 +161,7 @@ fn search(positions: &[(BigInt, BigInt)], writable: bool) -> Option<Plan> {
             usize::try_from((&top - &prev.top) >> bits).unwrap_or(2 * SLABS)
         });
         let preferred = i32::try_from(&top - preference).ok();
-        let admitted = if writable && let Some((low, high)) = super::storage_edges(&top) {
+        let mut admitted = if writable && let Some((low, high)) = super::storage_edges(&top) {
             // Invert low <= top - offset <= high once. Saturating a
             // difference outside i32 cannot change the membership of
             // any local offset, and avoids forty large temporaries.
@@ -166,6 +174,11 @@ fn search(positions: &[(BigInt, BigInt)], writable: bool) -> Option<Plan> {
         } else {
             [true; SLABS]
         };
+        if index >= fixed {
+            for (k, slot) in admitted.iter_mut().enumerate() {
+                *slot &= preferred == Some(k as i32 * SLAB_HEIGHT);
+            }
+        }
         let player = Player {
             admitted,
             index,
@@ -242,6 +255,27 @@ mod tests {
             }
         }
         origins
+    }
+
+    #[test]
+    fn maxless_portal_reservations_share_disjoint_windows_and_release_a_gap() {
+        for base in [BigInt::ZERO, -(BigInt::from(1u8) << 8192usize)] {
+            let at = |y: i32, p: i32| (&base + y, &base + p);
+            // [−192,447] and [608,1247] leave a gap of just ten sections.
+            let left = at(128, 0);
+            let right = at(928, 800);
+            let visitors = [at(447, 320), at(608, 480), left.clone(), right.clone()];
+            let plan = arrange_with_reservations(&visitors, 2).unwrap();
+            assert_eq!(
+                plan.origins,
+                [base.clone(), &base + 800i32, base.clone(), &base + 800i32]
+            );
+            let gap = [at(492, 352), left, right];
+            assert!(arrange_with_reservations(&gap, 1).is_none());
+            let freed = arrange_with_reservations(&gap[..2], 1).unwrap();
+            assert_eq!(freed.origins[1], base);
+            assert!(freed.origins[0] >= &base + 640i32);
+        }
     }
 
     #[test]

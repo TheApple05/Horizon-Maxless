@@ -1185,6 +1185,93 @@ def check_stall(call, sample, settle, record, game):
     assert call("block", 1, 82, 0)["block"] == "minecraft:amethyst_block"
 
 
+def check_respawn_checkpoint(launch, settle, interrupt, record, keep):
+    """A departing player's discarded body must not be their last checkpoint."""
+    item = "minecraft:diamond"
+
+    def count(call):
+        return call("inventory")["counts"].get(item, 0)
+
+    def commands(call, *lines):
+        for line in lines:
+            call("command", line)
+            call("wait", 6)
+
+    def visit(call):
+        commands(call, "gamemode spectator", "tp @s 0.5 1100 0.5")
+        p = settle(call)["player"]
+        assert Decimal(p["global_y"]) == 1100
+        y = 1100 - int(p["origin_y"])
+        commands(call, "gamemode survival")
+        call("wait", 16)
+        return y
+
+    def barrel(call, y):
+        call("interact", 0, y, 1)
+        call("wait", 8)
+        slots = call("screen", timeout=15)["slots"]
+        slot = next(s for s in slots if s.get("slot") == 300)
+        return slot.get("count", 0) if slot.get("item") == item else 0
+
+    with launch("start", "--maxless") as (call, process, _):
+        commands(
+            call,
+            "difficulty peaceful",
+            "gamemode spectator",
+            "gamerule keep_inventory " + str(keep).lower(),
+            "tp @s 0.5 85 0.5",
+            "fill -3 84 -3 3 84 3 smooth_stone",
+            "fill -3 85 -3 3 89 3 air",
+            "spawnpoint @s 0 85 0",
+            "tp @s 0.5 1100 0.5",
+        )
+        settle(call)
+        commands(
+            call,
+            "fill -10 1099 -10 10 1099 10 smooth_stone",
+            "fill -10 1100 -10 10 1114 10 air",
+            "setblock 0 1100 1 barrel",
+            "item replace block 0 1100 1 container.0 with minecraft:diamond 7",
+            "gamemode survival",
+        )
+        call("wait", 16)
+        block_y = 1100 - int(settle(call)["player"]["origin_y"])
+        if keep:
+            call("save")
+        assert count(call) == 0 and barrel(call, block_y) == 7
+        call("click-slot", 300, "shift")
+        call("wait", 10)
+        call("close")
+        call("wait", 8)
+        assert count(call) == 7
+        if not keep:
+            call("save")
+        commands(call, "kill @s")
+        call("wait", 28)
+        assert call("status")["screen"] == "dead"
+        call("click", "respawn")
+        call("wait", 32)
+        respawned = settle(call)["player"]
+        assert Decimal(respawned["global_y"]) == 85 and respawned["health"] > 0
+        assert count(call) == (7 if keep else 0)
+        record("alive", keep=keep, player=respawned, held=count(call))
+        interrupt(process)
+
+    with launch("reopen") as (call, _, _):
+        p = settle(call)["player"]
+        carried = count(call)
+        record("recovered", keep=keep, player=p, carried=carried)
+        block_y = visit(call)
+        if not keep:
+            commands(call, "tp @e[type=minecraft:item,distance=..10] @s")
+        call("wait", 58)
+        stored = barrel(call, block_y)
+        final = count(call)
+        record("total", keep=keep, carried=carried, after_return=final, stored=stored)
+        assert Decimal(p["global_y"]) == 85 and carried == (7 if keep else 0)
+        assert (final, stored) == (7, 0)
+
+
 def check_checkpoint(launch, settle, interrupt, record):
     """An interrupted handoff must not erase or duplicate an inventory transfer."""
     item = "minecraft:diamond"
@@ -1433,7 +1520,7 @@ def run(args):
         nonlocal interrupted
         # Only the process created by this context, using the brand-new test
         # world above. No process lookup, existing folder or real saves.
-        assert args.mode == "checkpoint" and process.poll() is None
+        assert args.mode in ("checkpoint", "revive-keep", "revive-drop") and process.poll() is None
         process.kill()
         interrupted = process
         assert process.wait(timeout=30) != 0
@@ -1690,6 +1777,10 @@ def run(args):
         return check_facing(launch, settle, record)
     if args.mode == "construction":
         return check_construction(launch, settle, capture, record)
+    if args.mode in ("revive-keep", "revive-drop"):
+        return check_respawn_checkpoint(
+            launch, settle, interrupt, record, args.mode == "revive-keep"
+        )
     if args.mode == "checkpoint":
         return check_checkpoint(launch, settle, interrupt, record)
     options = [] if ordinary else ["--maxless"]
@@ -1974,6 +2065,8 @@ def main():
             "cruise",
             "expedition",
             "checkpoint",
+            "revive-keep",
+            "revive-drop",
             "stall",
             "survival",
             "construction",
@@ -1989,7 +2082,7 @@ def main():
             *maxless_interactions.CHECKS,
             "facing",
         ],
-        help="checkpoint abruptly stops its own isolated child after two vertical handoffs",
+        help="checkpoint and revive modes abruptly stop only their own isolated game processes",
         required=True,
     )
     parser.add_argument("--seed", type=int, default=671233)

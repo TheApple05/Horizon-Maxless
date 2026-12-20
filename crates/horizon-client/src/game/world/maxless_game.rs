@@ -523,13 +523,25 @@ impl Game<'_> {
                     && (frame.needs_shift(g.position[1], host.hub.guests.len() == 1)
                         || frame.clamped_y(g.position[1]).is_some())
             })
-            || self
-                .levels
-                .maxless_windows
-                .keys()
-                .any(|dim| !host.hub.guests.iter().any(|g| g.dimension == dim.id()));
-        if needs {
-            self.place_maxless(&trips)?;
+            || self.levels.maxless_windows.keys().any(|dim| {
+                !host.hub.guests.iter().any(|g| g.dimension == dim.id())
+                    && !self.vehicle_waits_in(*dim)
+            });
+        let mut checkpoints = std::collections::BTreeSet::new();
+        if needs && !self.place_maxless(&trips, &mut checkpoints)? {
+            // A gap between two reserved writers may be narrower than
+            // one frame. Nothing was retired or moved. Retry the original
+            // requests next tick, deriving fresh destinations from the routes.
+            trips.retain(|conn, _| {
+                !portals.contains_key(conn)
+                    && !revive.contains(conn)
+                    && !fallbacks.contains_key(conn)
+            });
+            self.levels.maxless_respawns = revive;
+            self.levels.maxless_fallbacks = fallbacks;
+            self.levels.maxless_portals = portals;
+            self.levels.maxless_trips = trips;
+            return Ok(());
         }
         self.finish_maxless_returns(portals, &trips)?;
         for (conn, fallback) in fallbacks {
@@ -546,14 +558,28 @@ impl Game<'_> {
             }
             self.enter_level(back)?;
         }
+        // A departing body that was still dead during placement has now
+        // been replaced. Persist the live inventory and its final origin
+        // together after the old writer's container and item writes.
+        if !checkpoints.is_empty() {
+            self.checkpoint_maxless_players(&checkpoints)?;
+        }
         Ok(())
     }
 
     /// Select all destinations before transferring a writer. Pending logins
     /// participate in the same plan, preventing a stale player.dat from being
     /// decoded against another guest's altitude.
-    fn place_maxless(&mut self, requested: &std::collections::BTreeMap<u32, Trip>) -> Result<()> {
-        let Some(host) = &self.lan else { return Ok(()) };
+    /// Returns false only when active vehicle transfers prevent a legal
+    /// assignment, before changing player state or writing to storage.
+    fn place_maxless(
+        &mut self,
+        requested: &std::collections::BTreeMap<u32, Trip>,
+        checkpoints: &mut std::collections::BTreeSet<u32>,
+    ) -> Result<bool> {
+        let Some(host) = &self.lan else {
+            return Ok(true);
+        };
         let mut occupants = Vec::new();
         let mut points = Vec::new();
         for guest in host.hub.guests.iter() {
@@ -618,8 +644,27 @@ impl Game<'_> {
                 ));
             }
         }
-        let plan = maxless::placement::arrange_writable(&points)
-            .ok_or("No writable Maxless window covers the requested positions")?;
+        // On a mounted departure the player changes dimensions before
+        // the vehicle tree. Keep that exact writer and slot until the
+        // destination is ready. Other players can still move and join.
+        let fixed = points.len();
+        for dim in
+            std::iter::once(Dim::Overworld).chain(self.levels.maxless_windows.keys().copied())
+        {
+            if self.vehicle_waits_in(dim)
+                && let Some(frame) = self.maxless_frame(dim)
+            {
+                points.push((&frame.origin + 128i32, frame.origin.clone()));
+            }
+        }
+        let plan = if points.len() == fixed {
+            maxless::placement::arrange_writable(&points)
+                .ok_or("No writable Maxless window covers the requested positions")?
+        } else if let Some(plan) = maxless::placement::arrange_with_reservations(&points, fixed) {
+            plan
+        } else {
+            return Ok(false);
+        };
         // Keep only complete, already valid assignments. A new connection,
         // portal, clamp, respawn or teleport always gets a fresh placement.
         if occupants.len() == plan.origins.len()
@@ -639,7 +684,7 @@ impl Game<'_> {
                 || (occupants.iter().all(|g| g.placed)
                     && plan.can_stay(occupants.iter().map(|g| g.position[1].floor() as i32))))
         {
-            return Ok(());
+            return Ok(true);
         }
         let origins = plan.origins;
         for origin in &origins {
@@ -649,16 +694,27 @@ impl Game<'_> {
         // A reader which becomes the primary cursor has a new simulation
         // even when its own numeric origin did not change. Close menus in
         // the OLD level, while trades, mounts and container owners exist.
+        // Promotion closes the original slot. Never promote a reserved
+        // secondary. If every requested writer is reserved, the current
+        // primary is disjoint and can stay parked until the transfer ends.
+        let (targets, reserved) = origins.split_at(fixed);
         let promote = self
             .level
             .maxless
             .as_ref()
             .filter(|main| !origins.contains(&main.origin))
-            .and_then(|_| origins.first());
+            .and_then(|_| targets.iter().find(|o| !reserved.contains(o)));
         let mut vehicles = std::collections::BTreeMap::new();
         let mut gliding = Vec::new();
-        let mut checkpoints = std::collections::BTreeSet::new();
-        let staying: std::collections::BTreeSet<_> = origins.iter().collect();
+        let mut staying: std::collections::BTreeSet<_> = origins.iter().collect();
+        let retained;
+        if promote.is_none()
+            && let Some(main) = self.level.maxless.as_ref()
+            && !staying.contains(&main.origin)
+        {
+            retained = main.origin.clone();
+            staying.insert(&retained);
+        }
         for (guest, origin) in occupants.iter().zip(&origins) {
             if guest.keep
                 && guest.old != *origin
@@ -731,7 +787,7 @@ impl Game<'_> {
         // Capture seats for every rider before any rocket tree leaves its
         // source. Exactly one writer must own each in-flight boost.
         let mut boosts = self.take_maxless_boosts(gliding, &staying)?;
-        let assignments = self.assign_maxless_windows(&origins, &occupants)?;
+        let assignments = self.assign_maxless_windows(&origins, &occupants, promote)?;
         for ((guest, (y, _)), origin) in occupants.into_iter().zip(points).zip(origins) {
             let Occupant {
                 conn,
@@ -814,10 +870,7 @@ impl Game<'_> {
         } else {
             Dim::Overworld
         })?;
-        if !checkpoints.is_empty() {
-            self.checkpoint_maxless_players(&checkpoints)?;
-        }
-        Ok(())
+        Ok(true)
     }
 
     /// Capture a direct seat, not a runtime network ID. A vehicle that has
@@ -844,16 +897,13 @@ impl Game<'_> {
         &mut self,
         origins: &[BigInt],
         occupants: &[Occupant],
+        promote: Option<&BigInt>,
     ) -> Result<std::collections::BTreeMap<BigInt, Dim>> {
         let mut assigned = std::collections::BTreeMap::new();
         let Some(main) = &self.level.maxless else {
             return Ok(assigned);
         };
-        let primary = if origins.contains(&main.origin) || origins.is_empty() {
-            main.origin.clone()
-        } else {
-            origins[0].clone()
-        };
+        let primary = promote.unwrap_or(&main.origin).clone();
         assigned.insert(primary.clone(), Dim::Overworld);
         let mut close = Vec::new();
         for (&dim, window) in &self.levels.maxless_windows {
