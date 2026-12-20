@@ -410,13 +410,17 @@ impl Game<'_> {
     /// belong to the old window. Bound the temporary view to a nearby
     /// neighborhood even at very large render distances.
     fn maxless_overlap(&self, (cx, cz): (i32, i32), dy: i32) -> Vec<Chunk> {
+        if self.world.chunks.is_empty() {
+            return Vec::new();
+        }
         // Include one mesh-neighbor ring through the default 12-chunk view.
         let radius = self.streaming.radius.saturating_add(1).clamp(2, 13);
+        let shift = WindowShift::new(dy);
         let mut columns = Vec::with_capacity((2 * radius + 1).pow(2) as usize);
         for x in cx - radius..=cx + radius {
             for z in cz - radius..=cz + radius {
                 if let Some(chunk) = self.world.chunks.get(&(x, z)) {
-                    columns.push(translate(chunk, dy));
+                    columns.push(shift.translate(chunk));
                 }
             }
         }
@@ -495,27 +499,45 @@ fn continued_step(
     .then_some((a, b))
 }
 
-fn translate(chunk: &Chunk, dy: i32) -> Chunk {
-    let mut translated = Chunk::with_layout(chunk.x, chunk.z, chunk.layout());
-    // New air is unknown, not open sky. Keep the copied sections' solved
-    // light and pad the edges from their boundary cells until the full
-    // packet arrives. Do not reuse an incoming sky row at another height.
-    let unseen = Arc::new(Section {
-        light: Light::Uniform(0),
-        ..Section::default()
-    });
-    translated.sky_frame = Some(Arc::new(SkyFrame::new(Box::new([]), i32::MAX, [None; 256])));
-    for (i, section) in translated.sections.iter_mut().enumerate() {
-        *section = i
-            .checked_add_signed((dy >> 4) as isize)
-            .and_then(|source| chunk.sections.get(source))
-            .unwrap_or(&unseen)
-            .clone();
+struct WindowShift {
+    section_offset: i32,
+    unseen: Arc<Section>,
+    sky: Arc<SkyFrame>,
+}
+
+impl WindowShift {
+    fn new(dy: i32) -> Self {
+        // Until the full packet arrives, every exposed section uses dark air
+        // and every column samples its own solved edge light.
+        Self {
+            section_offset: dy >> 4,
+            unseen: Arc::new(Section {
+                light: Light::Uniform(0),
+                ..Section::default()
+            }),
+            sky: Arc::new(SkyFrame::new(Box::new([]), i32::MAX, [None; 256])),
+        }
     }
-    translated.partial_window = true;
-    translated.light_loaded = chunk.light_loaded;
-    translated.lit = true;
-    translated
+
+    fn translate(&self, chunk: &Chunk) -> Chunk {
+        let count = chunk.sections.len();
+        let padding = (self.section_offset.unsigned_abs() as usize).min(count);
+        let mut sections = Vec::with_capacity(count);
+        if self.section_offset >= 0 {
+            sections.extend_from_slice(&chunk.sections[padding..]);
+            sections.resize(count, Arc::clone(&self.unseen));
+        } else {
+            sections.resize(padding, Arc::clone(&self.unseen));
+            sections.extend_from_slice(&chunk.sections[..count - padding]);
+        }
+        let mut translated =
+            Chunk::from_shared_sections(chunk.x, chunk.z, chunk.layout(), sections);
+        translated.sky_frame = Some(Arc::clone(&self.sky));
+        translated.partial_window = true;
+        translated.light_loaded = chunk.light_loaded;
+        translated.lit = true;
+        translated
+    }
 }
 
 #[cfg(test)]
@@ -620,7 +642,7 @@ mod tests {
         ] {
             old.set(9, y, 15, block);
         }
-        let mut up = translate(&old, 128);
+        let mut up = WindowShift::new(128).translate(&old);
         assert!(up.partial_window);
         assert!(!old.partial_window);
         assert_eq!(up.get(9, -192, 15), 1);
@@ -631,7 +653,7 @@ mod tests {
         assert_eq!(up.get(9, 64, 15), 5);
         assert_eq!(up.get(9, 191, 15), 6);
         assert_eq!(up.get(9, 192, 15), 0);
-        let down = translate(&old, -128);
+        let down = WindowShift::new(-128).translate(&old);
         assert_eq!(down.get(9, -65, 15), 0);
         assert_eq!(down.get(9, -64, 15), 11);
         assert_eq!(down.get(9, 447, 15), 6);
@@ -639,15 +661,50 @@ mod tests {
         assert_eq!(down.get(9, 64, 15), 1);
         assert_eq!(down.get(9, 191, 15), 2);
         assert_eq!(down.get(9, 319, 15), 4);
-        let split = translate(&old, 384);
+        let split = WindowShift::new(384).translate(&old);
         assert_eq!(split.get(9, -192, 15), 5);
         assert_eq!(split.get(9, 63, 15), 12);
         assert_eq!(split.get(9, 64, 15), 0);
-        let rejoined = translate(&split, -384);
+        let rejoined = WindowShift::new(-384).translate(&split);
         assert_eq!(rejoined.get(9, 192, 15), 5);
         assert_eq!(rejoined.get(9, 447, 15), 12);
         assert_eq!(rejoined.get(9, 191, 15), 0);
         up.set(9, 64, 15, 7);
         assert_eq!(old.get(9, 192, 15), 5);
+    }
+
+    #[test]
+    fn maxless_overlap_preserves_section_data_and_isolates_padded_columns() {
+        let layout = horizon_client_lib::maxless::SHAPE.column();
+        let mut old = Chunk::with_layout(-3, 1, layout);
+        old.set(0, 128, 0, 7);
+        old.set_biome_cell(0, (128 - old.min_y()) >> 2, 0, 5);
+        let section = old.section_index(128).unwrap();
+        Arc::make_mut(&mut old.sections[section]).light = Light::Uniform(0xa3);
+        old.sky_frame = Some(Arc::new(SkyFrame::new(Box::new([]), 0, [Some(0); 256])));
+        old.light_loaded = true;
+        old.generated = true;
+        old.postprocess.push([0, 128, 0]);
+        assert_eq!(old.world_surface(0, 0, |v| v == 0), 129);
+
+        let shift = WindowShift::new(128);
+        let mut up = shift.translate(&old);
+        let neighbor = shift.translate(&Chunk::with_layout(-2, 1, layout));
+        assert_eq!((up.x, up.z), (-3, 1));
+        assert_eq!(up.get(0, 0, 0), 7);
+        assert_eq!(up.light(0, 0, 0), 0xa3);
+        assert_eq!(up.biome(0, 0, 0), 5);
+        assert!(up.lit && up.light_loaded);
+        assert!(!neighbor.light_loaded);
+        assert!(!up.generated && up.postprocess.is_empty());
+        assert_eq!(up.world_surface(0, 0, |v| v == 0), 1);
+        assert_eq!(old.light(0, old.max_y(), 0), 0xf0);
+        assert_eq!(up.light(0, 400, 0), 0);
+        assert_eq!(up.light(0, up.max_y(), 0), 0);
+
+        up.set(0, 400, 0, 9);
+        assert_eq!(up.get(0, 400, 0), 9);
+        assert_eq!(up.get(0, 416, 0), 0);
+        assert_eq!(neighbor.get(0, 400, 0), 0);
     }
 }
