@@ -188,7 +188,7 @@ class Client:
                 "version:5023\nmaxFps:30\ntutorialStep:none\n"
                 + (
                     'renderClouds:"false"\nsimulationDistance:5\n'
-                    if self.args.scenario == "visibility"
+                    if self.args.scenario in ("visibility", "vertical-visibility")
                     else ""
                 ),
                 encoding="utf8",
@@ -387,6 +387,7 @@ def launch(report, run, port=None, peer_index=1):
             args.resources,
             "--headless"
             if args.scenario == "tower"
+            or (args.scenario == "vertical-visibility" and port is not None)
             or (
                 (
                     args.scenario in ("lighting", "sleep", "spectators")
@@ -418,6 +419,7 @@ def launch(report, run, port=None, peer_index=1):
                     "sleep",
                     "spectators",
                     "visibility",
+                    "vertical-visibility",
                     "far-terrain",
                 ) or args.scenario.startswith("portal-"):
                     cmd += ["--maxless-spacing", "4096"]
@@ -1714,6 +1716,206 @@ def visibility(report):
             report.data["stages"][label] = "passed" if visible == n else "failed"
 
 
+def vertical_visibility(report):
+    """Read a distant deck as two native players join, edit and retire its writer."""
+    try:
+        from PIL import Image
+    except ImportError as err:
+        raise Failure("The vertical-visibility scenario needs Pillow for reading PNGs") from err
+
+    base = (1 << 207) + 2048
+    viewpoint = base + 390
+    editor_y = base - 270
+    opposite = -(1 << 207) - 2048
+    unrelated = base + (1 << 20)
+
+    def window(row):
+        lower = int(row["origin_y"]) + row["window_min_y"]
+        return lower, lower + row["window_height"]
+
+    def editor_owns_deck(states):
+        host_floor, _ = window(states[0])
+        guest_floor, guest_ceiling = window(states[1])
+        check(
+            guest_floor <= base < base + 2 < guest_ceiling <= host_floor,
+            f"Deck not in the guest's independent window at {[s['origin_y'] for s in states]}",
+        )
+
+    def move_guest(y, label):
+        peer.teleport(y)
+        return positions(pair, label, (str(viewpoint), str(y)))
+
+    def verify_deck(game, label, expected):
+        def read():
+            row = game.snapshot()
+            floor, ceiling = window(row)
+            check(floor <= base < base + 2 < ceiling, f"{label}: deck outside {game.name}'s window")
+            local = base + 2 - int(row["origin_y"])
+            blocks = [game.call("block", x, local, 0) for x in (21, 2)]
+            return [(block.get("block"), block.get("loaded")) for block in blocks]
+
+        samples = wait_for(
+            label,
+            read,
+            lambda rows: rows == [(f"minecraft:{kind}", True) for kind in expected],
+            report.args.timeout,
+        )
+        report.record(label, player=game.name, coordinates=game.snapshot(), blocks=samples)
+
+    def camera():
+        status = host.call("status")
+        player = status["player"]
+        x, _, z = player["position"]
+        pose = {k: player[k] for k in ("position", "global_y", "origin_y", "yaw", "pitch")}
+        check(
+            abs(x - 0.5) < 0.001
+            and abs(z - 0.5) < 0.001
+            and Decimal(player["global_y"]) == viewpoint
+            and abs(player["yaw"]) < 0.001
+            and abs(player["pitch"] - 90) < 0.001,
+            f"Host camera moved: {pose}",
+        )
+        check(
+            int(player["origin_y"]) + player["window_min_y"] > base + 2,
+            f"Deck entered the host's close terrain: {pose}",
+        )
+        return pose, status["lod"]
+
+    def far_ready(lod):
+        vertical = lod.get("vertical")
+        return (
+            lod["source"] == "integrated"
+            and lod["target_tiles"] > 0
+            and lod["sampled_target_tiles"] >= lod["target_tiles"]
+            and (
+                not vertical
+                or (
+                    vertical["ready"] + vertical["failed"] == vertical["target"]
+                    and not vertical["pending"]
+                )
+            )
+        )
+
+    def capture(label, *, settled=True):
+        if settled:
+            wait_for(label + " terrain", lambda: camera()[1], far_ready, report.args.timeout)
+            host.call("wait", 26)
+        before, _ = camera()
+        path = report.args.out / f"vertical-{label}.png"
+        host.call("screenshot", path, timeout=60)
+        pose, lod = camera()
+        check(before == pose, f"Host changed frame while taking {label}")
+        with Image.open(path) as image:
+            check(image.size == (960, 540), f"{label}: unexpected capture size {image.size}")
+            # A centered 144 px square contains the entire deck and excludes UI.
+            center = image.convert("RGB").crop((408, 198, 552, 342))
+            counts = dict.fromkeys(("red", "green", "blue"), 0)
+            sums = {color: [0, 0] for color in counts}
+            for index, (r, g, b) in enumerate(center.getdata()):
+                if r > g + 17 and r > b + 3:
+                    color = "red"
+                elif g > r + 44 and g > b + 15:
+                    color = "green"
+                elif b > 1.45 * max(r, g) and b > max(r, g) + 22:
+                    color = "blue"
+                else:
+                    continue
+                counts[color] += 1
+                sums[color][0] += index % center.width
+                sums[color][1] += index // center.width
+        centers = {
+            color: [round(total / counts[color], 2) for total in sums[color]]
+            for color in counts
+            if counts[color]
+        }
+        report.record(label, file=path.name, pose=pose, lod=lod, pixels=counts, centers=centers)
+        return counts, centers
+
+    def unchanged(label, reference):
+        pixels, centers = capture(label)
+        expected, expected_centers = reference
+        for color in ("red", "green"):
+            check(
+                pixels[color] >= expected[color] * 0.75
+                and math.dist(centers[color], expected_centers[color]) <= 3,
+                f"{label}: the {color} deck sample changed from {reference} to {(pixels, centers)}",
+            )
+
+    def old_pixels_gone(label, pixels):
+        check(pixels["red"] < 10 and pixels["green"] < 10, f"{label}: old deck still visible {pixels}")
+
+    def blue_deck(label, minimum):
+        pixels, centers = capture(label)
+        old_pixels_gone(label, pixels)
+        check(
+            pixels["blue"] >= minimum and math.dist(centers["blue"], (72, 72)) < 8,
+            f"{label}: blue deck missing or displaced {pixels}",
+        )
+
+    with connected(report, "first") as pair:
+        host, peer = pair
+        for command in [
+            "gamemode spectator",
+            "time set 4700",
+            "gamerule advance_time false",
+            "weather clear",
+            "effect give @s night_vision 1000 0 true",
+        ]:
+            host.command(command)
+        peer.command("gamemode spectator")
+        peer.teleport(opposite)
+        host.command(f"tp @s 0.5 {base + 48} 0.5 0 90")
+        positions(pair, "build-position", (str(base + 48), str(opposite)))
+        host.command(f"fill -32 {base} -32 31 {base + 2} 31 red_concrete")
+        host.command(f"fill -16 {base} -16 15 {base + 2} 15 emerald_block")
+        verify_deck(host, "original-blocks", ("red_concrete", "emerald_block"))
+        host.call("save", timeout=120)
+        host.command(f"tp @s 0.5 {viewpoint} 0.5 0 90")
+        positions(pair, "fixed-viewpoint", (str(viewpoint), str(opposite)))
+        host.call("key", "f1", "tap")
+        host.call("lod-distance", 40)
+
+        reference = capture("published-opposite")
+        original, centers = reference
+        check(
+            original["red"] >= 500
+            and original["green"] >= 150
+            and math.dist(centers["green"], (72, 72)) <= 8,
+            f"Original deck is missing or displaced: {reference}",
+        )
+        together = move_guest(viewpoint, "guest-shares-window")
+        check(together[0]["origin_y"] == together[1]["origin_y"], "Guest did not share the host window")
+        unchanged("shared-window-view", reference)
+        separated = move_guest(opposite, "guest-opposite-window")
+        check(separated[0]["origin_y"] != separated[1]["origin_y"], "Guest stayed in host window")
+        unchanged("opposite-window-view", reference)
+
+        editor_owns_deck(move_guest(editor_y, "guest-deck-window"))
+        verify_deck(peer, "guest-before-edit", ("red_concrete", "emerald_block"))
+        peer.command(f"fill -32 {base} -32 31 {base + 2} 31 blue_concrete")
+        verify_deck(peer, "guest-blue-edit", ("blue_concrete", "blue_concrete"))
+        editor_owns_deck([host.snapshot(), peer.snapshot()])
+        old_pixels_gone("occupied-after-edit", capture("occupied-after-edit", settled=False)[0])
+        old_pixels_gone("occupied-settled", capture("occupied-settled")[0])
+        editor_owns_deck([host.snapshot(), peer.snapshot()])
+
+        retired = move_guest(unrelated, "guest-left-deck-window")
+        check(window(retired[1])[0] > viewpoint, "Guest's new writer still covers the deck")
+        host.call("save", timeout=120)
+        minimum_blue = (original["red"] + original["green"]) // 2
+        blue_deck("retired-window-view", minimum_blue)
+
+    with connected(report, "restart") as pair:
+        host, peer = pair
+        positions(pair, "reopened-positions", (str(viewpoint), str(unrelated)))
+        host.call("key", "f1", "tap")
+        host.call("lod-distance", 40)
+        blue_deck("reopened-view", minimum_blue)
+        editor_owns_deck(move_guest(editor_y, "reopened-deck-window"))
+        verify_deck(peer, "reopened-blue-blocks", ("blue_concrete", "blue_concrete"))
+    report.data["stages"]["vertical-visibility"] = "passed"
+
+
 def far_frame(game, source, solid, label):
     """Wait for a full resample. Empty sky must retire every old solid tile."""
 
@@ -1912,6 +2114,8 @@ def exercise(report):
         return far_terrain(report)
     if chosen == "visibility":
         return visibility(report)
+    if chosen == "vertical-visibility":
+        return vertical_visibility(report)
     if chosen == "stability":
         return stability(report)
     if chosen == "redirects":
@@ -2008,6 +2212,7 @@ def main():
             "wide-anchors",
             "power-anchors",
             "visibility",
+            "vertical-visibility",
         ),
         default="all",
         help="nearby checks joint flight, split checks distant edits and reunion. "
@@ -2018,7 +2223,8 @@ def main():
         "Stability checks a shared inventory at a placement tie. Redirects checks execute targets. "
         "Far-terrain checks mainland, void, cave and slot reuse across two heights. "
         "Power-anchors tests opposite one MiB signed positions with two clients and a restart. "
-        "Visibility records solo flights across a saved platform at distance 8 or 12 (requires Pillow).",
+        "Visibility records solo flights across a saved platform at distance 8 or 12. "
+        "Vertical-visibility checks a guest edit to a distant deck and restart. Both require Pillow.",
     )
     parser.add_argument("--seed", type=int, default=671233)
     parser.add_argument("--distance", type=int, default=3)
@@ -2035,6 +2241,8 @@ def main():
     getcontext().prec = 128
     if args.scenario == "visibility" and args.distance < 8:
         parser.error("visibility needs --distance 8 or higher")
+    if args.scenario == "vertical-visibility" and args.no_screenshots:
+        parser.error("vertical-visibility needs screenshots")
     if min(args.timeout, args.startup_timeout) < 1 or args.distance < 2:
         parser.error("timeouts must be positive and render distance must be at least two")
     args.out = args.out.resolve()
