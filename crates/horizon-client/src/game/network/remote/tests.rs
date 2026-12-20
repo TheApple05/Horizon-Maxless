@@ -3008,7 +3008,11 @@ fn maxless_recovery_compass_follows_rebases_and_loses_distant_targets() {
         game.enter_remote_dimension(&spawn, false, Reason::Other);
         game.remote.as_mut().unwrap().logged_in = true;
         assert!(!game.remote.as_ref().unwrap().maxless_seen);
-        game.receive_maxless_origin(&[0, 0, 0, 0, 0, 0]).unwrap();
+        // Version 7 includes the island spacing (512) in the initial join.
+        assert!(game.receive_maxless_origin(&[0, 0, 0, 0, 0, 0]).is_err());
+        assert!(!game.remote.as_ref().unwrap().maxless_seen);
+        game.receive_maxless_origin(&[0, 2, 0, 0, 0, 0, 0, 0])
+            .unwrap();
         assert!(game.remote.as_ref().unwrap().maxless_seen);
         for (teleport, marker, expected) in [
             (

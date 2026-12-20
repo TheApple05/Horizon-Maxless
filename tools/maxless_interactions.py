@@ -1183,6 +1183,9 @@ def powers(launch, settle, record, capture):
         for case in locations:
             enter(f"/tp @s 0.5 {case[0]} 0.5")
             here = confirm(case, "arrived")
+            message = call("chat-log", 1)["chat"][-1]
+            assert case[0] in message and len(message) < 116, message
+            record("readable", token=case[0], text=message)
             call("key", "f3", "tap")
             call("wait", 12)
             capture(call, "height-" + case[-1])

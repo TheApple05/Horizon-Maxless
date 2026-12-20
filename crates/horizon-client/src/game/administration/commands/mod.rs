@@ -222,13 +222,17 @@ horizon_client::impl_joined!(OtherEntity);
 horizon_mod_runtime::impl_attachment_lifetime!(OtherEntity);
 
 /// A single large coordinate must not push every other chat line offscreen.
-/// Only the displayed text is shortened. Clicking copies the exact decimal.
+/// Only the displayed text is shortened. Clicking preserves the address.
 fn feedback_height(value: String) -> Text {
     let Some(short) = horizon_client::maxless::abbreviated_y(&value) else {
         return Text::literal(value);
     };
+    copyable_height(short, value)
+}
+
+fn copyable_height(label: String, value: String) -> Text {
     Text::styled(
-        short,
+        label,
         Style {
             click: Some(text::ClickEvent::CopyToClipboard(value)),
             hover: Some(std::sync::Arc::new(Text::translate("chat.copy.click", &[]))),
@@ -2468,6 +2472,7 @@ impl Game<'_> {
             .position_arg(ctx, "location")
             .unwrap_or(self.source_position());
         let frame = self.maxless_frame(self.source_level());
+        let mut expression = None;
         let destination = if let Some(frame) = frame {
             let raw = self.absolute_y_token(ctx, "location");
             let relative_y = !matches!(ctx.get("location"), Some(Arg::Coords(Coordinates::World(c))) if !c[1].relative);
@@ -2484,17 +2489,23 @@ impl Game<'_> {
                 let (base, y) = frame.locate(&block).map_err(|_| invalid())?;
                 (base, f64::from(y) + part)
             } else {
-                frame
+                let resolved = frame
                     .destination(
                         raw,
                         pos[1],
                         relative_y,
                         self.exec.native_command_input.as_deref(),
                     )
-                    .map_err(|_| invalid())?
+                    .map_err(|_| invalid())?;
+                // The dictionary branch above handled every #digest. Here
+                // only a validated literal power can start with #. Echo the
+                // short input so the player can read and reuse either sign.
+                expression = raw.filter(|s| s.starts_with('#')).map(str::to_owned);
+                resolved
             };
             pos[1] = local;
-            Some((origin.clone(), origin != frame.origin))
+            let moved = origin != frame.origin;
+            Some((origin, moved))
         } else {
             None
         };
@@ -2639,9 +2650,10 @@ impl Game<'_> {
         }
         let [x, y, z] = pos.map(|v| Text::literal(format_double(v)));
         let y = match destination {
-            Some((origin, _)) => {
-                feedback_height(horizon_client::maxless::global_y(&origin, pos[1], 6))
-            }
+            Some((origin, _)) => match expression {
+                Some(token) => copyable_height(token.clone(), token),
+                None => feedback_height(horizon_client::maxless::global_y(&origin, pos[1], 6)),
+            },
             None => y,
         };
         let message = if targets.len() == 1 {
