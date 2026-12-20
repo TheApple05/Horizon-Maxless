@@ -251,7 +251,7 @@ def progression(launch, settle, record, capture):
         # The natural spring and ring are untouched. Commands move the camera
         # and provide tools only. Use actual Survival interactions for both.
         x, y, z = 88, 68, 184
-        origin = move(x - 5.5, y + 6, z - 7.5, -36.87, 33.82)
+        origin = move(x + 2, y + 6, z + 4.5, 159.44, 57.65)
         call("wait", 25)
         spring = view(x - 4, y, z - 3, 8, 0, 6)
         record("spring", source=[x, y, z], blocks=spring)
@@ -289,8 +289,14 @@ def progression(launch, settle, record, capture):
         cooled = view(x - 4, y, z - 3, 8, 0, 6)
         record("cast", blocks=cooled, held=held)
         assert held.get("item") == "minecraft:bucket" and cooled.get("minecraft:obsidian", 0) >= 10
+        move(x + 0.5, rim, z + 2.5, 180, 89)
+        aim(180, 89)
+        collected = click()
+        assert collected.get("item") == "minecraft:water_bucket", collected
+        call("wait", 91)
+        record("drained", blocks=view(x - 4, y, z - 3, 8, 2, 6), held=collected)
         cmd("gamemode spectator")
-        move(x - 5.5, y + 6, z - 7.5, -36.87, 33.82)
+        move(x + 2, y + 6, z + 4.5, 159.44, 57.65)
         scene("obsidian")
         cx, cy, cz = 440, 12, -424
         move(cx + 0.5, cy + 1, cz + 4.5, 180, 29)
@@ -406,7 +412,83 @@ def return_command(launch, settle, record, capture):
             )
 
 
+def boosts(launch, settle, record, capture):
+    """Compare a control flight and two Survival rockets that cross a window in mid-boost."""
+
+    def command(line, ticks=5):
+        call("command", line)
+        call("wait", ticks)
+
+    def rockets(state):
+        return [p for p in state["projectiles"] if p["kind"] == "minecraft:firework_rocket"]
+
+    with launch("rocket", "--maxless", "--maxless-spacing", "4096") as (call, _, sample):
+        command("time set 1000")
+        command("weather clear")
+        command("difficulty peaceful")
+        command("effect give @s minecraft:resistance 240 4 true")
+        command("gamemode spectator")
+        command("item replace entity @s armor.chest with minecraft:elytra")
+        trials = [("control", 0, 131, 1), ("ascent", 2**207, 219, 1), ("dive", -(2**207), 52, -1)]
+        failed = []
+        for name, base, start, direction in trials:
+            command(f"tp @s 0.5 {base + 113} 0.5 0 0", 18)
+            assert int(settle(call)["player"]["origin_y"]) == base
+            # Clear a three-block-wide vertical flight path at each location.
+            for lo in (-110, 110):
+                command(f"fill -1 {base + lo} -1 1 {base + lo + 219} 31 air")
+            command(f"tp @s 0.5 {base + start} 0.5 0 0", 12)
+            assert int(settle(call)["player"]["origin_y"]) == base
+            command(
+                "item replace entity @s weapon.mainhand with minecraft:firework_rocket[minecraft:fireworks={flight_duration:3,explosions:[]}] 3"
+            )
+            command("gamemode survival", 4)
+            call("key", "space", "down")
+            call("wait", 1)
+            call("key", "space", "up")
+            call("wait", 3)
+            call("look", 0, -79 * direction)
+            call("wait", 2)
+            call("mouse", "right", "click")
+            call("wait", 4)
+            before = call("status")
+            assert before["held"]["count"] == 2 and len(rockets(before)) == 1, before.get("held")
+            trace = sample(name, 10, base)
+            client = call("status")
+            player = client["player"]
+            local = rockets(client)
+            server = rockets(call("simulation"))
+            offset = int(player["origin_y"]) - base
+            vy = player["velocity"][1]
+            record(
+                name,
+                position=player["position"],
+                y=player["global_y"],
+                offset=offset,
+                vy=vy,
+                clients=local,
+                authoritative=server,
+                ticks=client["ticks"] - before["ticks"],
+                speeds=[v["vy"] for v in trace],
+            )
+            if (
+                offset != (0 if name == "control" else direction * 128)
+                or direction * vy < 1.30
+                or len(local) != 1
+                or len(server) != 1
+                or math.dist(local[0]["position"], player["position"]) > 5.0
+                or math.dist(server[0]["position"], player["position"]) > 6.0
+            ):
+                failed.append(name)
+            call("wait", 55)
+            assert not rockets(call("simulation")), "expired boost came back"
+            command("gamemode spectator")
+        call("save")
+        assert not failed, failed
+
+
 CHECKS = {
+    "boosts": boosts,
     "waterfall": waterfall,
     "eyes": eyes,
     "biomes": biomes,

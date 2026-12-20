@@ -2,7 +2,8 @@
 """Reject damaged, mixed and converted saves in the real native executable.
 
 Run after maxless_e2e.py. --world and --ordinary point to its closed Test
-directories in two separate isolated game/saves folders. Only copies are opened.
+directories in two separate isolated game/saves folders. Use the last closed
+capacity test world for --wide. Only copies are opened.
 """
 
 import argparse
@@ -33,7 +34,10 @@ def run(args):
     exe = args.bins.resolve() / ("horizon-client.exe" if os.name == "nt" else "horizon-client")
     resources = args.resources.resolve()
     out = args.out.resolve()
-    for source in (args.world, args.ordinary):
+    sources = [args.world, args.ordinary]
+    if args.wide:
+        sources.append(args.wide)
+    for source in sources:
         if not (source / "level.dat").is_file() or out.is_relative_to(source.resolve()):
             raise ValueError("Expected a closed test save and a separate output folder")
         for file in source.rglob("*"):
@@ -50,16 +54,20 @@ def run(args):
         ("identity", "Maxless world ID", []),
         ("version", "unsupported or damaged Maxless store", []),
         ("v2", "Maxless storage v2 cannot open", []),
+        ("v5", "unsupported or damaged Maxless store", []),
+        ("prefix", "Invalid Maxless altitude prefix", []),
         ("options", "Maxless terrain settings", ["--maxless-spacing", "1024"]),
         ("convert", "uses Maxless section storage", None),
         ("convert-no-store", "uses Maxless section storage", None),
     ):
+        if name == "prefix" and not args.wide:
+            continue
         if args.only and args.only != name:
             continue
         case = out / name
         game = case / "game"
         save = game / "saves" / "Test"
-        source = args.ordinary if name == "ordinary" else args.world
+        source = {"ordinary": args.ordinary, "prefix": args.wide}.get(name, args.world)
         omitted = {"session.lock"}
         if name in {"no-store", "convert-no-store"}:
             omitted.add("maxless")
@@ -76,7 +84,7 @@ def run(args):
                     raise ValueError("Expected one generator version")
                 at = header.index(field) + len(field)
                 path.write_bytes(gzip.compress(header[:at] + bytes(4) + header[at + 4 :]))
-        if name in {"identity", "version", "v2", "payload"}:
+        if name in {"identity", "version", "v2", "v5", "prefix", "payload"}:
             db = sqlite3.connect(
                 (save / "maxless" / "terrain.sqlite3").as_uri() + "?mode=rw", uri=True
             )
@@ -105,6 +113,13 @@ def run(args):
                         )
                         if cursor.rowcount != 1:
                             raise ValueError("Expected one world identity")
+                    elif name == "prefix":
+                        if db.execute("UPDATE prefixes SET crc=(crc+1)%4294967296").rowcount < 1:
+                            raise ValueError("The capacity fixture has no wide address")
+                        if db.execute("PRAGMA quick_check").fetchone() != ("ok",):
+                            raise ValueError("Fixture corruption affected SQLite itself")
+                    elif name == "v5":
+                        db.execute("PRAGMA user_version = 5")
                     elif name == "v2":
                         # Version 2 retained a smaller simulation layout.
                         db.execute("PRAGMA user_version = 2")
@@ -174,5 +189,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for flag in ("bins", "resources", "out", "world", "ordinary"):
         parser.add_argument("--" + flag, type=Path, required=True)
+    parser.add_argument("--wide", type=Path, help="a closed capacity test world")
     parser.add_argument("--only", help="run just one named recovery case")
     raise SystemExit(run(parser.parse_args()))
