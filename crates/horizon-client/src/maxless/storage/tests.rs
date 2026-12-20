@@ -768,11 +768,11 @@ fn malformed_replacements_leave_the_previous_dynamic_records_readable() {
 fn adjacent_writers_share_physical_pages_without_sharing_a_single_record() {
     // Two live views of the same database and X/Z. A page can have
     // 1..7 sections in one writer and the rest in the next.
-    for offset in (16..128).step_by(16) {
+    for offset in (16_i32..128).step_by(16) {
         let dir = create();
-        let base = -(BigInt::from(1u8) << 4096usize) + offset;
+        let base: BigInt = -(BigInt::from(1u8) << 4096usize) + offset;
         let low = open(&dir, base.clone());
-        let high = open(&dir, &base + 640);
+        let high = open(&dir, &base + 640_i32);
         assert_eq!(low.page_count(), 6);
         assert_eq!(high.page_count(), 6);
         assert_eq!(low.keys[5], high.keys[0]);
