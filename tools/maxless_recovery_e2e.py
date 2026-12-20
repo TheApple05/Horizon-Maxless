@@ -15,7 +15,7 @@ import sqlite3
 import subprocess
 from pathlib import Path
 
-from maxless_lan_e2e import isolated_environment
+from maxless_lan_e2e import game_env
 
 
 def snapshot(world):
@@ -113,7 +113,7 @@ def run(args):
             finally:
                 db.close()
         before = snapshot(save)
-        env = isolated_environment(case / "home")
+        env = game_env(case / "home")
         if options is None:
             cmd = [exe, "convert", save, "--into", "native", "--resources", resources]
         else:

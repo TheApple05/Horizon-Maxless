@@ -60,6 +60,10 @@ impl Game<'_> {
     }
     fn forget_chunk_passages(&mut self, _x: i32, _z: i32) {}
     fn client_jukeboxes_removed(&mut self, _column: (i32, i32)) {}
+    // This benchmark decodes standard packets outside any game connection.
+    fn remote_y_origin(&self) -> Option<&horizon_client::maxless::BigInt> {
+        None
+    }
     fn remote_chunk_in_range(&self, _x: i32, _z: i32) -> bool {
         true
     }

@@ -25,6 +25,8 @@ from contextlib import ExitStack, contextmanager
 from decimal import Decimal, getcontext
 from pathlib import Path
 
+import lab
+
 NAMES = ("MaxlessHost", "MaxlessPeer")
 TOWER = (*NAMES, "MaxlessNorth", "MaxlessSouth")
 NEAR = ("210.25", "210.25")
@@ -106,7 +108,7 @@ class Report:
         self.record(name, result="blocked", reason=reason)
 
 
-def isolated_environment(home):
+def game_env(home):
     # No inherited launcher session, mods, default control socket or external profile.
     env = {
         k: v
@@ -131,17 +133,15 @@ def isolated_environment(home):
         folder = home / name
         folder.mkdir(parents=True)
         env[name] = str(folder)
-    env.update(
+    return lab.game_env(
+        env,
         HORIZON_TEST_LOOPBACK="1",
         # The game requests profile keys even for offline worlds. Keep discovery
         # local as in test_management_protocol_parity.py.
         HORIZON_API_DISCOVERY="http://127.0.0.1:9/",
         NO_PROXY="127.0.0.1,localhost",
-        HORIZON_NO_AUDIO="1",
-        HORIZON_LAUNCHER_NO_SELF_UPDATE="1",
         RUST_MIN_STACK="16777216",
     )
-    return env
 
 
 class Client:
@@ -161,7 +161,7 @@ class Client:
                 ),
                 encoding="utf8",
             )
-        self.env = isolated_environment(self.args.out / self.name / run)
+        self.env = game_env(self.args.out / self.name / run)
         self.endpoint = endpoint
         self.last = None
 

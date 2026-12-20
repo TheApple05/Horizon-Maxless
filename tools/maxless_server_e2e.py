@@ -35,7 +35,7 @@ from maxless_lan_e2e import (
     Failure,
     Report,
     check,
-    isolated_environment,
+    game_env,
     launch,
     markers,
     positions,
@@ -116,7 +116,7 @@ class Dedicated(Client):
         self.label = f"{run}-server"
         self.game = self.args.out / "server"
         self.game.mkdir(exist_ok=True)
-        self.env = isolated_environment(self.args.out / self.label)
+        self.env = game_env(self.args.out / self.label)
         self.endpoint = self.args.out / f"{self.label}.json"
         self.log = self.args.out / f"{self.label}.log"
         self.last = None

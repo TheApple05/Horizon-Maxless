@@ -14,11 +14,269 @@ from contextlib import contextmanager
 from decimal import Decimal
 from pathlib import Path
 
-from maxless_lan_e2e import isolated_environment
+from maxless_lan_e2e import game_env
 
 
-def check_carry(launch, settle, capture, record, game):
-    """Start one stride inside the old text boundary, then fly into the next digit."""
+def check_pillars(launch, settle, record, game):
+    """Build on opposite sides of the world by holding jump and use in Survival."""
+    sites = [(1 << 207, "gold_block"), (-(1 << 207), "iron_block")]
+
+    def command(call, line, ticks=5):
+        call("command", line)
+        call("wait", ticks)
+
+    def inspect(call, base, material, stage):
+        player = settle(call)["player"]
+        origin = int(player["origin_y"])
+        column = [
+            call("block", 0, base + offset - origin, 0)["block"] for offset in range(217, 236)
+        ]
+        record(
+            stage + "-" + material,
+            origin=str(origin),
+            blocks=column,
+            y=player["global_y"],
+        )
+        assert column[0] == "minecraft:smooth_stone"
+        assert column[1:17] == ["minecraft:" + material] * 16, column
+        assert column[17:] == ["minecraft:air"] * 2
+
+    with launch("tower", "--maxless") as (call, _, _sample):
+        command(call, "difficulty peaceful")
+        command(call, "effect give @s minecraft:night_vision 600 0 true")
+        for base, material in sites:
+            command(call, "gamemode spectator")
+            command(call, f"tp @s 0.5 {base + 100} 0.5 0 90", 24)
+            assert int(settle(call)["player"]["origin_y"]) == base
+            command(call, f"fill -2 {base + 218} -2 2 {base + 240} 2 air")
+            command(call, f"fill -2 {base + 217} -2 2 {base + 217} 2 smooth_stone")
+            command(call, f"tp @s 0.5 {base + 218} 0.5 0 90")
+            command(call, "gamemode survival", 12)
+            command(
+                call,
+                f"item replace entity @s weapon.mainhand with minecraft:{material} 16",
+            )
+            call("look", 0, 90)
+            call("wait", 7)
+            start = settle(call)
+            assert start["player"]["on_ground"] and int(start["player"]["origin_y"]) == base
+            assert start["held"] == {"item": "minecraft:" + material, "count": 16}
+            trace = []
+            call("key", "space", "down")
+            try:
+                call("mouse", "right", "down")
+                try:
+                    for _ in range(36):
+                        call("wait", 9)
+                        state = call("status")
+                        player = state["player"]
+                        held = state.get("held") or {}
+                        trace.append(
+                            [
+                                player["global_y"],
+                                player["origin_y"],
+                                held.get("count", 0),
+                            ]
+                        )
+                        if not held.get("count"):
+                            break
+                finally:
+                    call("mouse", "right", "up")
+            finally:
+                call("key", "space", "up")
+            call("wait", 28)
+            after = settle(call)
+            record(
+                "build-" + material,
+                ticks=after["ticks"] - start["ticks"],
+                trace=trace,
+                held=after.get("held"),
+                landed=after["player"],
+            )
+            assert Decimal(after["player"]["global_y"]) == base + 234
+            assert after["player"]["on_ground"] and int(after["player"]["origin_y"]) == base + 128
+            assert not (after.get("held") or {}).get("count")
+            inspect(call, base, material, "built")
+            call("key", "f3", "tap")
+            call("wait", 8)
+            call("screenshot", game.parent / (material + "-pillar.png"))
+            call("key", "f3", "tap")
+            call("wait", 4)
+        call("save")
+    with launch("restart") as (call, _, _sample):
+        assert not (settle(call).get("held") or {}).get("count")
+        for base, material in reversed(sites):
+            if base > 0:
+                command(call, "gamemode spectator")
+                command(call, f"tp @s 0.5 {base + 234} 0.5 0 90", 24)
+            assert Decimal(settle(call)["player"]["global_y"]) == base + 234
+            inspect(call, base, material, "reopened")
+
+
+def check_release(launch, settle, record, game):
+    """Release a shield and predict a drop before the origin acknowledgment."""
+    with launch("handoff", "--maxless") as (call, _, _sample):
+        # Exposes the authoritative holding state through the loopback test
+        # control API. The only connected client is the owner.
+        call("lan", "open", 0, "commands")
+        call("wait", 20)
+
+        def server():
+            (guest,) = call("lan", "status")["guests"]
+            return guest
+
+        path = game / "saves" / "Test" / "maxless" / "terrain.sqlite3"
+        for base, action, item in [
+            (0, "release", "shield"),
+            (128, "drop", "diamond 23"),
+        ]:
+            y = base + 223
+            for cmd in [
+                "gamemode spectator",
+                f"tp @s 0.5 {y} 0.5 0 0",
+                f"fill -3 {y} -3 3 {y + 9} 3 air",
+                f"fill -3 {y - 1} -3 3 {y - 1} 3 smooth_stone",
+                "gamemode creative",
+                f"item replace entity @s weapon.mainhand with minecraft:{item}",
+            ]:
+                call("command", cmd)
+                call("wait", 5)
+            call("wait", 12)
+            start = settle(call)
+            assert int(start["player"]["origin_y"]) == base
+            if action == "release":
+                call("mouse", "right", "down")
+                call("wait", 11)
+                assert server()["using"] and call("status")["using"]
+            else:
+                assert start["held"] == {"item": "minecraft:diamond", "count": 23}
+            db = sqlite3.connect(path.as_uri() + "?mode=rw", uri=True)
+            try:
+                db.execute("BEGIN IMMEDIATE")
+                call("key", "space", "down")
+                try:
+                    call("wait", 14)
+                    at_edge = call("status")["player"]
+                    if action == "release":
+                        call("mouse", "right", "up")
+                    else:
+                        call("key", "q", "tap")
+                    call("wait", 4)
+                    pending = call("status")
+                finally:
+                    db.rollback()
+                    call("key", "space", "up")
+            finally:
+                db.close()
+            call("wait", 42)
+            after = settle(call)
+            guest = server()
+            record(
+                action,
+                edge_y=at_edge["global_y"],
+                old_origin=at_edge["origin_y"],
+                new_origin=guest["origin_y"],
+                predicted=pending["held"],
+                held=after["held"],
+                client_use=after["using"],
+                server_use=guest["using"],
+            )
+            assert int(at_edge["origin_y"]) == base and Decimal(at_edge["global_y"]) >= y + 1
+            assert int(guest["origin_y"]) == base + 128
+            assert not after["using"] and not guest["using"]
+            if action == "drop":
+                assert pending["held"]["count"] == 22
+                assert after["held"] == start["held"]
+        call("save")
+    with launch("after-drop") as (call, _, _sample):
+        assert settle(call)["held"] == {"item": "minecraft:diamond", "count": 23}
+
+
+def check_lodestone(launch, settle, capture, record):
+    """Bind by hand. Retain the target through a different origin and an item transfer."""
+    high = (1 << 207) + 224
+
+    def command(call, line):
+        call("command", line)
+        call("wait", 5)
+
+    def travel(call, y):
+        command(call, "gamemode spectator")
+        command(call, f"tp @s 0.5 {y} 2.5 180 29")
+        position = settle(call)["player"]
+        assert Decimal(position["global_y"]) == y
+        return int(position["origin_y"])
+
+    def probe(call, label, expected=True):
+        # Query the authoritative held stack. The client receives only
+        # the resulting block changes. Check an unrelated custom field too.
+        pos = settle(call)["player"]["position"]
+        assert call("status")["held"]["item"] == "minecraft:compass"
+        outcomes = []
+        for offset, path in [
+            (1, '"minecraft:lodestone_tracker".target'),
+            (2, '"minecraft:custom_data".preserve'),
+        ]:
+            command(call, f"setblock ~{offset} ~ ~ redstone_block")
+            command(
+                call,
+                f"execute if data entity @s SelectedItem.components.{path} "
+                f"run setblock ~{offset} ~ ~ emerald_block",
+            )
+            block = call("block", offset, int(pos[1]), 2)["block"]
+            assert block in ("minecraft:emerald_block", "minecraft:redstone_block")
+            outcomes.append(block == "minecraft:emerald_block")
+        record(label, linked=outcomes[0], custom_field=outcomes[1])
+        assert outcomes == [expected, True]
+
+    with launch("binding", "--maxless") as (call, _, _sample):
+        assert travel(call, 80) == 0
+        for line in [
+            "fill -3 80 -2 3 85 4 air",
+            "fill -3 79 -2 3 79 4 smooth_stone",
+            "setblock 0 80 0 lodestone",
+            "clear @s",
+            "item replace entity @s hotbar.0 with minecraft:compass[minecraft:custom_data={preserve:37}]",
+            "gamemode survival",
+        ]:
+            command(call, line)
+        call("select", 1)
+        call("look", 180, 29)
+        call("wait", 8)
+        capture(call, "binding")
+        call("mouse", "right", "click")
+        call("wait", 12)
+        probe(call, "bound")
+        assert travel(call, 224) == 128
+        probe(call, "still-bound-at-minus-48")
+        travel(call, high)
+        probe(call, "stone-unloaded")
+        command(call, "setblock ~-1 ~ ~ barrel")
+        command(
+            call,
+            "item replace block ~-1 ~ ~ container.0 from entity @s weapon.mainhand",
+        )
+        command(call, "clear @s")
+        call("save")
+    with launch("reopen") as (call, _, _sample):
+        position = settle(call)["player"]
+        assert Decimal(position["global_y"]) == high
+        command(
+            call,
+            "item replace entity @s weapon.mainhand from block ~-1 ~ ~ container.0",
+        )
+        command(call, "item replace block ~-1 ~ ~ container.0 with air")
+        probe(call, "returned-from-barrel")
+        assert travel(call, 224) == 128
+        command(call, "setblock 0 208 0 lodestone")
+        probe(call, "two-stones")
+        command(call, "setblock 0 80 0 air")
+        call("wait", 18)
+        probe(call, "broken-despite-decoy", False)
+
+
+def check_carry(launch, settle, capture, record, game, capacity):
+    """Fly across the old text boundary or into the last writable frame."""
     import gzip
     import struct
 
@@ -42,11 +300,28 @@ def check_carry(launch, settle, capture, record, game):
         ("up", "", 221.125, "space", "emerald_block", 92),
         ("down", "-", 34.5, "shift", "gold_block", 161),
     ]:
-        start = sign + "9" * 8189 + "872"
-        destination = sign + "1" + "0" * 8192
+        if capacity:
+            # Largest complete, aligned interval in 4,090 signed bytes.
+            limit = 1 << (4090 * 8 - 1)
+            end = -limit + 256 if sign else limit - 512
+            anchor = end + 128 if sign else end - 128
+            start = format(Decimal(anchor), "f")
+            destination = format(Decimal(end), "f")
+            assert len(destination.lstrip("-")) == 9850
+            assert -limit <= end - 192 <= end + 447 < limit
+            assert (end - 128 - 192 < -limit) if sign else (end + 128 + 447 >= limit)
+            value = (
+                b"\x07"
+                + key[1:]
+                + struct.pack(">I", 4090)
+                + anchor.to_bytes(4090, "big", signed=True)
+            )
+        else:
+            start = sign + "9" * 8189 + "872"
+            destination = sign + "1" + "0" * 8192
+            value = key + struct.pack(">H", len(start)) + start.encode("ascii")
         fixture = bytearray(initial)
         struct.pack_into(">d", fixture, at + 8, y)
-        value = key + struct.pack(">H", len(start)) + start.encode("ascii")
         player_file.write_bytes(gzip.compress(fixture.replace(key + b"\x00\x010", value)))
         with launch(label) as (call, _, _sample):
             before = settle(call)["player"]
@@ -68,6 +343,13 @@ def check_carry(launch, settle, capture, record, game):
             call("key", "f3", "tap")
             call("wait", 9)
             capture(call, label + "-carry")
+            if capacity:
+                call("command", "tp @s ~ ~" + sign + "10000 ~")
+                call("wait", 16)
+                rejected = settle(call)["player"]
+                assert rejected["origin_y"] == destination
+                assert rejected["global_y"] == after["global_y"]
+                record("guarded", direction=label, old_layer_preserved=True)
             call("save")
         # No edits between this point and restart. Compare every global digit.
         with launch(label + "-reload") as (call, _, _sample):
@@ -287,7 +569,7 @@ def check_motion(call, sample, capture, record):
     record("dismounted")
 
 
-def check_cruise(call, sample, settle, capture, record, measure, process):
+def check_cruise(call, sample, settle, capture, record, measure, process, expedition):
     """Fly continuously through multiple levels without teleporting between samples."""
     call("command", "gamemode spectator")
     call("command", "tp @s 0.5 100 0.5 -35 20")
@@ -296,18 +578,24 @@ def check_cruise(call, sample, settle, capture, record, measure, process):
     call("command", "setblock 2 100 0 minecraft:amethyst_block")
     call("command", "effect give @s minecraft:night_vision 1800 0 true")
     call("wait", 15)
+    # Turn the normal spectator wheel up to its in-game limit. Shorter
+    # script batches keep each control response below the transport budget.
+    if expedition:
+        call("scroll-at", 100, 100, 36)
+        call("wait", 8)
     measure(call, process, "initial")
+    legs = (7, 14, 7) if expedition else (2, 3, 1)
     for name, key, count in [
-        ("descent", "shift", 2),
-        ("ascent", "space", 3),
-        ("return", "shift", 1),
+        ("descent", "shift", legs[0]),
+        ("ascent", "space", legs[1]),
+        ("return", "shift", legs[2]),
     ]:
         start = time.perf_counter()
         rows = []
         call("key", key, "down")
         try:
             for part in range(count):
-                trace = sample(f"{name}-{part}", 560)
+                trace = sample(f"{name}-{part}", 240 if expedition else 560)
                 rows.extend(trace)
         finally:
             call("key", key, "up")
@@ -326,6 +614,8 @@ def check_cruise(call, sample, settle, capture, record, measure, process):
             seconds=elapsed,
             ticks=rows[-1]["tick"] - rows[0]["tick"],
         )
+        if expedition:
+            assert (rows[-1]["y"] - rows[0]["y"]) * sign > 600 * count
         assert len(edges) >= count * 2, "Not enough continuous transitions"
         assert all(b["origin"] - a["origin"] == sign * 128 for a, b in edges), edges
         assert all(row["chunks"] > 0 and -192 <= row["y"] - row["origin"] < 448 for row in rows)
@@ -694,24 +984,15 @@ def run(args):
     out.mkdir(exist_ok=False, parents=True)
     game = out / "game"
     game.mkdir()
-    fps = (
-        "maxFps:30\n"
-        if args.mode
-        in (
-            "motion",
-            "bounded",
-            "cruise",
-            "checkpoint",
-            "stall",
-            "survival",
-            "construction",
-            "carry",
-            "facing",
-        )
-        else ""
-    )
+    ordinary = args.mode in ("baseline", "vanilla")
+    fps = "" if ordinary or args.mode == "maxless" else "maxFps:30\n"
     (game / "options.txt").write_text(f"version:5023\ntutorialStep:none\n{fps}", encoding="utf8")
-    report = {"mode": args.mode, "seed": args.seed, "distance": args.distance, "observations": []}
+    report = {
+        "mode": args.mode,
+        "seed": args.seed,
+        "distance": args.distance,
+        "observations": [],
+    }
 
     def record(name, **fields):
         report["observations"].append(dict(name=name, **fields))
@@ -732,7 +1013,7 @@ def run(args):
     @contextmanager
     def launch(name, *options):
         home = Path(tempfile.mkdtemp(prefix=name + "-", dir=out))
-        env = isolated_environment(home)
+        env = game_env(home)
         endpoint = home / "control.json"
         cmd = [
             client,
@@ -765,7 +1046,12 @@ def run(args):
             def call(*words, timeout=120):
                 command = [ctl, "--socket", endpoint, *map(str, words)]
                 result = subprocess.run(
-                    command, cwd=game, env=env, capture_output=True, check=False, timeout=timeout
+                    command,
+                    cwd=game,
+                    env=env,
+                    capture_output=True,
+                    check=False,
+                    timeout=timeout,
                 )
                 lines = result.stdout.decode("utf8").strip().splitlines()
                 if not lines:
@@ -826,18 +1112,7 @@ def run(args):
                     player=status.get("player"),
                     screen=status.get("screen"),
                 )
-                if args.mode not in (
-                    "maxless",
-                    "motion",
-                    "bounded",
-                    "cruise",
-                    "checkpoint",
-                    "stall",
-                    "survival",
-                    "construction",
-                    "carry",
-                    "facing",
-                ):
+                if ordinary:
                     assert "global_y" not in status["player"]
                 else:
                     assert "global_y" in status["player"]
@@ -894,7 +1169,8 @@ def run(args):
 
             values = [ctypes.c_uint64() for _ in range(4)]
             if ctypes.windll.kernel32.GetProcessTimes(
-                wintypes.HANDLE(int(process._handle)), *(ctypes.byref(v) for v in values)
+                wintypes.HANDLE(int(process._handle)),
+                *(ctypes.byref(v) for v in values),
             ):
                 return (values[2].value + values[3].value) / 10_000_000
             return None
@@ -921,7 +1197,9 @@ def run(args):
             counters = Memory()
             counters.cb = ctypes.sizeof(counters)
             if ctypes.windll.psapi.GetProcessMemoryInfo(
-                wintypes.HANDLE(int(process._handle)), ctypes.byref(counters), counters.cb
+                wintypes.HANDLE(int(process._handle)),
+                ctypes.byref(counters),
+                counters.cb,
             ):
                 rss = counters.resident
         gpu = None
@@ -948,25 +1226,33 @@ def run(args):
             stats=bench,
         )
 
-    if args.mode == "carry":
-        return check_carry(launch, settle, capture, record, game)
+    if args.mode == "pillars":
+        return check_pillars(launch, settle, record, game)
+    if args.mode == "release":
+        return check_release(launch, settle, record, game)
+    if args.mode == "lodestone":
+        return check_lodestone(launch, settle, capture, record)
+    if args.mode in ("carry", "capacity"):
+        return check_carry(launch, settle, capture, record, game, args.mode == "capacity")
     if args.mode == "facing":
         return check_facing(launch, settle, record)
     if args.mode == "construction":
         return check_construction(launch, settle, capture, record)
     if args.mode == "checkpoint":
         return check_checkpoint(launch, settle, interrupt, record)
-    options = (
-        ["--maxless"]
-        if args.mode
-        in ("maxless", "motion", "bounded", "cruise", "checkpoint", "stall", "survival")
-        else []
-    )
+    options = [] if ordinary else ["--maxless"]
     if args.mode == "motion":
         options.extend(["--maxless-spacing", "4096"])
     if args.mode == "bounded":
         options.extend(
-            ["--maxless-floor", "-512", "--maxless-ceiling", "512", "--maxless-spacing", "512"]
+            [
+                "--maxless-floor",
+                "-512",
+                "--maxless-ceiling",
+                "512",
+                "--maxless-spacing",
+                "512",
+            ]
         )
     with launch("first", *options) as (call, process, sample):
         if args.mode in ("baseline", "vanilla"):
@@ -984,8 +1270,17 @@ def run(args):
         if args.mode == "stall":
             check_stall(call, sample, settle, record, game)
             return
-        if args.mode == "cruise":
-            check_cruise(call, sample, settle, capture, record, measure, process)
+        if args.mode in ("cruise", "expedition"):
+            check_cruise(
+                call,
+                sample,
+                settle,
+                capture,
+                record,
+                measure,
+                process,
+                args.mode == "expedition",
+            )
             return
         if args.mode == "motion":
             check_motion(call, sample, capture, record)
@@ -1225,11 +1520,16 @@ def main():
             "motion",
             "bounded",
             "cruise",
+            "expedition",
             "checkpoint",
             "stall",
             "survival",
             "construction",
+            "release",
+            "lodestone",
             "carry",
+            "capacity",
+            "pillars",
             "facing",
         ],
         help="checkpoint abruptly stops its own isolated child after two vertical handoffs",
