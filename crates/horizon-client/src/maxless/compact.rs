@@ -177,6 +177,114 @@ pub(super) fn position(origin: &BigInt, local: f64, decimals: usize) -> Option<S
     Some(format!("{prefix}.{fraction:0digits$}"))
 }
 
+/// A typed power remains recognizable after flying into a different frame.
+/// The low limb of the magnitude is either an excess above a single high
+/// bit, or the end of a borrow through every higher limb. Reject a partial
+/// run, even when the first and last words happen to look like a power.
+fn near_power(origin: &BigInt) -> Option<(u64, i128)> {
+    if origin.bits() <= 192 {
+        return None;
+    }
+    let mut limbs = origin.iter_u64_digits();
+    let low = i128::from(limbs.next()?);
+    let high = limbs.next_back()?;
+    let (exponent, offset) = match limbs.next()? {
+        0 if high.is_power_of_two() && limbs.all(|x| x == 0) => (origin.bits() - 1, low),
+        u64::MAX if high & high.wrapping_add(1) == 0 && limbs.all(|x| x == u64::MAX) => {
+            (origin.bits(), low - (1i128 << 64))
+        }
+        _ => return None,
+    };
+    let signed = if origin.sign() == num_bigint::Sign::Minus {
+        -offset
+    } else {
+        offset
+    };
+    Some((exponent, signed))
+}
+
+/// The debug pane shows an exact signed offset where possible. Inspect the
+/// limbs once for the camera's position, block and section lines. Copy
+/// commands and control coordinates use the full address independently.
+pub(crate) struct Overlay<'a> {
+    origin: &'a BigInt,
+    power: Option<(u64, i128)>,
+}
+
+impl<'a> Overlay<'a> {
+    pub(crate) fn new(origin: &'a BigInt) -> Self {
+        Self {
+            origin,
+            power: near_power(origin),
+        }
+    }
+
+    pub(crate) fn position(&self, local: f64) -> String {
+        self.height(local, 5, 0)
+    }
+
+    pub(crate) fn block(&self, local: i32) -> String {
+        self.height(f64::from(local), 0, 0)
+    }
+
+    pub(crate) fn section(&self, local: i32) -> String {
+        self.height(f64::from(local), 0, 4)
+    }
+
+    fn height(&self, local: f64, decimals: usize, shift: u32) -> String {
+        if !local.is_finite() {
+            return local.to_string();
+        }
+        let origin = self.origin;
+        let bits = origin.bits().saturating_sub(u64::from(shift));
+        const DECIMAL_BITS: u64 = (super::INPUT_DIGITS as u64 * 100_000).div_ceil(30_103);
+        if self.power.is_none() && bits <= DECIMAL_BITS {
+            let section;
+            let base = if shift == 0 {
+                origin
+            } else {
+                section = origin >> shift;
+                &section
+            };
+            let number = super::global_y(base, local, decimals);
+            return super::abbreviated_y(&number).unwrap_or(number);
+        }
+
+        let scale = 10_i128.pow(decimals as u32);
+        let delta = i128::from((local * scale as f64).round() as i64);
+        let negative = origin.sign() == num_bigint::Sign::Minus;
+        let value = |amount: i128| {
+            let whole = amount / scale;
+            if decimals == 0 {
+                whole.to_string()
+            } else {
+                let part = amount % scale;
+                format!("{whole}.{part:0decimals$}")
+            }
+        };
+        if let Some((power, offset)) = self.power {
+            let sign = if negative { "-" } else { "" };
+            let exponent = power - u64::from(shift);
+            let change = (offset >> shift) * scale + delta;
+            if change == 0 && decimals == 0 {
+                return format!("{sign}2^{exponent}");
+            }
+            let op = if change < 0 { '-' } else { '+' };
+            return format!("{sign}2^{exponent}{op}{}", value(change.abs()));
+        }
+
+        // Outside both power neighborhoods a local move preserves the sign
+        // and bit count. Show the distance above a 65,536-unit boundary.
+        // The bottom 20 bits suffice even for a signed section coordinate.
+        let sign = if negative { "-" } else { "+" };
+        let low = origin.iter_u32_digits().next().unwrap_or_default();
+        let signed = if negative { low.wrapping_neg() } else { low };
+        let offset =
+            (i128::from((signed >> shift) as u16) * scale + delta).rem_euclid(65536 * scale);
+        format!("{sign}{bits} bits @{}", value(offset))
+    }
+}
+
 /// Keep the full signed integer recoverable for control programs without
 /// requesting a multi-million digit base-10 conversion from the game loop.
 pub fn status(row: &mut serde_json::Value, origin: &BigInt) {
@@ -190,6 +298,63 @@ pub fn status(row: &mut serde_json::Value, origin: &BigInt) {
 mod tests {
     use super::*;
     use crate::maxless::{SHAPE, position_y};
+
+    #[test]
+    fn maxless_overlay_shows_the_scale_direction_borrows_and_rounding() {
+        for bits in [
+            193usize, 207, 225, 255, 256, 257, 13_608, 107_999, 108_000, 8_388_607,
+        ] {
+            let magnitude = BigInt::from(1u8) << bits;
+            for sign in [-1i32, 1] {
+                let signed = &magnitude * sign;
+                let prefix = if sign < 0 { "-" } else { "" };
+                let base = format!("{prefix}2^{bits}");
+                for offset in [-448i32, -128, 0, 192, 65536] {
+                    let origin = &signed + offset;
+                    let here = -f64::from(offset);
+                    let view = Overlay::new(&origin);
+                    assert_eq!(
+                        view.section(-offset / 16),
+                        format!("{prefix}2^{}", bits - 4)
+                    );
+                    assert_eq!(
+                        view.section(-offset / 16 - 1),
+                        format!("{prefix}2^{}-1", bits - 4)
+                    );
+                    assert_eq!(view.block(-offset), base);
+                    assert_eq!(view.block(-offset - 1), format!("{base}-1"));
+                    assert_eq!(view.position(here + 0.125), format!("{base}+0.12500"));
+                    assert_eq!(view.position(here - 0.125), format!("{base}-0.12500"));
+                    assert_eq!(view.position(here - 0.000001), format!("{base}+0.00000"));
+                    assert_eq!(view.position(here + 0.999999), format!("{base}+1.00000"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn maxless_overlay_does_not_promise_a_power_when_a_middle_bit_differs() {
+        let y = (BigInt::from(1u8) << 108_000usize) + (BigInt::from(1u8) << 128usize);
+        assert_eq!(
+            Overlay::new(&y).position(-0.125),
+            "+108001 bits @65535.87500"
+        );
+        assert_eq!(
+            Overlay::new(&(-&y)).position(0.125),
+            "-108001 bits @0.12500"
+        );
+        assert_eq!(Overlay::new(&(-&y)).block(-1), "-108001 bits @65535");
+        assert_eq!(
+            Overlay::new(&(&y - 16)).position(15.999999),
+            "+108001 bits @0.00000"
+        );
+        assert_eq!(
+            Overlay::new(&(-&y - 16i32)).section(0),
+            "-107997 bits @65535"
+        );
+        let gap = (BigInt::from(1u8) << 108_000usize) - (BigInt::from(1u8) << 128usize);
+        assert_eq!(Overlay::new(&gap).block(0), "+108000 bits @0");
+    }
 
     #[test]
     fn maxless_log_identifies_neighboring_frames_without_decimal_expansion() {

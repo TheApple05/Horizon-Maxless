@@ -251,12 +251,6 @@ pub fn position(
     position_with_origin(pos, yaw, pitch, dimension, forced, None)
 }
 
-/// Keep X/Z and the changing low digits readable for addresses wider
-/// than the debug pane. Copy position and control outputs retain every digit.
-fn display_height(number: String) -> String {
-    crate::maxless::abbreviated_y(&number).unwrap_or(number)
-}
-
 /// The translated Y, block and section are formatted as integers before any
 /// display conversion. Section-relative offsets agree at every aligned origin.
 pub fn position_with_origin(
@@ -270,20 +264,15 @@ pub fn position_with_origin(
     let block = pos.map(|v| v.floor() as i32);
     let (cx, sy, cz) = (block[0] >> 4, block[1] >> 4, block[2] >> 4);
     let (y, block_line, chunk_line) = match origin {
-        Some(origin) => (
-            display_height(crate::maxless::global_y(origin, pos[1], 5)),
-            format!(
-                "Block: {} {} {}",
-                block[0],
-                display_height(crate::maxless::compact::block(&(origin + block[1]))),
-                block[2]
-            ),
-            // Maxless sections are not in Anvil region files.
-            format!(
-                "Chunk: {cx} {} {cz}",
-                display_height(crate::maxless::compact::block(&((origin >> 4usize) + sy)))
-            ),
-        ),
+        Some(origin) => {
+            let view = crate::maxless::compact::Overlay::new(origin);
+            (
+                view.position(pos[1]),
+                format!("Block: {} {} {}", block[0], view.block(block[1]), block[2]),
+                // Maxless sections are not in Anvil region files.
+                format!("Chunk: {cx} {} {cz}", view.section(sy)),
+            )
+        }
         None => (
             java_number::format_fixed(pos[1], 5),
             format!("Block: {} {} {}", block[0], block[1], block[2]),
@@ -454,7 +443,7 @@ pub fn state_lines_with_origin<'a>(
     let heading = match origin {
         Some(o) => format!(
             "{UNDERLINE}{prefix}: {x}, {}, {z}",
-            display_height(crate::maxless::compact::block(&(o + y)))
+            crate::maxless::compact::Overlay::new(o).block(y)
         ),
         None => format!("{UNDERLINE}{prefix}: {x}, {y}, {z}"),
     };
