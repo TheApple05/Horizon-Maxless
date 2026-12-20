@@ -99,7 +99,7 @@ impl Daylight {
 
 impl Terrain {
     /// Inclusive local block Y of the sky plane controlling the top of this
-    /// window. A value below 320 means no saved overhead sections are needed.
+    /// window. A value within the window requires no saved overhead sections.
     pub fn sky_probe_end(&self) -> i32 {
         self.daylight.scan_top
     }
@@ -115,8 +115,8 @@ impl Terrain {
     }
 
     /// Saved sections are complete replacements (including excavated air)
-    /// keyed by local section Y (the first section above this frame is 20).
-    /// The iterator may be sparse and need only span 320..=sky_probe_end().
+    /// keyed by local section Y, starting just above this frame.
+    /// Only sections up to and including the sky plane can affect the result.
     pub fn attach_sky_with(
         &self,
         chunk: &mut Chunk,
@@ -135,7 +135,14 @@ impl Terrain {
         let d = &self.daylight;
         let mut sections = BTreeMap::new();
         for (offset, neighbor) in &d.above {
-            let generated = neighbor.base_column(chunk.x, chunk.z);
+            // Only the sections up to this belt's daylight plane can affect a ray.
+            let end = (d.scan_top - offset).div_euclid(16) * 16 + 16;
+            let generated = if end > MAX {
+                neighbor.base_column(chunk.x, chunk.z)
+            } else {
+                let probe = ColumnLayout::new(MIN, end - MIN).expect("aligned sky probe");
+                neighbor.generate_band::<true>(chunk.x, chunk.z, probe)
+            };
             for (i, section) in generated.sections.into_iter().enumerate() {
                 let sy = (offset + MIN) / 16 + i as i32;
                 if sy * 16 <= d.scan_top && !section.is_uniform(0) {
@@ -144,7 +151,7 @@ impl Terrain {
             }
         }
         for (sy, section) in overrides {
-            if (20..=d.scan_top.div_euclid(16)).contains(&sy) {
+            if ((MAX + 1) / 16..=d.scan_top.div_euclid(16)).contains(&sy) {
                 sections.insert(sy, section);
             }
         }
@@ -221,13 +228,15 @@ mod tests {
 
     #[test]
     fn saved_out_of_frame_roof_only_blocks_its_own_lanes() {
-        let t = terrain(0);
-        assert_eq!(t.sky_probe_end(), 358);
+        let origin = 319 - MAX; // keep the first sky plane above the receiver
+        let t = terrain(origin);
+        assert_eq!(t.sky_probe_end(), 358 - origin);
         let mut c = t.column(0, 0);
         assert_eq!(c.sky_frame.as_ref().unwrap().above(8, 8), Some(0));
         let mut roof = Section::default();
-        roof.set(crate::chunk::index(8, 336, 8), 1);
-        t.install_sky(&mut c, [(21, Arc::new(roof))], |_, b| b != 0);
+        let y = 336 - origin;
+        roof.set(crate::chunk::index(8, y, 8), 1);
+        t.install_sky(&mut c, [(y / 16, Arc::new(roof))], |_, b| b != 0);
         let frame = c.sky_frame.as_ref().unwrap();
         assert_eq!(frame.above(8, 8), None);
         assert_eq!(frame.above(9, 8), Some(0));
@@ -235,7 +244,7 @@ mod tests {
 
     #[test]
     fn excavating_an_offscreen_generated_island_reopens_the_light_path() {
-        let t = terrain(128);
+        let t = terrain(447 - MAX); // below the second island belt
         let (x, z) = t
             .daylight
             .above
@@ -257,7 +266,7 @@ mod tests {
         let air = Arc::new(Section::default());
         t.install_sky(
             &mut c,
-            (20..=t.sky_probe_end() / 16).map(|sy| (sy, Arc::clone(&air))),
+            ((MAX + 1) / 16..=t.sky_probe_end() / 16).map(|sy| (sy, Arc::clone(&air))),
             |_, b| b != 0,
         );
         assert_eq!(c.sky_frame.as_ref().unwrap().above(x, z), Some(0));
