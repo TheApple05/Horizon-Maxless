@@ -206,11 +206,20 @@ fn maxless_only_dependent_ticks_wait_for_a_hidden_support_or_destination() {
     game.world.chunks.insert((0, 0), Arc::new(chunk));
     game.sync_tick_chunks();
     game.update_chunk_tickets();
+    let key = ChunkPos::new(0, 0);
+    // Registration keeps the saved records pending until the chunk becomes
+    // ticking. Run the same unpack step that precedes scheduled work in play.
+    game.world.game_time += 1;
+    game.start_ticking_chunks();
+    assert_eq!(
+        game.block_ticks.blocks.chunk(key).unwrap().queued().len(),
+        scheduled.len()
+    );
     for _ in 0..8 {
-        game.world.game_time += 1;
         game.tick_scheduled().unwrap();
+        game.world.game_time += 1;
     }
-    let queue = game.block_ticks.blocks.chunk(ChunkPos::new(0, 0)).unwrap();
+    let queue = game.block_ticks.blocks.chunk(key).unwrap();
     let pending = queue.pack(game.world.game_time);
     assert_eq!(pending.len(), 8, "{pending:?}");
     assert_eq!(queue.deferred().len(), 8);

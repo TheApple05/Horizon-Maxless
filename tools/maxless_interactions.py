@@ -565,10 +565,17 @@ def dive(launch, settle, record, capture):
             samples.append((y, int(p["origin_y"]) - base, p["velocity"][1], fall))
             if y < -35:
                 break
-        call("look", 0, -50)
-        call("wait", 16)
-        recovered = distance()
-        record("pull-up", flight=samples, recovered=recovered)
+        call("look", 0, -40)
+        climb = []
+        for _ in range(10):
+            call("wait", 4)
+            recovered = distance()
+            p = call("status")["player"]
+            climb.append((p["velocity"][1], recovered, p["on_ground"]))
+            if recovered < 4 and p["velocity"][1] > -0.5:
+                break
+        record("pull-up", flight=samples, climb=climb, recovered=recovered)
+        assert climb[-1][0] > -0.5 and not any(row[2] for row in climb), climb
         assert samples[0][1] == 0 and samples[-1][1] == -128, samples
         assert all(row[2] < -0.5 for row in samples), samples
         assert all(a[3] <= b[3] for a, b in itertools.pairwise(samples)), samples
