@@ -179,7 +179,7 @@ class Client:
         )
         return answer
 
-    def snapshot(self):
+    def read_position(self):
         status = self.call("status")
         player = status.get("player") or {}
         self.last = {
@@ -188,6 +188,15 @@ class Client:
         }
         self.last.update({k: player.get(k) for k in ("position", "origin_y", "global_y")})
         self.last["loaded"] = (status.get("server") or {}).get("loaded")
+        return self.last
+
+    def snapshot(self):
+        self.read_position()
+        if self.args.scenario == "portals" and self.last["dimension"] in (
+            "minecraft:the_nether",
+            "minecraft:the_end",
+        ):
+            return self.last
         origin, y = self.last["origin_y"], self.last["global_y"]
         check(
             isinstance(origin, str)
@@ -642,8 +651,122 @@ def command_travel(pair):
     tracking(pair, False)
 
 
+def portal_travel(report):
+    """The host pins Y 100. The peer's high return portal must be reopened from disk."""
+    y = 2**65 + 117
+    end_y = -(2**66) + 105
+
+    def observe(game):
+        row = game.read_position()
+        check(row["screen"] not in ("title", "disconnected"), "Lost the connection during travel")
+        return row
+
+    def arrival(game, dimension, y=None):
+        def landed(row):
+            return (
+                row["dimension"] == "minecraft:" + dimension
+                and row["screen"] == "playing"
+                and row["position"]
+                and row["chunks"]
+                and not row["terrain_loading"]
+                and row["loaded"] is not False
+                and not row["pending_chunks"]
+                and (
+                    y is None
+                    or (row["global_y"] is not None and abs(Decimal(row["global_y"]) - y) <= EPS)
+                )
+            )
+
+        state = wait_for(dimension, lambda: observe(game), landed, game.args.timeout)
+        if dimension != "overworld":
+            check(
+                state["origin_y"] is None and state["global_y"] is None,
+                "A non-Maxless dimension applied an Overworld height",
+            )
+        report.record("portal-arrival", player=game.name, state=state)
+        return state
+
+    def mode(game, value):
+        game.command("gamemode " + value)
+        wait_for(
+            value,
+            lambda: game.call("state").get("gamemode"),
+            lambda v: v == value,
+            game.args.timeout,
+        )
+
+    def site(game, height, kind):
+        mode(game, "spectator")
+        game.command(f"tp @s 0.5 {height} 4.5 180 0")
+        arrival(game, "overworld", height)
+        game.call("wait", 20)
+        game.command("fill ~-3 ~ ~-6 ~3 ~4 ~1 air")
+        game.command("fill ~-3 ~-1 ~-6 ~3 ~-1 ~1 smooth_stone")
+        if kind == "nether":
+            game.command("fill ~-1 ~-1 ~-4 ~2 ~3 ~-4 obsidian")
+            game.command("fill ~ ~ ~-4 ~1 ~2 ~-4 minecraft:nether_portal[axis=x]")
+            game.command("spawnpoint @s ~ ~ ~")
+        else:
+            game.command("fill ~-1 ~ ~-5 ~1 ~ ~-3 end_portal")
+        markers((game,), [(height, kind + "_portal")])
+        mode(game, "creative")
+        game.call("wait", 6)
+        game.command("tp @s ~ ~ ~-4")
+
+    with connected(report, "first") as pair:
+        host, peer = pair
+        mode(host, "spectator")
+        host.teleport("100")
+        arrival(host, "overworld", 100)
+        host.write(117, "diamond_block")
+        markers((host,), [(117, "diamond_block")])
+        site(peer, y, "nether")
+        exit_pos = arrival(peer, "the_nether")["position"]
+        peer.call("wait", 24)
+        peer.capture("nether")
+        mode(peer, "spectator")
+        peer.command("tp @s ~ ~ ~3")
+        peer.call("wait", 32)
+        arrival(peer, "the_nether")
+        markers((host,), [(117, "diamond_block")])
+        report.data["stages"]["enter-nether"] = "passed"
+
+    with connected(report, "restart") as pair:
+        host, peer = pair
+        arrival(host, "overworld", 100)
+        arrival(peer, "the_nether")
+        peer.call("wait", 24)
+        x, local_y, z = exit_pos
+        peer.command(f"tp @s {x} {local_y} {z}")
+        peer.call("wait", 6)
+        mode(peer, "creative")
+        arrival(peer, "overworld", y)
+        markers(pair, [(117, "diamond_block"), (y, "nether_portal")])
+        peer.capture("returned")
+        report.data["stages"]["return-from-nether"] = "passed"
+        # Retire the high window again. The End exit must find the personal
+        # point at Y 2^65 + 117, including through the first credits screen.
+        site(peer, end_y, "end")
+        arrival(peer, "the_end")
+        peer.call("wait", 55)
+        peer.command("setblock 101 49 0 end_portal")
+        peer.call("wait", 10)
+        peer.command("tp @s 101.5 49 0.5")
+        wait_for(
+            "credits", lambda: observe(peer)["screen"], lambda s: s == "win", peer.args.timeout
+        )
+        peer.call("key", "escape", "tap")
+        last = arrival(peer, "overworld", y)
+        check(abs(last["position"][2] - 4.5) < 0.05, "End exit lost the personal spawn")
+        markers(pair, [(117, "diamond_block"), (y, "nether_portal")])
+        peer.capture("after-credits")
+        report.data["stages"]["end-credits"] = "passed"
+
+
 def exercise(report):
     chosen = report.args.scenario
+    if chosen == "portals":
+        return portal_travel(report)
     with connected(report, "first") as pair:
         report.data["stages"]["login"] = "passed"
         if not report.stage("shared-edit", pair, lambda: prepare(pair)):
@@ -701,10 +824,10 @@ def main():
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument(
         "--scenario",
-        choices=("all", "nearby", "split"),
+        choices=("all", "nearby", "split", "portals"),
         default="all",
         help="nearby checks joint flight, split checks distant edits and reunion. "
-        "Every run checks a shared marker and reopens the save.",
+        "Portals pins one player at spawn during a second player's Nether and End trips.",
     )
     parser.add_argument("--seed", type=int, default=671233)
     parser.add_argument("--distance", type=int, default=3)
