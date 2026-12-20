@@ -29,6 +29,7 @@ mod events;
 pub use events::BlockEvents;
 #[cfg(test)]
 mod native_tests;
+mod observer;
 mod page;
 mod raids;
 mod slabs;
@@ -87,6 +88,7 @@ pub struct Store {
     sky_end: i32,
     reader: Mutex<Connection>,
     writer: Mutex<Connection>,
+    observer: observer::Observer,
     failure: OnceLock<String>,
     restore: Box<Restore>,
 }
@@ -137,9 +139,10 @@ fn connect(path: &Path) -> Result<Connection> {
 /// any part of the generator must never combine two incompatible terrains.
 fn identity(seed: i64, window: &Window) -> Result<Vec<u8>> {
     let recipe = Window {
+        world_id: window.world_id,
         origin: BigInt::ZERO,
         spawn_origin: BigInt::ZERO,
-        ..window.clone()
+        settings: window.settings.clone(),
     };
     let tag = nbt::Tag::compound([
         ("DataVersion", nbt::Tag::Int(horizon_world::DATA_VERSION)),
@@ -158,8 +161,13 @@ fn identity(seed: i64, window: &Window) -> Result<Vec<u8>> {
     )?)
 }
 
-fn verified_connection(path: &Path, seed: i64, window: &Window) -> Result<Connection> {
+fn verified_connection(path: &Path, expected: &[u8]) -> Result<Connection> {
     let db = connect(path)?;
+    verify_database(&db, path, expected)?;
+    Ok(db)
+}
+
+fn verify_database(db: &Connection, path: &Path, expected: &[u8]) -> Result<()> {
     let application: i32 = db.query_row("PRAGMA application_id", [], |r| r.get(0))?;
     let version: i32 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if application == APPLICATION && version == 2 {
@@ -173,13 +181,13 @@ fn verified_connection(path: &Path, seed: i64, window: &Window) -> Result<Connec
     {
         return Err(format!("unsupported or damaged Maxless store at {}", path.display()).into());
     }
-    verify_identity(&db, seed, window)?;
+    verify_stored_identity(db, expected)?;
     db.prepare("SELECT kind, bottom, x, z, payload FROM slabs LIMIT 0")?;
     db.prepare("SELECT id, prefix, crc FROM prefixes LIMIT 0")?;
     if matches!(version, FORMAT | SPARSE_FORMAT) {
-        verify_lookup(&db)?;
+        verify_lookup(db)?;
     }
-    Ok(db)
+    Ok(())
 }
 
 fn verify_lookup(db: &Connection) -> Result<()> {
@@ -216,9 +224,13 @@ fn prepare_writer(db: &mut Connection, seed: i64, window: &Window) -> Result<()>
 }
 
 fn verify_identity(db: &Connection, seed: i64, window: &Window) -> Result<()> {
+    verify_stored_identity(db, &identity(seed, window)?)
+}
+
+fn verify_stored_identity(db: &Connection, expected: &[u8]) -> Result<()> {
     let matches: bool = db.query_row(
         "SELECT EXISTS (SELECT 1 FROM world WHERE id=1 AND identity=?1)",
-        [identity(seed, window)?],
+        [expected],
         |row| row.get(0),
     )?;
     if !matches {
@@ -288,7 +300,11 @@ impl Store {
 
     /// Validate on world entry even when the Overworld hasn't opened yet.
     pub fn verify_world(world_root: &Path, seed: i64, window: &Window) -> Result<()> {
-        verified_connection(&world_root.join(DIRECTORY).join(FILE), seed, window).map(drop)
+        verified_connection(
+            &world_root.join(DIRECTORY).join(FILE),
+            &identity(seed, window)?,
+        )
+        .map(drop)
     }
 
     pub fn open(
@@ -343,8 +359,9 @@ impl Store {
     ) -> Result<Self> {
         let origin = &window.origin;
         super::check_frame(origin)?;
-        let path = world_root.join(DIRECTORY).join(FILE);
-        let mut writer = verified_connection(&path, seed, window)?;
+        let path = std::path::absolute(world_root.join(DIRECTORY).join(FILE))?;
+        let expected = identity(seed, window)?;
+        let mut writer = verified_connection(&path, &expected)?;
         prepare_writer(&mut writer, seed, window)?;
         // Bind these BigInts once per window. The reader needs only the
         // active slots and the short interval to the next daylight plane.
@@ -367,7 +384,7 @@ impl Store {
             }
             pages
         };
-        let reader = verified_connection(&path, seed, window)?;
+        let reader = verified_connection(&path, &expected)?;
         reader.execute_batch(
             "CREATE TEMP TABLE frame (slot INTEGER PRIMARY KEY, bottom BLOB NOT NULL, live INTEGER NOT NULL)",
         )?;
@@ -387,6 +404,7 @@ impl Store {
             sky_end,
             reader: Mutex::new(reader),
             writer: Mutex::new(writer),
+            observer: observer::Observer::new(path, expected),
             failure: OnceLock::new(),
             restore: Box::new(restore),
         })
