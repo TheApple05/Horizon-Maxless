@@ -82,7 +82,7 @@ impl Game<'_> {
     /// 20th tick wears the glider by one, and every 10th is an
     /// `elytra_glide` game event. Entity.checkFallDistanceAccumulation runs
     /// first: a glide that isn't diving keeps the fall distance at 1.
-    pub(in crate::game) fn guest_glide_tick(&mut self, conn: u32, fell: f64) {
+    pub(in crate::game) fn guest_glide_tick(&mut self, conn: u32, fell: Option<f64>) {
         let Some(creative) = self.lan.as_mut().and_then(|host| {
             host.hub
                 .update_guest(conn, |g| {
@@ -97,7 +97,7 @@ impl Game<'_> {
                     }
                     let creative = g.creative();
                     if let Some(m) = g.motion.as_mut()
-                        && fell > -0.5
+                        && fell.is_some_and(|dy| dy > -0.5)
                         && m.fall_distance > 1.0
                     {
                         m.fall_distance = 1.0;

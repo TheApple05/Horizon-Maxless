@@ -46,7 +46,7 @@ fn glide(hand: usize, creative: bool, components: Option<&str>) -> u32 {
                 })
                 .unwrap();
             for _ in 0..20 {
-                game.guest_glide_tick(12, -1.0);
+                game.guest_glide_tick(12, Some(-1.0));
             }
             let g = game.lan.as_ref().unwrap().hub.guest(12).unwrap();
             let stack = if elytra {

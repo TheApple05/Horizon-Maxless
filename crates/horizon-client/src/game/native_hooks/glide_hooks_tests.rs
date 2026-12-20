@@ -169,16 +169,9 @@ mod tests {
                     })
                     .unwrap();
                 for _ in 0..20 {
-                    game.guest_glide_tick(12, -1.0);
+                    game.guest_glide_tick(12, Some(-1.0));
                 }
-                let damage = game
-                    .lan
-                    .as_ref()
-                    .unwrap()
-                    .hub
-                    .guest(12)
-                    .unwrap()
-                    .armor[1]
+                let damage = game.lan.as_ref().unwrap().hub.guest(12).unwrap().armor[1]
                     .as_ref()
                     .unwrap()
                     .damage;

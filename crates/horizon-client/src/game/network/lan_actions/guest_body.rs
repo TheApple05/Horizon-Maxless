@@ -73,6 +73,21 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+/// Only a fresh displacement can signal that a Maxless diver levelled out.
+/// The server can tick with no position during a hold. The confirmation
+/// itself commits a zero-length move, as can a change of view direction.
+fn glide_delta_y(g: &Guest) -> Option<f64> {
+    if g.fall_flying && g.maxless_origin.is_some() {
+        g.moves
+            .iter()
+            .rev()
+            .find(|m| m.from != m.to)
+            .map(|m| m.delta()[1])
+    } else {
+        Some(g.moves.last().map_or(0.0, |m| m.delta()[1]))
+    }
+}
+
 impl Game<'_> {
     /// The guest's body on the server each tick: ServerPlayer.tick's damage
     /// clock and Entity.baseTick's fluid phase (burning), then for each move
@@ -86,16 +101,10 @@ impl Game<'_> {
     pub(super) fn guest_server_tick(&mut self, conn: u32) {
         self.guest_replay(conn);
         self.guest_vehicle_tick(conn);
-        // The last move's fall stands in for the server's delta movement.
-        let Some(host) = self.lan.as_mut() else {
+        let Some(guest) = self.lan.as_ref().and_then(|host| host.hub.guest(conn)) else {
             return;
         };
-        let fell = host
-            .hub
-            .guest(conn)
-            .and_then(|g| g.moves.last().map(|m| m.delta()[1]))
-            .unwrap_or(0.0);
-        self.guest_glide_tick(conn, fell);
+        self.guest_glide_tick(conn, glide_delta_y(guest));
         let Some((moves, from_ground)) = self.lan.as_mut().and_then(|host| {
             host.hub.update_guest(conn, |g| {
                 let moves = std::mem::take(&mut g.moves);

@@ -529,6 +529,52 @@ def boosts(launch, settle, record, capture):
         assert not failed, failed
 
 
+def dive(launch, settle, record, capture):
+    """A continuous steep dive keeps accumulating through a shift until the pilot pulls up."""
+
+    def command(line, ticks=4):
+        call("command", line)
+        call("wait", ticks)
+
+    def distance():
+        command("data get entity @s fall_distance", 3)
+        message = call("chat-log", 1)["chat"][0]
+        return float(message.rsplit(" ", 1)[-1].removesuffix("d"))
+
+    base = (1 << 207) + 2048
+    with launch("dive", "--maxless", "--maxless-spacing", "4096") as (call, _, _):
+        command("difficulty peaceful")
+        command("gamemode spectator")
+        command("effect give @s minecraft:resistance 240 4 true")
+        command("item replace entity @s armor.chest with minecraft:elytra")
+        command(f"tp @s 0.5 {base + 145} 0.5 0 0", 24)
+        assert int(settle(call)["player"]["origin_y"]) == base
+        command("gamemode survival")
+        call("key", "space", "down")
+        call("wait", 1)
+        call("key", "space", "up")
+        call("wait", 3)
+        call("look", 0, 88)
+        command("data get entity @s FallFlying", 3)
+        assert call("chat-log", 1)["chat"][0].endswith(" 1b")
+        samples = []
+        for _ in range(25):
+            fall = distance()
+            p = call("status")["player"]
+            y = float(Decimal(p["global_y"]) - base)
+            samples.append((y, int(p["origin_y"]) - base, p["velocity"][1], fall))
+            if y < -35:
+                break
+        call("look", 0, -50)
+        call("wait", 16)
+        recovered = distance()
+        record("pull-up", flight=samples, recovered=recovered)
+        assert samples[0][1] == 0 and samples[-1][1] == -128, samples
+        assert all(row[2] < -0.5 for row in samples), samples
+        assert all(a[3] <= b[3] for a, b in itertools.pairwise(samples)), samples
+        assert samples[-1][3] > 125 and recovered < 4, (samples[-1], recovered)
+
+
 def far_terrain(launch, settle, record, capture):
     def cmd(text, ticks=8):
         call("command", text)
@@ -1849,6 +1895,7 @@ CHECKS = {
     "far-flight": far_flight,
     "far-terrain": far_terrain,
     "boosts": boosts,
+    "dive": dive,
     "waterfall": waterfall,
     "eyes": eyes,
     "biomes": biomes,

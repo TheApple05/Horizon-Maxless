@@ -110,6 +110,8 @@ A sleeping ender pearl has its own position, which may be far from its owner. Wh
 
 A one-step vertical move shares 512 of 640 blocks of height with the old view. The client can transfer confirmed sections and their render buffers in that overlap, discard stale jobs and continue moving while the server supplies fresh chunks. It clears unconfirmed data on a correction. Before waiting on disk the server tells the client to hold motion in the old view. A timeout prevents a lost update from freezing input indefinitely. For ordinary flight a small history of sent positions lets the client recognize a server position sampled before a slow save. The client still acknowledges the actual authoritative teleport. The server then validates subsequent movement. Explicit jumps, missing matches and large discrepancies use the new server position. For mounted crossings, a short grace period allows the replacement entity and seat to arrive.
 
+During an Elytra dive a tick can pass with no motion report, or just a zero-length confirmation. The server looks for a real displacement before it shortens accumulated fall distance for a level glide. Pulling up still works. A long dive is dangerous even if it crosses several windows.
+
 The server checks outward from the players for up to 841 columns in a 14-chunk radius. That covers the 12-chunk view and two streaming rings for a solo player. All players in the primary frame share one 64 MiB allowance for retained section data. This keeps existing section references alive until a worker consumes them or the frame is dropped. Complex or heavily edited columns can exhaust the allowance before reaching the outside ring. It reuses the overlap only after the outgoing writer saves. Saved edits take priority over the generated base, including air. The server can still pause on a busy disk. A larger view, slow storage or many active players can make that pause visible.
 
 ### Updates when a section returns
@@ -366,6 +368,7 @@ Use a new output directory for each additional scenario. For the optional damage
 | Singleplayer | `--mode pearls` | Throw a pearl at a 10,020-digit altitude, hold it in stasis with commands, save, restart and let it land |
 | Singleplayer | `--mode weather` or `--mode weather-belts` | Riptide in fixed snow and rain at Y 193 before and after a shift, a glass roof and a stone roof at 500, and a restart |
 | Singleplayer | `--mode boosts` | Compare rocket-assisted Elytra flight in one window with ascent and dive through two distant windows |
+| Singleplayer | `--mode dive` | Accumulated fall distance in a steep Elytra dive, and recovery on a real pull-up |
 | Singleplayer | `--mode facing` | Facing a distant point and a point one block away at huge altitudes |
 | Singleplayer | `--mode lodestone` | Hand binding, storage and reloading in a barrel, and an unrelated decoy stone |
 | Singleplayer | `--mode release` | Raising and releasing a shield, equipping armor and predicting a drop during a deliberately delayed transfer |

@@ -34,6 +34,32 @@ fn guest(entity_id: i32) -> Guest {
 }
 
 #[test]
+fn maxless_glide_requires_real_movement_to_end_a_dive() {
+    let mut g = guest(1);
+    g.fall_flying = true;
+    assert_eq!(glide_delta_y(&g), Some(0.0));
+    g.maxless_origin = Some(128.into());
+    assert_eq!(glide_delta_y(&g), None);
+    let movement = |dx, dy| horizon_client::lan::guest::GuestMove {
+        from: [0.5, 32.0, 0.5],
+        to: [0.5 + dx, 32.0 + dy, 0.5],
+        on_ground: false,
+        horizontal_collision: false,
+        vertical_collision: false,
+        vertical_collision_below: false,
+        rests_on_ground: false,
+        boundary: None,
+    };
+    g.moves.push(movement(0.0, 0.0));
+    assert_eq!(glide_delta_y(&g), None);
+    g.moves.push(movement(0.0, -1.25));
+    g.moves.push(movement(0.0, 0.0));
+    assert_eq!(glide_delta_y(&g), Some(-1.25));
+    g.moves.push(movement(0.25, 0.0));
+    assert_eq!(glide_delta_y(&g), Some(0.0));
+}
+
+#[test]
 #[ignore = "daily"]
 fn co_located_guests_own_distinct_streams_and_restore_the_saved_body() {
     let root = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());

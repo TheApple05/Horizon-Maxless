@@ -1539,7 +1539,7 @@ def run(args):
             "--resources",
             resources,
             "--headless"
-            if args.mode in ("circuits", "supports", "biome-boundary")
+            if args.mode in ("circuits", "supports", "biome-boundary", "dive")
             else "--offscreen",
             "--control-socket",
             endpoint,
