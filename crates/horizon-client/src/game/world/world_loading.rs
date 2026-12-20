@@ -1423,6 +1423,14 @@ pub(super) fn make_streaming(
         options.dedicated.is_none(),
     ) {
         let _ = save.tables.set(Arc::new(tables));
+    } else if maxless.is_some() {
+        // A missing optional command registry must not discard the block
+        // and fluid tick lists at a vertical handoff.
+        let _ = save
+            .tables
+            .set(Arc::new(horizon_client::save::SaveTables::new(
+                &pack.assets,
+            )));
     }
     // One section palette budget per world, not one per level.
     if let Some(open) = same_world {

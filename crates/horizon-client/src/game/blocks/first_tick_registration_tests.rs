@@ -145,7 +145,11 @@ fn maxless_water_and_lava_resume_at_both_edges_after_a_window_save() {
             game.pack.context.light.clone(),
         )
         .unwrap();
-        SaveDir::with_backend(window.auxiliary_dir(dir.path()), SHAPE, Arc::new(store))
+        let save = SaveDir::with_backend(window.auxiliary_dir(dir.path()), SHAPE, Arc::new(store));
+        save.enable_trusted_fluid_load();
+        save.tables
+            .get_or_init(|| Arc::new(horizon_client::save::SaveTables::new(&game.pack.assets)));
+        save
     };
     let save = open(&game, &window);
     let snapshot = game.with_entities([&game.world.chunks[&key]]);
@@ -159,6 +163,10 @@ fn maxless_water_and_lava_resume_at_both_edges_after_a_window_save() {
         let mut loaded = open(&game, &window)
             .load(0, 0, registry, world_biomes!(game))
             .unwrap();
+        let edge_y = if origin == 896 { -64 } else { 319 };
+        let restored = &loaded.saved.as_ref().unwrap().fluid_ticks;
+        assert_eq!(restored.len(), 2, "saved fluid ticks at origin {origin}");
+        assert!(restored.iter().all(|tick| tick.pos.y == edge_y));
         loaded.lit = true;
         if origin == 1152 {
             // One stream still has a supply, the other has dried up.
