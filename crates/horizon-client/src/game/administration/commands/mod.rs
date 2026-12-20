@@ -2096,6 +2096,19 @@ impl Game<'_> {
         ) {
             return Ok(true);
         }
+        // Two Maxless cursors are the same public dimension. Resolve the
+        // destination before the next assignment can recycle the slot name.
+        if self.maxless_frame(at).is_some()
+            && let Some(frame) = self.maxless_frame(level)
+        {
+            let origin = frame.origin.clone();
+            self.levels.maxless_trips.insert(conn, super::maxless_game::Trip {
+                origin,
+                position: pos,
+                rotation,
+            });
+            return Ok(true);
+        }
         self.level_teleports
             .push(super::server_travel::LevelTeleport {
                 conn,
@@ -2464,9 +2477,7 @@ impl Game<'_> {
                     _ => None,
                 }
                 .ok_or_else(|| err("commands.teleport.invalidPosition", &[]))?;
-                if targets.len() != 1
-                    || self.levels.maxless_trip.is_some()
-                    || self.maxless_frame(self.dim).is_none()
+                if self.maxless_frame(self.target_level(t)).is_none()
                     || self.regions.worker
                     || self.fake_blocks(mod_api::FakeEffect::ChangeDimension)
                     || !(-30_000_000.0..30_000_000.0).contains(&pos[0])
@@ -2475,8 +2486,7 @@ impl Game<'_> {
                 {
                     return Err(err("commands.teleport.invalidPosition", &[]));
                 }
-                self.levels.maxless_trip = Some(super::maxless_game::Trip {
-                    conn,
+                self.levels.maxless_trips.insert(conn, super::maxless_game::Trip {
                     origin: origin.clone(),
                     position: pos,
                     rotation,

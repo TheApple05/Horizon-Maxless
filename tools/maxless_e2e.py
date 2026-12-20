@@ -14,6 +14,41 @@ from decimal import Decimal
 from pathlib import Path
 
 
+def check_limits(call, settle, capture, record):
+    """The menu's optional boundaries must exist physically and constrain spectator flight."""
+    call("command", "gamemode spectator")
+    for edge, key, step in [(512, "space", 1), (-512, "shift", -1)]:
+        name = "floor" if edge < 0 else "ceiling"
+        inside = edge - 2 * step
+        call("command", f"tp @s 0.5 {inside} 0.5")
+        call("wait", 30)
+        before = settle(call)["player"]
+        assert Decimal(before["global_y"]) == inside, before
+        local = edge - int(before["origin_y"])
+
+        def probe(y):
+            return call("block", 0, y, 0)["block"]
+
+        assert probe(local) == "minecraft:bedrock"
+        assert probe(local + step) == "minecraft:air"
+        call("command", f"setblock 0 {edge} 0 minecraft:diamond_block")
+        feedback = call("command", f"tp @s 0.5 {edge + step} 0.5").get("chat", [])
+        call("wait", 6)
+        assert Decimal(call("status")["player"]["global_y"]) == inside
+        assert probe(local) == "minecraft:bedrock"
+        call("key", key, "down")
+        try:
+            call("wait", 28)
+        finally:
+            call("key", key, "up")
+        call("wait", 20)
+        after = settle(call)["player"]
+        assert 0 < step * (edge - Decimal(after["global_y"])) < 8, after
+        assert probe(edge - int(after["origin_y"])) == "minecraft:bedrock"
+        record(name, before=before, after=after, rejected=feedback)
+        capture(call, name)
+
+
 def check_motion(call, sample, capture, record):
     """Measure natural falling and a controlled flight under a changing origin."""
 
@@ -132,7 +167,7 @@ def run(args):
     out.mkdir(exist_ok=False, parents=True)
     game = out / "game"
     game.mkdir()
-    fps = "maxFps:30\n" if args.mode == "motion" else ""
+    fps = "maxFps:30\n" if args.mode in ("motion", "bounded") else ""
     (game / "options.txt").write_text(f"version:5023\ntutorialStep:none\n{fps}", encoding="utf8")
     report = {"mode": args.mode, "seed": args.seed, "distance": args.distance, "observations": []}
 
@@ -255,7 +290,7 @@ def run(args):
                     player=status.get("player"),
                     screen=status.get("screen"),
                 )
-                if args.mode not in ("maxless", "motion"):
+                if args.mode not in ("maxless", "motion", "bounded"):
                     assert "global_y" not in status["player"]
                 else:
                     assert "global_y" in status["player"]
@@ -364,14 +399,21 @@ def run(args):
             stats=bench,
         )
 
-    options = ["--maxless"] if args.mode in ("maxless", "motion") else []
+    options = ["--maxless"] if args.mode in ("maxless", "motion", "bounded") else []
     if args.mode == "motion":
         options.extend(["--maxless-spacing", "4096"])
+    if args.mode == "bounded":
+        options.extend(
+            ["--maxless-floor", "-512", "--maxless-ceiling", "512", "--maxless-spacing", "512"]
+        )
     with launch("first", *options) as (call, process, sample):
         call("command", "time set noon")
         call("command", "weather clear")
         call("look", -38, 15)
         call("wait", 25)
+        if args.mode == "bounded":
+            check_limits(call, settle, capture, record)
+            return
         if args.mode == "motion":
             check_motion(call, sample, capture, record)
             return
@@ -572,7 +614,7 @@ def main():
     for flag in ("bins", "resources", "out"):
         parser.add_argument("--" + flag, type=Path, required=True)
     parser.add_argument(
-        "--mode", choices=["baseline", "vanilla", "maxless", "motion"], required=True
+        "--mode", choices=["baseline", "vanilla", "maxless", "motion", "bounded"], required=True
     )
     parser.add_argument("--seed", type=int, default=671233)
     parser.add_argument("--distance", type=int, default=5)

@@ -302,6 +302,13 @@ impl Game<'_> {
     /// them before the player arrives, so the player is held as a trip holds them (their body is left alone, their
     /// client's moves ignored) until the chunks are lit, then placed there again (#15727).
     pub(super) fn hold_for_chunks(&mut self, conn: u32, target: Vec3) {
+        self.hold_for_placement(conn, target, false);
+    }
+
+    /// A continuous Maxless move has already delivered the exact translation
+    /// and the client has the overlapping collision sections. Still wait for
+    /// authoritative light, but do not teleport a falling player a second time.
+    pub(super) fn hold_for_placement(&mut self, conn: u32, target: Vec3, placed: bool) {
         if self
             .lan
             .as_ref()
@@ -340,7 +347,7 @@ impl Game<'_> {
             consume: false,
             world_spawn: false,
             finder: None,
-            placed: false,
+            placed,
             hold: true,
             missing: None,
             left: None,

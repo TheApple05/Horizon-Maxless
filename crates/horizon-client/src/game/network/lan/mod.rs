@@ -2046,6 +2046,8 @@ impl Game<'_> {
                 && g.vehicle.is_none()
                 && g.dimension == self.dim.id()
                 && g.sent_chunks.contains(&chunk)
+                && (g.maxless_vehicle_root.is_none()
+                    || (g.awaiting_teleport.is_none() && g.client_loaded()))
                 // A rider whose trip through a portal is still finding its exit rides on arriving.
                 && !self.on_server_trip(g.conn)
         };
@@ -2062,9 +2064,28 @@ impl Game<'_> {
                 return;
             };
             let guest = &host.hub.guests[i];
-            let raw = guest.saved.clone();
             let entity = guest.entity_id as u32;
-            let id = match self.restore_saved_vehicle_from(uuid, raw.as_ref(), Some(guest.uuid)) {
+            let preserved_order = guest.maxless_vehicle_root.map(|_| guest.vehicle_order);
+            let restored = if let Some(root) = guest.maxless_vehicle_root {
+                use crate::game::persist::SavedVehicle;
+                // A frame handoff never instantiates a second tree from the
+                // player file. Wait for the exact chunk entity and its root.
+                if guest.dead || guest.health <= 0.0 || guest.maxless_origin.is_none() {
+                    SavedVehicle::Discarded
+                } else if let Some(id) = self.vehicle_by_uuid(uuid)
+                    && let Some(found) = self.entity(id).and_then(|e| self.entity_root_vehicle(e))
+                    && self.uuid_for(found.id()) == root
+                {
+                    SavedVehicle::Restored(id)
+                } else {
+                    SavedVehicle::Retry
+                }
+            } else {
+                let owner = guest.uuid;
+                let raw = guest.saved.clone();
+                self.restore_saved_vehicle_from(uuid, raw.as_ref(), Some(owner))
+            };
+            let id = match restored {
                 crate::game::persist::SavedVehicle::Restored(id) => id,
                 // The spawned tree was discarded for want of its Attach: the
                 // guest's saved ride is gone, not pending a respawning retry.
@@ -2077,6 +2098,7 @@ impl Game<'_> {
                             p.remove(&"RootVehicle".into());
                         }
                         g.saved_vehicle = None;
+                        g.maxless_vehicle_root = None;
                         g.saved_vehicle_waited = 0;
                     });
                     continue;
@@ -2094,13 +2116,14 @@ impl Game<'_> {
                                 p.remove(&"RootVehicle".into());
                             }
                             g.saved_vehicle = None;
+                            g.maxless_vehicle_root = None;
                             g.saved_vehicle_waited = 0;
                         }
                     });
                     continue;
                 }
             };
-            let order = self.boarding_order(id, entity, true);
+            let order = preserved_order.unwrap_or_else(|| self.boarding_order(id, entity, true));
             let Some(host) = self.lan.as_mut() else {
                 return;
             };
@@ -2111,6 +2134,7 @@ impl Game<'_> {
                 g.vehicle = Some(id);
                 g.vehicle_order = order;
                 g.saved_vehicle = None;
+                g.maxless_vehicle_root = None;
                 g.saved_vehicle_waited = 0;
                 // Pair the stationary restored entities before their passenger packet.
                 g.moved = true;

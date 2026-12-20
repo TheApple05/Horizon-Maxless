@@ -39,6 +39,7 @@ use std::{
 };
 
 mod backup_recovery;
+mod maxless_preset;
 pub(in crate::game) mod ban_screen;
 mod biome_regions;
 mod missing_mods;
@@ -2070,7 +2071,13 @@ impl Game<'_> {
         // Read only the preset registry here; world opening loads the other
         // registries, including the noise settings the saved stems refer to.
         let overrides = load_world_presets(&selection.enabled, &packs, &mut bundled)?;
-        let level_type = &props.level_type;
+        // Maxless changes the Overworld stream. Keep the ordinary dimension
+        // stems so the Nether and End still resolve against the world's packs.
+        let level_type = if props.level_type == horizon_client::maxless::PRESET {
+            "minecraft:normal"
+        } else {
+            &props.level_type
+        };
         let (preset, json, fallback) = overrides
             .resolve_world_preset(&bundled, level_type)
             .ok_or("Invalid datapack contents: can't find default preset")?;
@@ -2494,6 +2501,14 @@ impl Game<'_> {
         // Main.main's `validateAndCreateAccess`, before anything reads or writes the world: a
         // world holding a symbolic link is refused, so no write goes through one.
         horizon_client::title::world_management::validate_world_folder(&world_dir)?;
+        if props.level_type == horizon_client::maxless::PRESET {
+            self.options.maxless = Some(maxless_preset::settings(
+                &props.generator_settings, props.generate_structures,
+            )?);
+        }
+        // Dedicated startup writes the dimensions before WorldRequest. Do
+        // the same storage checks here, before any creation or recovery.
+        super::maxless_game::preflight(&world_dir, self.options.maxless.is_some())?;
         let upgrade = force_upgrade
             .map(|upgrade| {
                 horizon_client::save::SessionLock::acquire(&world_dir).map(|lock| (upgrade, lock))

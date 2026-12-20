@@ -4,7 +4,9 @@ Maxless is an opt-in Overworld type for this fork. A high or deep position is an
 
 ## Playing
 
-Choose **Singleplayer → Create New World → World → World Type → Maxless**. Sky spacing controls the vertical distance in blocks between island belts. Smaller values bring islands closer. A world has a surface with a dry starting meadow, an underground cave network, and archipelagos at increasing altitudes. The seed determines each belt. Structures controls the ruins. The Nether and End keep their native generation.
+Choose **Singleplayer → Create New World → World → World Type → Maxless**. Leave **Floor** and **Ceiling** on **Unlimited** to travel in both directions, or click either to choose a bedrock boundary. **Sky spacing** sets the distance in blocks between island belts. Smaller values bring islands closer. The seed determines the starting meadow, coastline, underground galleries and the shape of each archipelago. **Structures** controls the ruins. The Nether and End keep their native generation.
+
+The second terrain recipe adds coastal coves, arches, overhangs, hanging gardens of glow berries and limestone chambers. This is a separate generation type. It does not change existing standard worlds. During development the generator version and data format changed. Old test saves are intentionally rejected to prevent silent changes to unexplored terrain beside saved edits.
 
 A direct launch with prepared 26.3 resources can also create a world.
 
@@ -15,6 +17,21 @@ A direct launch with prepared 26.3 resources can also create a world.
 Optional creation flags are `--maxless-spacing 256`, `--maxless-floor -1024` and `--maxless-ceiling 4096`. Omit both boundaries for unrestricted travel. Spacing accepts 128 to 4096. Bedrock caps must leave the starting region from 0 through 128 available. Change the world name to try a different recipe. Reopen an existing Maxless world by name without supplying the flags again.
 
 Use F3 for the global altitude. With cheats enabled, `/gamemode spectator` enables safe exploration inside solid rock. Try `/tp @s 0.5 -9223372036854775808.25 0.5` or `/tp @s 0.5 18446744073709551616.125 0.5`. Decimal fractions remain local to the addressed block. The world may contain stone or open air at an arbitrary destination. Find suitable ground before returning to survival.
+
+### A tour of the terrain
+
+For this route create a Creative world with seed `671233`, sky spacing `512` and unlimited bounds. Enable commands. Use `/gamemode spectator` to travel through rock, then paste a destination. Use `/effect give @s minecraft:night_vision 600 0 true` for the cave interiors.
+
+| View | Command |
+| --- | --- |
+| Main island chain | `/tp @s 102 797.4 316 107.2 37.1` |
+| Through the arch | `/tp @s -93.9 760.4 214.6 -120.4 4.5` |
+| Tidal inlet | `/tp @s 5.1 92.4 -25.3 -55.6 30.8` |
+| Hanging roots | `/tp @s 9.1 -906.4 37.8 -18.8 9.3` |
+| Dripstone | `/tp @s 2.5 -948.9 -21.0 113.0 5.7` |
+| Back over spawn | `/tp @s 0.5 90 0.5 0 45` |
+
+Use `/gamemode creative` above the meadow to resume building. Ordinary controls still apply. Double-tap Space to toggle creative flight, hold Space to rise and hold Left Shift to descend.
 
 ## Storage and recovery
 
@@ -36,7 +53,11 @@ The server chooses windows from absolute positions. The local player record and 
 
 A 384-block window made of three aligned slabs admits exactly three choices of origin for any given block. Sort players by absolute block height. Two consecutive players must either use the same origin or use increasing origins at least 384 apart. These constraints suffice because the windows are ordered. For each of the three choices, the server keeps the least-cost prefix ending at that choice. There are at most nine transitions per player after sorting. A legal assignment always exists because a tiling by 384-block windows covers the whole integer line.
 
-The cost prioritizes distance from a physical edge, then the number of windows, placement within the preferred band, retaining existing origins and finally distance from the center. The recurrence is optimal **for this cost and these aligned windows**. There is no claim of optimality over all engine architectures. Dense towers can require a smaller margin. For example, Y = 32, 160 and 288 cannot all retain a 32-block guard in disjoint native windows. Physical simulation and visibility stop at different active windows' boundaries. Widely separated groups cost more than a single shared window, in proportion to the number of active windows and their chunk sets.
+The cost first minimizes the sum of squared shortfalls from a 64-block margin, then the number of windows, placements outside the preferred band, changes from preferred origins and finally distance from the center. The recurrence is optimal **for this cost and these aligned windows**. An independent exhaustive search checks it on six-player samples.
+
+There is a sharp bound on the minimum number of whole blocks between a player's foot block and the nearer window edge. One player can always get 128 by choosing the middle slab. At Y = 64 no choice can do better. Two can always get 64. Consider the three tilings with window starts congruent to −64, 64 or 192 modulo 384. The 64 blocks on either side of each boundary together span 128 blocks. So each player rules out at most one of the three tilings. At least one tiling remains for two players. The dynamic program can use that tiling and therefore always reaches zero margin penalty for a pair. At Y = 0 and 128 the best attainable minimum is exactly 64, even allowing disjoint windows with different phases. Exhausting the nine choices for the pair checks that upper bound.
+
+Three players at Y = −64, 64 and 192 can force a zero margin. Each adjacent gap is exactly one slab. Any cut between those occupants puts the next one on the first block of a window, and a single window covering them starts at −64. This is a limit of the particular aligned, single-writer layout. It makes no assertion about other architectures. Physical simulation and visibility stop at separate active windows' boundaries. Widely separated groups cost more than a single shared window, in proportion to the number of active windows and their chunk sets.
 
 A secondary window uses a temporary internal server level name. The allocator reuses small slot numbers and never interns a decimal altitude. Public player data and the client still use the Overworld name. Every departing writer drains before an incoming reader can overlap its slabs. Raid records use their center's owning slab. Window-specific tickets live below the save's `maxless/windows` directory.
 
@@ -63,5 +84,7 @@ Maxless uses one sky per island belt. Source heights are absolute, halfway betwe
 ## Bounds on work
 
 Let C be the number of requested horizontal columns, S = 24 the active section count per column, B the byte length of the signed vertical address, and N the stored record count. Exactly representing one of M possible altitudes takes at least ⌈log₂ M⌉ bits. Arbitrary precision necessarily has some address cost. Slab keys use O(B) bytes. A directory organized as a B-tree takes a logarithmic number of page visits in N for a point lookup, with key comparison sensitive to B. The number of resident terrain section slots is C × S, plus bounded work queues, halos, and temporary handoff storage. The generator's lookahead depends on configured spacing. No term requires iterating from the destination back to zero. A completely specified dense block output has a lower bound proportional to the number of values written. Uniform and compressed sections can avoid materializing that output.
+
+Command input accepts up to 4,096 digits in the whole part and 12 fractional digits. The play-channel decoder and save reader accept signed origins with at most 8,192 digits. The extra room lets ordinary movement carry into another digit. Chat, command blocks and individual transports have their own input lengths. The control interface returns `player.origin_y` and `player.global_y` as decimal strings, while `player.position`, block probes and low-level mod APIs remain local to the currently resident world. Use absolute integer Y in player commands such as `/setblock` and `/fill`. The destination must be in the current loaded volume. Travel to a more distant location first with `/tp`.
 
 These are bounds for the stated operations. They do not prove an optimal generator, an optimal frame width or a globally optimal renderer. The finite command, packet, NBT and memory budgets still apply. Horizontal world borders, server permissions and native simulation limits remain in force.

@@ -13,6 +13,9 @@ pub mod terrain;
 
 pub const SERIES: &str = "horizon_maxless_1";
 pub const PRESET: &str = "maxless:terrain";
+/// Covers density, surface decoration and the placement of sky sources.
+/// Never silently stitch different procedural recipes into an existing save.
+pub const GENERATOR_VERSION: i32 = 2;
 /// Private server cursors. Only registered slots in a Maxless game use these
 /// names. Players see the same Overworld key in packets and in player data.
 pub const SLOT_PREFIX: &str = "maxless:frame/";
@@ -100,7 +103,7 @@ impl Window {
         let option =
             |n: &Option<BigInt>| string(&n.as_ref().map(ToString::to_string).unwrap_or_default());
         Tag::compound([
-            ("Generator", Tag::Int(1)),
+            ("Generator", Tag::Int(GENERATOR_VERSION)),
             ("WorldId", Tag::ByteArray(self.world_id.to_vec())),
             ("Origin", string(&self.origin.to_string())),
             ("SpawnOrigin", string(&self.spawn_origin.to_string())),
@@ -117,7 +120,7 @@ impl Window {
             let value = field(key)?;
             (!value.is_empty()).then(|| integer(&value)).transpose()
         };
-        if tag.get("Generator") != Some(&Tag::Int(1)) {
+        if tag.get("Generator") != Some(&Tag::Int(GENERATOR_VERSION)) {
             return Err("Unsupported Maxless generator version".into());
         }
         let Some(Tag::Int(spacing)) = tag.get("Spacing") else {

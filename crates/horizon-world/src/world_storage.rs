@@ -158,14 +158,37 @@ pub fn require_no_conversion_journal(world: &Path) -> io::Result<()> {
     Ok(())
 }
 
-pub fn require_anvil(world: &Path, operation: &str) -> io::Result<()> {
-    require_no_conversion_journal(world)?;
-    if world.join("maxless").is_dir() && world.join("maxless/terrain.sqlite3").try_exists()? {
+/// A partial restore may have only the side directory or only level.dat.
+/// Neither is a vanilla world that a converter or destructive tool may edit.
+pub fn require_no_maxless(world: &Path, operation: &str) -> io::Result<()> {
+    let directory = !matches!(
+        fs::symlink_metadata(world.join("maxless")),
+        Err(e) if e.kind() == io::ErrorKind::NotFound
+    );
+    let has_metadata = || {
+        let file = world.join("level.dat");
+        if !fs::symlink_metadata(&file).is_ok_and(|meta| meta.is_file()) {
+            return false;
+        }
+        crate::datafix::files::read_dat(&file)
+            .is_ok_and(|header| header.is_some_and(|root| {
+                root.get("Data").is_some_and(|data| {
+                    data.get("HorizonMaxless").is_some() || data.get("MaxlessSeed").is_some()
+                })
+            }))
+    };
+    if directory || has_metadata() {
         return Err(io::Error::other(format!(
             "Cannot {operation}: {} uses Maxless section storage",
             world.display()
         )));
     }
+    Ok(())
+}
+
+pub fn require_anvil(world: &Path, operation: &str) -> io::Result<()> {
+    require_no_conversion_journal(world)?;
+    require_no_maxless(world, operation)?;
     if is_native(world) {
         return Err(io::Error::other(format!(
             "Cannot {operation}: {} uses native Horizon chunk storage",

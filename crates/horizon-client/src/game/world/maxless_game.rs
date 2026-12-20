@@ -11,7 +11,18 @@ use std::path::Path;
 /// Refuse a change of storage type before any legacy migration, data fixer
 /// or fallback of level.dat can modify a pre-existing world.
 pub(super) fn preflight(root: &Path, requested: bool) -> Result<()> {
-    if requested && !root.join("maxless/terrain.sqlite3").is_file() {
+    let store = root.join("maxless/terrain.sqlite3");
+    if store.try_exists()? {
+        // Read the actual header before any recovery, migration or session
+        // lock might modify this world. The locked open rechecks the identity.
+        let header = save::read_current_level_dat(root).ok_or("Missing Maxless world metadata")?;
+        let data = header.get("Data").ok_or("Missing Maxless world metadata")?;
+        let recipe = data.get(maxless::WORLD_TAG).ok_or("Missing Maxless world metadata")?;
+        Window::from_tag(recipe)?;
+    } else if root.join("maxless/terrain.sqlite3-wal").try_exists()? {
+        return Err("Maxless terrain is missing. Restore the complete world from backup.".into());
+    }
+    if requested && !store.is_file() {
         for file in [
             "level.dat",
             "level.dat_old",
@@ -106,7 +117,6 @@ pub(super) fn prepare(
 }
 
 pub(super) struct Trip {
-    pub(super) conn: u32,
     pub(super) origin: BigInt,
     pub(super) position: [f64; 3],
     pub(super) rotation: Option<[f32; 2]>,
@@ -127,10 +137,13 @@ impl Game<'_> {
     fn maxless_respawn_trip(&self, conn: u32) -> Option<Trip> {
         let frame = self.level.maxless.as_ref()?;
         let guest = self.lan.as_ref()?.hub.guest(conn)?;
-        if !guest.dead || guest.maxless_origin.is_none() {
+        if !guest.dead {
             return None;
         }
         let personal = guest.spawn.is_some() || guest.respawn_elsewhere.is_some();
+        if !personal && self.level.spawn_dimension() != Dim::Overworld.id() {
+            return None;
+        }
         let position = if let Some(saved) = &guest.respawn_elsewhere {
             if saved.0 != Dim::Overworld.id() && !maxless::slot_name(&saved.0) {
                 return None;
@@ -147,7 +160,6 @@ impl Game<'_> {
             .unwrap_or(&frame.spawn_origin)
             .clone();
         Some(Trip {
-            conn,
             origin,
             position,
             rotation: None,
@@ -162,7 +174,9 @@ impl Game<'_> {
             return false;
         };
         let Some(origin) = g.maxless_origin.as_ref() else {
-            return false;
+            // A death in the Nether can target an Overworld altitude which
+            // currently has no active simulation at all.
+            return self.maxless_spawn_projection(conn, false).is_none();
         };
         i32::try_from(target.origin - origin).map_or(true, |d| {
             !(-64.0..320.0).contains(&(target.position[1] + f64::from(d)))
@@ -174,13 +188,20 @@ impl Game<'_> {
     pub(super) fn maxless_spawn_projection(&self, conn: u32, world: bool) -> Option<(Dim, i32)> {
         let guest = self.lan.as_ref()?.hub.guest(conn)?;
         let dim = Dim::from_name(guest.dimension);
-        let frame = self.maxless_frame(dim)?;
-        let origin = if world {
-            self.level.maxless.as_ref()?.spawn_origin.clone()
-        } else {
-            self.maxless_respawn_trip(conn)?.origin
-        };
-        Some((dim, i32::try_from(origin - &frame.origin).ok()?))
+        if world {
+            let frame = self.maxless_frame(dim)?;
+            let spawn = &self.level.maxless.as_ref()?.spawn_origin;
+            return Some((dim, i32::try_from(spawn - &frame.origin).ok()?));
+        }
+        let point = self.maxless_respawn_trip(conn)?;
+        let main = self.level.maxless.as_ref()?;
+        std::iter::once((Dim::Overworld, main))
+            .chain(self.levels.maxless_windows.iter().map(|(&dim, frame)| (dim, frame)))
+            .find_map(|(slot, frame)| {
+                let offset = i32::try_from(&point.origin - &frame.origin).ok()?;
+                (-64.0..320.0).contains(&(point.position[1] + f64::from(offset)))
+                    .then_some((slot, offset))
+            })
     }
 
     /// Resolve server play, command and streaming against the same signed
@@ -228,28 +249,21 @@ impl Game<'_> {
 
     pub(super) fn tick_maxless(&mut self) -> Result<()> {
         self.refresh_maxless_guests();
-        let revive = self.levels.maxless_respawn.take();
-        let mut trip = self.levels.maxless_trip.take();
-        if let Some(conn) = revive {
-            if let Some(destination) = self.maxless_respawn_trip(conn) {
-                self.place_maxless(Some(destination))?;
-            }
-            if let Some(guest) = self.lan.as_ref().and_then(|h| h.hub.guest(conn)) {
-                let dim = Dim::from_name(guest.dimension);
-                self.enter_level(dim)?;
-            }
-            self.guest_respawn(conn);
-        }
+        let revive = std::mem::take(&mut self.levels.maxless_respawns);
+        let mut trips = std::mem::take(&mut self.levels.maxless_trips);
         let Some(host) = &self.lan else { return Ok(()) };
-        trip = trip.filter(|request| {
-            host.hub
-                .guest(request.conn)
-                .is_some_and(|g| g.placed && g.maxless_origin.is_some())
+        trips.retain(|&conn, _| {
+            host.hub.guest(conn).is_some_and(|g| g.placed && !g.dead && g.maxless_origin.is_some())
         });
+        for &conn in &revive {
+            if let Some(destination) = self.maxless_respawn_trip(conn) {
+                trips.insert(conn, destination);
+            }
+        }
         // No world-coordinate arithmetic, allocation or storage access on an
         // ordinary interior tick. The queue also covers a returning player who
         // logged out in a different window from the host.
-        let needs = trip.is_some()
+        let needs = !trips.is_empty()
             || host.hub.guests.iter().any(|g| {
                 let Some(origin) = &g.maxless_origin else {
                     return false;
@@ -276,7 +290,18 @@ impl Game<'_> {
                 .keys()
                 .any(|dim| !host.hub.guests.iter().any(|g| g.dimension == dim.id()));
         if needs {
-            self.place_maxless(trip)?;
+            self.place_maxless(&trips)?;
+        }
+        if !revive.is_empty() {
+            let back = self.dim;
+            for conn in revive {
+                if let Some(g) = self.lan.as_ref().and_then(|h| h.hub.guest(conn)) {
+                    let dim = Dim::from_name(g.dimension);
+                    self.enter_level(dim)?;
+                    self.guest_respawn(conn);
+                }
+            }
+            self.enter_level(back)?;
         }
         Ok(())
     }
@@ -284,7 +309,7 @@ impl Game<'_> {
     /// Select all destinations before transferring a writer. Pending logins
     /// participate in the same plan, preventing a stale player.dat from being
     /// decoded against another guest's altitude.
-    fn place_maxless(&mut self, requested: Option<Trip>) -> Result<()> {
+    fn place_maxless(&mut self, requested: &std::collections::BTreeMap<u32, Trip>) -> Result<()> {
         let Some(host) = &self.lan else { return Ok(()) };
         let mut occupants = Vec::new();
         let mut points = Vec::new();
@@ -299,7 +324,7 @@ impl Game<'_> {
             let Some(frame) = self.maxless_frame(dim) else {
                 continue;
             };
-            let command = requested.as_ref().filter(|t| t.conn == guest.conn);
+            let command = requested.get(&guest.conn);
             let mut position = command.map_or(guest.position, |t| t.position);
             let mut origin = command.map_or(old, |t| &t.origin);
             let mut keep = command.is_none();
@@ -336,8 +361,16 @@ impl Game<'_> {
                 old: old.clone(),
             });
         }
+        // Reserve a destination for players returning from another dimension.
+        // Vanilla's respawn packet, not a Maxless teleport in the old level,
+        // places their body after the destination is open.
+        for (&conn, trip) in requested {
+            if host.hub.guest(conn).is_some_and(|g| g.dead && g.maxless_origin.is_none()) {
+                points.push((&trip.origin + trip.position[1].floor() as i64, trip.origin.clone()));
+            }
+        }
         let origins = maxless::placement::arrange(&points);
-        if occupants.iter().zip(&origins).all(|(guest, origin)| {
+        if occupants.len() == origins.len() && occupants.iter().zip(&origins).all(|(guest, origin)| {
             guest.keep
                 && &guest.old == origin
                 && self
@@ -352,6 +385,55 @@ impl Game<'_> {
             return Ok(());
         }
         let back = self.dim;
+        // A reader which becomes the primary cursor has a new simulation
+        // even when its own numeric origin did not change. Close menus in
+        // the OLD level, while trades, mounts and container owners exist.
+        let promote = self.level.maxless.as_ref()
+            .filter(|main| !origins.contains(&main.origin))
+            .and_then(|_| origins.first());
+        let mut vehicles = std::collections::BTreeMap::new();
+        for (guest, origin) in occupants.iter().zip(&origins) {
+            if guest.keep && guest.old != *origin
+                && let Some(g) = self.lan.as_ref().and_then(|h| h.hub.guest(guest.conn))
+                && g.saved_vehicle.is_some()
+                && let Some(tree) = g.saved.as_ref().and_then(|raw| raw.get("RootVehicle"))
+            {
+                // Don't change the old player file until the old level's
+                // final save is complete. Only the nested vehicle moves.
+                let mut copy = Tag::compound([("RootVehicle", tree.clone())]);
+                horizon_client::maxless::storage::rebase_vehicle(&mut copy, &guest.old, origin)?;
+                if let Tag::Compound(mut fields) = copy
+                    && let Some(tree) = fields.remove(&"RootVehicle".into())
+                {
+                    vehicles.insert(guest.conn, tree);
+                }
+            }
+            if !guest.placed || (guest.keep && guest.old == *origin
+                && (guest.dim == Dim::Overworld || promote != Some(origin)))
+            {
+                continue;
+            }
+            self.enter_level(guest.dim)?;
+            if !guest.keep
+                && let Some(i) = self.lan.as_ref().and_then(|host| {
+                    host.hub.guests.iter().position(|g| g.conn == guest.conn && g.sleeping)
+                })
+            {
+                self.wake_guest(i, true, true);
+            }
+            self.guest_close_menus_and_tell(guest.conn);
+            // Leave the vehicle in the chunk stream, never in two storage
+            // owners. Only stable UUIDs and the boarding order cross a save.
+            let seat = self.lan.as_ref().and_then(|host| {
+                host.hub.guest(guest.conn).and_then(|g| g.vehicle)
+            });
+            if let Some(seat) = seat {
+                let ride = guest.keep.then(|| self.maxless_ride(seat, &guest.old, origin)).flatten();
+                if let Some(host) = self.lan.as_mut() {
+                    host.hub.leave_maxless_vehicle(guest.conn, ride);
+                }
+            }
+        }
         let assignments = self.assign_maxless_windows(&origins)?;
         for ((guest, (y, _)), origin) in occupants.into_iter().zip(points).zip(origins) {
             let Occupant {
@@ -365,7 +447,27 @@ impl Game<'_> {
                 old,
             } = guest;
             let target = assignments[&origin];
+            if let Some(tree) = vehicles.remove(&conn)
+                && let Some(host) = self.lan.as_mut()
+            {
+                host.hub.update_guest(conn, |g| {
+                    if let Some(Tag::Compound(raw)) = &mut g.saved {
+                        raw.insert("RootVehicle".into(), tree);
+                    }
+                });
+            }
             position[1] = f64::from(i32::try_from(y - &origin)?) + fraction;
+            if keep && old != origin
+                && let Some(host) = self.lan.as_mut()
+                && let Ok(delta) = i32::try_from(&old - &origin)
+            {
+                host.hub.update_guest(conn, |g| {
+                    if let Some([_, bed_y, _]) = &mut g.bed {
+                        *bed_y = bed_y.saturating_add(delta);
+                        g.sent_bed = None;
+                    }
+                });
+            }
             if !placed {
                 if let Some(host) = self.lan.as_mut() {
                     host.hub.update_guest(conn, |g| {
@@ -399,7 +501,7 @@ impl Game<'_> {
             });
             host.hub
                 .maxless_shift(i, position, &origin.to_string(), keep);
-            self.hold_for_chunks(conn, Vec3::new(position[0], position[1], position[2]));
+            self.hold_for_placement(conn, Vec3::new(position[0], position[1], position[2]), keep);
         }
         self.enter_level(if Dim::exists(back.id()) {
             back
@@ -407,6 +509,23 @@ impl Game<'_> {
             Dim::Overworld
         })?;
         Ok(())
+    }
+
+    /// Capture a direct seat, not a runtime network ID. A vehicle that has
+    /// already left the destination's simulation cannot safely be reattached.
+    fn maxless_ride(
+        &mut self,
+        seat: u32,
+        old: &BigInt,
+        next: &BigInt,
+    ) -> Option<([i32; 4], [i32; 4])> {
+        let root = self.entity_root_vehicle(self.entity(seat)?)?;
+        let [_, y, _] = self.entity_position(root)?;
+        let shift = i32::try_from(old - next).ok()?;
+        if !(-64.0..320.0).contains(&(y + f64::from(shift))) {
+            return None;
+        }
+        Some((self.uuid_for(seat), self.uuid_for(root.id())))
     }
 
     /// Keep unchanged windows, retire all other secondary writers before
@@ -482,6 +601,7 @@ impl Game<'_> {
             }
             assigned.insert(origin.clone(), dim);
         }
+        self.retarget_maxless_pearls();
         Ok(assigned)
     }
 

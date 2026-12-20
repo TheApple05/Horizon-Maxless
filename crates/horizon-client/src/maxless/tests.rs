@@ -79,6 +79,13 @@ fn settings_survive_save_and_malformed_coordinates_are_rejected() {
     .unwrap();
     w.origin = (-128).into();
     assert_eq!(Window::from_tag(&w.to_tag()).unwrap(), w);
+    for old in [0, GENERATOR_VERSION - 1, GENERATOR_VERSION + 1] {
+        let mut incompatible = w.to_tag();
+        if let Tag::Compound(fields) = &mut incompatible {
+            fields.insert("Generator".into(), Tag::Int(old));
+        }
+        assert!(Window::from_tag(&incompatible).is_err());
+    }
     assert!(w.locate(&(-512).into()).is_err());
     assert_eq!(w.clamped_y(-385.0), Some(-383.0));
     assert_eq!(w.clamped_y(1152.0), Some(1150.0));

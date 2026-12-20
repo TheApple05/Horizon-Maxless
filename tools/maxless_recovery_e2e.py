@@ -44,13 +44,13 @@ def run(args):
     for name, reason, options in (
         ("ordinary", "Choose a new world name", ["--maxless"]),
         ("no-store", "Maxless terrain is missing", []),
-        ("no-header", "Maxless", []),
-        ("recipe", "Maxless", []),
+        ("no-header", "Missing Maxless world metadata", []),
+        ("recipe", "Unsupported Maxless generator version", []),
         ("identity", "Maxless world ID", []),
         ("version", "unsupported or damaged Maxless store", []),
         ("options", "Maxless terrain settings", ["--maxless-spacing", "1024"]),
-        ("convert", "Maxless", None),
-        ("convert-no-store", "Maxless", None),
+        ("convert", "uses Maxless section storage", None),
+        ("convert-no-store", "uses Maxless section storage", None),
     ):
         case = out / name
         game = case / "game"

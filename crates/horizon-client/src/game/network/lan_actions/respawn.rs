@@ -22,7 +22,7 @@ impl Game<'_> {
         // A respawn point's local Y must be resolved in the frame in which it
         // was saved. Change frames between ticks, before vanilla checks the bed.
         if self.maxless_respawn_needed(conn) {
-            self.levels.maxless_respawn = Some(conn);
+            self.levels.maxless_respawns.insert(conn);
             return;
         }
         // A player of a resident region respawns in it, when the respawn point is in the region's level: the
@@ -226,6 +226,7 @@ impl Game<'_> {
         // sendLevelInfo reads the level's respawn data when it sends, after the
         // Clone hook, which may have moved it.
         let world_spawn = self.world_spawn_position();
+        let respawn_frame = self.maxless_frame(level).map(|w| w.origin.clone());
         let clock_rate = self.network_clock_rate();
         let defer = self.defers_command_tree();
         let ctx = TickCtx {
@@ -249,7 +250,13 @@ impl Game<'_> {
             streaming: Some(&self.streaming),
         };
         if let Some(host) = self.lan.as_mut() {
+            // A private secondary window still uses the Overworld level
+            // name. Install its origin before building the respawn packet.
+            host.hub.guests.update(i, |g| g.maxless_origin.clone_from(&respawn_frame));
             host.hub.respawn_with(i, spawn, rotation, &ctx, !defer);
+            if let Some(origin) = respawn_frame {
+                host.hub.maxless_origin(i, &origin.to_string());
+            }
         }
         let Some(i) = self
             .lan
