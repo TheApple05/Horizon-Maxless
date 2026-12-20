@@ -1430,12 +1430,19 @@ impl Game<'_> {
             })
     }
     /// MinecraftServer.setRespawnData: every placed player hears a changed world spawn.
-    pub(super) fn lan_broadcast_world_spawn(&self) {
-        if let Some(host) = &self.lan {
+    pub(super) fn lan_broadcast_world_spawn(&mut self) {
+        let spawn = self.world_spawn_position();
+        if let Some(host) = &mut self.lan {
+            host.hub.maxless_spawn_origin = self
+                .level
+                .maxless
+                .as_ref()
+                .map(|w| Arc::new(w.spawn_origin.clone()));
             for guest in host.hub.guests.iter().filter(|guest| guest.placed) {
                 guest.send(&host.hub.default_spawn(
+                    guest,
                     self.level.spawn_dimension(),
-                    self.world_spawn_position(),
+                    spawn,
                     self.level.world_spawn_angle,
                 ));
             }
@@ -1620,6 +1627,11 @@ impl Game<'_> {
             .then(|| horizon_client::lod_net::Service::new(net.lod_distance, biome_names.clone()));
         let lan = Lan::start_far(sync.clone(), net, far.as_ref().map(|f| f.front()))?;
         let mut hub = Hub::new(lan, sync, encoder, config, self.loop_context.clone());
+        hub.maxless_spawn_origin = self
+            .level
+            .maxless
+            .as_ref()
+            .map(|w| Arc::new(w.spawn_origin.clone()));
         self.bind_guest_residency(&mut hub);
         self.passages.record_on(&mut hub);
         hub.rule_registry = self.level.rule_registry.clone();
@@ -6975,6 +6987,37 @@ pub(crate) mod world_spawn_sync_tests {
                 }
             })
             .collect()
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn maxless_spawn_updates_follow_the_receivers_frame_even_at_identical_local_xyz() {
+        use horizon_client::maxless::{BigInt, Window};
+
+        crate::game::native_entity_refs::tests::with_game(|game| {
+            game.level.maxless = Some(Window::new(Default::default()).unwrap());
+            let rx = host(game);
+            let base = BigInt::from(1u8) << 207usize;
+            game.lan.as_mut().unwrap().hub.guests.update(0, |g| {
+                g.dimension = "minecraft:overworld".into();
+                g.maxless_origin = Some(base.clone());
+            });
+            for (origin, expected) in [
+                (base.clone(), 90),
+                (&base + 128, 218),
+                (-&base, -2048),
+                (&base << 1usize, 2047),
+            ] {
+                game.level.maxless.as_mut().unwrap().origin = origin.clone();
+                game.set_world_spawn([2, 90, 6], [0.0; 2]);
+                let sent = spawns(&rx);
+                assert_eq!(sent.len(), 1);
+                assert_eq!(sent[0].pos.pos, [2, expected, 6]);
+                assert_eq!(game.level.maxless.as_ref().unwrap().spawn_origin, origin);
+                game.set_world_spawn([2, 90, 6], [0.0; 2]);
+                assert!(spawns(&rx).is_empty());
+            }
+        });
     }
 
     #[test]

@@ -1803,7 +1803,10 @@ def split_leads(launch, settle, record, _capture):
 
     def wait_through_timeout(label):
         def clock():
-            return int(query("time query gametime").rsplit(maxsplit=1)[-1].rstrip("."))
+            reply = query("time query gametime")
+            ticks = [int(part) for part in reply.split() if part.isdecimal()]
+            assert len(ticks) == 1, reply
+            return ticks[0]
 
         before = clock()
         call("wait", 144)

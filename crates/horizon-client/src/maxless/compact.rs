@@ -294,6 +294,12 @@ pub(crate) struct Overlay<'a> {
     power: Option<(u64, i128)>,
 }
 
+/// Status overlays cannot carry clickable return addresses. Use the same
+/// bounded label as the debug pane for the block a player is looking at.
+pub fn block_label(origin: &BigInt, local: i32) -> String {
+    Overlay::new(origin).block(local)
+}
+
 impl<'a> Overlay<'a> {
     pub(crate) fn new(origin: &'a BigInt) -> Self {
         Self {
@@ -486,6 +492,12 @@ mod tests {
     fn compact_projection_round_trips_signs_carries_and_local_fractions() {
         let h = BigInt::from(1u8) << (COPY_BITS as usize + 1);
         for origin in [h.clone(), -h] {
+            let edge = f64::from(SHAPE.max_y());
+            let below = Prefix::for_block(&(&origin + SHAPE.max_y() - 1i32)).unwrap();
+            assert_eq!(
+                Prefix::parse(&position_y(&origin, edge.next_down())),
+                Some((below, 0.999999999999))
+            );
             for dy in [SHAPE.min_y, -1, 0, 1, SHAPE.max_y() - 1] {
                 let block = &origin + dy;
                 let want = Prefix::for_block(&block).unwrap();

@@ -545,6 +545,9 @@ pub struct Hub {
     /// `spawn-protection` (dedicated servers): the radius around the world
     /// spawn that only operators may change.
     pub spawn_protection: i32,
+    /// Paired with the public Overworld spawn, independent of the current
+    /// local origin. Region hubs can share this immutable address.
+    pub maxless_spawn_origin: Option<Arc<crate::maxless::BigInt>>,
     /// `chat-spam-threshold-seconds` as a TickThrottler threshold (20 a second):
     /// over it, a guest who is not an operator is kicked. 0 never kicks.
     pub chat_spam_threshold: i32,
@@ -1051,6 +1054,8 @@ impl Hub {
         self.ops = from.ops.clone();
         self.entity_range_percent = from.entity_range_percent;
         self.spawn_protection = from.spawn_protection;
+        self.maxless_spawn_origin
+            .clone_from(&from.maxless_spawn_origin);
         self.admin_feedback_to_ops = from.admin_feedback_to_ops;
         self.weather = from.weather;
         self.ticking = from.ticking;
@@ -1290,6 +1295,7 @@ impl Hub {
             ops: Default::default(),
             entity_range_percent: 100,
             spawn_protection: 0,
+            maxless_spawn_origin: None,
             chat_spam_threshold: 0,
             command_spam_threshold: 0,
             admin_feedback_to_ops: true,
@@ -3310,15 +3316,24 @@ impl Hub {
 
     /// ClientboundSetDefaultSpawnPositionPacket for the level's respawn data:
     /// the world spawn with the dimension it was set in, wherever the player is.
-    pub fn default_spawn(&self, dimension: &str, spawn: [f64; 3], angle: [f32; 2]) -> C {
+    pub fn default_spawn(
+        &self,
+        guest: &Guest,
+        dimension: &str,
+        spawn: [f64; 3],
+        angle: [f32; 2],
+    ) -> C {
+        let mut pos = spawn.map(|v| v.floor() as i32);
+        if dimension == "minecraft:overworld"
+            && let Some(from) = self.maxless_spawn_origin.as_deref()
+            && let Some(to) = guest.maxless_origin.as_ref()
+        {
+            pos[1] = crate::maxless::compass_spawn_y(from, pos[1], to);
+        }
         C::SetDefaultSpawnPosition(play::SetDefaultSpawnPosition {
             pos: play::GlobalPos {
                 dimension: dimension.into(),
-                pos: [
-                    spawn[0].floor() as i32,
-                    spawn[1].floor() as i32,
-                    spawn[2].floor() as i32,
-                ],
+                pos,
             },
             yaw: angle[0],
             pitch: angle[1],
@@ -3352,7 +3367,7 @@ impl Hub {
         // A mod's time and weather for the player (`Player#setPlayerTime`, `setPlayerWeather`)
         // are theirs here too, as the level's updates leave them out.
         g.send(&self.time_packet_for(ctx.world, ctx.clock_rate, g.time_override));
-        g.send(&self.default_spawn(ctx.spawn_dimension, spawn, ctx.spawn_angle));
+        g.send(&self.default_spawn(g, ctx.spawn_dimension, spawn, ctx.spawn_angle));
         let w = &ctx.world.weather;
         let weather = match g.weather_override {
             Some((rain, thunder)) => Some((rain > 0.0, rain, thunder)),
@@ -8085,7 +8100,12 @@ impl Hub {
             g.tracker.clear();
         });
         self.resend_teleport(i, None);
-        let spawn = self.default_spawn(ctx.spawn_dimension, ctx.spawn, ctx.spawn_angle);
+        let spawn = self.default_spawn(
+            &self.guests[i],
+            ctx.spawn_dimension,
+            ctx.spawn,
+            ctx.spawn_angle,
+        );
         self.guests.update(i, |g| {
             g.send(&spawn);
             g.send(&C::ChangeDifficulty(play::ChangeDifficulty {

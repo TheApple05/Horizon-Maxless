@@ -335,6 +335,11 @@ def protected_builds(host, peer):
                     actual == expected,
                     f"Expected {expected} at {height} with protection {protected}",
                 )
+                if protected:
+                    overlay = peer.call("messages", 1).get("actionbar") or ""
+                    expected_pos = f"{int(peer.x)}, {height - 1}, 0"
+                    report.record("protection-message", height=str(height), actionbar=overlay)
+                    check(expected_pos in overlay, f"Missing {expected_pos} in {overlay!r}")
         host.console(f"deop {anchor.name}")
         host.console("setworldspawn 3 124 0")
         host.console(f"gamemode spectator {peer.name}")

@@ -367,6 +367,7 @@ impl Game<'_> {
         point: super::maxless_game::Trip,
         shift: Option<i32>,
     ) -> super::Result<()> {
+        let world_spawn = self.world_spawn_position();
         let Some(host) = self.lan.as_mut() else {
             return Ok(());
         };
@@ -374,6 +375,7 @@ impl Game<'_> {
             return Ok(());
         };
         let credits = host.hub.guests[i].credits_pending;
+        let frame_changed = host.hub.guests[i].maxless_origin.as_ref() != Some(&point.origin);
         let [x, y, z] = point.position;
         let target = Vec3::new(x, y, z);
         let resumed = if let Some(delta) = shift
@@ -412,6 +414,15 @@ impl Game<'_> {
             );
             if let Some(camera) = camera {
                 camera.rebased(host.hub.guests[i].teleport_counter);
+            }
+            if frame_changed && self.level.spawn_dimension() == "minecraft:overworld" {
+                let guest = &host.hub.guests[i];
+                guest.send(&host.hub.default_spawn(
+                    guest,
+                    self.level.spawn_dimension(),
+                    world_spawn,
+                    self.level.world_spawn_angle,
+                ));
             }
         }
         if !resumed {

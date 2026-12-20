@@ -52,7 +52,7 @@ pub const SERVERBOUND_LIMIT: usize = 32_767;
 /// ClientboundCustomPayloadPacket.MAX_PAYLOAD_SIZE in vanilla 26.3.
 pub const CLIENTBOUND_LIMIT: usize = 1_048_576;
 
-/// Maxless v6 frames and v4 private death markers are clientbound only.
+/// Maxless v8 frames and v5 private death markers are clientbound only.
 /// This bounds a single part before copying. Logical records have a
 /// separate receive credit and never share a part.
 pub const MAXLESS_ORIGIN_CHANNEL: &str = "horizon:maxless_origin";

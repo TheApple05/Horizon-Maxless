@@ -221,6 +221,17 @@ fn feedback_height(value: String) -> Text {
     copyable_height(short, value)
 }
 
+fn teleport_height(
+    origin: &horizon_client::maxless::BigInt,
+    local: f64,
+    expression: Option<String>,
+) -> Text {
+    match expression {
+        Some(token) => copyable_height(token.clone(), token),
+        None => feedback_height(horizon_client::maxless::position_y(origin, local)),
+    }
+}
+
 fn copyable_height(label: String, value: String) -> Text {
     Text::styled(
         label,
@@ -2480,20 +2491,18 @@ impl Game<'_> {
                 let (base, y) = frame.locate(&block).map_err(|_| invalid())?;
                 (base, f64::from(y) + part)
             } else {
-                let resolved = frame
+                frame
                     .destination(
                         raw,
                         pos[1],
                         relative_y,
                         self.exec.native_command_input.as_deref(),
                     )
-                    .map_err(|_| invalid())?;
-                // The dictionary branch above handled every #digest. Here
-                // only a validated literal power can start with #. Echo the
-                // short input so the player can read and reuse either sign.
-                expression = raw.filter(|s| s.starts_with('#')).map(str::to_owned);
-                resolved
+                    .map_err(|_| invalid())?
             };
+            // Both compact references and literal powers are validated by
+            // this point. Preserve the complete input for the copy action.
+            expression = raw.filter(|s| s.starts_with('#')).map(str::to_owned);
             pos[1] = local;
             let moved = origin != frame.origin;
             Some((origin, moved))
@@ -2641,10 +2650,7 @@ impl Game<'_> {
         }
         let [x, y, z] = pos.map(|v| Text::literal(format_double(v)));
         let y = match destination {
-            Some((origin, _)) => match expression {
-                Some(token) => copyable_height(token.clone(), token),
-                None => feedback_height(horizon_client::maxless::global_y(&origin, pos[1], 6)),
-            },
+            Some((origin, _)) => teleport_height(&origin, pos[1], expression),
             None => y,
         };
         let message = if targets.len() == 1 {
@@ -4667,6 +4673,17 @@ fn difficulty_names(from: u8, to: u8) -> (&'static str, &'static str) {
 
 #[test]
 fn maxless_feedback_keeps_exact_copy_targets_and_short_coordinates() {
+    let base = format!("1{}", "0".repeat(69));
+    let origin = horizon_client::maxless::integer(&base).unwrap();
+    let exact = format!("{base}.9999999");
+    let short_code = format!("#{}:0.9999999", "a".repeat(64));
+    for (expression, target) in [(None, exact), (Some(short_code.clone()), short_code)] {
+        let message = teleport_height(&origin, 0.9999999, expression);
+        assert_eq!(
+            message.spans[0].style.click,
+            Some(text::ClickEvent::CopyToClipboard(target))
+        );
+    }
     for number in ["-77.123456".to_owned(), "9".repeat(68)] {
         assert_eq!(feedback_height(number.clone()), Text::literal(number));
     }

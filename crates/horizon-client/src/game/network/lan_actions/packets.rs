@@ -67,11 +67,19 @@ impl Game<'_> {
         let Some(host) = self.lan.as_ref() else {
             return;
         };
+        let y = host
+            .hub
+            .guest(conn)
+            .and_then(|g| g.maxless_origin.as_ref())
+            .map_or_else(
+                || pos[1].to_string(),
+                |origin| horizon_client::maxless::compact::block_label(origin, pos[1]),
+            );
         let message = horizon_client::text::Text::translate(
             "build.spawn_protection",
             &[horizon_client::text::Text::literal(format!(
-                "{}, {}, {}",
-                pos[0], pos[1], pos[2]
+                "{}, {y}, {}",
+                pos[0], pos[2]
             ))],
         )
         .with_color(horizon_client::text::RED);

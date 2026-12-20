@@ -340,6 +340,13 @@ fn exact_teleports_round_trip_without_global_floats() {
 #[test]
 fn copied_altitude_does_not_round_across_the_block_edge() {
     let world = Window::new(Settings::default()).unwrap();
+    for (edge, expected) in [
+        (448.0_f64, "447.999999999999"),
+        (0.0, "-0.000000000001"),
+        (-1.0, "-1.000000000001"),
+    ] {
+        assert_eq!(position_y(&BigInt::default(), edge.next_down()), expected);
+    }
     for input in [
         "18446744073709551616.999999999999",
         "-18446744073709551616.000000000001",

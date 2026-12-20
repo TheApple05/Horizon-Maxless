@@ -206,6 +206,14 @@ fn local_bound(bound: &BigInt, origin: &BigInt) -> Option<i32> {
     i32::try_from(bound - origin).ok()
 }
 
+/// The compass packet has a signed 12-bit Y. Preserve the true displacement
+/// near spawn and keep a distant spawn outside the active frame. Respawns
+/// themselves always use the original full address.
+pub(crate) fn compass_spawn_y(from: &BigInt, y: i32, to: &BigInt) -> i32 {
+    let dy = local_bound(from, to).unwrap_or(if from < to { i32::MIN } else { i32::MAX });
+    dy.saturating_add(y).clamp(-2048, 2047)
+}
+
 impl Window {
     pub fn new(settings: Settings) -> Result<Self> {
         settings.validate()?;
@@ -587,6 +595,10 @@ pub fn global_y(origin: &BigInt, local: f64, decimals: usize) -> String {
 /// decimal places, plus any extra precision that can round-trip through a
 /// Maxless teleport. The overlay is free to use less precision.
 pub fn position_y(origin: &BigInt, local: f64) -> String {
+    // Feet can be one binary float below a ceiling. Rounding to the
+    // command's twelve decimal places must still name the original block,
+    // including when the next block is outside the addressable interval.
+    let local = local.min((local.floor() + 1.0) - 1e-12);
     let mut result = global_y(origin, local, 12);
     let keep = result
         .trim_end_matches('0')
