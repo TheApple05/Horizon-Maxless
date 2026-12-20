@@ -39,8 +39,10 @@ struct Entries {
 }
 
 impl Handoff {
-    /// Maximum previous columns examined during one frame transition.
-    pub const MAX_COLUMNS: usize = 128;
+    /// A 12-chunk view plus two streaming rings. Players share the same
+    /// column and byte budgets, regardless of their configured view distance.
+    pub const RADIUS: i32 = 14;
+    pub const MAX_COLUMNS: usize = (2 * Self::RADIUS as usize + 1).pow(2);
 
     /// Number of columns admitted under both retention limits.
     pub fn columns(&self) -> usize {
@@ -85,17 +87,18 @@ impl Handoff {
         };
         let mut retained = 0;
         let mut entries = HashMap::new();
+        let fixed = OVERLAP * (size_of::<Section>() + 2 * size_of::<usize>());
         for c in columns.into_iter().take(Self::MAX_COLUMNS) {
+            if fixed > MAX_BYTES - retained {
+                break;
+            }
             if c.layout() != SHAPE.column() {
                 continue;
             }
             let slab = &c.sections[source..source + OVERLAP];
             // Conservatively charge shared allocations once per slot. The map
             // itself is bounded independently by MAX_COLUMNS.
-            let bytes = slab
-                .iter()
-                .map(|s| size_of::<Section>() + 2 * size_of::<usize>() + s.heap_bytes())
-                .sum::<usize>();
+            let bytes = fixed + slab.iter().map(|s| s.heap_bytes()).sum::<usize>();
             if bytes > MAX_BYTES - retained {
                 continue;
             }

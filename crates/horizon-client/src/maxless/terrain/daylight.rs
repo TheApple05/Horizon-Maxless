@@ -133,34 +133,92 @@ impl Terrain {
         occludes: impl Fn(u32, u32) -> bool,
     ) {
         let d = &self.daylight;
-        let mut sections = BTreeMap::new();
-        for (offset, neighbor) in &d.above {
-            // Only the sections up to this belt's daylight plane can affect a ray.
-            let end = (d.scan_top - offset).div_euclid(16) * 16 + 16;
-            let generated = if end > MAX {
-                neighbor.base_column(chunk.x, chunk.z)
-            } else {
-                let probe = ColumnLayout::new(MIN, end - MIN).expect("aligned sky probe");
-                neighbor.generate_band::<true>(chunk.x, chunk.z, probe)
-            };
-            for (i, section) in generated.sections.into_iter().enumerate() {
-                let sy = (offset + MIN) / 16 + i as i32;
-                if sy * 16 <= d.scan_top && !section.is_uniform(0) {
-                    sections.insert(sy, section);
-                }
-            }
+        let incoming = d.incoming(chunk.x, chunk.z, overrides, occludes);
+        chunk.sky_frame = Some(Arc::new(SkyFrame::new(d.planes.clone(), d.floor, incoming)));
+    }
+}
+
+impl Daylight {
+    fn incoming(
+        &self,
+        cx: i32,
+        cz: i32,
+        overrides: impl IntoIterator<Item = (i32, Arc<Section>)>,
+        occludes: impl Fn(u32, u32) -> bool,
+    ) -> [Option<u32>; 256] {
+        if self.floor > MAX || self.scan_top == MAX {
+            return [None; 256];
         }
+        let range = (MAX + 1) / 16..=self.scan_top.div_euclid(16);
+        let mut sections = BTreeMap::new();
         for (sy, section) in overrides {
-            if ((MAX + 1) / 16..=d.scan_top.div_euclid(16)).contains(&sy) {
+            if range.contains(&sy) {
                 sections.insert(sy, section);
             }
         }
-        let incoming = if d.floor > MAX || d.scan_top == MAX {
-            [None; 256]
-        } else {
-            above_frame(&sections, d.scan_top, occludes)
+        if self.sealed_below_mainland(cx, cz, &sections, &occludes) {
+            return [None; 256];
+        }
+        for (offset, neighbor) in &self.above {
+            // Only the sections up to this belt's daylight plane can affect a ray.
+            let end = (self.scan_top - offset).div_euclid(16) * 16 + 16;
+            let generated = if end > MAX {
+                neighbor.base_column(cx, cz)
+            } else {
+                let probe = ColumnLayout::new(MIN, end - MIN).expect("aligned sky probe");
+                neighbor.generate_band::<true>(cx, cz, probe)
+            };
+            for (i, section) in generated.sections.into_iter().enumerate() {
+                let sy = (offset + MIN) / 16 + i as i32;
+                if sy * 16 <= self.scan_top && !section.is_uniform(0) {
+                    sections.entry(sy).or_insert(section);
+                }
+            }
+        }
+        above_frame(&sections, self.scan_top, occludes)
+    }
+
+    /// Every lane must contain an actual blocked downward edge between the
+    /// frame and its source. The first block's unseen neighbor is unknown.
+    fn sealed_below_mainland(
+        &self,
+        cx: i32,
+        cz: i32,
+        saved: &BTreeMap<i32, Arc<Section>>,
+        occludes: &impl Fn(u32, u32) -> bool,
+    ) -> bool {
+        let Some((offset, neighbor)) = self.above.first() else {
+            return false;
         };
-        chunk.sky_frame = Some(Arc::new(SkyFrame::new(d.planes.clone(), d.floor, incoming)));
+        // Absolute -64..-17 lies in the generator's inexpensive deep branch.
+        // Use the same clipped, decorated geometry as an exposed handoff band.
+        let low = neighbor.zero - 64;
+        let end = neighbor.zero - 16;
+        if low < MIN || end > MAX + 1 || offset + low <= MAX || offset + end - 1 > self.scan_top {
+            return false;
+        }
+        let Ok(layout) = ColumnLayout::new(low, end - low) else {
+            return false;
+        };
+        let sy = (offset + low) / 16..(offset + end) / 16;
+        // A stored all-air section is as authoritative as a stored roof.
+        if saved.range(sy).next().is_some() {
+            return false;
+        }
+        let band = neighbor.generate_band::<true>(cx, cz, layout);
+        (0..256).all(|lane| {
+            let mut previous = None;
+            for section in band.sections.iter().rev() {
+                for y in (0..16).rev() {
+                    let block = section.get(y * 256 + lane);
+                    if previous.is_some_and(|top| occludes(top, block)) {
+                        return true;
+                    }
+                    previous = Some(block);
+                }
+            }
+            false
+        })
     }
 }
 
@@ -270,5 +328,45 @@ mod tests {
             |_, b| b != 0,
         );
         assert_eq!(c.sky_frame.as_ref().unwrap().above(x, z), Some(0));
+    }
+
+    #[test]
+    fn mainland_probe_matches_the_decorated_neighbor() {
+        for origin in [-640, -512] {
+            let t = terrain(origin);
+            let (offset, neighbor) = &t.daylight.above[0];
+            let low = neighbor.zero - 64;
+            let layout = ColumnLayout::new(low, 48).unwrap();
+            assert_eq!(origin + offset + low, -64);
+            for (x, z) in [(0, 0), (-7, 13), (29, -87)] {
+                let band = neighbor.generate_band::<true>(x, z, layout);
+                let full = neighbor.base_column(x, z);
+                let start = ((low - MIN) / 16) as usize;
+                for (i, section) in band.sections.iter().enumerate() {
+                    for cell in 0..4096 {
+                        assert_eq!(section.get(cell), full.sections[start + i].get(cell));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn saved_air_through_the_mainland_probe_reopens_direct_sky() {
+        let t = terrain(-640);
+        let air = Arc::new(Section::default());
+        let mut replacements: Vec<_> = ((MAX + 1) / 16..=t.sky_probe_end() / 16)
+            .map(|sy| (sy, Arc::clone(&air)))
+            .collect();
+        let mut roof = Section::default();
+        roof.set(crate::chunk::index(3, 3, 7), 1);
+        roof.set(crate::chunk::index(3, 4, 7), 1);
+        replacements.push(((640 - 64) / 16, Arc::new(roof)));
+        let rays = t
+            .daylight
+            .incoming(0, 0, replacements, |a, b| a != 0 && b != 0);
+        for (i, value) in rays.into_iter().enumerate() {
+            assert_eq!(value, (i != 7 * 16 + 3).then_some(0));
+        }
     }
 }

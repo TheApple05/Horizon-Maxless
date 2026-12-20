@@ -451,7 +451,7 @@ fn handoff_retention_is_bounded_and_releases_old_sections() {
         blocks: Section::from_blocks(&std::array::from_fn(|i| i as u32)),
         ..Default::default()
     });
-    let columns: Vec<_> = (0..Handoff::MAX_COLUMNS + 40)
+    let mut columns: Vec<_> = (0..Handoff::MAX_COLUMNS + 40)
         .map(|x| {
             let mut chunk = Chunk::with_layout(x as i32, 0, SHAPE.column());
             chunk.sections.fill(rock.clone());
@@ -469,4 +469,14 @@ fn handoff_retention_is_bounded_and_releases_old_sections() {
     drop(h);
     assert_eq!(Arc::strong_count(&rock), original);
     assert!(Handoff::capture(&w(1), &w(129), &columns).is_none());
+
+    // Air and single-material columns can span the whole streaming square.
+    // Extra columns are excluded even when their geometry is shared.
+    let uniform = Arc::new(Section::default());
+    for c in &mut columns {
+        Arc::make_mut(c).sections.fill(uniform.clone());
+    }
+    let h = Handoff::capture(&w(-1024), &w(-1152), &columns).unwrap();
+    assert_eq!(h.columns(), Handoff::MAX_COLUMNS);
+    assert_eq!(h.columns(), 29 * 29);
 }

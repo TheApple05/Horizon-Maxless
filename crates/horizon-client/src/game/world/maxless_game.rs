@@ -792,9 +792,10 @@ impl Game<'_> {
         {
             return None;
         }
-        let mut selected = Vec::with_capacity(Handoff::MAX_COLUMNS);
-        let mut seen = std::collections::HashSet::with_capacity(Handoff::MAX_COLUMNS);
-        'rings: for radius in 0i32..=6 {
+        let capacity = self.world.chunks.len().min(Handoff::MAX_COLUMNS);
+        let mut selected = Vec::with_capacity(capacity);
+        let mut seen = std::collections::HashSet::with_capacity(capacity);
+        'rings: for radius in 0..=Handoff::RADIUS {
             for &(cx, cz) in centers {
                 for dz in -radius..=radius {
                     for dx in -radius..=radius {
