@@ -583,8 +583,8 @@ def check_carry(launch, settle, capture, record, game, capacity):
     key = b"\x08\x00\rMaxlessOrigin"
     pos = b"\x09\x00\x03Pos\x06\x00\x00\x00\x03"
     assert initial.count(key + b"\x00\x010") == initial.count(pos) == 1
-    at = initial.index(pos) + len(pos)
-    assert struct.unpack_from(">ddd", initial, at) == (0.5, 100.0, 0.5)
+    pos_offset = initial.index(pos) + len(pos)
+    assert struct.unpack_from(">ddd", initial, pos_offset) == (0.5, 100.0, 0.5)
     for label, sign, y, button, marker, target in [
         ("up", "", 221.125, "space", "emerald_block", 92),
         ("down", "-", 34.5, "shift", "gold_block", 161),
@@ -610,7 +610,7 @@ def check_carry(launch, settle, capture, record, game, capacity):
             destination = sign + "1" + "0" * 8192
             value = key + struct.pack(">H", len(start)) + start.encode("ascii")
         fixture = bytearray(initial)
-        struct.pack_into(">d", fixture, at + 8, y)
+        struct.pack_into(">d", fixture, pos_offset + 8, y)
         player_file.write_bytes(gzip.compress(fixture.replace(key + b"\x00\x010", value)))
         with launch(label) as (call, _, _sample):
             before = settle(call)["player"]
