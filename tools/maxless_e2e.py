@@ -1542,9 +1542,9 @@ def run(args):
             "--control-socket",
             endpoint,
             "--width",
-            "1280",
+            "1920" if args.full_hd else "1280",
             "--height",
-            "720",
+            "1080" if args.full_hd else "720",
             "--world",
             "Test",
             "--seed",
@@ -2054,6 +2054,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for flag in ("bins", "resources", "out"):
         parser.add_argument("--" + flag, type=Path, required=True)
+    parser.add_argument(
+        "--full-hd", action="store_true", help="render 1920 by 1080 instead of 1280 by 720"
+    )
     parser.add_argument(
         "--mode",
         choices=[

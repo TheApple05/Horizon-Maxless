@@ -142,6 +142,8 @@ For a continuous solo shift, one [cleanup thread](../crates/horizon-client-rende
 
 The server chooses windows from absolute positions. The local player record and the exact origin travel together. Before a returning player is placed, their saved origin takes precedence over the cursor left by the last active player. A new player starts at the world spawn's origin. Close players share one simulation. Distant players can be at the same horizontal location and even the same local Y without sharing a column.
 
+A spectator watching a player can stay with them through a continuous change of window. The server waits for the client to receive the same player again before it restores the camera. Visibility, player identity and the watching connection must still match. A separate jump, a change of target or ending the watch takes precedence. A spectator following a real dimension change travels to the same destination, then regains their own camera. The server binds the new origin before the public dimension name goes out and sends the origin immediately after the respawn.
+
 A block belongs to forty possible windows. Sort players by absolute Y. Two consecutive players must either use the same origin or use increasing origins at least 640 apart. These constraints suffice because the windows are ordered. The first pass maximizes the minimum margin up to 224, preserving the solo movement thresholds. The second pass restricts choices to that minimum, then minimizes squared shortfalls below 64, the number of windows, the number outside the preferred band, changes from preferred origins and distance from center. The remaining costs are additive.
 
 For a player let T be the largest aligned origin that contains their block. Candidate k is T − 16k. For consecutive players let the increase in T be 16g. A predecessor j and current candidate k are compatible exactly when g + j − k is zero or at least forty. The first case has at most one predecessor. The second is a suffix of the previous choices, so storing one suffix minimum for each choice yields linear work per row. The two passes cost O(n × k) operations after sorting n players with k choices each. Big integer operations also depend on address width. The [independent complete-cover tests](../crates/horizon-client/src/maxless/placement.rs) compare this recurrence with a direct search on six-player fixtures.
@@ -288,6 +290,8 @@ SQLite has its own [limits on row size and database capacity](https://www.sqlite
 These are bounds for the stated operations. They do not prove an optimal generator, an optimal frame width or a globally optimal renderer. The finite command, packet, NBT and memory budgets still apply. Horizontal world borders, server permissions and native simulation limits remain in force.
 
 ## Reproducing the checks
+
+The singleplayer driver renders at 1280 × 720 by default. Pass `--full-hd` for 1920 × 1080. Use the default for checks that compare specific pixels. The frozen machinery and support checks can run headless.
 
 From the source root, use the workspace toolchain, prepared resources for the same 26.3 build and a fresh folder for test artifacts. The game tests create private profiles and control sockets. They need a working graphics driver for offscreen rendering. The visibility scenario reads the exported PNGs with Pillow.
 
