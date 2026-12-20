@@ -1167,6 +1167,7 @@ struct Game<'a> {
     streaming: Streaming,
     lod: Option<horizon_client::lod::Lod>,
     lod_source_attempted: bool,
+    lod_view: Option<std::sync::Arc<maxless_game::ViewRequest>>,
     /// Whether the next far terrain created should arm its world-entry
     /// first-load hold (`Lod::arm_first_load`).
     lod_first_load: bool,
@@ -11754,6 +11755,7 @@ impl<'a> Game<'a> {
             streaming,
             lod: None,
             lod_source_attempted: false,
+            lod_view: None,
             lod_first_load: false,
             far_beacons: HashMap::new(),
             lod_observe: Default::default(),

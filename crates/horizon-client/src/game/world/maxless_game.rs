@@ -9,10 +9,68 @@ use horizon_core::nbt::Tag;
 use horizon_world::dimension_type::DimensionFacts;
 use std::{path::Path, sync::Arc};
 
-type ViewerLod = (
+pub(super) type ViewerLod = (
     Arc<dyn horizon_client::streaming::LodSource>,
     Option<horizon_client::lod::VerticalSource>,
 );
+
+/// At most one request belongs to the renderer. A new frame, disconnect,
+/// LOD off or a world change drops the strong reference. A stale task on the
+/// integrated server can then neither start sampling nor publish to a new view.
+pub(super) struct ViewRequest {
+    level: Dim,
+    origin: BigInt,
+    solo: bool,
+    result: std::sync::OnceLock<Option<ViewerLod>>,
+}
+
+impl ViewRequest {
+    fn matches(&self, level: Dim, origin: &BigInt, solo: bool) -> bool {
+        self.level == level && self.solo == solo && &self.origin == origin
+    }
+}
+
+impl Game<'_> {
+    /// Poll while the old scene remains on screen. Unlike initial world entry,
+    /// ordinary shifts must not wait on the server to finish its current tick.
+    pub(super) fn poll_maxless_view(&mut self) -> Option<ViewerLod> {
+        let server = self.integrated.as_ref()?;
+        let level = self.dim;
+        let solo = server.published().is_none() && !server.has_split_players();
+        let pending = self.lod_view.take();
+        let origin = self.remote_y_origin()?;
+        if let Some(request) = pending
+            && request.matches(level, origin, solo)
+        {
+            match request.result.get() {
+                Some(Some(source)) => return Some(source.clone()),
+                Some(None) => {} // Placement on the server can be a step ahead.
+                None => {
+                    if !server.stopped() {
+                        self.lod_view = Some(request);
+                    }
+                    return None;
+                }
+            }
+        }
+        let request = Arc::new(ViewRequest {
+            level,
+            origin: origin.clone(),
+            solo,
+            result: std::sync::OnceLock::new(),
+        });
+        let reply = Arc::downgrade(&request);
+        if server.post(move |game| {
+            if let Some(request) = reply.upgrade() {
+                let source = game.viewer_lod_source(level, Some(&request.origin), solo);
+                let _ = request.result.set(source);
+            }
+        }) {
+            self.lod_view = Some(request);
+        }
+        None
+    }
+}
 
 /// Refuse a change of storage type before any legacy migration, data fixer
 /// or fallback of level.dat can modify a pre-existing world.

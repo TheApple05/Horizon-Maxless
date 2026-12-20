@@ -128,14 +128,17 @@ impl Game<'_> {
         if let Some(remote) = &self.remote {
             remote.session.cancel_far_terrain();
         }
-        self.lod = None;
+        self.lod_view = None;
+        horizon_client::spans::time("lod_drop", || self.lod = None);
         self.lod_source_attempted = false;
         self.lod_observe.clear();
         self.far_beacons.clear();
         self.lod_covered_at = None;
         if let Some(renderer) = &mut self.renderer {
             if let Some((dy, center)) = keep {
-                renderer.shift_far_scene(dy, center);
+                horizon_client::spans::time("lod_shift_view", || {
+                    renderer.shift_far_scene(dy, center)
+                });
             } else {
                 renderer.clear_lods();
             }
@@ -165,6 +168,7 @@ impl Game<'_> {
         if !enabled {
             if self.lod.is_some()
                 || self.lod_source_attempted
+                || self.lod_view.is_some()
                 || self
                     .renderer
                     .as_ref()
@@ -207,6 +211,14 @@ impl Game<'_> {
         let dim = self.dim;
         let mut adjacent = None;
         let source = match (&self.integrated, self.server_far_terrain(), &self.remote) {
+            (Some(_), ..) if !arm_first_load && self.remote_y_origin().is_some() => {
+                let Some((source, more)) = self.poll_maxless_view() else {
+                    self.lod_source_attempted = false;
+                    return;
+                };
+                adjacent = more;
+                Some(source)
+            }
             (Some(server), ..) => {
                 let frame = self.remote_y_origin().cloned();
                 let waiting_for_frame = frame.is_some();
@@ -351,11 +363,11 @@ impl Game<'_> {
     }
     /// The integrated handoff: the columns the single-player server changed
     /// in bulk without sending them, which far terrain still drew as this
-    /// window last saw them, summarized again. Taken every tick on a remote
-    /// client, far terrain on or off, so none waits. Client presentation of
-    /// a server-side edit; the server itself never reads the handoff.
+    /// window last saw them, summarized again. Keep the bounded change set
+    /// while a new frame source is pending. A wrong-frame change is rejected
+    /// by take_changed. The server itself never consumes these edits.
     fn apply_handoff_lod_edits(&mut self) {
-        if self.remote.is_some() {
+        if self.remote.is_some() && self.lod_view.is_none() {
             let changed = horizon_client::lan::handoff::take_changed(self.remote_y_origin());
             if let Some(lod) = &mut self.lod {
                 for chunk in changed {
@@ -797,7 +809,7 @@ impl Game<'_> {
             .as_ref()
             .map(|p| [p.position.x, p.position.y, p.position.z])
             .and_then(|camera| self.lod_aim(camera));
-        let solo = self.lod.is_some()
+        let solo = (self.lod.is_some() || self.lod_view.is_some())
             && self
                 .integrated
                 .as_ref()
@@ -969,7 +981,14 @@ impl Game<'_> {
                     }
                 }
             } else if renderer.lod_handoff().is_some() {
-                renderer.release_lod_handoff();
+                if solo
+                    && self.lod_view.is_some()
+                    && let Some(p) = &self.player
+                {
+                    renderer.present_lods([p.position.x, p.position.y, p.position.z], false);
+                } else {
+                    renderer.release_lod_handoff();
+                }
             }
         }
         // A headless server has no renderer block above: its own view settled
