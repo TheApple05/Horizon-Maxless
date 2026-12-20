@@ -176,6 +176,24 @@ fn projection<'a>(
     })
 }
 
+/// A registered player view can be served by a private Overworld slot.
+/// Far samples have local Y coordinates, so an overlapping but inexact
+/// owner is just as invalid as an unrelated dimension. A join may still
+/// be waiting for its origin when a player body first appears.
+fn viewer_level<'a>(
+    level: Dim,
+    origin: Option<&BigInt>,
+    mut windows: impl Iterator<Item = (Dim, &'a BigInt)>,
+) -> Option<Dim> {
+    match origin {
+        Some(at) if level == Dim::Overworld => {
+            windows.find_map(|(dim, base)| (base == at).then_some(dim))
+        }
+        Some(_) => None,
+        None => (!windows.any(|(dim, _)| dim == level)).then_some(level),
+    }
+}
+
 /// Slots have private level keys but share the live Overworld's type. The
 /// normal fallback for an unknown key is the *vanilla* Overworld instead.
 fn register_slot(id: &str, overworld: &'static DimensionFacts) -> Result<Dim> {
@@ -250,17 +268,43 @@ impl Game<'_> {
     }
 
     pub(super) fn maxless_projection(&self, origin: &BigInt, y: f64) -> Option<(Dim, i32)> {
-        let main = self.level.maxless.as_ref()?;
-        projection(
-            origin,
-            y,
-            std::iter::once((Dim::Overworld, &main.origin)).chain(
+        self.level.maxless.as_ref()?;
+        projection(origin, y, self.maxless_origins())
+    }
+
+    fn maxless_origins(&self) -> impl Iterator<Item = (Dim, &BigInt)> {
+        self.level
+            .maxless
+            .iter()
+            .map(|main| (Dim::Overworld, &main.origin))
+            .chain(
                 self.levels
                     .maxless_windows
                     .iter()
                     .map(|(&dim, frame)| (dim, &frame.origin)),
-            ),
-        )
+            )
+    }
+
+    /// Resolve the frame and clone its source on the same server tick.
+    /// The display client never learns the recyclable private slot name.
+    pub(super) fn viewer_lod_source(
+        &self,
+        level: Dim,
+        origin: Option<&BigInt>,
+    ) -> Option<std::sync::Arc<dyn horizon_client::streaming::LodSource>> {
+        let owner = viewer_level(level, origin, self.maxless_origins())?;
+        if origin.is_some() {
+            let host = self.lan.as_ref()?;
+            let uuid = host.owner.as_ref()?.uuid;
+            let guest = host.hub.online_players().find(|g| g.uuid == uuid)?;
+            if !guest.placed
+                || guest.maxless_origin.as_ref() != origin
+                || guest.dimension != owner.id()
+            {
+                return None;
+            }
+        }
+        self.lod_source_in(owner)
     }
 
     /// Resolve server play, command and streaming against the same signed
@@ -933,6 +977,31 @@ mod recovery_tests {
                 DimensionFacts::overworld()
             ));
         }
+    }
+
+    #[test]
+    fn maxless_far_samples_follow_the_exact_viewer_after_slot_reuse() {
+        let slot = Dim::Extra(mod_api::__private::dimension_key("maxless:frame/1"));
+        let a = BigInt::from(1) << 3333usize;
+        let b = -&a;
+        let shifted = &b + 16i32;
+        let here = Dim::Overworld;
+        let slots = [(here, &a), (slot, &b)];
+        assert_eq!(viewer_level(here, None, slots.into_iter()), None);
+        assert_eq!(viewer_level(here, Some(&a), slots.into_iter()), Some(here));
+        assert_eq!(viewer_level(here, Some(&b), slots.into_iter()), Some(slot));
+        assert_eq!(
+            viewer_level(Dim::End, None, slots.into_iter()),
+            Some(Dim::End)
+        );
+        assert_eq!(viewer_level(Dim::End, Some(&b), slots.into_iter()), None);
+        let after = [(here, &a), (slot, &shifted)];
+        assert_eq!(viewer_level(here, Some(&b), after.into_iter()), None);
+        assert_eq!(
+            viewer_level(here, Some(&shifted), after.into_iter()),
+            Some(slot)
+        );
+        assert_eq!(viewer_level(here, None, std::iter::empty()), Some(here));
     }
 
     #[test]

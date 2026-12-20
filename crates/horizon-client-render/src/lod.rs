@@ -610,7 +610,9 @@ fn reduce_spans_into<'a>(
     let mut block = [0i32; 16];
     let mut occupied = 0;
     let mut rooted = 0;
-    let mut bottom = MIN_Y as i16;
+    // A shifted window can start below the ordinary Overworld floor.
+    // Start at this footprint's lowest event to keep even isolated ledges.
+    let mut bottom = floor;
     for event in events.iter() {
         let (y, material, change) = (event.y, event.material, event.change);
         if bottom < y {
@@ -3051,6 +3053,8 @@ fn summarize_observed(
 /// sample jobs (`sample_jobs`). Only the current view's quadtree and a
 /// bounded set of visited summaries are retained.
 pub struct Lod {
+    /// An opt-in sliding frame may contain many overlapping surfaces.
+    window_top: Option<i32>,
     shared: Arc<Shared>,
     thread: Option<thread::JoinHandle<()>>,
     mesh_threads: Vec<thread::JoinHandle<()>>,
@@ -3182,18 +3186,28 @@ impl Lod {
         self.shared.shader_pack.store(on, Ordering::Relaxed);
     }
     pub fn new(source: Arc<dyn LodSource>, context: Arc<WorkerContext>) -> Self {
-        Self::assemble(Some(source), Some(context), true)
+        Self::assemble(Some(source), Some(context), true, None)
+    }
+    /// Use full span meshes even for the coarsest tiles. A single top-down
+    /// heightmap would turn every floating island into a solid tower.
+    pub fn for_vertical_window(
+        source: Arc<dyn LodSource>,
+        context: Arc<WorkerContext>,
+        top: i32,
+    ) -> Self {
+        Self::assemble(Some(source), Some(context), true, Some(top))
     }
     /// Scheduler-only instance for tests: no worker threads, so a test can
     /// pop the jobs it queued and finish samples itself.
     #[cfg(test)]
     fn scheduler_for_test() -> Self {
-        Self::assemble(None, None, false)
+        Self::assemble(None, None, false, None)
     }
     fn assemble(
         source: Option<Arc<dyn LodSource>>,
         context: Option<Arc<WorkerContext>>,
         workers: bool,
+        window_top: Option<i32>,
     ) -> Self {
         let keeps_observed = source
             .as_ref()
@@ -3236,7 +3250,7 @@ impl Lod {
                         .spawn(move || {
                             horizon_threads::far_terrain_current();
                             let mut behind = true;
-                            let mut mesher = mesh::Mesher::default();
+                            let mut mesher = mesh::Mesher::new(window_top.is_some());
                             loop {
                                 let Some(job) = take_mesh_job(
                                     &shared,
@@ -3505,6 +3519,7 @@ impl Lod {
             returning: Vec::new(),
             returned_at: std::time::Instant::now(),
             keeps_observed,
+            window_top,
         }
     }
     /// The solid ground at block column (x, z): its top face's height and
@@ -3917,9 +3932,14 @@ impl Lod {
     /// asked for by `take_summary_asks`), not for every chunk that arrives,
     /// unless `summarizes_arrivals`.
     pub fn observe(&mut self, chunk: &Chunk, facts: &BlockFacts) {
-        self.shared.kinds.get_or_init(|| state_kinds(facts));
         let key = (chunk.x, chunk.z);
         self.summary_asks.remove(&key);
+        // The invisible padding above or below a retained overlap is unknown.
+        // Let the source sample it until a complete replacement arrives.
+        if chunk.partial_window {
+            return;
+        }
+        self.shared.kinds.get_or_init(|| state_kinds(facts));
         let snapshot = ObservedChunk::from_chunk(chunk);
         let replaced = self.shared.observed.lock().unwrap().insert(key, snapshot);
         let already_queued = replaced.is_some();
@@ -4441,9 +4461,8 @@ impl Lod {
         covered: Option<FxHashSet<(i32, i32)>>,
         aim: Option<ZoomAim>,
     ) -> Vec<(TileKey, SectionMesh)> {
-        let elevation =
-            (((camera[1] - f64::from(MIN_Y + crate::chunk::HEIGHT)).clamp(0., 16384.)) as i32 / 32)
-                * 32;
+        let top = self.window_top.unwrap_or(MIN_Y + crate::chunk::HEIGHT);
+        let elevation = ((camera[1] - f64::from(top)).clamp(0., 16384.) as i32 / 32) * 32;
         let camera = [camera[0].floor() as i32, camera[2].floor() as i32];
         // Replan at chunk boundaries, not on every camera movement.
         // `ZoomAim` rounds its yaw, so a zoom held still keeps one area and the
@@ -5839,6 +5858,23 @@ mod tests {
         let columns = summarize_sections(snapshot.min_y, &snapshot.sections, &kinds);
         assert_eq!(columns[0].surface.unwrap().state, BlockStateId(2));
     }
+    #[test]
+    fn maxless_partial_window_cannot_publish_a_false_surface() {
+        let mut lod = Lod::scheduler_for_test();
+        let facts = no_block_facts();
+        let key = (1, -7);
+        let mut column = Chunk::empty(key.0, key.1);
+        column.partial_window = true;
+        lod.summary_asks.insert(key);
+        lod.observe(&column, &facts);
+        assert!(!lod.summary_on_its_way(key));
+        assert!(lod.shared.jobs.lock().unwrap().is_empty());
+        column.partial_window = false;
+        column.set(0, 70, 0, 1);
+        lod.observe(&column, &facts);
+        assert!(lod.summary_on_its_way(key));
+        assert_eq!(lod.shared.jobs.lock().unwrap().len(), 1);
+    }
     /// A new observation while the worker already has one in flight queues a
     /// second completion; both results must drain `summarizing` to zero.
     #[test]
@@ -6311,6 +6347,27 @@ mod tests {
         // 700 blocks: past the margin.
         let gone = Plan::with_previous([-60, 0], 40, 256, &before, 0, false, None);
         assert!(!gone.split.contains(&tile));
+    }
+    #[test]
+    fn maxless_reductions_keep_rock_and_undercuts_below_minus_64() {
+        let mut columns: [Column; 256] = std::array::from_fn(|_| Column::default());
+        for column in &mut columns {
+            for (min, max) in [(-192, -170), (-130, -129), (-55, -54), (323, 325)] {
+                column.spans.push(Span {
+                    min,
+                    max,
+                    state: BlockStateId(1),
+                    biome: 0,
+                    light: 240,
+                });
+            }
+        }
+        for width in [2, 4, 8, 16] {
+            assert_eq!(
+                Column::reduced(&columns, 0, 0, width).spans,
+                columns[0].spans
+            );
+        }
     }
     #[test]
     fn reduced_material_votes_ignore_light_and_retain_exposure() {

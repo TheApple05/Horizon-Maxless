@@ -83,6 +83,7 @@ impl Look for [u32; 2] {
 }
 #[derive(Default)]
 pub(super) struct Mesher {
+    vertical_window: bool,
     styles: FxHashMap<(BlockStateId, u8), Styles>,
     /// Whether quads get their looks (`crate::mesher::QuadLook`), as the section mesher's
     /// `looks`: 0 not, 1 with the Overworld's face shades, 2 with the Nether's.
@@ -92,6 +93,12 @@ pub(super) struct Mesher {
     pub(super) shader_pack: bool,
 }
 impl Mesher {
+    pub(super) fn new(vertical_window: bool) -> Self {
+        Self {
+            vertical_window,
+            ..Self::default()
+        }
+    }
     pub(super) fn mesh(
         &mut self,
         key: TileKey,
@@ -103,14 +110,15 @@ impl Mesher {
         finer: &[TileKey],
     ) -> SectionMesh {
         let (c, b) = (covered, covered_bounds);
+        let vertical = self.vertical_window;
         match self.looks != 0 {
             false => {
                 let material = |s: &Span, d, at| self.material(s, d, at, context);
-                mesh_columns_with_edges::<()>(key, columns, c, b, neighbors, finer, material)
+                mesh_tile::<()>(key, columns, c, b, neighbors, finer, vertical, material)
             }
             true => {
                 let material = |s: &Span, d, at| self.material(s, d, at, context);
-                mesh_columns_with_edges::<[u32; 2]>(key, columns, c, b, neighbors, finer, material)
+                mesh_tile::<[u32; 2]>(key, columns, c, b, neighbors, finer, vertical, material)
             }
         }
     }
@@ -499,6 +507,7 @@ fn heightmap(column: &[Span], mut fluid: impl FnMut(&Span) -> bool) -> Spans {
     }
     spans
 }
+#[cfg(test)]
 fn mesh_columns_with_edges<L: Look>(
     key: TileKey,
     columns: &[&[Span]],
@@ -506,6 +515,27 @@ fn mesh_columns_with_edges<L: Look>(
     covered_bounds: Option<[i32; 4]>,
     neighbors: &[Vec<EdgeColumn<'_>>; 4],
     finer: &[TileKey],
+    material: impl FnMut(&Span, Direction, [i32; 2]) -> Material<L>,
+) -> SectionMesh {
+    mesh_tile(
+        key,
+        columns,
+        covered,
+        covered_bounds,
+        neighbors,
+        finer,
+        false,
+        material,
+    )
+}
+fn mesh_tile<L: Look>(
+    key: TileKey,
+    columns: &[&[Span]],
+    covered: &FxHashSet<(i32, i32)>,
+    covered_bounds: Option<[i32; 4]>,
+    neighbors: &[Vec<EdgeColumn<'_>>; 4],
+    finer: &[TileKey],
+    vertical_window: bool,
     mut material: impl FnMut(&Span, Direction, [i32; 2]) -> Material<L>,
 ) -> SectionMesh {
     assert_eq!(columns.len(), CELLS * CELLS);
@@ -514,7 +544,7 @@ fn mesh_columns_with_edges<L: Look>(
     let heightmap_refs: Vec<&[Span]>;
     let heightmap_edges: [Vec<Spans>; 4];
     let heightmap_neighbors: [Vec<EdgeColumn<'_>>; 4];
-    let (columns, neighbors) = if key.level >= HEIGHTMAP_LEVEL {
+    let (columns, neighbors) = if !vertical_window && key.level >= HEIGHTMAP_LEVEL {
         let [ox, _, oz] = key.origin();
         let mut fluid = |span: &Span| material(span, Direction::Up, [ox, oz]).fluid != 0;
         heightmap_columns = columns
@@ -1460,6 +1490,34 @@ mod tests {
             }
         }
         assert_eq!(area, 2500.0 * 15.5);
+    }
+    #[test]
+    fn maxless_coarse_tiles_keep_the_gap_between_two_islands() {
+        let key = TileKey {
+            x: -2,
+            z: 4,
+            level: HEIGHTMAP_LEVEL,
+        };
+        let pair = [span(-135, -120, 1), span(390, 422, 3)];
+        let refs = vec![pair.as_slice(); CELLS * CELLS];
+        let mesh = mesh_tile(
+            key,
+            &refs,
+            &FxHashSet::default(),
+            None,
+            &Default::default(),
+            &[],
+            true,
+            material,
+        );
+        let heights: std::collections::BTreeSet<_> =
+            mesh.solid.iter().map(|v| v.pos[1] as i16).collect();
+        assert_eq!(heights, [-135, -120, 390, 422].into_iter().collect());
+        for quad in mesh.solid.chunks_exact(4) {
+            assert!(
+                quad.iter().all(|v| v.pos[1] <= -120.) || quad.iter().all(|v| v.pos[1] >= 390.)
+            );
+        }
     }
     #[test]
     fn far_columns_are_heightmaps_of_their_surface_and_water() {

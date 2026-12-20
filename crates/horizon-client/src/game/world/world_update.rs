@@ -138,10 +138,13 @@ impl Game<'_> {
     }
     pub(super) fn prepare_lod(&mut self) {
         let in_world = self.renderer.is_some() && self.player.is_some() && self.title.is_none();
-        // Far terrain is keyed by level and X/Z alone. Reusing it at another origin
-        // would draw a previous window's surface over the current landscape.
-        let enabled =
-            in_world && self.remote_y_origin().is_none() && self.far_terrain_choice().0 > 0;
+        // An integrated server can resolve this exact writer. An ordinary
+        // remote cache (including Bobby) is keyed only by level and X/Z.
+        let enabled = in_world
+            && (self.remote_y_origin().is_none()
+                || self.integrated.is_some()
+                || self.server_far_terrain().is_some())
+            && self.far_terrain_choice().0 > 0;
         if !enabled {
             if self.lod.is_some() || self.lod_source_attempted {
                 // Turning far terrain off drops its tiles here, not through
@@ -180,7 +183,20 @@ impl Game<'_> {
         self.lod_level = None;
         let dim = self.dim;
         let source = match (&self.integrated, self.server_far_terrain(), &self.remote) {
-            (Some(server), ..) => server.call(move |game| game.lod_source_in(dim)).flatten(),
+            (Some(server), ..) => {
+                let frame = self.remote_y_origin().cloned();
+                let waiting_for_frame = frame.is_some();
+                let found = server
+                    .call(move |game| game.viewer_lod_source(dim, frame.as_ref()))
+                    .flatten();
+                if found.is_none() && waiting_for_frame {
+                    // A split or merge is ahead of this client's position.
+                    // Let the next packet catch up instead of latching off.
+                    self.lod_source_attempted = false;
+                    self.lod_first_load = arm_first_load;
+                }
+                found
+            }
             (None, Some(offer), Some(remote)) => {
                 let states = self.res.facts().states.len() as u32;
                 let biomes = self.res.biomes().index.clone();
@@ -240,7 +256,13 @@ impl Game<'_> {
             _ => Some(self.streaming.lod_source()),
         };
         if let Some(source) = source {
-            let mut lod = horizon_client::lod::Lod::new(source, self.worker_context());
+            use horizon_client::lod::Lod;
+            let mut lod = if self.remote_y_origin().is_some() {
+                let top = self.world.shape.min_y + self.world.shape.height;
+                Lod::for_vertical_window(source, self.worker_context(), top)
+            } else {
+                Lod::new(source, self.worker_context())
+            };
             if arm_first_load {
                 lod.arm_first_load();
             }
@@ -306,7 +328,7 @@ impl Game<'_> {
     /// a server-side edit; the server itself never reads the handoff.
     fn apply_handoff_lod_edits(&mut self) {
         if self.remote.is_some() {
-            let changed = horizon_client::lan::handoff::take_changed();
+            let changed = horizon_client::lan::handoff::take_changed(self.remote_y_origin());
             if let Some(lod) = &mut self.lod {
                 for chunk in changed {
                     let column = (chunk.x, chunk.z);

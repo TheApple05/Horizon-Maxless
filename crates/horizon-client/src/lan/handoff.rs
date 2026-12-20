@@ -30,19 +30,33 @@ struct Offer {
 
 static OFFERED: Mutex<Option<FxHashMap<(i32, i32), Offer>>> = Mutex::new(None);
 
-/// Columns changed in bulk and not sent to the window, the latest of each, until the window takes them.
-static CHANGED: Mutex<Option<FxHashMap<(i32, i32), Arc<Chunk>>>> = Mutex::new(None);
+/// One memory connection owns the local window. Another origin invalidates
+/// the entire batch, including at the same X/Z or under a reused slot name.
+struct Changes {
+    origin: Option<crate::maxless::BigInt>,
+    columns: FxHashMap<(i32, i32), Arc<Chunk>>,
+}
+
+static CHANGED: Mutex<Option<Changes>> = Mutex::new(None);
 /// The most columns waiting for the window: past them the later changes are left out (a window that stopped
 /// taking them, as a server with no window of its own never does, holds no more than this).
 const CHANGED_MAX: usize = 1 << 13;
 
 /// The server changed `chunk` in bulk and didn't send it to the player on its memory connection: the window's far
 /// terrain is to summarize it again.
-pub fn changed(chunk: &Arc<Chunk>) {
-    let Ok(mut changed) = CHANGED.lock() else {
+pub fn changed(chunk: &Arc<Chunk>, origin: Option<&crate::maxless::BigInt>) {
+    let Ok(mut batch) = CHANGED.lock() else {
         return;
     };
-    let changed = changed.get_or_insert_with(Default::default);
+    let changes = batch.get_or_insert_with(|| Changes {
+        origin: origin.cloned(),
+        columns: FxHashMap::default(),
+    });
+    if changes.origin.as_ref() != origin {
+        changes.columns.clear();
+        changes.origin = origin.cloned();
+    }
+    let changed = &mut changes.columns;
     let key = (chunk.x, chunk.z);
     if changed.len() < CHANGED_MAX || changed.contains_key(&key) {
         changed.insert(key, chunk.clone());
@@ -50,11 +64,12 @@ pub fn changed(chunk: &Arc<Chunk>) {
 }
 
 /// The columns changed in bulk since the window last asked (`changed`), each once, as it was last changed.
-pub fn take_changed() -> Vec<Arc<Chunk>> {
+pub fn take_changed(origin: Option<&crate::maxless::BigInt>) -> Vec<Arc<Chunk>> {
     match CHANGED.lock() {
         Ok(mut changed) => changed
             .take()
-            .map(|c| c.into_values().collect())
+            .filter(|c| c.origin.as_ref() == origin)
+            .map(|c| c.columns.into_values().collect())
             .unwrap_or_default(),
         Err(_) => Vec::new(),
     }
@@ -170,10 +185,10 @@ mod tests {
         let mut again = column(903);
         again.set(1, MIN_Y + 3, 2, 9);
         let other = Arc::new(column(904));
-        changed(&first);
-        changed(&other);
-        changed(&Arc::new(again));
-        let mut taken = take_changed();
+        changed(&first, None);
+        changed(&other, None);
+        changed(&Arc::new(again), None);
+        let mut taken = take_changed(None);
         taken.sort_by_key(|c| (c.x, c.z));
         assert_eq!(taken.len(), 2);
         assert_eq!(
@@ -182,6 +197,14 @@ mod tests {
             "the column as it was last changed"
         );
         assert!(Arc::ptr_eq(&taken[1], &other));
-        assert!(take_changed().is_empty(), "taken once");
+        assert!(take_changed(None).is_empty(), "taken once");
+        let base = crate::maxless::BigInt::from(1) << 600usize;
+        changed(&first, Some(&base));
+        assert!(take_changed(Some(&(-&base))).is_empty(), "late window");
+        changed(&first, None);
+        changed(&other, Some(&base));
+        let current = take_changed(Some(&base));
+        assert_eq!(current.len(), 1);
+        assert!(Arc::ptr_eq(&current[0], &other));
     }
 }

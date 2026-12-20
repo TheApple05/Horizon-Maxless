@@ -156,7 +156,13 @@ impl Game<'_> {
             {
                 self.level.maxless_death_origin = Some(origin.clone());
             }
+            let first = remote.maxless_origin.is_none();
             remote.set_maxless_origin(Some(origin));
+            // The login body can appear a frame before its height message.
+            // Discard a request made without a frame and try the exact slot.
+            if first && self.lod_source_attempted {
+                self.clear_lod_for_world_entry();
+            }
             self.world.vertical_window = true;
             self.streaming.use_server_lighting();
             self.sync_maxless_command_y();
@@ -429,6 +435,7 @@ fn translate(chunk: &Chunk, dy: i32) -> Chunk {
             .unwrap_or(&unseen)
             .clone();
     }
+    translated.partial_window = true;
     translated.light_loaded = chunk.light_loaded;
     translated.lit = true;
     translated
@@ -537,6 +544,8 @@ mod tests {
             old.set(9, y, 15, block);
         }
         let mut up = translate(&old, 128);
+        assert!(up.partial_window);
+        assert!(!old.partial_window);
         assert_eq!(up.get(9, -192, 15), 1);
         assert_eq!(up.get(9, 319, 15), 12);
         assert_eq!(up.get(9, 320, 15), 0);

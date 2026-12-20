@@ -140,9 +140,9 @@ impl Hub {
             };
             for key in &bulk {
                 if let Some(chunk) = world.chunks.get(key)
-                    && self.guests.iter().any(|g| unsent(g, key))
+                    && let Some(owner) = self.guests.iter().find(|g| unsent(g, key))
                 {
-                    crate::lan::handoff::changed(chunk);
+                    crate::lan::handoff::changed(chunk, owner.maxless_origin.as_ref());
                 }
             }
             let recording = self.recording();

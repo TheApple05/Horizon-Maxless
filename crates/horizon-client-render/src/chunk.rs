@@ -966,6 +966,9 @@ pub struct Chunk {
     pub sections: Vec<Arc<Section>>,
     /// Optional world-space daylight boundaries of a rolling vertical frame.
     pub sky_frame: Option<Arc<sky_frame::SkyFrame>>,
+    /// A temporary overlap retained during a vertical shift. The padded
+    /// ends have no authoritative blocks until the column packet arrives.
+    pub partial_window: bool,
     /// `Heightmap.Types.WORLD_SURFACE` per column (`z << 4 | x`): one above
     /// the highest non-air block, or the column's minimum Y. Built on the first read; a
     /// `set` that can move a column's surface marks that column, found again on its next read.
@@ -1120,6 +1123,7 @@ impl Chunk {
             min_y: layout.min_y(),
             sections,
             sky_frame: None,
+            partial_window: false,
             surface: Heights::default(),
             motion_blocking: Heights::default(),
             lit: false,
