@@ -1823,13 +1823,14 @@ def vertical_visibility(report):
         status = host.call("status")
         player = status["player"]
         x, _, z = player["position"]
-        pose = {k: player[k] for k in ("position", "global_y", "origin_y", "yaw", "pitch")}
+        pose = {k: player[k] for k in ("position", "global_y", "origin_y")}
+        pose.update(yaw=status["yaw"], pitch=status["pitch"])
         check(
             abs(x - 0.5) < 0.001
             and abs(z - 0.5) < 0.001
             and Decimal(player["global_y"]) == viewpoint
-            and abs(player["yaw"]) < 0.001
-            and abs(player["pitch"] - 90) < 0.001,
+            and abs(pose["yaw"]) < 0.001
+            and abs(pose["pitch"] - 90) < 0.001,
             f"Host camera moved: {pose}",
         )
         check(

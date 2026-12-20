@@ -202,6 +202,8 @@ fn a_mined_out_section_stays_air_and_missing_sections_get_their_new_terrain() {
 #[test]
 #[ignore = "daily"]
 fn deep_saved_tiles_use_their_own_sky_and_keep_luminous_blocks() {
+    use crate::streaming::ChunkGenerator;
+
     let path = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
     let assets = Arc::new(crate::assets::Assets::load(&path).unwrap());
     let registry = assets.registry;
@@ -224,20 +226,27 @@ fn deep_saved_tiles_use_their_own_sky_and_keep_luminous_blocks() {
             &window.settings,
         )
         .unwrap();
+        let terrain = Arc::new(terrain);
         let store = Store::open(
             root.path(),
             147,
             window,
-            Arc::new(terrain),
+            terrain.clone(),
             tables.clone(),
             assets.properties.clone(),
         )
         .unwrap();
-        Arc::new(save::SaveDir::with_backend(
+        let save = Arc::new(save::SaveDir::with_backend(
             window.auxiliary_dir(root.path()),
             SHAPE,
             Arc::new(store),
-        ))
+        ));
+        Arc::new(save::Persistent {
+            inner: terrain,
+            save,
+            registry: assets.clone(),
+            biomes: biomes.clone(),
+        })
     };
     let mut column = empty_column(0, 0);
     let stone = registry.default_state("minecraft:stone").unwrap().0;
@@ -255,6 +264,7 @@ fn deep_saved_tiles_use_their_own_sky_and_keep_luminous_blocks() {
     };
     let below = open(&low);
     below
+        .save
         .maxless_store()
         .unwrap()
         .write(
@@ -272,12 +282,12 @@ fn deep_saved_tiles_use_their_own_sky_and_keep_luminous_blocks() {
             .unwrap();
         (span.state.0, span.light)
     };
-    let own = below.lod_surfaces(0, 0, &assets, &biomes).unwrap();
+    let own = below.lod_sampler().grid(0, 0, 4, 16);
     assert_eq!(sample(&own[0]), (stone, 0));
-    assert_eq!(sample(&own[8]), (glow, 0xf000));
-    drop(below);
+    assert_eq!(sample(&own[2]), (glow, 0xf000));
     let above = open(&high);
     let source = above
+        .save
         .adjacent_lod(&high, 147, -640, -192..448, assets.clone(), biomes.clone())
         .unwrap();
     let grid = source.sampler().grid(0, 0, 4, 16);
