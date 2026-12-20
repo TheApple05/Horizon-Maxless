@@ -10,6 +10,7 @@ use crate::{
 use horizon_core::nbt::{Compound, NamedTag, Tag};
 use horizon_core::paletted::PalettedContainer;
 use horizon_world::{DATA_VERSION, chunk_status::ChunkStatus, registry::BlockRegistry};
+use num_bigint::BigInt;
 use std::sync::Arc;
 
 const LISTS: [&str; 3] = ["block_entities", "block_ticks", "fluid_ticks"];
@@ -338,6 +339,26 @@ fn shift_entity(entity: &mut Tag, delta: i32) -> Result<()> {
             pending.extend(children);
         }
     }
+    Ok(())
+}
+
+/// A mounted guest may return in a different window before their saved
+/// vehicle has spawned. This tree lives in player data outside chunk saves.
+/// Keep the original wrapper intact if any passenger fails validation.
+pub fn rebase_vehicle(raw: &mut Tag, old: &BigInt, new: &BigInt) -> Result<()> {
+    if old == new {
+        return Ok(());
+    }
+    let Some(entity) = raw
+        .get_mut("RootVehicle")
+        .and_then(|wrapper| wrapper.get_mut("Entity"))
+    else {
+        return Ok(());
+    };
+    let delta = i32::try_from(old - new)?;
+    let mut moved = entity.clone();
+    shift_entity(&mut moved, delta)?;
+    *entity = moved;
     Ok(())
 }
 
