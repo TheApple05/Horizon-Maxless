@@ -13,6 +13,7 @@ mod returns;
 pub use returns::return_preview;
 pub mod storage;
 pub mod terrain;
+pub(crate) mod wire;
 
 pub const SERIES: &str = "horizon_maxless_1";
 pub const PRESET: &str = "maxless:terrain";

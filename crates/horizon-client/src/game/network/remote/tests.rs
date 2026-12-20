@@ -3008,7 +3008,7 @@ fn maxless_recovery_compass_follows_rebases_and_loses_distant_targets() {
         game.enter_remote_dimension(&spawn, false, Reason::Other);
         game.remote.as_mut().unwrap().logged_in = true;
         assert!(!game.remote.as_ref().unwrap().maxless_seen);
-        // Version 7 includes the island spacing (512) in the initial join.
+        // Version 8 includes the island spacing (512) and a packed frame origin.
         assert!(game.receive_maxless_origin(&[0, 0, 0, 0, 0, 0]).is_err());
         assert!(!game.remote.as_ref().unwrap().maxless_seen);
         game.receive_maxless_origin(&[0, 2, 0, 0, 0, 0, 0, 0])
@@ -3017,11 +3017,11 @@ fn maxless_recovery_compass_follows_rebases_and_loses_distant_targets() {
         for (teleport, marker, expected) in [
             (
                 1,
-                &[1, 0, 0, 0, 1, 255, 255, 255, 128, 172, 97, 145, 223][..],
+                &[1, 0, 0, 0, 1, 255, 255, 255, 128, 175, 5, 113, 60][..],
                 Some([1, -28, -3]),
             ),
-            (2, &[2, 0, 0, 0, 2, 1, 0][..], Some([1, -156, -3])),
-            (3, &[2, 0, 0, 0, 3, 1, 128][..], None),
+            (2, &[2, 0, 0, 0, 2, 1][..], Some([1, -156, -3])),
+            (3, &[2, 0, 0, 0, 3, 129][..], None),
             (4, &[2, 0, 0, 0, 4, 0][..], Some([1, 100, -3])),
         ] {
             game.receive_maxless_origin(marker).unwrap();
@@ -3039,8 +3039,7 @@ fn maxless_recovery_compass_follows_rebases_and_loses_distant_targets() {
         }
         // A missed or interleaved movement cannot silently apply its
         // address to an unrelated teleport, even if that position is valid.
-        game.receive_maxless_origin(&[2, 0, 0, 0, 5, 1, 128])
-            .unwrap();
+        game.receive_maxless_origin(&[2, 0, 0, 0, 5, 129]).unwrap();
         assert!(
             game.apply_packet(C::PlayerPosition(play::PlayerPosition {
                 teleport: 6,
@@ -3087,8 +3086,7 @@ fn maxless_recovery_compass_finds_an_unreachable_login_marker_after_travel() {
         packet(
             MAXLESS_DEATH_CHANNEL,
             &[
-                0, 0, 0, 0, 8, 210, 2, 239, 141, 0, 0, 0, 1, 0, 0, 0, 100, 255, 255, 255, 253, 252,
-                0,
+                0, 0, 0, 0, 8, 210, 2, 239, 141, 0, 0, 0, 1, 0, 0, 0, 100, 255, 255, 255, 253, 12,
             ],
         )
     };
@@ -3108,8 +3106,8 @@ fn maxless_recovery_compass_finds_an_unreachable_login_marker_after_travel() {
             Some(&serde_json::Value::Null)
         );
         for (teleport, origin, expected) in [
-            (1_i32, &[252, 0][..], Some([1, 100, -3])),
-            (2, &[252, 128][..], Some([1, -28, -3])),
+            (1_i32, &[12][..], Some([1, 100, -3])),
+            (2, &[140][..], Some([1, -28, -3])),
             (3, &[0][..], None),
         ] {
             game.apply_packet(packet(

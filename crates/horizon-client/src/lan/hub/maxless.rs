@@ -17,7 +17,7 @@ mod parts;
 pub use death::decode_death;
 pub use parts::Assembly;
 
-/// Version 7 of the optional, clientbound play channel. A rebase is continuous
+/// Version 8 of the optional, clientbound play channel. A rebase is continuous
 /// travel; a jump can be any distance, including within the current window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Change {
@@ -47,7 +47,7 @@ pub struct Marker {
 }
 
 fn check(origin: &BigInt) -> [u8; 4] {
-    crc32fast::hash(&origin.to_signed_bytes_be()).to_be_bytes()
+    crc32fast::hash(&crate::maxless::wire::encode(origin)).to_be_bytes()
 }
 
 /// The ordinary path uses a signed translation, even when promotion
@@ -68,7 +68,7 @@ fn encode(change: Change, id: i32, origin: &BigInt, shift: Option<i32>) -> Vec<u
         data.extend_from_slice(&id.to_be_bytes());
     }
     match change {
-        Change::Join(_) | Change::Jump => data.extend(origin.to_signed_bytes_be()),
+        Change::Join(_) | Change::Jump => data.extend(crate::maxless::wire::encode(origin)),
         Change::Hold => data.extend(check(origin)),
         Change::Rebase | Change::Remount => {
             data.extend(
@@ -83,7 +83,7 @@ fn encode(change: Change, id: i32, origin: &BigInt, shift: Option<i32>) -> Vec<u
 }
 
 pub fn decode(data: &[u8], current: Option<&BigInt>) -> Option<Marker> {
-    use crate::maxless::{SLAB_HEIGHT, check_frame, signed_value};
+    use crate::maxless::{SLAB_HEIGHT, check_frame, wire};
     let (&kind, mut tail) = data.split_first()?;
     let change = match kind {
         0 => {
@@ -126,7 +126,7 @@ pub fn decode(data: &[u8], current: Option<&BigInt>) -> Option<Marker> {
         }
         next
     } else {
-        signed_value(bytes).ok()?
+        wire::decode(bytes)?
     };
     check_frame(&origin).ok()?;
     Some(Marker { change, id, origin })

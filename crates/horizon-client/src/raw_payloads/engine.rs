@@ -54,14 +54,14 @@ pub(super) const DECLARATIONS: &[Declaration] = &[
         phase: Phase::Play,
         id: horizon_protocol::packets::custom_payload::MAXLESS_ORIGIN_CHANNEL,
         flow: Flow::ToClient,
-        // Join includes sky spacing. Later deltas remain teleport-bound.
-        version: "7",
+        // Section addresses and ordered multipart frames. Deltas stay teleport-bound.
+        version: "8",
     },
     Declaration {
         phase: Phase::Play,
         id: horizon_protocol::packets::custom_payload::MAXLESS_DEATH_CHANNEL,
         flow: Flow::ToClient,
-        version: "4",
+        version: "5",
     },
     Declaration {
         phase: Phase::Play,

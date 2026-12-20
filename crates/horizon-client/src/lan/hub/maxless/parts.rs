@@ -1,14 +1,18 @@
-//! Maxless v6 multipart payloads. Ordinary messages are sent verbatim. A part
-//! carries 0xf6, the total length (u64), CRC32 (u32), byte offset (u64), then
-//! the body. All integers are big-endian. Every nonfinal part fills its packet.
+//! Full frame messages use Maxless origin v8 or recovery v5. Small messages
+//! are sent as-is. A multipart message starts with 0x80, its big-endian length
+//! and CRC32. Continuations carry 0x80 | index, on the same ordered channel.
+//! Every nonfinal part fills its packet. No prefix is exposed as a message.
 
 use std::time::{Duration, Instant};
 
 use horizon_protocol::packets::custom_payload::MAXLESS_PART_LIMIT;
 
-const PART: u8 = 0xf6;
-const HEADER: usize = 1 + 8 + 4 + 8;
-const BODY: usize = MAXLESS_PART_LIMIT - HEADER;
+const PART: u8 = 0x80;
+const HEADER: usize = 1 + 4 + 4;
+const FIRST: usize = MAXLESS_PART_LIMIT - HEADER;
+const BODY: usize = MAXLESS_PART_LIMIT - 1;
+const MAX_MESSAGE: usize = crate::maxless::ADDRESS_BYTES + 21; // Largest death record.
+const _: () = assert!(MAX_MESSAGE <= FIRST + 127 * BODY);
 const TIMEOUT: Duration = Duration::from_secs(30);
 
 pub fn split(bytes: Vec<u8>) -> Vec<Vec<u8>> {
@@ -16,22 +20,21 @@ pub fn split(bytes: Vec<u8>) -> Vec<Vec<u8>> {
     if bytes.len() <= MAXLESS_PART_LIMIT {
         return vec![bytes];
     }
-    let total = (bytes.len() as u64).to_be_bytes();
-    let crc = crc32fast::hash(&bytes).to_be_bytes();
-    bytes
-        .chunks(BODY)
-        .enumerate()
-        .map(|(index, body)| {
-            let offset = (index * BODY) as u64;
-            let mut part = Vec::with_capacity(HEADER + body.len());
-            part.push(PART);
-            part.extend_from_slice(&total);
-            part.extend_from_slice(&crc);
-            part.extend_from_slice(&offset.to_be_bytes());
-            part.extend_from_slice(body);
-            part
-        })
-        .collect()
+    assert!(bytes.len() <= MAX_MESSAGE);
+    let mut first = Vec::with_capacity(MAXLESS_PART_LIMIT);
+    first.push(PART);
+    first.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+    first.extend_from_slice(&crc32fast::hash(&bytes).to_be_bytes());
+    first.extend_from_slice(&bytes[..FIRST]);
+    let mut parts = Vec::with_capacity(1 + (bytes.len() - FIRST).div_ceil(BODY));
+    parts.push(first);
+    for body in bytes[FIRST..].chunks(BODY) {
+        let mut part = Vec::with_capacity(1 + body.len());
+        part.push(PART | parts.len() as u8);
+        part.extend_from_slice(body);
+        parts.push(part);
+    }
+    parts
 }
 
 struct Partial {
@@ -79,60 +82,53 @@ impl Assembly {
         if data.is_empty() || data.len() > MAXLESS_PART_LIMIT {
             return Err("Invalid Maxless packet length".into());
         }
-        if data[0] != PART {
+        if data[0] < PART {
             if partial.is_some() || data[0] > 4 || data.len() > limit {
                 return Err("Invalid or interleaved Maxless message".into());
             }
             return Ok(Some(data.to_vec()));
         }
 
-        let (header, body) = data
-            .split_first_chunk::<HEADER>()
-            .ok_or("Incomplete Maxless part header")?;
-        let total = usize::try_from(u64::from_be_bytes(header[1..9].try_into()?))?;
-        let checksum = u32::from_be_bytes(header[9..13].try_into()?);
-        let offset = usize::try_from(u64::from_be_bytes(header[13..21].try_into()?))?;
-        if total <= MAXLESS_PART_LIMIT
-            || total > limit
-            || offset >= total
-            || body.len() != BODY.min(total - offset)
-        {
-            return Err("Invalid Maxless part size or offset".into());
-        }
-        let mut p = if let Some(p) = partial {
+        let (mut p, body) = if let Some(p) = partial {
+            let next = 1 + (p.bytes.len() - FIRST) / BODY;
             if p.death != death
-                || p.total != total
-                || p.checksum != checksum
-                || offset != p.bytes.len()
+                || p.total > limit
+                || usize::from(data[0] - PART) != next
+                || data.len() != 1 + BODY.min(p.total - p.bytes.len())
             {
                 return Err("Inconsistent or out-of-order Maxless part".into());
             }
-            p
+            (p, &data[1..])
         } else {
-            if offset != 0 || !matches!(body.first(), Some(0..=4)) {
+            if data[0] != PART || data.len() != MAXLESS_PART_LIMIT || data[HEADER] > 4 {
                 return Err("Invalid first Maxless part".into());
             }
-            Partial {
+            let total = usize::try_from(u32::from_be_bytes(data[1..5].try_into()?))?;
+            if total <= MAXLESS_PART_LIMIT || total > limit.min(MAX_MESSAGE) {
+                return Err("Invalid Maxless message length".into());
+            }
+            let p = Partial {
                 death,
                 total,
-                checksum,
+                checksum: u32::from_be_bytes(data[5..9].try_into()?),
                 hasher: crc32fast::Hasher::new(),
                 bytes: Vec::new(),
                 expires: Instant::now() + TIMEOUT,
-            }
+            };
+            (p, &data[HEADER..])
         };
 
-        let end = offset + body.len(); // body is at most total - offset
+        let end = p.bytes.len() + body.len();
         if end > p.bytes.capacity() {
             // Reserve from bytes received, never from a declaration alone.
             // Capped doubling gives amortized linear copying in long transfers.
-            let capacity = end.max(p.bytes.capacity().saturating_mul(2).min(total));
+            let capacity = end.max(p.bytes.capacity().saturating_mul(2).min(p.total));
             p.bytes.try_reserve_exact(capacity - p.bytes.len())?;
         }
         p.bytes.extend_from_slice(body);
         p.hasher.update(body);
-        if end == total {
-            if p.hasher.finalize() != checksum {
+        if end == p.total {
+            if p.hasher.finalize() != p.checksum {
                 return Err("Mismatched Maxless transfer checksum".into());
             }
             return Ok(Some(p.bytes));
@@ -152,15 +148,9 @@ mod tests {
         bytes
     }
 
-    fn with_total(part: &[u8], total: u64) -> Vec<u8> {
+    fn with_total(part: &[u8], total: u32) -> Vec<u8> {
         let mut part = part.to_vec();
-        part[1..9].copy_from_slice(&total.to_be_bytes());
-        part
-    }
-
-    fn with_offset(part: &[u8], offset: u64) -> Vec<u8> {
-        let mut part = part.to_vec();
-        part[13..21].copy_from_slice(&offset.to_be_bytes());
+        part[1..5].copy_from_slice(&total.to_be_bytes());
         part
     }
 
@@ -174,9 +164,9 @@ mod tests {
                 MAXLESS_PART_LIMIT - 1,
                 MAXLESS_PART_LIMIT,
                 MAXLESS_PART_LIMIT + 1,
-                2 * BODY - 1,
-                2 * BODY,
-                2 * BODY + 1,
+                FIRST + BODY - 1,
+                FIRST + BODY,
+                FIRST + BODY + 1,
             ] {
                 let original = message(len, opcode);
                 let packets = split(original.clone());
@@ -184,18 +174,19 @@ mod tests {
                 if len <= MAXLESS_PART_LIMIT {
                     assert_eq!(packets.as_slice(), std::slice::from_ref(&original));
                 } else {
-                    assert_eq!(packets.len(), len.div_ceil(BODY));
+                    assert_eq!(packets.len(), 1 + (len - FIRST).div_ceil(BODY));
                 }
                 for (i, wire) in packets.iter().enumerate() {
                     if len > MAXLESS_PART_LIMIT {
-                        let offset = i * BODY;
-                        let end = (offset + BODY).min(len);
-                        assert_eq!(wire.len(), HEADER + end - offset);
-                        assert_eq!(wire[0], 0xf6);
-                        assert_eq!(&wire[1..9], &(len as u64).to_be_bytes());
-                        assert_eq!(&wire[9..13], &crc32fast::hash(&original).to_be_bytes());
-                        assert_eq!(&wire[13..21], &(offset as u64).to_be_bytes());
-                        assert_eq!(&wire[21..], &original[offset..end]);
+                        assert_eq!(wire[0], 0x80 | i as u8);
+                        if i == 0 {
+                            assert_eq!(&wire[1..5], &(len as u32).to_be_bytes());
+                            assert_eq!(&wire[5..9], &crc32fast::hash(&original).to_be_bytes());
+                            assert_eq!(&wire[9..], &original[..FIRST]);
+                        } else {
+                            let offset = FIRST + (i - 1) * BODY;
+                            assert_eq!(&wire[1..], &original[offset..(offset + BODY).min(len)]);
+                        }
                     }
                     let result = assembly.push(death, wire, len).unwrap();
                     if i + 1 == packets.len() {
@@ -234,10 +225,9 @@ mod tests {
             oversized,
             nested,
             unknown,
-            with_total(first, MAXLESS_PART_LIMIT as u64),
-            with_total(first, u64::MAX),
-            with_offset(first, 1),
-            with_offset(first, u64::MAX),
+            with_total(first, MAXLESS_PART_LIMIT as u32),
+            with_total(first, u32::MAX),
+            with_total(first, (MAX_MESSAGE + 1) as u32),
             parts[1].clone(),
         ] {
             assert!(assembly.push(false, &invalid, len).is_err());
@@ -252,7 +242,8 @@ mod tests {
     fn an_interleave_gap_duplicate_or_changed_transfer_aborts_and_can_retry() {
         let len = 3 * BODY + 3;
         let parts = split(message(len, 4));
-        let other = split(message(len, 3));
+        let mut short = parts[1].clone();
+        short.pop();
         let mut assembly = Assembly::default();
         for (death, bad, limit) in [
             (true, parts[1].clone(), len),
@@ -260,9 +251,7 @@ mod tests {
             (true, vec![0], len),
             (false, parts[0].clone(), len),
             (false, parts[2].clone(), len),
-            (false, with_offset(&parts[1], BODY as u64 - 1), len),
-            (false, with_total(&parts[1], len as u64 + 1), len + 1),
-            (false, other[1].clone(), len),
+            (false, short, len),
             (false, parts[1].clone(), len - 1),
         ] {
             assert!(assembly.push(false, &parts[0], len).unwrap().is_none());
@@ -270,6 +259,15 @@ mod tests {
             assert_eq!(assembly.channel(), None);
             assert!(assembly.push(false, &parts[1], len).is_err());
         }
+        // A body fragment of the right length at the right index is still
+        // covered by the first part's checksum. Verify a middle substitution.
+        let mut changed = parts[1].clone();
+        changed[BODY / 2] ^= 1;
+        for part in [&parts[0], &changed, &parts[2]] {
+            assert!(assembly.push(true, part, len).unwrap().is_none());
+        }
+        assert!(assembly.push(true, &parts[3], len).is_err());
+        assert_eq!(assembly.channel(), None);
         for part in &parts[..3] {
             assert!(assembly.push(true, part, len).unwrap().is_none());
         }
@@ -286,7 +284,7 @@ mod tests {
         let mut longer = parts[1].clone();
         longer.push(0);
         let mut corrupt = parts[1].clone();
-        corrupt[HEADER] ^= 1;
+        corrupt[1] ^= 1;
         let mut assembly = Assembly::default();
         for last in [&parts[1][..parts[1].len() - 1], &longer, &corrupt] {
             assert!(assembly.push(true, &parts[0], len).unwrap().is_none());
@@ -302,15 +300,20 @@ mod tests {
         let mut assembly = Assembly::default();
         for (i, part) in parts[..2].iter().enumerate() {
             let deadline = assembly.partial.as_ref().map(|p| p.expires);
+            let packet = if i == 0 {
+                with_total(part, MAX_MESSAGE as u32)
+            } else {
+                part.to_vec()
+            };
             assert!(
                 assembly
-                    .push(false, &with_total(part, usize::MAX as u64), usize::MAX)
+                    .push(false, &packet, MAX_MESSAGE)
                     .unwrap()
                     .is_none()
             );
             let p = assembly.partial.as_ref().unwrap();
-            assert_eq!(p.bytes.len(), (i + 1) * BODY);
-            assert!(p.bytes.capacity() <= (i + 1) * BODY * 2);
+            assert_eq!(p.bytes.len(), FIRST + i * BODY);
+            assert!(p.bytes.capacity() <= 2 * p.bytes.len());
             if let Some(started_with) = deadline {
                 assert_eq!(p.expires, started_with);
             }
@@ -318,13 +321,27 @@ mod tests {
         assert!(!assembly.expired());
         assembly.partial.as_mut().unwrap().expires = Instant::now();
         assert!(assembly.expired());
-        assert!(
-            assembly
-                .push(false, &with_total(&parts[2], usize::MAX as u64), usize::MAX)
-                .is_err()
-        );
+        assert!(assembly.push(false, &parts[2], MAX_MESSAGE).is_err());
         assert!(!assembly.expired());
         assert_eq!(assembly.channel(), None);
         assert_eq!(assembly.push(true, &[0], 1).unwrap(), Some(vec![0]));
+    }
+
+    #[test]
+    fn maxless_largest_private_message_fits_exactly_128_ordered_packets() {
+        let bytes = message(MAX_MESSAGE, 0);
+        let parts = split(bytes.clone());
+        assert_eq!(parts.len(), 128);
+        let mut assembly = Assembly::default();
+        for (i, part) in parts.iter().enumerate() {
+            assert_eq!(part[0], 0x80 | i as u8);
+            assert!(part.len() <= MAXLESS_PART_LIMIT);
+            let result = assembly.push(true, part, MAX_MESSAGE).unwrap();
+            if i == 127 {
+                assert_eq!(result, Some(bytes.clone()));
+            } else {
+                assert!(result.is_none());
+            }
+        }
     }
 }

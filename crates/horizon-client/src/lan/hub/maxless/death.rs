@@ -2,7 +2,7 @@
 //! window. Bind the supplement to the immediately preceding Join so it only
 //! needs its own anchor. Never include another player's death in a broadcast.
 use super::{BigInt, Guest, check};
-use crate::maxless::{SHAPE, check_frame, projected_death, signed_value};
+use crate::maxless::{SHAPE, check_frame, projected_death, wire};
 
 const HEADER: usize = 1 + 4 + 4 + 3 * 4;
 
@@ -22,7 +22,7 @@ pub(super) fn packet(g: &Guest) -> Option<Vec<u8>> {
 fn encode(join: i32, frame: &BigInt, origin: &BigInt, pos: [i32; 3]) -> Option<Vec<u8>> {
     check_frame(frame).ok()?;
     check_frame(origin).ok()?;
-    let source = origin.to_signed_bytes_be();
+    let source = wire::encode(origin);
     let mut data = Vec::with_capacity(HEADER + source.len());
     data.push(0);
     data.extend(join.to_be_bytes());
@@ -39,7 +39,7 @@ pub fn decode_death(data: &[u8], join: i32, frame: &BigInt) -> Option<(BigInt, [
     if header[0] != 0 || header[1..5] != join.to_be_bytes() || header[5..9] != check(frame) {
         return None;
     }
-    let origin = signed_value(source).ok()?;
+    let origin = wire::decode(source)?;
     check_frame(&origin).ok()?;
     let mut pos = [0; 3];
     let (words, _) = header[9..].as_chunks::<4>();
@@ -65,10 +65,14 @@ mod tests {
     fn two_wide_origins_do_not_share_one_slot_or_drop_the_low_bits() {
         let limit = BigInt::from(1u8) << (8 * MAXLESS_PART_LIMIT * 2 - 1);
         let frame = &limit - 512;
-        let death = -&limit + 256;
+        // An imported address outside the short signed-power family.
+        let death = -&limit + (BigInt::from(1) << 230usize) + 256;
         let pos = [-29_999_999, 447, 6];
         let data = encode(413, &frame, &death, pos).unwrap();
-        assert_eq!(data.len(), HEADER + death.to_signed_bytes_be().len());
+        assert_eq!(
+            data.len(),
+            HEADER + (&death >> 4usize).to_signed_bytes_be().len()
+        );
         let mut receiver = parts::Assembly::default();
         let parts = parts::split(data);
         assert_eq!(parts.len(), 3);
@@ -109,7 +113,7 @@ mod tests {
         for bytes in [
             &[255, 252, 0][..], // redundant sign
             &[0, 4, 0],         // redundant zero
-            &[252, 1],          // misaligned
+            &[0, 0, 1, 0],      // truncated power
             &[128],             // -128 projects to -28 in the receiving frame
             &[0],
         ] {
