@@ -101,7 +101,12 @@ class Report:
 
 def isolated_environment(home):
     # No inherited launcher session, mods, default control socket or external profile.
-    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("HORIZON_")}
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.upper().startswith("HORIZON_")
+        and k.upper() not in {"ALL_PROXY", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY"}
+    }
     for name in (
         "HORIZON_HOME",
         "HORIZON_LAUNCHER_HOME",
@@ -121,6 +126,10 @@ def isolated_environment(home):
         env[name] = str(folder)
     env.update(
         HORIZON_TEST_LOOPBACK="1",
+        # The game requests profile keys even for offline worlds. Keep discovery
+        # local as in test_management_protocol_parity.py.
+        HORIZON_API_DISCOVERY="http://127.0.0.1:9/",
+        NO_PROXY="127.0.0.1,localhost",
         HORIZON_NO_AUDIO="1",
         HORIZON_LAUNCHER_NO_SELF_UPDATE="1",
         RUST_MIN_STACK="16777216",
