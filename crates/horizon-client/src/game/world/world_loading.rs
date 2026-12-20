@@ -350,6 +350,27 @@ impl WorldRequest {
             pack,
             options,
         );
+        // Resolve the active Overworld type before creating a Maxless store. On
+        // first run the selected packs still live in memory, not in level.dat.
+        let maxless_types = if level.maxless.is_some() {
+            let saved = horizon_client::save::data_pack_selection(&save_root);
+            let (mut overrides, _) = worldgen_overrides_with_selection(
+                &save_root,
+                &options.resources,
+                res.biomes(),
+                &level.enabled_features,
+                saved.as_ref().or(level.data_packs.as_ref()),
+                &pack.additional_data,
+            );
+            horizon_client::save::merge_saved_world_gen_dimensions_from(
+                level.world_gen_settings.as_ref(),
+                &mut overrides,
+            );
+            apply_maxless_type(&mut overrides)?;
+            Some(overrides)
+        } else {
+            None
+        };
         // Choose storage before the first metadata write: native worlds reserve
         // level.dat for their guard. Generation below reads the selected data
         // packs and features from the world's real metadata in either format.
@@ -382,14 +403,17 @@ impl WorldRequest {
                 &pack.additional_data,
             ),
         );
-        let shapes = level_shapes(
-            &save_root,
-            &options.resources,
-            res.biomes(),
-            &level.enabled_features,
-            &pack.additional_data,
-            level.world_gen_settings.as_ref(),
-        );
+        let shapes = match maxless_types {
+            Some(types) => register_level_shapes(&types, &options.resources),
+            None => level_shapes(
+                &save_root,
+                &options.resources,
+                res.biomes(),
+                &level.enabled_features,
+                &pack.additional_data,
+                level.world_gen_settings.as_ref(),
+            ),
+        };
         Dim::set_extra(shapes.extra.iter().map(|level| level.id));
         // The bounded registry-loader leaf slice: fail world preparation before streaming,
         // rather than letting the flat-generator fallback swallow a selected pack's codec error.
@@ -913,21 +937,56 @@ pub(super) fn level_shapes(
     additional: &[Arc<horizon_client::datapack::DataPack>],
     gen_settings: Option<&horizon_core::nbt::Tag>,
 ) -> horizon_client::chunk::LevelShapes {
-    let packs = super::pack_finders::data_repository(world_root, resources, additional);
-    let saved = horizon_client::save::data_pack_selection(world_root);
-    let enabled = horizon_client::datapack::enabled_ids(saved.as_ref(), &packs, enabled_features);
-    let enabled: Vec<_> = enabled
-        .iter()
-        .filter_map(|id| packs.iter().find(|p| &p.id == id))
-        .collect();
     // What the packs leave out is logged when the generator reads them.
     let (mut overrides, _) =
-        horizon_client::datapack::worldgen_overrides(&enabled, |b| biomes.contains(b));
+        worldgen_overrides_of(world_root, resources, biomes, enabled_features, additional);
     horizon_client::save::merge_saved_world_gen_dimensions_from(gen_settings, &mut overrides);
-    let shapes = shapes_of(&overrides);
-    set_level_types(&overrides, &shapes);
+    register_level_shapes(&overrides, resources)
+}
+
+/// Override only the live type. Saved stems continue to name the standard
+/// Overworld. Both server facts and the dimension registry a client receives
+/// derive from this same shape, including when the client knows the core pack.
+fn apply_maxless_type(
+    overrides: &mut horizon_world::worldgen::overrides::WorldgenOverrides,
+) -> Result<()> {
+    use horizon_client::maxless::SHAPE;
+    use horizon_world::worldgen::overrides::{DIMENSION_TYPES, DIMENSIONS, LevelHeight};
+    const ID: &str = "minecraft:overworld";
+    let standard = overrides
+        .entries(DIMENSIONS)
+        .find(|(level, _)| *level == ID)
+        .is_none_or(|(_, stem)| {
+            serde_json::from_str::<serde_json::Value>(stem).is_ok_and(|stem| stem["type"] == ID)
+        });
+    // Validate the input directly. shapes_of deliberately falls back to
+    // vanilla when a normal world's type fails to decode.
+    if !standard || overrides.level_height(ID) != LevelHeight::vanilla(ID) {
+        return Err("Maxless requires the standard Overworld dimension type".into());
+    }
+    let mut ty = overrides
+        .level_type_json(ID)
+        .map_or_else(|| serde_json::json!({}), |(_, ty)| ty);
+    ty["min_y"] = SHAPE.min_y.into();
+    ty["height"] = SHAPE.height.into();
+    ty["logical_height"] = SHAPE.logical_height.into();
+    ty["has_skylight"] = SHAPE.sky_light.into();
+    ty["has_ceiling"] = SHAPE.has_ceiling.into();
+    overrides.set(DIMENSION_TYPES, ID, ty.to_string());
+    overrides
+        .level_facts(ID)
+        .ok_or("Missing Maxless Overworld dimension type")??;
+    Ok(())
+}
+
+fn register_level_shapes(
+    overrides: &horizon_world::worldgen::overrides::WorldgenOverrides,
+    resources: &std::path::Path,
+) -> horizon_client::chunk::LevelShapes {
+    let shapes = shapes_of(overrides);
+    set_level_types(overrides, &shapes);
     set_level_sea_levels(
-        &overrides,
+        overrides,
         horizon_world::worldgen::overrides::mod_dimensions(),
         resources,
     );
@@ -1329,8 +1388,8 @@ pub(super) fn make_streaming(
         window.filter(|_| dim == Dim::Overworld || horizon_client::maxless::slot_name(dim.id()))
     {
         use horizon_client::maxless::{storage::Store, terrain::Terrain};
-        if shape != horizon_client::chunk::LevelShape::OVERWORLD {
-            return Err("Maxless requires the standard Overworld dimension type".into());
+        if shape != horizon_client::maxless::SHAPE {
+            return Err("Maxless frame does not match its registered Overworld shape".into());
         }
         let mut terrain = Terrain::new(
             seed,
@@ -1781,6 +1840,61 @@ fn level_light(level: &str, shape: horizon_client::chunk::LevelShape) -> (bool, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn maxless_overworld_type_agrees_with_the_private_column_and_live_facts() {
+        use horizon_client::{chunk::LevelShapes, maxless::SHAPE};
+        use horizon_world::worldgen::overrides::{DIMENSION_TYPES, DIMENSIONS, WorldgenOverrides};
+        let id = "minecraft:overworld";
+        let mut types = WorldgenOverrides::default();
+        types.set(DIMENSIONS, id, r#"{"type":"minecraft:overworld"}"#.into());
+        types.set(
+            DIMENSION_TYPES,
+            id,
+            r#"{"min_y":-64,"height":384,"logical_height":384,"ambient_light":0.25}"#.into(),
+        );
+        assert_eq!(shapes_of(&types), LevelShapes::VANILLA);
+        apply_maxless_type(&mut types).unwrap();
+        let shapes = shapes_of(&types);
+        assert_eq!(
+            shapes,
+            LevelShapes {
+                overworld: SHAPE,
+                ..LevelShapes::VANILLA
+            }
+        );
+        let private = shapes.get("maxless:frame/1");
+        assert_eq!(private, SHAPE);
+        let facts = types.level_facts(id).unwrap().unwrap();
+        assert_eq!(facts.height.min_y, private.column().min_y());
+        assert_eq!(facts.height.height, private.column().height());
+        assert_eq!(facts.height.logical_height, private.logical_height);
+        assert_eq!(facts.ambient_light, 0.25);
+    }
+
+    #[test]
+    fn maxless_rejects_incompatible_types_instead_of_widening_a_fallback() {
+        use horizon_world::worldgen::overrides::{DIMENSION_TYPES, DIMENSIONS, WorldgenOverrides};
+        let id = "minecraft:overworld";
+        for (resource, json) in [
+            (DIMENSION_TYPES, r#"{"min_y":-64,"height":383}"#),
+            (
+                DIMENSION_TYPES,
+                r#"{"min_y":-64,"height":384,"has_skylight":false}"#,
+            ),
+            (
+                DIMENSION_TYPES,
+                r#"{"min_y":-64,"height":384,"coordinate_scale":0}"#,
+            ),
+            (DIMENSION_TYPES, r#"{"min_y":-128,"height":512}"#),
+            (DIMENSIONS, r#"{"type":"minecraft:overworld_caves"}"#),
+            (DIMENSIONS, r#"{"type":{"min_y":-64,"height":384}}"#),
+        ] {
+            let mut types = WorldgenOverrides::default();
+            types.set(resource, id, json.into());
+            assert!(apply_maxless_type(&mut types).is_err(), "{json}");
+        }
+    }
 
     /// A level takes its sky light and shading from its own type, not from the built-in level of
     /// the same name or the Overworld's (#22376).

@@ -1363,6 +1363,61 @@ mod tests {
     }
 
     #[test]
+    fn maxless_columns_round_trip_blocks_and_light_above_section_31() {
+        use horizon_client::{
+            lan::chunks::ChunkEncoder, maxless::SHAPE, section_mask::SectionMask, world::World,
+        };
+        use horizon_protocol::registry::Builtin;
+        let states = ["minecraft:air", "minecraft:stone"].map(|name| (Arc::from(name), false));
+        let mut encoder = ChunkEncoder::new(states, &Builtin::default(), &[], &[]);
+        encoder.set_dimension(SHAPE);
+        let mut world = World::new(horizon_world::registry::BlockStateId(0), 0);
+        world.shape = SHAPE;
+        let mut source = Chunk::with_layout(0, 0, world.layout());
+        let probes = [(-192, 0x12), (319, 0x34), (320, 0x56), (447, 0x78)];
+        for (y, light) in probes {
+            source.set(2, y, 3, 1);
+            let sy = source.section_index(y).unwrap();
+            Arc::make_mut(&mut source.sections[sy]).light = Light::Uniform(light);
+        }
+        let mut lanes = [None; 256];
+        lanes[0] = Some(0);
+        source.sky_frame = Some(Arc::new(SkyFrame::new(Box::new([]), i32::MAX, lanes)));
+
+        let mut dimension = DimensionType::vanilla("minecraft:overworld");
+        dimension.min_y = SHAPE.min_y;
+        dimension.height = SHAPE.height;
+        dimension.logical_height = SHAPE.logical_height;
+        let format = ChunkFormat::new(&dimension, vec![0], 1).in_column(SHAPE.column());
+        let decode = |bytes: &[u8]| {
+            let mut reader = Reader::new(bytes);
+            let id = reader.varint().unwrap();
+            C::decode(id, reader.rest()).unwrap()
+        };
+        let C::LevelChunkWithLight(packet) = decode(&encoder.body_in(&source, &world)) else {
+            panic!("expected a full chunk");
+        };
+        let received = format.column(&packet).unwrap();
+        assert_eq!(received.sections.len(), 40);
+        for (y, light) in probes {
+            assert_eq!(received.get(2, y, 3), 1, "block at {y}");
+            assert_eq!(received.light(2, y, 3), light, "light at {y}");
+        }
+        assert_eq!(received.world_surface(2, 3, |id| id == 0), 448);
+        assert!(bit(&packet.light.sky_mask, 41));
+        let C::LightUpdate(update) =
+            decode(&encoder.light_update(&source, SectionMask::single(39)))
+        else {
+            panic!("expected a light update");
+        };
+        assert!(bit(&update.light.block_mask, 40));
+        assert!(bit(&update.light.sky_mask, 41));
+        let layers = format.light_slices(&update.light);
+        assert_eq!(layers[39].1.unwrap()[0], 0x88);
+        assert_eq!(layers[7], (None, None));
+    }
+
+    #[test]
     fn maxless_wire_preserves_dark_air_bands_and_partial_roofs() {
         use horizon_client::{lan::chunks::ChunkEncoder, world::World};
         use horizon_protocol::registry::Builtin;

@@ -8,16 +8,17 @@ impl Game<'_> {
     /// A pending marker still refers to the *next* teleport and must not affect
     /// the commands sent from the player's current view.
     pub(in crate::game) fn sync_maxless_command_y(&mut self) {
-        let shape = self.level_shapes.overworld;
         let overworld =
             self.dim == Dim::Overworld || self.levels.maxless_windows.contains_key(&self.dim);
         self.ui.registries.vertical_coordinates = if self.is_logical_server() {
+            let shape = self.level_shapes.overworld;
             self.maxless_frame(self.dim)
                 .or(self.level.maxless.as_ref())
                 .map(|window| projection(&window.origin, shape, overworld, Some(&window.settings)))
         } else {
+            // Remote clients learn the active shape from the dimension registry.
             self.remote_y_origin()
-                .map(|origin| projection(origin, shape, overworld, None))
+                .map(|origin| projection(origin, self.world.shape, overworld, None))
         };
     }
 

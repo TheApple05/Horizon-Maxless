@@ -575,7 +575,7 @@ pub(super) struct TickTiming {
 #[derive(Default)]
 pub(super) struct Levels {
     pub(super) parked: HashMap<Dim, Parked>,
-    /// Active secondary Overworld windows. Each owns three disjoint slabs.
+    /// Active secondary Overworld windows. Each owns disjoint slabs.
     pub(super) maxless_windows: HashMap<Dim, horizon_client::maxless::Window>,
     frame_sky: frame_sky::Projection,
     /// One final destination per connection. Concurrent commands and deaths
@@ -610,7 +610,20 @@ pub(super) struct Levels {
     pub(super) runtime: super::runtime_levels::RuntimeTable,
 }
 
+impl Drop for Levels {
+    fn drop(&mut self) {
+        // A server can exit without going through the window's close_world.
+        self.clear_maxless_slots();
+    }
+}
+
 impl Levels {
+    fn clear_maxless_slots(&mut self) {
+        for (dim, _) in self.maxless_windows.drain() {
+            super::maxless_game::unregister_slot(dim);
+        }
+    }
+
     /// Sets the neighbour update chain limit of the levels made from now on.
     pub(super) fn set_max_chained_neighbor_updates(&mut self, max: i32) {
         self.max_chained_neighbor_updates = Some(max);
@@ -706,9 +719,7 @@ impl Levels {
     /// Clear every parked level and dimensions recorded as heard open.
     pub(super) fn clear(&mut self) {
         self.parked.clear();
-        for (dim, _) in self.maxless_windows.drain() {
-            Dim::remove_extra(dim.id());
-        }
+        self.clear_maxless_slots();
         self.frame_sky = Default::default();
         self.maxless_trips.clear();
         self.maxless_respawns.clear();

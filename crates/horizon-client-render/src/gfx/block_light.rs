@@ -83,12 +83,12 @@ impl BlockLight {
     }
 
     /// Places the grid around `camera`, rebuilding it when it moved or `revision` (of
-    /// `sections`' sources) changed.
+    /// `sections`' sources) changed. Section keys count from this level's `min_y`.
     pub fn update(
         &mut self,
         queue: &wgpu::Queue,
         camera: DVec3,
-        sections: &SectionLights,
+        sections: (&SectionLights, i32),
         revision: u64,
     ) {
         if !self.used {
@@ -125,7 +125,12 @@ impl BlockLight {
 }
 
 /// The cells of the grid with its corner at `origin`: RGBA8, x fastest, then y, then z.
-fn build(table: &LightTable, origin: [i32; 3], camera: DVec3, sections: &SectionLights) -> Vec<u8> {
+fn build(
+    table: &LightTable,
+    origin: [i32; 3],
+    camera: DVec3,
+    (sections, min_y): (&SectionLights, i32),
+) -> Vec<u8> {
     let n = SIZE as usize;
     let mut cells = vec![0u8; n * n * n * 4];
     if table.is_empty() {
@@ -137,7 +142,7 @@ fn build(table: &LightTable, origin: [i32; 3], camera: DVec3, sections: &Section
     let hi = origin.map(|v| (v + span + 15).div_euclid(16));
     let mut sources: Vec<(Vec3, [f32; 3], f32, f64)> = Vec::new();
     for (key, lights) in sections {
-        let key = [key.0, key.1 + crate::chunk::MIN_Y.div_euclid(16), key.2];
+        let key = [key.0, key.1 + min_y.div_euclid(16), key.2];
         if (0..3).any(|i| key[i] < lo[i] || key[i] > hi[i]) {
             continue;
         }
@@ -212,7 +217,7 @@ mod tests {
         sections.insert((0, sy, 0), vec![([8, 64, 8], 7)].into());
         let camera = DVec3::new(8.0, 64.0, 8.0);
         let origin = [-64, 0, -64];
-        let cells = build(&table, origin, camera, &sections);
+        let cells = build(&table, origin, camera, (&sections, crate::chunk::MIN_Y));
         let n = SIZE as usize;
         let at = |p: [i32; 3]| {
             let c = p
@@ -229,9 +234,19 @@ mod tests {
         assert!(near[3] > 150);
         assert_eq!(at([8, 64, 40]), [0; 4], "past its level, nothing");
         assert!(
-            build(&LightTable::default(), origin, camera, &sections)
-                .iter()
-                .all(|&b| b == 0)
+            build(
+                &LightTable::default(),
+                origin,
+                camera,
+                (&sections, crate::chunk::MIN_Y)
+            )
+            .iter()
+            .all(|&b| b == 0)
         );
+        // The same torch has a different section key with a deeper column.
+        // Culling that key against the vanilla minimum would skip its light.
+        let mut deeper = FxHashMap::default();
+        deeper.insert((0, (64 + 192) / 16, 0), sections[&(0, sy, 0)].clone());
+        assert!(build(&table, origin, camera, (&deeper, -192)) == cells);
     }
 }
