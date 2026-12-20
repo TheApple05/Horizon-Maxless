@@ -167,6 +167,36 @@ impl Buffer {
 }
 
 impl Terrain {
+    /// Far slices are render-only. They have no handoff or daylight
+    /// receiver, so don't construct the next set of sky-probe windows.
+    pub(super) fn for_lod(
+        seed: i64,
+        origin: &BigInt,
+        registry: &BlockRegistry,
+        biomes: &crate::biome::Biomes,
+        settings: &super::Settings,
+    ) -> crate::Result<Self> {
+        settings.validate()?;
+        Ok(Self::geometry(
+            seed,
+            origin,
+            settings,
+            Materials::load(registry)?,
+            BiomeIds::load(biomes),
+        ))
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_lod(seed: i64, origin: &BigInt, settings: &super::Settings) -> Self {
+        Self::geometry(
+            seed,
+            origin,
+            settings,
+            Materials::for_test(),
+            BiomeIds::for_test(),
+        )
+    }
+
     pub fn new(
         seed: i64,
         origin: BigInt,

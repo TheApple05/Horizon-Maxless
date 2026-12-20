@@ -8018,7 +8018,7 @@ fn decode_lod_surfaces(
     decode_lod_sections(sections, assets, biomes, layout, sky_light)
 }
 
-fn decode_lod_sections(
+pub(crate) fn decode_lod_sections(
     sections: &[Tag],
     assets: &crate::assets::Assets,
     biomes: &Biomes,
@@ -8043,7 +8043,13 @@ fn decode_lod_sections(
             spans: crate::lod::Spans::new(),
         }));
     let mut water = [None; 256];
-    let light = lod_light_layers(&sections, layout, sky_light);
+    // Maxless pages omit transient light. With no saved layers the defaults
+    // propagate unchanged, so skip allocating and scanning an entire column.
+    let light = sections
+        .iter()
+        .any(|(_, s)| s.get("BlockLight").is_some() || (sky_light && s.get("SkyLight").is_some()))
+        .then(|| lod_light_layers(&sections, layout, sky_light));
+    let uniform = if sky_light { 0xf0 } else { 0 };
     let mut states = BTreeMap::new();
     let mut indices = [0u16; 4096];
     for (section_y, section) in sections {
@@ -8134,8 +8140,9 @@ fn decode_lod_sections(
                                 });
                             }
                         }
-                        let light =
-                            lod_face_light(&light, x, (height - 1 - layout.min_y()) as usize, z);
+                        let light = light.as_deref().map_or(uniform, |light| {
+                            lod_face_light(light, x, (height - 1 - layout.min_y()) as usize, z)
+                        });
                         let min = (height - 1) as i16;
                         let max = height as i16;
                         if let Some(previous) = column.spans.last_mut()

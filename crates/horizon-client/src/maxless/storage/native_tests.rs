@@ -4,7 +4,7 @@ use horizon_assets::resource_source::ResourceRoot;
 use horizon_core::nbt::Tag;
 use horizon_world::{DATA_VERSION, registry::BlockRegistry};
 
-fn resources() -> (&'static BlockRegistry, Arc<Biomes>) {
+pub(super) fn resources() -> (&'static BlockRegistry, Arc<Biomes>) {
     static REGISTRY: OnceLock<BlockRegistry> = OnceLock::new();
     let registry = REGISTRY.get_or_init(|| {
         BlockRegistry::from_nbt(&Tag::compound([
@@ -39,7 +39,7 @@ fn resources() -> (&'static BlockRegistry, Arc<Biomes>) {
     (registry, Arc::new(biomes))
 }
 
-fn assets(registry: &'static BlockRegistry) -> crate::assets::Assets {
+pub(super) fn assets(registry: &'static BlockRegistry) -> crate::assets::Assets {
     crate::assets::Assets {
         registry,
         properties: crate::assets::Properties::for_tests(&[

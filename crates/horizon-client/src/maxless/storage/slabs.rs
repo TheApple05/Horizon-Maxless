@@ -442,6 +442,26 @@ fn read_section(fields: &mut Compound, source: usize) -> Result<Tag> {
     Ok(section)
 }
 
+fn projected_section(fields: &mut Compound, source: usize, slot: usize) -> Result<Tag> {
+    let mut section = read_section(fields, source)?;
+    if source != slot
+        && let Tag::Compound(map) = &mut section
+    {
+        let sy = (BOTTOM >> 4) + slot as i32;
+        map.insert("Y".into(), Tag::Byte(sy as i8));
+    }
+    Ok(section)
+}
+
+/// The far view only needs the section palettes, never the saved simulation.
+pub(super) fn far_section(key: Coord, part: Fragment, slot: usize) -> Result<Tag> {
+    validate("region", key, &part.root)?;
+    let Tag::Compound(mut fields) = part.root.tag else {
+        return Err("invalid Maxless terrain".into());
+    };
+    projected_section(&mut fields, part.source, slot)
+}
+
 /// Daylight only needs block states. Do not instantiate block entities,
 /// schedule ticks or import biomes from outside the view.
 /// An explicit all-air section is significant: a player removed a roof.
@@ -518,14 +538,7 @@ pub(super) fn join(folder: &str, key: Coord, parts: Parts<Fragment>) -> Result<O
         };
         let delta = (slot as i32 - source as i32) * HEIGHT;
         if folder == "region" {
-            let mut section = read_section(&mut fields, source)?;
-            if delta != 0
-                && let Tag::Compound(map) = &mut section
-            {
-                let sy = (BOTTOM >> 4) + slot as i32;
-                map.insert("Y".into(), Tag::Byte(sy as i8));
-            }
-            sections.push(section);
+            sections.push(projected_section(&mut fields, source, slot)?);
             let Some(marks @ Tag::List(_)) = fields.remove(&"PostProcessing".into()) else {
                 return Err("incomplete Maxless slab".into());
             };

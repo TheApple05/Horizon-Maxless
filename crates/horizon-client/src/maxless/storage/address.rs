@@ -44,6 +44,29 @@ fn find(db: &Connection, prefix: &[u8]) -> Result<Option<i64>> {
     Ok(Some(id))
 }
 
+fn pack(id: i64, suffix: &[u8]) -> [u8; PACKED] {
+    // No minimal signed big-endian integer can start with two zero bytes.
+    // This makes the two key spaces disjoint.
+    let mut key = [0u8; PACKED];
+    key[2..PACKED - SUFFIX].copy_from_slice(&id.to_be_bytes());
+    key[PACKED - SUFFIX..].copy_from_slice(suffix);
+    key
+}
+
+/// A view outside the current simulation must never intern new prefixes.
+pub(super) fn lookup(db: &Connection, absolute: Vec<u8>) -> Result<Option<Key>> {
+    let short = if absolute.len() <= INLINE {
+        None
+    } else {
+        let (high, low) = absolute.split_at(absolute.len() - SUFFIX);
+        let Some(id) = find(db, high)? else {
+            return Ok(None);
+        };
+        Some(pack(id, low))
+    };
+    Ok(Some(Key { absolute, short }))
+}
+
 /// Multiple live windows at a distant height can share the same prefix.
 /// Query again inside the write transaction after a concurrent insertion.
 fn intern(db: &mut Connection, prefix: &[u8]) -> Result<i64> {
@@ -82,19 +105,15 @@ pub(super) fn index(
             None
         } else {
             let (high, low) = absolute.split_at(absolute.len() - SUFFIX);
-            // No minimal signed big-endian integer can start with two
-            // zero bytes. This makes the two key spaces disjoint.
-            let mut key = [0u8; PACKED];
             if let Some(previous) = keys.last()
-                && let Some(previous_key) = previous.short
+                && let Some(mut key) = previous.short
                 && previous.absolute[..previous.absolute.len() - SUFFIX] == *high
             {
-                key = previous_key;
+                key[PACKED - SUFFIX..].copy_from_slice(low);
+                Some(key)
             } else {
-                key[2..PACKED - SUFFIX].copy_from_slice(&intern(db, high)?.to_be_bytes());
+                Some(pack(intern(db, high)?, low))
             }
-            key[PACKED - SUFFIX..].copy_from_slice(low);
-            Some(key)
         };
         keys.push(Key { absolute, short });
     }
