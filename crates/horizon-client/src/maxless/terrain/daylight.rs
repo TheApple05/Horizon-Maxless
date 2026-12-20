@@ -21,15 +21,7 @@ pub(super) struct Daylight {
 /// window bottom. Weather and light must always agree on the same grid.
 pub(crate) fn sky_grid(origin: &BigInt, spacing: i32) -> (i32, i32) {
     let first = FIRST_ISLAND + spacing / 2;
-    let zero = i32::try_from(origin)
-        .map(|y| -y.clamp(-1_000_000, 1_000_000))
-        .unwrap_or_else(|_| {
-            if origin.sign() == Sign::Minus {
-                1_000_000
-            } else {
-                -1_000_000
-            }
-        });
+    let zero = mainland_zero(origin);
     let plane = if zero + first >= MIN {
         zero + first
     } else {

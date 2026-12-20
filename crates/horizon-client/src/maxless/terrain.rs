@@ -51,6 +51,20 @@ fn terrain_seed(seed: i64) -> u64 {
     mix(seed as u64 ^ 0x6d61_786c_6573_7301)
 }
 
+// The mainland only needs ordering beyond the relief and feature halo.
+// Inspect the origin directly instead of subtracting a wide value from zero.
+fn mainland_zero(origin: &BigInt) -> i32 {
+    i32::try_from(origin)
+        .map(|y| -y.clamp(-1_000_000, 1_000_000))
+        .unwrap_or_else(|_| {
+            if origin.sign() == Sign::Minus {
+                1_000_000
+            } else {
+                -1_000_000
+            }
+        })
+}
+
 fn sky_phase(origin: &BigInt, spacing: i32) -> i32 {
     if spacing.count_ones() == 1 {
         i32::from(low16(origin)) & (spacing - 1)
@@ -333,7 +347,7 @@ impl Terrain {
     ) -> Self {
         debug_assert_eq!(low16(origin) & 15, 0, "Maxless origins align to sections");
         let seed = terrain_seed(seed);
-        let zero = local(&BigInt::from(0), origin);
+        let zero = mainland_zero(origin);
         let floor = settings
             .floor
             .as_ref()

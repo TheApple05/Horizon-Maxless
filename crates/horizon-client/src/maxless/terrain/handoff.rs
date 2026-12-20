@@ -2,10 +2,11 @@
 //! sections after the durable save barrier. The destination store determines
 //! which slabs have authoritative rows before either generation entry point.
 use super::{
-    Chunk, FIRST_ISLAND, HEIGHT, ISLAND_REACH, MAINLAND_REACH, MAX, MIN, Section, Terrain, noise,
+    Chunk, FIRST_ISLAND, HEIGHT, ISLAND_REACH, MAINLAND_REACH, MAX, MIN, Section, Terrain, low16,
+    sky_phase,
 };
 use crate::chunk::Light;
-use crate::maxless::{SHAPE, SLAB_HEIGHT, SLABS, Settings, Window};
+use crate::maxless::{SHAPE, SLAB_HEIGHT, SLABS, Settings, Window, placement::writer_gap};
 use num_bigint::BigInt;
 use std::collections::HashMap;
 use std::mem::size_of;
@@ -60,25 +61,38 @@ impl Handoff {
         if old.world_id != next.world_id
             || old.settings != next.settings
             || !(128..=4096).contains(&next.settings.spacing)
-            || &old.origin % SLAB_HEIGHT != BigInt::ZERO
+            || i32::from(low16(&old.origin)) % SLAB_HEIGHT != 0
         {
             return None;
         }
-        let delta = i32::try_from(&next.origin - &old.origin).ok()?;
+        let delta = if next.origin < old.origin {
+            -writer_gap(&next.origin, &old.origin)
+        } else {
+            writer_gap(&old.origin, &next.origin)
+        };
         if delta == 0 || delta % SLAB_HEIGHT != 0 || delta.unsigned_abs() >= HEIGHT as u32 {
             return None;
         }
         // A long, empty sky band costs only the sixteen continental climate
-        // samples. Rebuilding that baseline is cheaper than retaining Arcs.
-        let low = &next.origin + MIN;
-        let high = &next.origin + MAX;
-        let no_cap = next.settings.floor.as_ref().is_none_or(|y| y < &low)
-            && next.settings.ceiling.as_ref().is_none_or(|y| y > &high);
-        if low > BigInt::from(MAINLAND_REACH) && no_cap {
+        // samples. The phase already tells us the next possible belt. Avoid
+        // constructing its (possibly enormous) absolute lattice index.
+        if next.origin > BigInt::from(MAINLAND_REACH - MIN)
+            && next
+                .settings
+                .floor
+                .as_ref()
+                .is_none_or(|y| y < &(&next.origin + MIN))
+            && next
+                .settings
+                .ceiling
+                .as_ref()
+                .is_none_or(|y| y > &(&next.origin + MAX))
+        {
             let spacing = next.settings.spacing as i32;
             let reach = ISLAND_REACH + (spacing / 16).min(24);
-            let (_, rem) = noise::split(&(&low - FIRST_ISLAND - reach), spacing);
-            if (spacing - rem) % spacing > HEIGHT as i32 - 1 + 2 * reach {
+            let phase = sky_phase(&next.origin, spacing);
+            let distance = (FIRST_ISLAND + reach - MIN - phase).rem_euclid(spacing);
+            if distance > HEIGHT as i32 - 1 + 2 * reach {
                 return None;
             }
         }

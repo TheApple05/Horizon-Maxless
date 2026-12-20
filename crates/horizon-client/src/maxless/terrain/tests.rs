@@ -879,6 +879,45 @@ fn adjacent_handoff_discards_old_light_and_keeps_authoritative_slabs() {
 }
 
 #[test]
+fn maxless_handoff_skips_only_empty_sky_before_enumerating_columns() {
+    let first = BigInt::from(1) << 65_536usize;
+    let column = Arc::new(Chunk::with_layout(0, 0, SHAPE.column()));
+    for spacing in [128, 513, 1024, 3079, 4096] {
+        for offset in (0..4096).step_by(16) {
+            let origin = &first + offset;
+            let mut recipe = settings();
+            recipe.spacing = spacing as u32;
+            let mut next = crate::maxless::Window {
+                world_id: [8; 16],
+                origin,
+                spawn_origin: BigInt::ZERO,
+                settings: recipe,
+            };
+            let mut old = next.clone();
+            old.origin -= 128;
+            let reach = ISLAND_REACH + (spacing / 16).min(24);
+            let bottom = &next.origin + MIN - reach;
+            let top = &next.origin + MAX + reach;
+            let last = (&top - FIRST_ISLAND) / spacing;
+            let expected = last * spacing + FIRST_ISLAND >= bottom;
+            let capture = |old: &crate::maxless::Window, next: &crate::maxless::Window| {
+                let source = std::iter::once_with(|| {
+                    assert!(expected || next.settings.ceiling.is_some());
+                    &column
+                });
+                Handoff::capture(old, next, source).is_some()
+            };
+            assert_eq!(capture(&old, &next), expected);
+            next.settings.ceiling = Some(top - reach);
+            old.settings.clone_from(&next.settings);
+            assert!(capture(&old, &next));
+            old.origin += 65_536;
+            assert!(!capture(&old, &next));
+        }
+    }
+}
+
+#[test]
 fn handoff_retention_is_bounded_and_releases_old_sections() {
     let w = |origin: i32| crate::maxless::Window {
         world_id: [6; 16],

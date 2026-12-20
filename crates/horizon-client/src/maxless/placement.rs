@@ -120,7 +120,7 @@ fn can_keep(best: i32, count: usize, actual: i32) -> bool {
 
 /// Distance between ordered origins, saturated once every pair of local
 /// choices is disjoint. No temporary large integer, even across a carry.
-fn writer_gap(lower: &BigInt, upper: &BigInt) -> i32 {
+pub(crate) fn writer_gap(lower: &BigInt, upper: &BigInt) -> i32 {
     const LIMIT: i32 = 3 * SHAPE.height;
     let low = super::compact::low16;
     let delta = i32::from(low(upper).wrapping_sub(low(lower)));

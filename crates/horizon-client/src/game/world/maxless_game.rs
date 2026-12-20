@@ -1030,16 +1030,9 @@ impl Game<'_> {
     /// supplies edited layers before these generated sections are considered.
     fn nearby_maxless_sections(
         &self,
-        next: &Window,
         centers: &[(i32, i32)],
-    ) -> Option<maxless::terrain::Handoff> {
+    ) -> Vec<&Arc<horizon_client::chunk::Chunk>> {
         use maxless::terrain::Handoff;
-        let old = self.level.maxless.as_ref()?;
-        let shift = i32::try_from(&next.origin - &old.origin).ok()?;
-        if centers.is_empty() || shift == 0 || shift.unsigned_abs() >= maxless::SHAPE.height as u32
-        {
-            return None;
-        }
         let capacity = self.world.chunks.len().min(Handoff::MAX_COLUMNS);
         let mut selected = Vec::with_capacity(capacity);
         let mut seen = std::collections::HashSet::with_capacity(capacity);
@@ -1064,7 +1057,7 @@ impl Game<'_> {
                 }
             }
         }
-        Handoff::capture(old, next, selected)
+        selected
     }
 
     fn replace_maxless_window(&mut self, origin: &BigInt, centers: &[(i32, i32)]) -> Result<()> {
@@ -1085,7 +1078,12 @@ impl Game<'_> {
         }
         let elapsed_ms = || started.elapsed().as_secs_f64() * 1000.0;
         let saved = elapsed_ms();
-        let handoff = self.nearby_maxless_sections(&next, centers);
+        // Test the exact signed gap and the sky phase before enumerating
+        // any chunks. No overlap work on a jump or a stretch of empty sky.
+        let handoff = self.level.maxless.as_ref().and_then(|old| {
+            let columns = std::iter::once_with(|| self.nearby_maxless_sections(centers)).flatten();
+            maxless::terrain::Handoff::capture(old, &next, columns)
+        });
         let reused = handoff.as_ref().map_or(0, |cache| cache.columns());
         let captured = elapsed_ms();
         let mut fresh = self.open_level_in_frame(Dim::Overworld, Some(&next), handoff)?;
