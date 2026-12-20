@@ -47,16 +47,34 @@ struct Player {
     index: usize,
     /// Largest possible origin. Choice k subtracts k strides from it.
     top: BigInt,
+    choices: Choices,
+}
+
+/// A row of the planner after removing the absolute altitude.
+struct Choices {
     first: i32,
     admitted: [bool; SLABS],
     gap: usize,
     preferred: Option<i32>,
 }
 
-impl Player {
-    fn local(&self, k: usize) -> i32 {
-        self.first + k as i32 * SLAB_HEIGHT
+impl Choices {
+    fn costs(&self, prev: Option<&Paths<Cost>>, minimum: i32) -> Paths<Cost> {
+        advance(prev, self.gap, Cost::default(), |cost, k, new| {
+            let offset = k as i32 * SLAB_HEIGHT;
+            let local = self.first + offset;
+            (self.admitted[k] && depth(local) >= minimum)
+                .then(|| cost.add(local, self.preferred != Some(offset), new))
+        })
     }
+}
+
+fn winner(path: &Paths<Cost>) -> Option<usize> {
+    path.iter()
+        .enumerate()
+        .filter_map(|(k, entry)| Some((entry.as_ref()?.0, k)))
+        .min()
+        .map(|(_, k)| k)
 }
 
 type Paths<T> = [Option<(T, usize)>; SLABS];
@@ -170,9 +188,13 @@ pub fn balanced_live(positions: &mut [(&BigInt, i32)], writers: usize) -> bool {
         }
         actual = actual.min(depth(y));
     }
-    if actual < SAFETY.max(guaranteed_margin(n)) || actual == TARGET {
+    if actual == TARGET {
         return false;
     }
+    // With little clearance, hysteresis is disabled. We can still accept
+    // the exact winning path, including its choice among tied layouts.
+    let tight = actual < SAFETY.max(guaranteed_margin(n));
+    let mut verify = Vec::new();
     // Within one writer the same origin reference occurs many times.
     // Local Y orders its occupants. Disjoint writers cannot interleave.
     let same = |a: &BigInt, b: &BigInt| std::ptr::eq(a, b) || a == b;
@@ -186,6 +208,7 @@ pub fn balanced_live(positions: &mut [(&BigInt, i32)], writers: usize) -> bool {
     let mut prior = None;
     let mut used = 0;
     let mut rows = None;
+    let mut bounds = None;
     for &(origin, y) in positions.iter() {
         let offset = (y - SHAPE.min_y).div_euclid(SLAB_HEIGHT);
         let first = y - offset * SLAB_HEIGHT;
@@ -200,26 +223,80 @@ pub fn balanced_live(positions: &mut [(&BigInt, i32)], writers: usize) -> bool {
                 if delta < SHAPE.height {
                     return false;
                 }
+                bounds = shift_limits(origin);
                 delta / SLAB_HEIGHT
             };
             (distance + offset - last) as usize
         } else {
             used = 1;
+            bounds = shift_limits(origin);
             0
         };
         prior = Some((origin, offset));
-        // Ignoring storage edges can only raise the optimum. If even
-        // this upper bound permits the current minimum, the constrained
-        // optimum does too. The live writers are a feasible lower bound.
-        rows = Some(margin_row(rows.as_ref(), gap, first, &[true; SLABS]));
+        // Candidate k moves this writer by (offset - k) sections.
+        let admitted = match bounds {
+            Some((min, max)) => {
+                std::array::from_fn(|k| (min..=max).contains(&((offset - k as i32) * SLAB_HEIGHT)))
+            }
+            None => [true; SLABS],
+        };
+        rows = Some(margin_row(rows.as_ref(), gap, first, &admitted));
+        if tight {
+            let shift = preferred_shift(y, bounds);
+            let choices = Choices {
+                gap,
+                first,
+                admitted,
+                preferred: Some(offset * SLAB_HEIGHT - shift),
+            };
+            verify.push((choices, offset as usize));
+        }
     }
-    used == writers
-        && rows.is_some_and(|row| {
-            row.into_iter()
-                .flatten()
-                .min()
-                .is_some_and(|(Reverse(upper), _)| can_keep(upper, n, actual))
-        })
+    let Some((Reverse(best), _)) = rows.and_then(|row| row.into_iter().flatten().min()) else {
+        return false;
+    };
+    if used != writers {
+        return false;
+    }
+    if !tight {
+        return can_keep(best, n, actual);
+    }
+    if actual != best {
+        return false;
+    }
+    // Every link in the current path has to be the same one that
+    // backtracking would follow. No table of absolute origins is needed.
+    let mut previous = 0;
+    let mut path = None;
+    for (choices, current) in verify {
+        let next = choices.costs(path.as_ref(), best);
+        if next[current].is_none_or(|(_, parent)| parent != previous) {
+            return false;
+        }
+        previous = current;
+        path = Some(next);
+    }
+    path.as_ref().and_then(winner) == Some(previous)
+}
+
+// The input writers are already writable. Only shifts within a window
+// matter, so both distances can saturate without losing an edge case.
+fn shift_limits(origin: &BigInt) -> Option<(i32, i32)> {
+    let (low, high) = super::storage_edges(origin)?;
+    let min = -writer_gap(low, origin);
+    let max = writer_gap(origin, high);
+    (min > -SHAPE.height || max < SHAPE.height).then_some((min, max))
+}
+
+// Window::recenter for a resident, unclamped foot block. Negative
+// differences use floor division just like an arithmetic right shift.
+fn preferred_shift(y: i32, bounds: Option<(i32, i32)>) -> i32 {
+    use super::STRIDE;
+    if depth(y) >= TARGET {
+        return 0;
+    }
+    let shift = (y - STRIDE / 2).div_euclid(STRIDE) * STRIDE;
+    bounds.map_or(shift, |(min, max)| shift.clamp(min, max))
 }
 
 pub struct Plan {
@@ -305,41 +382,28 @@ fn search(positions: &[(BigInt, BigInt)], writable: bool, fixed: usize) -> Optio
                 *slot &= preferred == Some(k as i32 * SLAB_HEIGHT);
             }
         }
-        let player = Player {
+        let choices = Choices {
             admitted,
-            index,
-            top,
             first,
             gap,
             preferred,
         };
-        margins = Some(margin_row(margins.as_ref(), gap, first, &player.admitted));
-        players.push(player);
+        margins = Some(margin_row(margins.as_ref(), gap, first, &choices.admitted));
+        players.push(Player {
+            index,
+            top,
+            choices,
+        });
     }
     let (Reverse(minimum), _) = margins?.into_iter().flatten().min()?;
     let mut path = None;
     let mut predecessors: Vec<[u8; SLABS]> = Vec::with_capacity(players.len());
     for player in &players {
-        let next = advance(
-            path.as_ref(),
-            player.gap,
-            Cost::default(),
-            |cost, k, new| {
-                let local = player.local(k);
-                (player.admitted[k] && depth(local) >= minimum)
-                    .then(|| cost.add(local, player.preferred != Some(k as i32 * SLAB_HEIGHT), new))
-            },
-        );
+        let next = player.choices.costs(path.as_ref(), minimum);
         predecessors.push(next.map(|entry| entry.map_or(0, |(_, j)| j as u8)));
         path = Some(next);
     }
-    let (_, mut k) = path
-        .unwrap()
-        .iter()
-        .enumerate()
-        .filter_map(|(k, entry)| Some((entry.as_ref()?.0, k)))
-        .min()
-        .expect("first pass has a witness");
+    let mut k = winner(&path?).expect("first pass has a witness");
     let mut answer = vec![BigInt::default(); players.len()];
     for (player, row) in players.into_iter().zip(predecessors).rev() {
         answer[player.index] = player.top - k as i32 * SLAB_HEIGHT;

@@ -91,9 +91,62 @@ fn last_writable_windows_accept_the_whole_interval_and_allow_turning_back() {
         plan.origins,
         [&last, &first, &last, &first].map(Clone::clone)
     );
+    let mut at_limits = [(&last, 447), (&first, -192), (&last, 224), (&first, -32)];
+    assert!(placement::balanced_live(&mut at_limits, 2));
+    assert!(!placement::balanced_live(&mut at_limits, 3));
     for y in [&last + 448, &first - 193] {
         assert!(placement::arrange_writable(&[(y, BigInt::ZERO)]).is_none());
     }
+}
+
+#[test]
+fn maxless_tight_live_writers_require_the_full_winning_path() {
+    let mut frame = Window::new(Settings::default()).unwrap();
+    let base = -(BigInt::from(1u8) << 513usize);
+    let origins = [&base - 640, base];
+    let mut stayed = 0;
+    let mut moved = 0;
+    // Five players force the min clearance below 64. Change the phase,
+    // the join order and the group split while keeping the feet in range.
+    for first in (0..640).step_by(8) {
+        for spacing in [127, 128, 129] {
+            let mut live: Vec<_> = (0..5)
+                .map(|i| {
+                    let y = first + i * spacing;
+                    (&origins[(y / 640) as usize], y % 640 + SHAPE.min_y)
+                })
+                .collect();
+            live.rotate_left(first as usize % 5);
+            let writers = live
+                .iter()
+                .map(|p| p.0)
+                .collect::<std::collections::BTreeSet<_>>()
+                .len();
+            let inputs: Vec<_> = live
+                .iter()
+                .map(|&(origin, y)| {
+                    frame.origin.clone_from(origin);
+                    let preferred = frame
+                        .recenter(f64::from(y) + 0.5)
+                        .map_or_else(|| origin.clone(), |p| p.0);
+                    (origin + y, preferred)
+                })
+                .collect();
+            let plan = placement::arrange_writable(&inputs).unwrap();
+            let keep = plan.can_stay(live.iter().map(|p| p.1));
+            let same = plan.origins.iter().eq(live.iter().map(|p| p.0));
+            if !keep {
+                stayed += usize::from(same);
+                moved += usize::from(!same);
+            }
+            assert_eq!(
+                placement::balanced_live(&mut live, writers),
+                keep || same,
+                "{first} {spacing}"
+            );
+        }
+    }
+    assert!(stayed > 0 && moved > 0);
 }
 
 #[test]
