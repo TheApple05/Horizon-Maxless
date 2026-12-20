@@ -288,6 +288,52 @@ impl Trip {
     fn needs_server(&self) -> bool {
         self.vehicle.is_some()
     }
+
+    /// Another player can move the window while this arrival waits for
+    /// chunks. Translate only the destination. The source level, parked
+    /// vehicle, event origin and previously failed point are historical.
+    fn rebase_arrival(
+        &mut self,
+        dim: Dim,
+        delta: i32,
+        body: Vec3,
+        credits: bool,
+    ) -> super::Result<()> {
+        self.dim = dim;
+        if self.hold && self.gateway.is_none() {
+            // A plain command hold follows the body. The rebase placed it
+            // already, unless the client is still waiting in the End.
+            self.target = body;
+            self.placed = !credits;
+            return Ok(());
+        }
+        self.target.y += f64::from(delta);
+        // The candidate column and suggestion belong to the retired level,
+        // even on promotion to a different slot with the same origin.
+        self.finder = None;
+        let shift = |y: i32| {
+            y.checked_add(delta)
+                .ok_or("Maxless arrival outside local coordinates")
+        };
+        if let Some(config) = &mut self.respawn {
+            config.dim = dim;
+            config.pos[1] = shift(config.pos[1])?;
+        }
+        if let Some(plan) = &mut self.plan {
+            // A nearby portal can put the loading centre off the plan.
+            plan.dim = dim;
+            plan.approximate.y = shift(plan.approximate.y)?;
+        }
+        if let Some(GatewayJob::Known { exit, .. } | GatewayJob::Find { gateway: exit, .. }) =
+            &mut self.gateway
+        {
+            exit[1] = shift(exit[1])?;
+        }
+        if let Some(spectators::With::Landed(at, _)) = &mut self.with {
+            at.y += f64::from(delta);
+        }
+        Ok(())
+    }
 }
 
 impl Game<'_> {
@@ -309,6 +355,62 @@ impl Game<'_> {
     /// client's moves ignored) until the chunks are lit, then placed there again (#15727).
     pub(super) fn hold_for_chunks(&mut self, conn: u32, target: Vec3) {
         self.hold_for_placement(conn, target, false);
+    }
+
+    /// Finish an assignment in the destination level. A shift keeps the
+    /// original arrival work, including a bed check or portal search. An
+    /// explicit relocation replaces that destination and its pending trip.
+    pub(super) fn place_maxless_guest(
+        &mut self,
+        conn: u32,
+        previous: Dim,
+        point: super::maxless_game::Trip,
+        shift: Option<i32>,
+    ) -> super::Result<()> {
+        let Some(host) = self.lan.as_mut() else {
+            return Ok(());
+        };
+        let Some(i) = host.hub.guests.connection_index(conn) else {
+            return Ok(());
+        };
+        let credits = host.hub.guests[i].credits_pending;
+        let [x, y, z] = point.position;
+        let target = Vec3::new(x, y, z);
+        let resumed = if let Some(delta) = shift
+            && let Some(trip) = self
+                .server_trips
+                .iter_mut()
+                .find(|t| t.is(conn) && t.dim == previous)
+        {
+            trip.rebase_arrival(self.dim, delta, target, credits)?;
+            true
+        } else {
+            false
+        };
+        host.hub.guests.update(i, |g| {
+            g.maxless_origin = Some(point.origin.clone());
+            if let Some([yaw, pitch]) = point.rotation {
+                g.yaw = yaw;
+                g.head_yaw = yaw;
+                g.pitch = pitch;
+            }
+        });
+        if credits {
+            // Move the tickets only. The first Overworld position and
+            // origin must follow the single Respawn at the final landing.
+            host.hub.begin_credits_respawn(i, point.position);
+        } else {
+            host.hub.maxless_shift(
+                i,
+                point.position,
+                &point.origin.to_string(),
+                shift.is_some(),
+            );
+        }
+        if !resumed {
+            self.hold_for_placement(conn, target, shift.is_some() && !credits);
+        }
+        Ok(())
     }
 
     /// A continuous Maxless move has already delivered the exact translation
@@ -1682,17 +1784,26 @@ impl Game<'_> {
             return Ok(());
         };
         let source = Dim::from_name(guest.dimension);
+        let mut point = self
+            .maxless_spawn_trip(conn, true)
+            .ok_or("Missing Maxless world spawn")?;
         let (target, offset) = self
-            .maxless_spawn_projection(conn, true)
+            .maxless_projection(&point.origin, point.position[1])
             .ok_or("Maxless world spawn has no active window")?;
+        point.position[1] += f64::from(offset);
         let back = self.dim;
-        if source != target {
-            let mut at = self.world_spawn_position();
-            at[1] += f64::from(offset);
+        if source != target && !guest.credits_pending {
             self.enter_level(source)?;
-            self.teleport_to_world_spawn(conn, target, at, fallback.missing);
+            self.teleport_to_world_spawn(conn, target, point.position, fallback.missing);
         } else {
             self.enter_level(target)?;
+            if source != target {
+                // A missing anchor can leave the server-side player in the
+                // Nether. Placement reserved the window but did not move
+                // them. Stage it without a level change on the End client.
+                point.origin -= offset;
+                self.place_maxless_guest(conn, source, point, None)?;
+            }
             self.world_spawn_trip(conn, fallback.missing);
         }
         if let Some(trip) = self.server_trips.iter_mut().find(|t| t.is(conn)) {
@@ -2017,6 +2128,11 @@ impl Game<'_> {
                         if let Some(host) = self.lan.as_mut() {
                             host.hub.missing_respawn_block(trip.conn);
                         }
+                        // Even a credits return must reserve the actual
+                        // world-spawn window, not reuse the bed's origin.
+                        if self.defer_maxless_spawn(trip.conn, Some(config), trip.left) {
+                            continue;
+                        }
                         if self
                             .lan
                             .as_ref()
@@ -2025,8 +2141,6 @@ impl Game<'_> {
                             // No provisional level change: a missing point still
                             // gets one credits respawn at the world spawn.
                             self.start_server_trip(trip.conn, Dim::Overworld, None, true);
-                        } else if self.defer_maxless_spawn(trip.conn, Some(config), trip.left) {
-                            continue;
                         } else {
                             self.respawn_at_world_spawn(trip.conn, config);
                         }
@@ -2045,11 +2159,12 @@ impl Game<'_> {
                 let suggestion =
                     [trip.target.x, trip.target.y, trip.target.z].map(|v| v.floor() as i32);
                 match self.search_spawn(suggestion, &mut trip.finder) {
-                    // The respawn already put the player on this column:
-                    // vanilla teleports once, so no second move.
+                    // A death respawn already put the player on this column.
+                    // The client returning from the credits still needs it.
                     Ok(at)
                         if self.lan.as_ref().is_some_and(|host| {
-                            host.hub.guests[i].position == [at.x, at.y, at.z]
+                            let guest = &host.hub.guests[i];
+                            !guest.credits_pending && guest.position == [at.x, at.y, at.z]
                         }) =>
                     {
                         self.tell_mods_changed_dimension(trip.conn, trip.left, trip.dim);

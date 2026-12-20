@@ -5,7 +5,7 @@ use horizon_client::{
     maxless::{self, BigInt, Window},
     save,
 };
-use horizon_core::{geometry::Vec3, nbt::Tag};
+use horizon_core::nbt::Tag;
 use horizon_world::dimension_type::DimensionFacts;
 use std::path::Path;
 
@@ -600,10 +600,15 @@ impl Game<'_> {
                 });
             }
             position[1] = f64::from(i32::try_from(y - &origin)?) + fraction;
-            if keep
-                && old != origin
+            if placed && keep && origin == old && target == dim {
+                continue;
+            }
+            // Only a continuous move is a bounded translation. A command
+            // can put the two origins arbitrarily far apart.
+            let shift = keep.then(|| i32::try_from(&old - &origin)).transpose()?;
+            if let Some(delta) = shift
+                && delta != 0
                 && let Some(host) = self.lan.as_mut()
-                && let Ok(delta) = i32::try_from(&old - &origin)
             {
                 host.hub.update_guest(conn, |g| {
                     if let Some([_, bed_y, _]) = &mut g.bed {
@@ -635,26 +640,17 @@ impl Game<'_> {
                 }
                 continue;
             }
-            if keep && origin == old && target == dim {
-                continue;
-            }
             self.enter_level(target)?;
-            let Some(host) = self.lan.as_mut() else {
-                continue;
-            };
-            let index = host.hub.guests.iter().position(|g| g.conn == conn);
-            let Some(i) = index else { continue };
-            host.hub.update_guest(conn, |g| {
-                g.maxless_origin = Some(origin.clone());
-                if let Some([yaw, pitch]) = rotation {
-                    g.yaw = yaw;
-                    g.head_yaw = yaw;
-                    g.pitch = pitch;
-                }
-            });
-            host.hub
-                .maxless_shift(i, position, &origin.to_string(), keep);
-            self.hold_for_placement(conn, Vec3::new(position[0], position[1], position[2]), keep);
+            self.place_maxless_guest(
+                conn,
+                dim,
+                Trip {
+                    origin,
+                    position,
+                    rotation,
+                },
+                shift,
+            )?;
         }
         self.enter_level(if Dim::exists(back.id()) {
             back
