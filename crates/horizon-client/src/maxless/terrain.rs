@@ -62,7 +62,8 @@ struct Buffer {
     x: i64,
     z: i64,
     layout: ColumnLayout,
-    blocks: Vec<u32>,
+    // Resolve generation-local material tokens to registry states when packing.
+    blocks: Vec<u8>,
     biomes: Vec<u32>,
     // Whole attached formations, including their support outside this frame.
     // A geode intersecting one must remove the entire attached chain.
@@ -129,7 +130,7 @@ impl Buffer {
         });
     }
 
-    fn into_chunk(self, cx: i32, cz: i32) -> Chunk {
+    fn into_chunk(self, cx: i32, cz: i32, mat: &Materials) -> Chunk {
         let mut sections = self
             .blocks
             .as_chunks::<4096>()
@@ -137,16 +138,16 @@ impl Buffer {
             .iter()
             .zip(self.biomes.as_chunks::<64>().0)
             .map(|(blocks, biomes)| {
-                let mut section = Section::default();
-                if !blocks.iter().all(|&v| v == 0) {
-                    section.blocks = Section::from_blocks(blocks);
-                }
-                section.biomes = if biomes.iter().all(|&v| v == biomes[0]) {
+                let biomes = if biomes.iter().all(|&v| v == biomes[0]) {
                     PalettedContainer::new(BIOME_STRATEGY, biomes[0])
                 } else {
                     PalettedContainer::from_values(BIOME_STRATEGY, biomes)
                 };
-                section
+                Section {
+                    blocks: mat.pack_blocks(blocks),
+                    biomes,
+                    ..Section::default()
+                }
             })
             .collect();
         Chunk::from_sections(cx, cz, self.layout, &mut sections)
@@ -396,6 +397,10 @@ impl Terrain {
                 cells.copy_from_slice(&plane);
             }
         }
+        // Below the entire surface halo, only the sixteen quart-center climates
+        // are observable. Every other lane in that quart is deep rock or cave.
+        let deep_land: Option<[Land; 16]> =
+            (self.zero > high + 16).then(|| std::array::from_fn(|i| self.quart_land(cx, cz, i)));
         let mut has_rock = false;
         for iz in 0..16 {
             let mut cave_row = None;
@@ -403,7 +408,10 @@ impl Terrain {
                 let (x, z) = (buf.x + ix as i64, buf.z + iz as i64);
                 let lane = iz * 16 + ix;
                 if !above_mainland {
-                    let ground = mainland(self.seed, self.zero, x, z);
+                    let ground = deep_land.as_ref().map_or_else(
+                        || mainland(self.seed, self.zero, x, z),
+                        |lands| lands[iz / 4 * 4 + ix / 4],
+                    );
                     // A neighboring geode may brush this band above a
                     // slope. Keep the full frame's mainland eligibility.
                     has_rock |= ground.top >= MIN;
@@ -415,7 +423,7 @@ impl Terrain {
                     } else {
                         None
                     };
-                    if self.zero > MAX + 16 {
+                    if deep_land.is_some() {
                         self.ground_lane::<true, PARTIAL>(&mut buf, lane, x, z, ground, line);
                     } else {
                         self.ground_lane::<false, PARTIAL>(&mut buf, lane, x, z, ground, line);
@@ -454,10 +462,10 @@ impl Terrain {
         for cap in [self.floor, self.ceiling] {
             if (low..=high).contains(&cap) {
                 let row = (cap - low) as usize * 256;
-                buf.blocks[row..row + 256].fill(self.mat.id(Block::Bedrock));
+                buf.blocks[row..row + 256].fill(Block::Bedrock.token());
             }
         }
-        buf.into_chunk(cx, cz)
+        buf.into_chunk(cx, cz, &self.mat)
     }
 
     fn air_column(cx: i32, cz: i32, layout: ColumnLayout, biomes: PalettedContainer) -> Chunk {
@@ -472,12 +480,14 @@ impl Terrain {
         chunk
     }
 
+    fn quart_land(&self, cx: i32, cz: i32, i: usize) -> Land {
+        let x = i64::from(cx) * 16 + (i % 4 * 4 + 2) as i64;
+        let z = i64::from(cz) * 16 + (i / 4 * 4 + 2) as i64;
+        mainland(self.seed, self.zero, x, z)
+    }
+
     fn sky_biomes(&self, cx: i32, cz: i32) -> [u32; 16] {
-        std::array::from_fn(|i| {
-            let x = i64::from(cx) * 16 + (i % 4 * 4 + 2) as i64;
-            let z = i64::from(cz) * 16 + (i / 4 * 4 + 2) as i64;
-            u32::from(self.biomes.id(mainland(self.seed, self.zero, x, z).biome))
-        })
+        std::array::from_fn(|i| u32::from(self.biomes.id(self.quart_land(cx, cz, i).biome)))
     }
 
     fn ground_lane<const DEEP: bool, const PARTIAL: bool>(
@@ -581,7 +591,7 @@ impl Terrain {
         }
         let sea = self.zero + SEA;
         for y in (land.top + 1).max(low)..=sea.min(high) {
-            buf.blocks[(y - buf.layout.min_y()) as usize * 256 + lane] = self.mat.id(Block::Water);
+            buf.blocks[(y - buf.layout.min_y()) as usize * 256 + lane] = Block::Water.token();
         }
         if turf
             && land.top > sea
@@ -590,7 +600,7 @@ impl Terrain {
             && (low..=high).contains(&(land.top + 1))
         {
             buf.blocks[(land.top + 1 - buf.layout.min_y()) as usize * 256 + lane] =
-                self.mat.id(self.plant(self.seed, x, z, land.biome));
+                self.plant(self.seed, x, z, land.biome).token();
         }
         if biome_lane {
             for y in (low + 2..=high).step_by(4) {
@@ -738,7 +748,7 @@ impl Terrain {
     #[inline]
     fn write_lane(&self, buf: &mut Buffer, lane: usize, y: i32, block: Block) {
         if (buf.layout.min_y()..buf.layout.max_y()).contains(&y) {
-            buf.blocks[(y - buf.layout.min_y()) as usize * 256 + lane] = self.mat.id(block);
+            buf.blocks[(y - buf.layout.min_y()) as usize * 256 + lane] = block.token();
         }
     }
 
@@ -807,14 +817,14 @@ impl Terrain {
                 Block::Stone
             };
             buf.blocks[(y - buf.layout.min_y()) as usize * 256 + lane] =
-                self.mat.id(land.block(y, stone));
+                land.block(y, stone).token();
         }
         if land.top > self.floor
             && land.top + 1 < self.ceiling
             && (low..=high).contains(&(land.top + 1))
         {
             buf.blocks[(land.top + 1 - buf.layout.min_y()) as usize * 256 + lane] =
-                self.mat.id(self.plant(seed, x, z, land.biome));
+                self.plant(seed, x, z, land.biome).token();
         }
         if lane % 4 == 2 && (lane / 16) % 4 == 2 {
             for y in (low + 2..=high).step_by(4) {

@@ -1,8 +1,11 @@
+use crate::chunk::Section;
+use horizon_core::paletted::PalettedContainer;
 use horizon_world::registry::BlockRegistry;
 
 macro_rules! block_palette {
     ($($variant:ident => $id:literal),+ $(,)?) => {
         #[derive(Copy, Clone, Eq, PartialEq)]
+        #[repr(u8)]
         pub enum Block { $($variant),+ }
         const NAMES: &[&str] = &[$(concat!("minecraft:", $id)),+];
     };
@@ -27,12 +30,19 @@ block_palette! {
     Redstone => "deepslate_redstone_ore", Diamond => "deepslate_diamond_ore",
 }
 
+// Zero denotes untouched air. Explicit block and leaf states follow it.
+const LEAF_STATES: usize = 3 * 6;
+const TOKEN_COUNT: usize = 1 + NAMES.len() + LEAF_STATES;
+const _: () = assert!(TOKEN_COUNT <= 256);
+impl Block {
+    pub fn token(self) -> u8 {
+        self as u8 + 1
+    }
+}
+
 #[derive(Clone)]
 pub struct Materials {
-    blocks: [u32; NAMES.len()],
-    // Trunks generate in world space, so leaves on either side of a chunk
-    // boundary start at the correct distance from the supporting wood.
-    leaves: [[u32; 6]; 3],
+    states: [u32; TOKEN_COUNT],
 }
 
 #[derive(Clone, Copy)]
@@ -43,6 +53,10 @@ pub enum Tree {
 }
 
 impl Tree {
+    pub fn leaf_token(self, distance: i32) -> u8 {
+        (1 + NAMES.len() + self as usize * 6 + (distance.clamp(1, 6) - 1) as usize) as u8
+    }
+
     pub fn trunk(self) -> Block {
         match self {
             Tree::Oak => Block::OakLog,
@@ -54,7 +68,8 @@ impl Tree {
 
 impl Materials {
     pub fn load(registry: &BlockRegistry) -> crate::Result<Self> {
-        let mut blocks = [0; NAMES.len()];
+        let mut states = [0; TOKEN_COUNT];
+        let (blocks, leaves) = states[1..].split_at_mut(NAMES.len());
         for (state, name) in blocks.iter_mut().zip(NAMES) {
             *state = registry
                 .default_state(name)
@@ -99,8 +114,7 @@ impl Materials {
                 .ok_or_else(|| format!("Missing Maxless terrain state {name} {properties:?}"))?
                 .0;
         }
-        let mut leaves = [[0; 6]; 3];
-        for (row, name) in leaves.iter_mut().zip([
+        for (row, name) in leaves.as_chunks_mut::<6>().0.iter_mut().zip([
             "minecraft:oak_leaves",
             "minecraft:birch_leaves",
             "minecraft:spruce_leaves",
@@ -120,25 +134,74 @@ impl Materials {
                     .0;
             }
         }
-        Ok(Self { blocks, leaves })
+        Ok(Self { states })
     }
 
     #[inline]
     pub fn id(&self, block: Block) -> u32 {
-        self.blocks[block as usize]
+        self.state(block.token())
     }
 
-    pub fn leaf(&self, species: Tree, distance: i32) -> u32 {
-        self.leaves[species as usize][(distance.clamp(1, 6) - 1) as usize]
+    pub fn state(&self, token: u8) -> u32 {
+        self.states[usize::from(token)]
+    }
+
+    /// A generated X row occupies one packed word as long as its section has at
+    /// most 16 states. Reuse identical rows and keep first-occurrence palette order.
+    pub fn pack_blocks(&self, blocks: &[u8; 4096]) -> PalettedContainer {
+        let strategy = crate::chunk::block_strategy();
+        let first = blocks[0];
+        if blocks.iter().all(|&b| b == first) {
+            return PalettedContainer::new(strategy, self.state(first));
+        }
+        let mut palette = Vec::with_capacity(16);
+        let mut slots = [u8::MAX; 256];
+        let rows = blocks.as_chunks::<16>().0;
+        for (i, row) in rows.iter().enumerate() {
+            if i > 0 && row == &rows[i - 1] {
+                continue;
+            }
+            for &token in row {
+                let slot = &mut slots[usize::from(token)];
+                if *slot != u8::MAX {
+                    continue;
+                }
+                let state = self.state(token);
+                let id = palette.iter().position(|&b| b == state).unwrap_or_else(|| {
+                    palette.push(state);
+                    palette.len() - 1
+                });
+                if id == 16 {
+                    return Section::from_blocks(&blocks.map(|token| self.state(token)));
+                }
+                *slot = id as u8;
+            }
+        }
+        if palette.len() == 1 {
+            return PalettedContainer::new(strategy, palette[0]);
+        }
+        let mut words = Vec::with_capacity(rows.len());
+        for (i, row) in rows.iter().enumerate() {
+            let word = if i > 0 && row == &rows[i - 1] {
+                words[i - 1]
+            } else if i >= 16 && row == &rows[i - 16] {
+                words[i - 16]
+            } else {
+                u64::from_le_bytes(std::array::from_fn(|p| {
+                    slots[usize::from(row[2 * p])] | slots[usize::from(row[2 * p + 1])] << 4
+                }))
+            };
+            words.push(word);
+        }
+        palette.shrink_to_fit();
+        PalettedContainer::from_wire(strategy, 4, palette, words)
+            .expect("generated four-bit section")
     }
 
     #[cfg(test)]
     pub fn for_test() -> Self {
         Self {
-            blocks: std::array::from_fn(|i| i as u32),
-            leaves: std::array::from_fn(|t| {
-                std::array::from_fn(|i| (NAMES.len() + t * 6 + i) as u32)
-            }),
+            states: std::array::from_fn(|i| i.saturating_sub(1) as u32),
         }
     }
 }
@@ -213,8 +276,8 @@ mod registry_tests {
             mat.clone(),
             BiomeIds::for_test(),
         );
-        for &above in mat.blocks.iter().chain(mat.leaves.iter().flatten()) {
-            for &below in mat.blocks.iter().chain(mat.leaves.iter().flatten()) {
+        for &above in &mat.states {
+            for &below in &mat.states {
                 assert_eq!(
                     !t.transmits_sky(below),
                     tables.stops_sky_ray(above, below),

@@ -135,16 +135,16 @@ impl Terrain {
                     let Some(i) = buf.index(gx, crown_y + dy, gz) else {
                         continue;
                     };
-                    let current = buf.blocks[i];
+                    let current = self.mat.state(buf.blocks[i]);
                     if current == self.mat.id(Block::Air) || self.is_plant(current) {
-                        buf.blocks[i] = self.mat.leaf(species, dx.abs() + dz.abs() + dy.max(0));
+                        buf.blocks[i] = species.leaf_token(dx.abs() + dz.abs() + dy.max(0));
                     }
                 }
             }
         }
         for y in base..base + height {
             if let Some(i) = buf.index(x, y, z) {
-                buf.blocks[i] = self.mat.id(species.trunk());
+                buf.blocks[i] = species.trunk().token();
             }
         }
     }
@@ -207,11 +207,11 @@ impl Terrain {
                                 2 => Block::Cobble,
                                 _ => Block::Bricks,
                             };
-                            buf.blocks[i] = self.mat.id(stone);
+                            buf.blocks[i] = stone.token();
                         }
                     }
                     if vault && let Some(i) = buf.index(gx, base + 4, gz) {
-                        buf.blocks[i] = self.mat.id(Block::MossyBricks);
+                        buf.blocks[i] = Block::MossyBricks.token();
                     }
                 }
             }
@@ -275,7 +275,7 @@ impl Terrain {
                                 } else {
                                     Block::Air
                                 };
-                                buf.blocks[ix] = self.mat.id(shell);
+                                buf.blocks[ix] = shell.token();
                                 if shell == Block::Cluster {
                                     buf.growth.push(super::Growth {
                                         lane: ix % 256,
@@ -337,12 +337,12 @@ impl Terrain {
                             let Some(i) = buf.index(a + dx, b + dy, c + dz) else {
                                 continue;
                             };
-                            let old = buf.blocks[i];
+                            let old = self.mat.state(buf.blocks[i]);
                             if [Block::Stone, Block::Deepslate, Block::Tuff, Block::Andesite]
                                 .into_iter()
                                 .any(|rock| old == self.mat.id(rock))
                             {
-                                buf.blocks[i] = self.mat.id(ore);
+                                buf.blocks[i] = ore.token();
                             }
                         }
                     }
