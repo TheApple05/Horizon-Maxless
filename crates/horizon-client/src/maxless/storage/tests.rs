@@ -281,6 +281,56 @@ fn vector(y: f64) -> Tag {
 }
 
 #[test]
+fn spawners_shift_explicit_world_positions_without_adding_one_to_default_templates() {
+    let dir = create();
+    let spawn = |pos: Option<f64>| {
+        let mut fields = vec![("id", named("minecraft:zombie"))];
+        if let Some(y) = pos {
+            fields.push(("Pos", vector(y)));
+        }
+        Tag::compound([("entity", Tag::compound(fields))])
+    };
+    let templates = |y| {
+        Tag::List(
+            [Some(y), None]
+                .map(|pos| Tag::compound([("data", spawn(pos)), ("weight", Tag::Int(1))]))
+                .into(),
+        )
+    };
+    let holders = |y| {
+        let at = f64::from(y) + 0.25;
+        let config = Tag::compound([("spawn_potentials", templates(at))]);
+        vec![
+            Tag::compound([
+                ("id", named("minecraft:mob_spawner")),
+                ("y", Tag::Int(y)),
+                ("SpawnData", spawn(Some(at))),
+                ("SpawnPotentials", templates(at)),
+            ]),
+            Tag::compound([
+                ("id", named("minecraft:trial_spawner")),
+                ("y", Tag::Int(y + 1)),
+                ("spawn_data", spawn(Some(at))),
+                ("normal_config", config.clone()),
+                ("ominous_config", config),
+            ]),
+            Tag::compound([
+                ("id", named("mod:custom")),
+                ("y", Tag::Int(y + 2)),
+                ("SpawnData", spawn(Some(72.25))),
+            ]),
+        ]
+    };
+    let mut terrain = column(0, 0);
+    put(&mut terrain, "block_entities", Tag::List(holders(72)));
+    open(&dir, 0)
+        .write("region", &[((0, 0), BackendRecord::Tag(&terrain))])
+        .unwrap();
+    let shifted = read(&open(&dir, 128), "region");
+    assert_eq!(items(&shifted.tag, "block_entities"), holders(-56));
+}
+
+#[test]
 fn trader_targets_and_brain_memories_only_move_with_their_own_dimension() {
     let dir = create();
     let place = |dim, y| {
