@@ -49,7 +49,7 @@ pub(super) struct SavedLodSampler<G: ChunkGenerator> {
     pub(super) approximate: bool,
     /// Chunks the generator decorated for far terrain alone, kept from
     /// earlier sessions; saved chunks take precedence over them.
-    pub(super) generated: Arc<crate::lod::cache::DiskCache>,
+    pub(super) generated: Option<Arc<crate::lod::cache::DiskCache>>,
     /// The generator's far samples from earlier sessions (`lod::bake`).
     pub(super) bake: Option<Arc<crate::lod::bake::LodBake>>,
     /// The save's change log read up to here (`cache` is as of then).
@@ -78,10 +78,7 @@ impl<G: ChunkGenerator> SavedLodSampler<G> {
                 // Read again as `request_detail` reads it; one neither saved
                 // nor generated in an earlier session is left out, and far
                 // terrain asks for it again.
-                match self
-                    .saved_columns(key)
-                    .or_else(|| self.generated.get(key.0, key.1))
-                {
+                match self.detail_columns(key) {
                     Some(columns) => columns,
                     None => continue,
                 }
@@ -126,6 +123,41 @@ impl<G: ChunkGenerator> SavedLodSampler<G> {
     fn saved_columns(&mut self, key: (i32, i32)) -> Option<LodSurfaces> {
         self.saved(key, true)?.columns().cloned()
     }
+    fn detail_columns(&mut self, key: (i32, i32)) -> Option<LodSurfaces> {
+        self.saved_columns(key)
+            .or_else(|| self.generated.as_ref()?.get(key.0, key.1))
+    }
+    /// One bounded index query instead of up to 256 individual SQLite
+    /// reads for an empty tile. Never reuse this answer on another grid.
+    fn maxless_coverage(
+        &self,
+        x: i32,
+        z: i32,
+        stride: i32,
+        side: usize,
+    ) -> Option<(u64, [u16; 16])> {
+        let save = &self.generator.save;
+        let store = save.maxless_store()?;
+        // An aligned 16-cell tile spans exactly `stride` chunks per axis.
+        if side != 16 || (x | z) & 15 != 0 || !matches!(stride, 4 | 8 | 16) {
+            return None;
+        }
+        let (cx, cz) = (x >> 4, z >> 4);
+        let before = save.far_changes().end();
+        // Check pending before SQLite: a queued record may commit and be
+        // removed between the two reads. New saves are caught by the log.
+        {
+            let pending = save.pending.lock().ok()?;
+            if !pending.is_empty()
+                && (cx..cx + stride).any(|x| {
+                    (cz..cz + stride).any(|z| pending.contains_key(&(Folder::Region, x, z)))
+                })
+            {
+                return None;
+            }
+        }
+        Some((before, store.lod_coverage(cx, cz, stride).ok()?))
+    }
     /// The saved column `width` blocks wide from block `x z`, None where its
     /// chunk isn't saved.
     fn saved_column(&mut self, x: i32, z: i32, width: i32) -> Option<crate::lod::Column> {
@@ -165,10 +197,7 @@ impl<G: ChunkGenerator> crate::streaming::LodSampler for SavedLodSampler<G> {
             // Generated chunks from earlier sessions answer only these
             // requests: reading them for every sampled cell of a coarse tile
             // slowed sampling more than it saved.
-            if let Some(columns) = self
-                .saved_columns(key)
-                .or_else(|| self.generated.get(key.0, key.1))
-            {
+            if let Some(columns) = self.detail_columns(key) {
                 self.details.push((key, columns));
             } else {
                 missing.push(key);
@@ -186,7 +215,9 @@ impl<G: ChunkGenerator> crate::streaming::LodSampler for SavedLodSampler<G> {
             // A generation batch also returns neighbouring, unrequested chunks.
             // Their saved builds must take precedence too.
             let columns = self.saved_columns(key).unwrap_or_else(|| {
-                self.generated.put(key.0, key.1, &generated);
+                if let Some(cache) = &self.generated {
+                    cache.put(key.0, key.1, &generated);
+                }
                 generated
             });
             details.push((key, columns));
@@ -194,7 +225,6 @@ impl<G: ChunkGenerator> crate::streaming::LodSampler for SavedLodSampler<G> {
         details
     }
     fn grid(&mut self, x: i32, z: i32, stride: i32, side: usize) -> Vec<crate::lod::Column> {
-        self.catch_up();
         // Saved chunks show in tiles up to 16 blocks a column. With Reduced far
         // detail only up to 4 (within about a kilometre): coarser tiles keep
         // the generator's terrain, which saved chunks were made from, since
@@ -206,6 +236,16 @@ impl<G: ChunkGenerator> crate::streaming::LodSampler for SavedLodSampler<G> {
         } else {
             SAVED_LOD_STRIDE
         };
+        let coverage = if stride <= limit {
+            self.maxless_coverage(x, z, stride, side)
+        } else {
+            None
+        };
+        self.catch_up();
+        let coverage = coverage.and_then(|(before, mask)| (self.seen == before).then_some(mask));
+        if coverage == Some([0; 16]) {
+            return self.inner.grid(x, z, stride, side);
+        }
         let cell = |index: usize| {
             (
                 x + (index % side) as i32 * stride,
@@ -216,6 +256,13 @@ impl<G: ChunkGenerator> crate::streaming::LodSampler for SavedLodSampler<G> {
             (0..side * side)
                 .map(|index| {
                     let (wx, wz) = cell(index);
+                    if let Some(mask) = &coverage {
+                        let dx = ((wx - x) >> 4) as usize;
+                        let dz = (wz - z) >> 4;
+                        if mask[dx] & (1 << dz) == 0 {
+                            return None;
+                        }
+                    }
                     self.saved_column(wx, wz, stride)
                 })
                 .collect()
@@ -384,6 +431,13 @@ impl SaveDir {
         assets: &crate::assets::Assets,
         biomes: &Biomes,
     ) -> Option<SavedFar> {
+        if self.maxless_store().is_some() {
+            // Neither pending snapshots nor stitched pages have an Anvil
+            // timestamp to validate a disk summary.
+            return self
+                .lod_surfaces(x, z, assets, biomes)
+                .map(SavedFar::Columns);
+        }
         // A save queues the chunk (`pending`), then logs it: a save that
         // raced this read is in the log since `before`, or still pending.
         let before = self.far_changes().end();
@@ -440,6 +494,29 @@ impl SaveDir {
             .far_chunk(x, z, assets.registry, biomes)
             .ok_or(Unread)?
         {
+            // Maxless already stitched the full column, including natural
+            // gaps. Project just its sections without computing heightmaps
+            // or serializing block entities and scheduled ticks again.
+            BackendChunk::Chunk(chunk) if self.maxless_store().is_some() => {
+                let sections = encode_sections(
+                    &chunk,
+                    assets.registry,
+                    biomes,
+                    self.tables.get().map(|tables| &**tables),
+                    self.shape,
+                    None,
+                    chunk.lit,
+                );
+                return decode_lod_sections(
+                    &sections,
+                    assets,
+                    biomes,
+                    self.shape.column(),
+                    self.shape.sky_light,
+                )
+                .map(Some)
+                .ok_or(Unread);
+            }
             BackendChunk::Chunk(chunk) => encode_with(
                 &chunk,
                 assets.registry,
@@ -558,7 +635,10 @@ mod tests {
             cache: Default::default(),
             details: Vec::new(),
             approximate: false,
-            generated: Arc::new(crate::lod::cache::DiskCache::new(dir.join("far"), 1)),
+            generated: Some(Arc::new(crate::lod::cache::DiskCache::new(
+                dir.join("far"),
+                1,
+            ))),
             bake: None,
         }
     }

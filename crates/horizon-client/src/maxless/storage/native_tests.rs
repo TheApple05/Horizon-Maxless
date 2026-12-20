@@ -39,25 +39,28 @@ fn resources() -> (&'static BlockRegistry, Arc<Biomes>) {
     (registry, Arc::new(biomes))
 }
 
+fn assets(registry: &'static BlockRegistry) -> crate::assets::Assets {
+    crate::assets::Assets {
+        registry,
+        properties: crate::assets::Properties::for_tests(&[
+            (true, false, false, false),
+            (false, false, true, true),
+        ]),
+        material_states: [horizon_world::registry::BlockStateId(1); 6],
+        blocks_fluid_flow: Default::default(),
+    }
+}
+
 #[test]
 fn native_slab_bytes_match_a_full_save_with_light_heights_and_scheduled_ticks() {
-    use crate::assets::{Assets, Properties};
     use horizon_core::{
         position::BlockPos,
         ticks::{SavedTick, TickPriority, TickTypeId},
     };
-    use horizon_world::{fluid::FluidKind, registry::BlockStateId};
+    use horizon_world::fluid::FluidKind;
 
     let (registry, biomes) = resources();
-    let tables = save::SaveTables::new(&Assets {
-        registry,
-        properties: Properties::for_tests(&[
-            (true, false, false, false),
-            (false, false, true, true),
-        ]),
-        material_states: [BlockStateId(1); 6],
-        blocks_fluid_flow: Default::default(),
-    });
+    let tables = save::SaveTables::new(&assets(registry));
     let context = BackendContext {
         registry,
         biomes: &biomes,
@@ -194,6 +197,137 @@ fn a_mined_out_section_stays_air_and_missing_sections_get_their_new_terrain() {
     assert_eq!(back.get(2, -192, 3), 1);
     assert_eq!(back.get(4, 447, 5), 0);
     assert_eq!(back.world_surface(2, 3, |v| v == 0), 321);
+}
+
+#[test]
+fn maxless_far_tiles_keep_pending_edits_and_mined_air_across_a_shift() {
+    use crate::streaming::{ChunkGenerator, Proto};
+    use horizon_world::registry::BlockStateId;
+
+    // Opposite corners of a tile in the negative quadrant. Both saved
+    // columns must override the procedural floor, including the empty one.
+    const BUILT: Coord = (-1, -16);
+    const MINED: Coord = (-16, -1);
+    struct Floor(i32);
+    impl Floor {
+        fn column(&self, x: i32, z: i32) -> Chunk {
+            let mut chunk = empty_column(x, z);
+            for i in 0..256 {
+                chunk.set(i & 15, self.0, i >> 4, 1);
+            }
+            chunk
+        }
+    }
+    impl ChunkGenerator for Floor {
+        type Worker = ();
+        fn worker(&self) {}
+        fn proto(&self, _: &mut (), x: i32, z: i32) -> Proto {
+            Box::new(self.column(x, z))
+        }
+        fn finish(&self, proto: Proto) -> Chunk {
+            *proto.downcast::<Chunk>().unwrap()
+        }
+        fn lod_surface(&self, _: &mut (), _: i32, _: i32) -> Option<crate::lod::Surface> {
+            Some(crate::lod::Surface {
+                height: self.0 + 1,
+                state: BlockStateId(1),
+                water: None,
+                biome: 0,
+            })
+        }
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    create_test_store(root.path()).unwrap();
+    let (registry, biomes) = resources();
+    let open = |origin: i32| {
+        let window = test_window(origin.into());
+        let store = Store::with_generator(root.path(), origin.into(), move |x, z| {
+            let mut chunk = Floor(112 - origin).column(x, z);
+            // A natural block in the newly exposed band, outside the
+            // first window and not part of either saved edit.
+            if (x, z) == BUILT && chunk.section_index(500 - origin).is_some() {
+                chunk.set(4, 500 - origin, 5, 1);
+            }
+            chunk
+        })
+        .unwrap();
+        let save = Arc::new(save::SaveDir::with_backend(
+            window.auxiliary_dir(root.path()),
+            SHAPE,
+            Arc::new(store),
+        ));
+        let sampler = Arc::new(save::Persistent {
+            inner: Arc::new(Floor(112 - origin)),
+            save: save.clone(),
+            registry: Arc::new(assets(registry)),
+            biomes: biomes.clone(),
+        })
+        .lod_sampler();
+        (save, sampler)
+    };
+
+    let (save, mut sampler) = open(0);
+    assert_eq!(
+        sampler.grid(-256, -256, 16, 16)[15].surface.unwrap().height,
+        113
+    );
+    // The writer cannot commit yet. A disk-only mask would still report
+    // this tile empty, and an earlier per-column miss would hide the edit.
+    assert_eq!(sampler.sample(-16, -256).unwrap().height, 113);
+    let blocked = save.maxless_store().unwrap().writer.lock().unwrap();
+    save.save_later(
+        &[
+            Arc::new(Floor(240).column(BUILT.0, BUILT.1)),
+            Arc::new(empty_column(MINED.0, MINED.1)),
+        ],
+        registry,
+        &biomes,
+    )
+    .unwrap();
+    let pending = sampler.grid(-256, -256, 16, 16);
+    assert_eq!(pending[15].spans.last().unwrap().max, 241);
+    assert!(pending[240].spans.is_empty());
+    drop(blocked);
+    save.flush_durable().unwrap();
+    drop((sampler, save));
+
+    let (save, mut sampler) = open(128);
+    let mask = save
+        .maxless_store()
+        .unwrap()
+        .lod_coverage(-16, -16, 16)
+        .unwrap();
+    assert_eq!(mask[0], 1 << 15);
+    assert_eq!(mask[15], 1);
+    let shifted = sampler.grid(-256, -256, 16, 16);
+    assert_eq!(shifted[0].surface.unwrap().height, -15);
+    assert!(
+        shifted[15]
+            .spans
+            .iter()
+            .any(|span| (span.min, span.max) == (112, 113))
+    );
+    assert!(shifted[240].spans.is_empty());
+    sampler.request_detail(&[BUILT, MINED], [0, 0]);
+    let details = sampler.drain_details();
+    assert_eq!(details.len(), 2);
+    assert_eq!(details[0].1[0].surface.unwrap().height, 113);
+    assert_eq!(details[0].1[5 * 16 + 4].surface.unwrap().height, 373);
+    assert!(details[1].1.iter().all(|c| c.spans.is_empty()));
+
+    // Edit the excavation in the higher window. Returning to the original
+    // origin must see this new block at absolute 18, not its former air.
+    let mut changed = empty_column(MINED.0, MINED.1);
+    changed.set(5, -110, 6, 1);
+    save.save_later(&[Arc::new(changed)], registry, &biomes)
+        .unwrap();
+    save.flush_durable().unwrap();
+    drop((sampler, save));
+    let (_save, mut back) = open(0);
+    assert_eq!(back.sample(-251, -10).unwrap().height, 19);
+    assert!(back.sample(-256, -16).is_none());
+    assert!(!root.path().join("maxless/windows").exists());
 }
 
 #[test]
@@ -387,6 +521,7 @@ fn a_roof_alone_can_affect_an_unvisited_column_and_mined_air_replaces_it() {
     // Only the light boundary should see it, never raw terrain queries.
     assert!(below.read_tag("region", 0, 0).unwrap().is_none());
     assert!(below.saved_chunk_positions().unwrap().is_empty());
+    assert_eq!(below.lod_coverage(0, 0, 4).unwrap()[0], 1);
     let BackendChunk::Chunk(here) = below.load_chunk(0, 0, &context()).unwrap().unwrap() else {
         panic!()
     };
@@ -411,6 +546,7 @@ fn a_roof_alone_can_affect_an_unvisited_column_and_mined_air_replaces_it() {
     // No probe needed at this depth. The same upper window is invisible.
     let at_night = Store::with_generator(dir.path(), origin, empty_column).unwrap();
     assert!(at_night.load_chunk(0, 0, &context()).unwrap().is_none());
+    assert_eq!(at_night.lod_coverage(0, 0, 4).unwrap(), [0; 16]);
 }
 
 #[test]

@@ -2175,7 +2175,10 @@ fn saved_far_surface_reads_builds_and_water_without_gameplay_chunks() {
         cache: Default::default(),
         details: Vec::new(),
         approximate: false,
-        generated: Arc::new(crate::lod::cache::DiskCache::new(dir.join("far"), 1)),
+        generated: Some(Arc::new(crate::lod::cache::DiskCache::new(
+            dir.join("far"),
+            1,
+        ))),
         bake: None,
         seen: 0,
     };
@@ -2197,11 +2200,12 @@ fn saved_far_surface_reads_builds_and_water_without_gameplay_chunks() {
         "unrequested batch neighbours must preserve saved builds"
     );
     assert!(Arc::ptr_eq(&details[1].1, &generated));
+    let cache = sampler.generated.as_ref().unwrap();
     assert!(
-        sampler.generated.get(-2, 3).is_none(),
+        cache.get(-2, 3).is_none(),
         "saved builds are not cached as generated"
     );
-    assert_eq!(sampler.generated.get(-9, 9).unwrap(), generated);
+    assert_eq!(cache.get(-9, 9).unwrap(), generated);
     // A later session reads the generated chunk back instead of
     // generating it again.
     sampler.request_detail(&[(-9, 9)], [-144, 144]);

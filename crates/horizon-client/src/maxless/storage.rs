@@ -324,6 +324,36 @@ impl Store {
         (page * page::WIDTH) as i32 - self.phase as i32
     }
 
+    /// Possible terrain in a far tile of up to 16 × 16 chunks. Each X
+    /// holds one bit per Z. Include every page the full load could read,
+    /// even a roof above this window or a partially overlapping edge.
+    /// Only absence is conclusive. Callers still load and verify each hit
+    /// as usual, and fall back to ordinary reads on any error.
+    pub(crate) fn lod_coverage(&self, x: i32, z: i32, width: i32) -> Result<[u16; 16]> {
+        self.check()?;
+        if !(1..=16).contains(&width) {
+            return Err("invalid Maxless tile width".into());
+        }
+        let db = self.reader.lock().map_err(|_| "Maxless reader poisoned")?;
+        // Bind each X exactly, so (kind, bottom, x, z) bounds both axes.
+        // A range on X would also scan every distant Z at the intervening Xs.
+        let mut query = db.prepare_cached(
+            "WITH dx(i) AS (VALUES (0),(1),(2),(3),(4),(5),(6),(7),
+                                   (8),(9),(10),(11),(12),(13),(14),(15))
+             SELECT dx.i, s.z-?3 FROM dx CROSS JOIN frame AS f CROSS JOIN slabs AS s
+             WHERE dx.i<?1 AND s.kind='region' AND s.bottom=f.bottom
+             AND s.x=?2+dx.i AND s.z>=?3 AND s.z<?3+?1",
+        )?;
+        let mut rows = query.query(params![width, x, z])?;
+        let mut covered = [0u16; 16];
+        while let Some(row) = rows.next()? {
+            let dx = usize::from(row.get::<_, u8>(0)?);
+            let dz: u8 = row.get(1)?;
+            covered[dx] |= 1 << dz;
+        }
+        Ok(covered)
+    }
+
     pub fn sky_probe_end(&self) -> i32 {
         self.sky_end
     }
