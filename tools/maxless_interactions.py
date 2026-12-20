@@ -1656,6 +1656,43 @@ def circuits(launch, settle, record, capture):
         assert "powered=false" in retracted[5] and "lit=false" in retracted[6]
         return extended, retracted
 
+    def boundary():
+        # Freeze the activation of a downward piston and a timed water
+        # update. Only the piston will lose its neighboring section.
+        travel(base)
+        edge = base - 64
+        command(f"fill 7 {edge - 4} 2 11 {edge + 3} 6 air")
+        command(f"setblock 9 {edge - 1} 4 iron_block")
+        command(f"setblock 9 {edge} 4 sticky_piston[facing=down]")
+        command(f"fill 7 {base + 206} 7 9 {base + 209} 9 glass")
+        command(f"setblock 8 {base + 208} 8 air")
+        command(f"setblock 8 {base + 206} 8 soul_sand")
+        command(f"setblock 8 {base + 207} 8 water", 50)
+        assert call("block", 8, 207, 8)["state"] == "minecraft:bubble_column[drag=false]"
+        command("tick freeze", 15)
+        command(f"setblock 8 {base + 208} 8 water")
+        command(f"setblock 8 {edge} 4 redstone_block")
+        travel(base + 128)
+        command("tick step 1", 20)
+        first = call("block", 8, 80, 8)["state"]
+        at_edge = call("block", 9, -192, 4)["state"]
+        command("tick step 8", 28)
+        later = call("block", 8, 80, 8)["state"]
+        record("at-boundary", first=first, later=later, piston=at_edge)
+        assert "extended=false" in at_edge
+        assert (
+            first == "minecraft:water[level=0]" and later == "minecraft:bubble_column[drag=false]"
+        )
+        travel(base)
+        command("tick unfreeze", 36)
+        row = [call("block", 9, h, 4)["state"] for h in (-64, -65, -66)]
+        record("restored-neighbor", column=row)
+        assert (
+            "extended=true" in row[0]
+            and "piston_head" in row[1]
+            and row[2] == "minecraft:iron_block"
+        )
+
     with launch("circuit", "--maxless", "--maxless-spacing", "4096") as (call, _, _):
         for line in ["gamemode spectator", "gamerule random_tick_speed 0", "difficulty peaceful"]:
             command(line)
@@ -1665,6 +1702,7 @@ def circuits(launch, settle, record, capture):
             baseline = test(f"control-{n}", n, False)
             transfer = test(f"shift-{n}", n, True)
             assert transfer == baseline
+        boundary()
         call("save", timeout=120)
     with launch("restart") as (call, _, _):
         assert inspect("reloaded") == baseline[1]
