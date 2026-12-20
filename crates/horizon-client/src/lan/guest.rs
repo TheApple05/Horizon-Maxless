@@ -423,6 +423,12 @@ pub struct Guest {
     /// Until the client confirms the origin change, its positions still
     /// refer to the previous window, including pending dig and use packets.
     pub(in crate::lan) maxless_shift_pending: bool,
+    /// The shift's teleport id and whether it was continuous. Its chunk
+    /// hold can outlive the ack, even as the client releases a held item.
+    pub(in crate::lan) maxless_placement: Option<(i32, bool)>,
+    /// Refused drops are predicted by the client. Correct them together
+    /// after any slot changes in the same input batch have run.
+    pub(in crate::lan) maxless_restore_drop: bool,
     /// Whether a teleport was awaited when each `UseItemOn` still in the game's queue was read: the acceptance behind
     /// it in the same batch clears `awaiting_teleport` before the game handles the use, which vanilla judges in
     /// packet order (`handleUseItemOn`).
@@ -1139,6 +1145,8 @@ impl Guest {
             respawn_elsewhere: None,
             awaiting_teleport: None,
             maxless_shift_pending: false,
+            maxless_placement: None,
+            maxless_restore_drop: false,
             use_on_waits: VecDeque::new(),
             use_on_waiting: None,
             awaiting_keeps_motion: false,

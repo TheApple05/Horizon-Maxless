@@ -5836,6 +5836,15 @@ impl Hub {
                 }));
             }
         });
+        // A refused Q / Ctrl+Q changes no server stack, so the usual diff
+        // would miss it. A slot change just ahead of the drop may still be
+        // queued at receipt, so use the full correction for a cancelled drop.
+        if self.guests[i].maxless_restore_drop {
+            self.guests
+                .update_nameless(i, |g| g.maxless_restore_drop = false);
+            self.send_inventory(i);
+            return;
+        }
         // AbstractContainerMenu.broadcastChanges for the inventory menu: the
         // slots are compared where they lie and only the changed ones copied.
         let mut changes = Vec::new();
@@ -6249,11 +6258,16 @@ impl Hub {
                     if !self.guests[i].client_loaded() => {}
                 // While landing on a server trip (matching `move_player`), block
                 // gameplay actions, but preserve sprint-state reports (1 = START_SPRINTING,
-                // 2 = STOP_SPRINTING) and acknowledge discarded predicted block/item
-                // interactions so client predictions do not stay unresolved.
-                S::PlayerAction(p) if hold_actions => {
+                // 2 = STOP_SPRINTING). During a Maxless hold the client still releases
+                // an item once. Acknowledge discarded predictions as usual.
+                S::PlayerAction(p)
+                    if hold_actions && !(p.action == 6 && self.guests[i].maxless_item_hold()) =>
+                {
                     if matches!(p.action, 0..=3) {
                         self.ack(conn, p.sequence);
+                    } else if matches!(p.action, 4 | 5) && self.guests[i].maxless_item_hold() {
+                        self.guests
+                            .update_nameless(i, |g| g.maxless_restore_drop = true);
                     }
                 }
                 S::UseItemOn(p) if hold_actions => {
@@ -6301,6 +6315,8 @@ impl Hub {
                             g.position = at;
                             g.awaiting_teleport = None;
                             g.maxless_shift_pending = false;
+                            g.maxless_placement =
+                                g.maxless_placement.filter(|(shift, _)| *shift == id);
                             // The prediction's replay starts again where the client now is.
                             if recording {
                                 let kept = g.awaiting_keeps_motion;
@@ -6605,6 +6621,7 @@ impl Hub {
                 // (lunge_motion, every jump phase).
                 S::PlayerAction(p) => {
                     let stab = p.action == 8;
+                    let cancel = p.action == 6 && self.guests[i].maxless_cancel_release();
                     // RELEASE_USE_ITEM, for the prediction's record: in the tick being heard.
                     // SWAP_ITEM_WITH_OFFHAND gives the hand in use the other's item, and the client
                     // goes on using only the same item (`LivingEntity.updatingUsingItem`).
@@ -6613,6 +6630,9 @@ impl Hub {
                         main.map(|s| &s.item) != g.offhand.as_ref().map(|s| &s.item)
                     };
                     self.guests.update(i, |g| {
+                        if cancel {
+                            g.riptide_charge = None;
+                        }
                         let stops = p.action == 6 || (p.action == 7 && swapped(g));
                         if g.heard_use.is_some() && stops {
                             g.heard_use = None;
@@ -6622,7 +6642,9 @@ impl Hub {
                         }
                     });
                     events.push(HostEvent::Packet(conn, Box::new(S::PlayerAction(p))));
-                    *held = !stab && self.move_queued(i);
+                    // A following teleport ack must not turn a cancelled
+                    // release into a launch before the game handles it.
+                    *held = cancel || !stab && self.move_queued(i);
                 }
                 // handleUseItem uses the player's position and known movement now:
                 // a later move must not overtake a throw before the game runs it.
@@ -7885,6 +7907,7 @@ impl Hub {
         g.landing = true;
         g.awaiting_teleport = None;
         g.maxless_shift_pending = false;
+        g.maxless_placement = None;
         g.teleport_counter = g.teleport_counter.wrapping_add(1) & 0x7FFF_FFFF;
     }
 

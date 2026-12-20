@@ -295,6 +295,186 @@ fn maxless_shift_drops_stale_digs_only_until_its_ack() {
         HostEvent::Packet(_, p) if matches!(&**p, S::PlayerAction(d) if d.sequence == 2))));
 }
 
+fn maxless_item_shift(keep: bool) -> Hub {
+    let mut hub = standing(false, Vec::new());
+    let origin = crate::maxless::BigInt::from(128);
+    hub.guests.update(0, |g| {
+        g.loaded = true;
+        g.maxless_origin = Some(origin.clone());
+        g.position = [0.0, 224.0, 0.0];
+        g.heard_use = Some(false);
+        g.riptide_charge = Some(crate::lan::prediction::launch::Charge {
+            since: 0,
+            level: 1,
+            off_hand: false,
+            wet: true,
+        });
+    });
+    let y = if keep { 96.0 } else { 224.0 };
+    hub.maxless_shift(0, [0.0, y, 0.0], &origin.to_string(), keep);
+    hub
+}
+
+fn accept_current(hub: &Hub) -> S {
+    let (id, [x, y, z]) = hub.guests[0].awaiting_teleport.unwrap();
+    S::AcceptTeleportation(play::AcceptTeleportation {
+        id,
+        x,
+        y,
+        z,
+        yaw: 0.0,
+        pitch: 0.0,
+    })
+}
+
+fn release_item() -> S {
+    S::PlayerAction(play::PlayerAction {
+        action: 6,
+        pos: [0; 3],
+        direction: 0,
+        sequence: 0,
+    })
+}
+
+#[test]
+fn maxless_rebase_forwards_only_the_item_release_during_ack_and_lighting_holds() {
+    for (landing, accepted) in [(false, false), (true, false), (true, true)] {
+        let mut hub = maxless_item_shift(true);
+        let accept = accept_current(&hub);
+        hub.guests.update(0, |g| {
+            g.landing = landing;
+            g.tp_held = landing;
+            if accepted {
+                g.inbox.push_back(InboxItem::uncredited(accept));
+            }
+            for action in [0, 4, 7, 8] {
+                g.inbox
+                    .push_back(InboxItem::uncredited(S::PlayerAction(play::PlayerAction {
+                        action,
+                        pos: [0, 96, 0],
+                        direction: 1,
+                        sequence: 9,
+                    })));
+            }
+            g.inbox.push_back(InboxItem::uncredited(release_item()));
+        });
+        let events = drain(&mut hub);
+        let actions: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                HostEvent::Packet(_, packet) => Some(&**packet),
+                _ => None,
+            })
+            .collect();
+        assert!(matches!(actions.as_slice(), [S::PlayerAction(a)] if a.action == 6));
+        let g = &hub.guests[0];
+        assert_eq!(g.ack_up_to.get(), 9);
+        assert_eq!(g.heard_use, None);
+        assert!(
+            g.riptide_charge.is_some(),
+            "the game still decides the launch"
+        );
+        assert!(!g.maxless_cancel_release());
+        assert_eq!(g.awaiting_teleport.is_none(), accepted);
+    }
+}
+
+#[test]
+fn maxless_jump_stops_an_in_flight_release_before_the_ack_can_overtake_it() {
+    for superseded in [false, true] {
+        let mut hub = maxless_item_shift(false);
+        if superseded {
+            hub.teleport_keeping_motion(0, [12.0, 72.0, 13.0]);
+        }
+        let accept = accept_current(&hub);
+        hub.guests.update(0, |g| {
+            g.inbox
+                .extend([release_item(), accept].map(InboxItem::uncredited));
+        });
+        assert!(drain(&mut hub).iter().any(|event| matches!(event,
+            HostEvent::Packet(_, p) if matches!(&**p, S::PlayerAction(a) if a.action == 6))));
+        let g = &hub.guests[0];
+        assert!(g.maxless_cancel_release());
+        assert_eq!(g.heard_use, None);
+        assert!(g.riptide_charge.is_none());
+        drain(&mut hub);
+        assert!(hub.guests[0].awaiting_teleport.is_none());
+        assert!(!hub.guests[0].maxless_cancel_release());
+    }
+}
+
+#[test]
+fn maxless_release_exception_does_not_follow_the_player_to_another_landing() {
+    let mut hub = maxless_item_shift(true);
+    let accept = accept_current(&hub);
+    hub.guests
+        .update(0, |g| g.inbox.push_back(InboxItem::uncredited(accept)));
+    drain(&mut hub);
+    hub.teleport(0, Some([12.0, 72.0, 13.0]));
+    hub.guests.update(0, |g| {
+        g.landing = true;
+        g.tp_held = true;
+        g.inbox.push_back(InboxItem::uncredited(release_item()));
+    });
+    assert!(!drain(&mut hub).iter().any(|event| matches!(event,
+        HostEvent::Packet(_, p) if matches!(&**p, S::PlayerAction(_)))));
+    assert_eq!(hub.guests[0].heard_use, Some(false));
+}
+
+#[test]
+fn maxless_refused_drops_correct_the_authoritative_hotbar_once_per_tick() {
+    let mut sync = SyncData::empty();
+    sync.builtin.registries.insert(
+        "minecraft:item".into(),
+        horizon_protocol::registry::Ids::from_names(vec![
+            "minecraft:air".into(),
+            "minecraft:stone".into(),
+        ]),
+    );
+    let (mut hub, rx) = hub_with_sync(sync);
+    let origin = crate::maxless::BigInt::from(128);
+    hub.guests.update(0, |g| {
+        g.loaded = true;
+        g.load_timeout = 0;
+        g.maxless_origin = Some(origin.clone());
+        g.selected = 3;
+        g.inventory[3] = Some(ItemStack::new("minecraft:stone", 17));
+        g.told_selected();
+    });
+    hub.maxless_shift(0, [0.5, 96.0, 0.5], &origin.to_string(), true);
+    for (action, count) in [(5, 17), (4, 23)] {
+        hub.guests.update(0, |g| {
+            for _ in 0..2 {
+                g.inbox
+                    .push_back(InboxItem::uncredited(S::PlayerAction(play::PlayerAction {
+                        action,
+                        pos: [0; 3],
+                        direction: 0,
+                        sequence: 0,
+                    })));
+            }
+        });
+        assert!(!drain(&mut hub).iter().any(|event| matches!(event,
+            HostEvent::Packet(_, p) if matches!(&**p, S::PlayerAction(_)))));
+        assert_eq!(hub.guests[0].inventory[3].as_ref().unwrap().count, 17);
+        // First the unchanged stack, then a pickup before the same tick's sync.
+        hub.guests
+            .update(0, |g| g.inventory[3].as_mut().unwrap().count = count);
+        hub.sync_player_state(0);
+        hub.sync_player_state(0);
+        let replies: Vec<_> = sent(&rx)
+            .into_iter()
+            .filter_map(|p| match p {
+                C::ContainerSetContent(c) if c.container == 0 => {
+                    c.items[39].as_ref().map(|stack| (stack.item, stack.count))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(replies, [(1, count as i32)]);
+    }
+}
+
 #[test]
 fn landing_preserves_sprint_reports_but_blocks_other_player_commands() {
     let cmd = |action| {

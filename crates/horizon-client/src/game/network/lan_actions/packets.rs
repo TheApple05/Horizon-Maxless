@@ -463,6 +463,11 @@ impl Game<'_> {
                         });
                     }
                 }
+                // A release already in flight during a Maxless jump ends
+                // the old use without launching from the new position.
+                6 if host.hub.guests[gi].maxless_cancel_release() => {
+                    self.as_guest(conn, |g| g.stop_active_item_use());
+                }
                 // RELEASE_USE_ITEM: ServerPlayer.releaseUsingItem.
                 6 => {
                     // What the anticheat makes of a Riptide trident let go, before the server's
