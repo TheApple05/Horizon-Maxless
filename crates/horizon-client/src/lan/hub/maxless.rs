@@ -55,6 +55,19 @@ pub fn decode(data: &[u8]) -> Option<(Change, BigInt)> {
     Some((change, origin))
 }
 
+impl Guest {
+    /// Keep local numeric positions usable by existing controllers. JSON
+    /// numbers would lose precision for large global block coordinates.
+    pub fn maxless_status(&self, mut row: serde_json::Value) -> serde_json::Value {
+        if let Some(origin) = &self.maxless_origin {
+            row["dimension"] = "minecraft:overworld".into();
+            row["origin_y"] = origin.to_string().into();
+            row["global_y"] = crate::maxless::global_y(origin, self.position[1], 5).into();
+        }
+        row
+    }
+}
+
 impl Hub {
     /// Announce an already-entered overworld without invalidating its chunks.
     pub fn maxless_origin(&self, i: usize, origin: &str) {
@@ -297,6 +310,22 @@ mod tests {
         assert!(matches!(next(&rx), C::ForgetLevelChunk(p) if p.pos == [-2, 3]));
         assert!(matches!(next(&rx), C::PlayerPosition(p) if p.relatives == 0));
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn admin_status_exposes_the_absolute_coordinate_and_hides_slot_names() {
+        let (mut hub, _rx) = hub_with_a_guest();
+        let input = serde_json::json!({"position":[4.0,96.25,3.0],"dimension":"minecraft:overworld"});
+        assert_eq!(hub.guests[0].maxless_status(input.clone()),input);
+        hub.guests.update(0, |g| {
+            g.maxless_origin = Some(BigInt::from(-1) << 64usize);
+            g.position = [4.0,96.25,3.0];
+        });
+        let row=hub.guests[0].maxless_status(serde_json::json!({"position":[4.0,96.25,3.0],"dimension":"maxless:frame/7"}));
+        assert_eq!(row["position"],input["position"]);
+        assert_eq!(row["dimension"],"minecraft:overworld");
+        assert_eq!(row["origin_y"],"-18446744073709551616");
+        assert_eq!(row["global_y"],"-18446744073709551519.75000");
     }
 
     #[test]

@@ -13,12 +13,15 @@ report and optional F3 captures survive the test.
 
 import argparse
 import copy
+import hashlib
+import json
 import os
 import shutil
 import socket
 import subprocess
 import sys
 import tempfile
+import uuid
 from contextlib import contextmanager
 from decimal import Decimal
 from pathlib import Path
@@ -77,6 +80,7 @@ def configure(game, args):
         "management-server-enabled": "false",
         "log-ips": "false",
         "max-players": 1,
+        "white-list": "true",
         "spawn-protection": 0,
         "allow-flight": "true",
         "force-gamemode": "false",
@@ -95,6 +99,11 @@ def configure(game, args):
     text = "".join(f"{key}={value}\n" for key, value in settings.items())
     properties.write_text(text, encoding="ascii")
     check(properties.read_text(encoding="ascii") == text, "Incomplete server.properties")
+    # The offline UUID is exactly the one computed by horizon_protocol::crypto.
+    # Keep the dedicated whitelist on and admit only the synthetic guest.
+    digest = hashlib.md5(f"OfflinePlayer:{PEER}".encode(), usedforsecurity=False).digest()
+    entry = {"name": PEER, "uuid": str(uuid.UUID(bytes=digest, version=3))}
+    (game / "whitelist.json").write_text(json.dumps([entry]), encoding="ascii")
     (game / "eula.txt").write_text("eula=true\n", encoding="ascii")
     return port
 
@@ -257,6 +266,23 @@ def check_permissions(peer):
     )
 
 
+def extreme_trip(host, peer, digits):
+    """Drive the privileged console beyond both binary64 and native packet precision."""
+    # Adding 128 puts each distinct decimal block safely inside its local column.
+    height = 10 ** (digits - 1) + 128
+    for index, (y, block) in enumerate(
+        ((height, "lapis_block"), (-height, "diamond_block"), (height, "lapis_block"))
+    ):
+        target = f"{y}.125"
+        host.console(f"tp {peer.name} {peer.x} {target} 0.5")
+        row = positions((peer,), f"extreme-{index}", (target,))[0]
+        check(Decimal(row["global_y"]) == Decimal(target), "Very large Y lost precision")
+        if index < 2:
+            host.console(f"setblock {MARKER[0]} {y} {MARKER[1]} minecraft:{block}")
+        markers((peer,), [(y, block)])
+    host.report.record("extreme-positions", digits=digits, signs=["+", "-"], marker_recovered=True)
+
+
 def visit(report, run):
     timeout = report.args.timeout
     with server(report, run) as host:
@@ -277,6 +303,8 @@ def visit(report, run):
                         lambda mode: mode == "spectator",
                         timeout,
                     )
+                    if report.args.address_digits:
+                        extreme_trip(host, peer, report.args.address_digits)
                     host.console(f"tp {peer.name} {peer.x} {TARGET} 0.5")
 
                 # On restart, no teleport or mutation can mask lost player data.
@@ -369,7 +397,15 @@ def main():
     parser.add_argument("--startup-timeout", type=int, default=480)
     parser.add_argument("--timeout", type=int, default=60)
     parser.add_argument("--no-screenshots", action="store_true")
+    parser.add_argument(
+        "--address-digits",
+        type=int,
+        default=0,
+        help="also exercise exact signed positions with 20 to 4096 digits on the server console",
+    )
     args = parser.parse_args()
+    if args.address_digits != 0 and not 20 <= args.address_digits <= 4096:
+        parser.error("address digits must be 20 through 4096")
     if min(args.startup_timeout, args.timeout) < 1:
         parser.error("timeouts must be positive")
     args.out = args.out.resolve()

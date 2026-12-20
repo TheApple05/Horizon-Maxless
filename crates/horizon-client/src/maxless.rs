@@ -204,6 +204,20 @@ impl Window {
         Ok((origin, f64::from(local) + fraction))
     }
 
+    /// Restrict writes only when a physical bound intersects this window.
+    /// Translate once during level creation, outside the block-update hot path.
+    pub fn editable_layers(&self) -> Option<std::ops::Range<i32>> {
+        let project = |bound: &BigInt| {
+            let y = bound - &self.origin;
+            y.to_i32().unwrap_or_else(|| {
+                if y.sign() == num_bigint::Sign::Minus { i32::MIN } else { i32::MAX }
+            })
+        };
+        let low = self.settings.floor.as_ref().map_or(-64, |b| project(b).saturating_add(1)).max(-64);
+        let high = self.settings.ceiling.as_ref().map_or(320, project).min(320);
+        (low > -64 || high < 320).then_some(low..high)
+    }
+
     /// Creative flight and spectator movement may bypass a configured bedrock
     /// skin. Keep the player inside that opt-in world, including in a window
     /// whose origin cannot be represented as a float.

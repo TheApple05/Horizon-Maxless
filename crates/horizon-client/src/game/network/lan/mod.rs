@@ -1494,7 +1494,7 @@ impl Game<'_> {
                     "chunks": self.world.chunks.len(),
                     "generated": self.streaming.generated_total,
                 },
-                "guests": h.hub.guests.iter().map(|g| json!({
+                "guests": h.hub.guests.iter().map(|g| g.maxless_status(json!({
                     "name": g.name,
                     "position": g.position,
                     "placed": g.placed,
@@ -1521,7 +1521,7 @@ impl Game<'_> {
                     ],
                     "chunks": g.sent_chunks.len(),
                     "tracked": g.tracker.len(),
-                })).collect::<Vec<_>>(),
+                }))).collect::<Vec<_>>(),
             }),
             _ => json!({ "open": false }),
         }

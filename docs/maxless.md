@@ -39,6 +39,27 @@ Use a new world. The Maxless series in `level.dat` identifies the world ID, gene
 
 The ordinary Anvil and Horizon native converters, vanilla clients opening a save directly and Realms uploads cannot represent these records. Maxless does not convert existing saves in place. A server is authoritative for vertical travel. Peers that do not negotiate the Maxless extension have only a local coordinate display.
 
+## Hosting
+
+All players should use the same Maxless build. Singleplayer runs its own integrated server. Opening a Maxless world to LAN uses the same vertical address protocol. Use a new world name for your first dedicated server. For the engine's direct dedicated mode, set these values in `server.properties` before creating the world.
+
+```properties
+level-type=maxless:terrain
+generator-settings={"spacing":512}
+generate-structures=true
+```
+
+When using the separate Horizon supervisor, put the equivalent values in the existing `[world]` section of `server.toml`. That supervisor regenerates `server.properties` when it starts.
+
+```toml
+[world]
+level_type = "maxless:terrain"
+generator_settings = '{"spacing":512}'
+generate_structures = true
+```
+
+Use `{}` for the default recipe. To create a bounded world the settings object can also contain `"floor":-1024` or `"ceiling":4096`. Omit a bound to leave that direction open. Decimal strings are accepted for very large bounds. A superflat generator settings object is not a Maxless recipe. The server uses standard Overworld dimension definitions for the local simulation and supplies its own terrain provider. Maxless keeps each active window under one simulation owner, while generation and rendering can still use their worker threads.
+
 ## Why a sliding frame
 
 Horizon 26.3 already uses immutable, shared, palette-compressed 16³ sections. Its block packets encode 12 Y bits. Its section arrays, collision queries, heightmaps, lighting and render jobs refer to a bounded local column. Merely increasing a build-height constant would eventually wrap the wire coordinate and allocate or traverse the intervening sections. A global `f64` would stop distinguishing adjacent integers beyond 2⁵³ and lose fractional movement earlier. See [Horizon world generation](https://github.com/horizon-rust/horizon/blob/752420147dae5543bc945ee0806405c4e0ebaa3a/docs/world-generation.md), [Horizon column representation](../crates/horizon-client-render/src/chunk.rs) and the [large-world precision analysis](https://docs.godotengine.org/en/stable/tutorials/physics/large_world_coordinates.html).

@@ -17,6 +17,26 @@ fn clouds_and_cave_fog_ignore_the_choice_of_origin() {
 }
 
 #[test]
+fn editable_layers_keep_the_bedrock_borders_immutable_at_any_origin() {
+    let mut frame = Window::new(Settings::default()).unwrap();
+    assert_eq!(frame.editable_layers(), None);
+    let far = BigInt::from(1) << 207usize;
+    frame.settings.floor = Some(-&far + 1i32);
+    frame.settings.ceiling = Some(&far + 123i32);
+    for origin in [-&far,-&far-128i32,BigInt::from(0),far.clone(),&far+128i32] {
+        frame.origin = origin.clone();
+        let editable = frame.editable_layers();
+        for y in -64..320 {
+            assert_eq!(
+                editable.as_ref().is_none_or(|r| r.contains(&y)),
+                frame.settings.contains(&(&origin + y)),
+                "origin {origin}, y {y}",
+            );
+        }
+    }
+}
+
+#[test]
 fn exact_teleports_round_trip_without_global_floats() {
     let w = Window::new(Settings::default()).unwrap();
     for (input, floor, printed) in [
