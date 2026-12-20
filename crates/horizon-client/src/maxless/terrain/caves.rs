@@ -4,14 +4,17 @@ use num_bigint::BigInt;
 /// Extra samples serve the floor immediately below the resident window. The
 /// same cave floor must produce the same decoration after a window shift.
 pub const FIRST: i32 = -80;
-pub const LAST: i32 = 320;
-const HEIGHT: usize = (LAST - FIRST + 1) as usize;
+pub const LAST: i32 = 336;
+pub(super) const HEIGHT: usize = (LAST - FIRST + 1) as usize;
 const MAX_ROWS: usize = 15;
 
 struct Axis {
     seeds: Vec<u64>,
-    lookup: [(usize, f32); HEIGHT],
+    row_at: [u8; HEIGHT],
     horizontal: i64,
+    // Contiguous runs of vertical samples with the same pair of lattice rows.
+    spans: Vec<(usize, usize)>,
+    weights: [f32; HEIGHT],
 }
 
 impl Axis {
@@ -22,16 +25,22 @@ impl Axis {
         let seeds = (0..rows)
             .map(|i| altitude_seed(seed, &(&start + i)))
             .collect();
-        let lookup = std::array::from_fn(|i| {
-            let offset = rem + i as i32;
-            (
-                (offset / vertical) as usize,
-                smooth((offset % vertical) as f32 / vertical as f32),
-            )
-        });
+        let row_at = std::array::from_fn(|i| ((rem + i as i32) / vertical) as u8);
+        let weights =
+            std::array::from_fn(|i| smooth(((rem + i as i32) % vertical) as f32 / vertical as f32));
+        let mut spans = Vec::new();
+        let mut first = 0;
+        while first < HEIGHT {
+            let end = (first + (vertical - (rem + first as i32).rem_euclid(vertical)) as usize)
+                .min(HEIGHT);
+            spans.push((first, end));
+            first = end;
+        }
         Self {
+            spans,
+            weights,
             seeds,
-            lookup,
+            row_at,
             horizontal,
         }
     }
@@ -79,10 +88,28 @@ impl Axis {
         }
     }
 
+    /// Each run has two fixed endpoints and contiguous interpolation weights.
+    /// The inner loop can evaluate several adjacent heights together.
+    fn expand(&self, line: &[f32; MAX_ROWS], end: usize) -> [f32; HEIGHT] {
+        let mut out = [0.; HEIGHT];
+        for (row, &(lo, hi)) in self.spans.iter().enumerate() {
+            if lo >= end {
+                break;
+            }
+            let hi = hi.min(end);
+            let a = line[row];
+            let b = line[row + 1];
+            for (v, &w) in out[lo..hi].iter_mut().zip(&self.weights[lo..hi]) {
+                *v = blend(a, b, w);
+            }
+        }
+        out
+    }
+
     #[inline]
     fn sample(&self, line: &[f32; MAX_ROWS], index: usize) -> f32 {
-        let (i, fraction) = self.lookup[index];
-        blend(line[i], line[i + 1], fraction)
+        let i = usize::from(self.row_at[index]);
+        blend(line[i], line[i + 1], self.weights[index])
     }
 }
 
@@ -98,10 +125,54 @@ pub struct CaveLine {
     chamber: [f32; MAX_ROWS],
 }
 
-pub struct StoneSample {
-    pub open: bool,
-    pub lush: bool,
-    pub band: f32,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StoneSample(u8);
+
+impl StoneSample {
+    #[inline]
+    pub fn open(self) -> bool {
+        self.0 & 1 != 0
+    }
+    #[inline]
+    pub fn lush(self) -> bool {
+        self.0 & 2 != 0
+    }
+    #[inline]
+    pub fn karst(self) -> bool {
+        self.0 & 4 != 0
+    }
+    #[inline]
+    pub fn tuff(self) -> bool {
+        self.0 & 8 != 0
+    }
+    #[inline]
+    pub fn andesite(self) -> bool {
+        self.0 & 16 != 0
+    }
+    #[inline]
+    pub fn dripstone_biome(self) -> bool {
+        self.0 & 32 != 0
+    }
+
+    #[inline]
+    fn classify(tunnel: f32, cross: f32, chamber: f32, lid: f32, can_open: bool) -> Self {
+        let passage = (tunnel + 0.18 * chamber).abs() + lid < 0.15 + 0.04 * chamber
+            && (cross - 0.12 * tunnel).abs() + lid < 0.34;
+        let fissure =
+            cross < -0.30 && chamber > -0.05 && (tunnel - 0.40 * chamber).abs() + lid < 0.13;
+        let open = can_open && (passage || fissure || chamber > 0.48 + cross * 0.10 + lid);
+        let lush = chamber > 0.22 && cross > -0.06 && tunnel < 0.50;
+        let karst = chamber > 0.10 && cross < -0.22;
+        let band = tunnel + 0.45 * cross;
+        Self(
+            u8::from(open)
+                | (u8::from(lush) << 1)
+                | (u8::from(karst) << 2)
+                | (u8::from(band > 0.68) << 3)
+                | (u8::from(band < -0.68) << 4)
+                | (u8::from(band < -0.4) << 5),
+        )
+    }
 }
 
 impl Caves {
@@ -114,7 +185,7 @@ impl Caves {
     }
 
     pub fn open_at_surface(&self, x: i64, z: i64, y: i32) -> bool {
-        self.sample(&self.line(x, z), y, 0, true).open
+        self.sample(&self.line(x, z), y, 0, true).open()
     }
 
     pub fn line(&self, x: i64, z: i64) -> CaveLine {
@@ -143,19 +214,41 @@ impl Caves {
         // surface seal prevents draining the ocean and keeps the spawn dry.
         let lid =
             (1.0 - (depth as f32 / 13.0).clamp(0.0, 1.0)) * if entrance { 0.08 } else { 0.72 };
-        let open = (entrance || depth >= 4)
-            && ((tunnel.abs() + lid < 0.15 + 0.04 * chamber && cross.abs() + lid < 0.33)
-                || chamber > 0.46 + lid);
-        StoneSample {
-            open,
-            lush: chamber > 0.43,
-            band: tunnel + 0.45 * cross,
+        StoneSample::classify(tunnel, cross, chamber, lid, entrance || depth >= 4)
+    }
+
+    /// Below the surface seal the entire lane uses the same cave thresholds.
+    pub fn deep_samples(&self, line: &CaveLine, end: usize) -> [StoneSample; HEIGHT] {
+        let tunnel = self.tunnel.expand(&line.tunnel, end);
+        let cross = self.cross.expand(&line.cross, end);
+        let chamber = self.chamber.expand(&line.chamber, end);
+        let mut samples = [StoneSample(0); HEIGHT];
+        for i in 0..end {
+            samples[i] = StoneSample::classify(tunnel[i], cross[i], chamber[i], 0., true);
         }
+        samples
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batched_and_scalar_cave_fields_match_at_every_depth() {
+        let huge = BigInt::from(1) << 207usize;
+        for origin in [BigInt::from(0), BigInt::from(-128), huge.clone(), -huge] {
+            let caves = Caves::new(113, &origin);
+            for (x, z) in [(-81, 97), (0, 0), (127, -255)] {
+                let line = caves.line(x, z);
+                for end in [0, 31, 164, HEIGHT] {
+                    let batch = caves.deep_samples(&line, end);
+                    for (i, &sample) in batch.iter().take(end).enumerate() {
+                        assert_eq!(sample, caves.sample(&line, FIRST + i as i32, 13, false));
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn horizontal_batches_match_individual_samples_across_lattice_boundaries() {

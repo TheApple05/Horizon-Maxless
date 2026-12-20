@@ -28,6 +28,7 @@ const MIN: i32 = -64;
 const MAX: i32 = 319;
 const MAINLAND_REACH: i32 = 200;
 const FIRST_ISLAND: i32 = 230;
+const CAVE_GROWTH: i32 = 6;
 // Includes the keel below an island and the trees and biome halo above it.
 const ISLAND_REACH: i32 = 130;
 const HEIGHT: usize = (MAX - MIN + 1) as usize;
@@ -54,6 +55,23 @@ struct Buffer {
     z: i64,
     blocks: Vec<u32>,
     biomes: Vec<u32>,
+    // Whole attached formations, including their support outside this frame.
+    // A geode intersecting one must remove the entire attached chain.
+    growth: Vec<Growth>,
+}
+
+#[derive(Clone, Copy)]
+struct CaveLane {
+    lane: usize,
+    x: i64,
+    z: i64,
+    patch: f32,
+}
+
+struct Growth {
+    lane: usize,
+    anchor: i32,
+    tip: i32,
 }
 
 impl Buffer {
@@ -62,6 +80,7 @@ impl Buffer {
             x: i64::from(cx) * 16,
             z: i64::from(cz) * 16,
             blocks: vec![0; HEIGHT * 256],
+            growth: Vec::new(),
             biomes: vec![u32::from(plains); HEIGHT / 4 * 16],
         }
     }
@@ -75,6 +94,25 @@ impl Buffer {
     fn index(&self, x: i64, y: i32, z: i64) -> Option<usize> {
         (self.near(x, z, 0) && (MIN..=MAX).contains(&y))
             .then(|| (y - MIN) as usize * 256 + (z - self.z) as usize * 16 + (x - self.x) as usize)
+    }
+
+    fn clear_growth_for_geode(&mut self, x: i64, y: i32, z: i64, radius: i32) {
+        self.growth.retain(|g| {
+            let dx = self.x + (g.lane % 16) as i64 - x;
+            let dz = self.z + (g.lane / 16) as i64 - z;
+            let low = g.tip.min(g.anchor);
+            let high = g.tip.max(g.anchor);
+            let dy = i64::from(y - y.clamp(low, high));
+            if dx * dx + dy * dy + dz * dz > i64::from(radius).pow(2) {
+                return true;
+            }
+            for at in low.max(MIN)..=high.min(MAX) {
+                if at != g.anchor {
+                    self.blocks[(at - MIN) as usize * 256 + g.lane] = 0;
+                }
+            }
+            false
+        });
     }
 
     fn into_chunk(self, cx: i32, cz: i32) -> Chunk {
@@ -361,68 +399,93 @@ impl Terrain {
         } else {
             self.zero + (8.0 * noise::noise(self.seed ^ 907, x, z, 47)) as i32
         };
-        let mut previous_rock = false;
+        let deep_end = if DEEP {
+            caves::HEIGHT
+        } else {
+            (land.top - 12 - caves::FIRST).clamp(0, caves::HEIGHT as i32) as usize
+        };
+        let samples = line.map(|l| self.caves.deep_samples(l, deep_end));
+        let sample_at = |line: &caves::CaveLine, y: i32| {
+            let i = (y - caves::FIRST) as usize;
+            if i < deep_end {
+                samples.as_ref().expect("sampled cave lane")[i]
+            } else {
+                self.caves.sample(line, y, land.top - y, entrance)
+            }
+        };
         let mut turf = true;
         if let Some(line) = line {
-            for y in MIN - 1..=land.top.min(MAX + 1) {
-                let depth = if DEEP { 16 } else { land.top - y };
-                let sample = self.caves.sample(line, y, depth, entrance);
-                let i = ((y - MIN).max(0) as usize * 256) + lane;
-                if sample.open {
-                    // Decorate the actual cave floor. Its voxel and the one
-                    // above it can live in different resident windows.
-                    if previous_rock && sample.lush && land.top - y > 5 {
-                        if (MIN..=MAX).contains(&(y - 1)) {
-                            buf.blocks[i - 256] = self.mat.id(Block::Moss);
-                        }
-                        let section = (y + 80) as usize / 16;
-                        let h = at(self.section_seeds[section] ^ y.rem_euclid(16) as u64, x, z);
-                        if (MIN..=MAX).contains(&y) {
-                            buf.blocks[i] = self.mat.id(match h % 113 {
-                                0 | 1 => Block::Glow,
-                                2..=6 => Block::Mushroom,
-                                _ => Block::Air,
-                            });
-                        }
+            // Sample halo blocks before the window so the same ceiling or
+            // floor gets the same attached plant after moving the frame.
+            let habitat = CaveLane {
+                lane,
+                x,
+                z,
+                patch: noise::noise(self.seed ^ 0x6411, x, z, 31),
+            };
+            let mut open_run = 1;
+            for y in MIN - 2 * CAVE_GROWTH - 2..=land.top.min(MAX + CAVE_GROWTH) {
+                let sample = sample_at(line, y);
+                if sample.open() {
+                    if open_run == 0
+                        && y <= MAX + 1
+                        && land.top - y > 8
+                        && y - 1 > self.floor
+                        && y < self.ceiling
+                        && (sample.lush() || sample.karst())
+                    {
+                        self.cave_floor(buf, habitat, y, sample, |at| {
+                            at < self.ceiling && at < land.top && sample_at(line, at).open()
+                        });
                     }
-                    if y == land.top {
-                        turf = false;
-                    }
-                } else if (MIN..=MAX).contains(&y) {
-                    let stone = if sample.band > 0.68 {
+                    turf &= y != land.top;
+                    open_run += 1;
+                } else {
+                    let stone = if sample.tuff() {
                         Block::Tuff
-                    } else if sample.band < -0.68 {
+                    } else if sample.andesite() {
                         Block::Andesite
                     } else if y < deep {
                         Block::Deepslate
                     } else {
                         Block::Stone
                     };
-                    buf.blocks[i] = self.mat.id(if DEEP { stone } else { land.block(y, stone) });
+                    let mut rock = if DEEP { stone } else { land.block(y, stone) };
+                    if open_run >= 2 && y < self.ceiling && y - 1 > self.floor && land.top - y > 8 {
+                        rock = self.cave_ceiling(
+                            buf,
+                            habitat,
+                            y,
+                            open_run,
+                            sample_at(line, y - 1),
+                            rock,
+                        );
+                    }
+                    self.write_lane(buf, lane, y, rock);
+                    open_run = 0;
                 }
-                previous_rock = !sample.open;
             }
         }
         let sea = self.zero + SEA;
         for y in (land.top + 1).max(MIN)..=sea.min(MAX) {
             buf.blocks[(y - MIN) as usize * 256 + lane] = self.mat.id(Block::Water);
         }
-        if turf && land.top > sea && (MIN..=MAX).contains(&(land.top + 1)) {
+        if turf
+            && land.top > sea
+            && land.top > self.floor
+            && land.top + 1 < self.ceiling
+            && (MIN..=MAX).contains(&(land.top + 1))
+        {
             buf.blocks[(land.top + 1 - MIN) as usize * 256 + lane] =
                 self.mat.id(self.plant(self.seed, x, z, land.biome));
         }
         if biome_lane {
             for y in (MIN + 2..=MAX).step_by(4) {
                 let biome = if y < land.top - 12 {
-                    let sample = self.caves.sample(
-                        line.expect("biome below the surface"),
-                        y,
-                        land.top - y,
-                        entrance,
-                    );
-                    if sample.lush {
+                    let sample = sample_at(line.expect("biome below the surface"), y);
+                    if sample.lush() {
                         Biome::LushCaves
-                    } else if sample.band < -0.4 {
+                    } else if sample.karst() || sample.dripstone_biome() {
                         Biome::DripstoneCaves
                     } else {
                         land.biome
@@ -435,19 +498,201 @@ impl Terrain {
         }
     }
 
-    fn island_lane(&self, buf: &mut Buffer, lane: usize, x: i64, z: i64, land: Land, seed: u64) {
-        let vein = at(seed ^ 7963, x.div_euclid(5), z.div_euclid(5));
-        for y in land.bottom.max(MIN)..=land.top.min(MAX) {
-            let stone = if vein.is_multiple_of(7) && y <= land.bottom + 2 {
+    fn cave_floor(
+        &self,
+        buf: &mut Buffer,
+        habitat: CaveLane,
+        y: i32,
+        sample: caves::StoneSample,
+        open: impl Fn(i32) -> bool,
+    ) {
+        let CaveLane { lane, x, z, patch } = habitat;
+        let h = self.cave_anchor(x, y, z);
+        let (substrate, plant) = if sample.lush() {
+            if patch < -0.42 {
+                (Block::Clay, Block::Air)
+            } else {
+                let plant = match h % 79 {
+                    0 if patch > 0.08 => Block::Bloom,
+                    1..=3 if patch > -0.05 => Block::Azalea,
+                    4..=17 if patch > 0.24 => Block::Lichen,
+                    18..=25 => Block::Carpet,
+                    26..=33 if patch > -0.12 => Block::Fern,
+                    34 if patch < 0.10 => Block::Mushroom,
+                    _ => Block::Air,
+                };
+                (Block::Moss, plant)
+            }
+        } else if patch > 0.55 && h % 17 < 5 {
+            (
+                Block::Amethyst,
+                if h.is_multiple_of(3) {
+                    Block::Cluster
+                } else {
+                    Block::Air
+                },
+            )
+        } else {
+            let tip = patch < 0.22 && h.is_multiple_of(14);
+            (
+                if patch > 0.42 {
+                    Block::Calcite
+                } else {
+                    Block::Dripstone
+                },
+                if tip { Block::SpikeUp } else { Block::Air },
+            )
+        };
+        self.write_lane(buf, lane, y - 1, substrate);
+        let spire = if sample.karst() && !sample.lush() && patch < 0.32 {
+            self.dripstone_height(x, y, z, false)
+        } else {
+            0
+        };
+        if spire >= 2 {
+            // Leave passage between opposing formations, even
+            // when both ends are just outside this frame.
+            let room = (0..spire * 2 + 1).take_while(|dy| open(y + dy)).count() as i32;
+            let size = spire.min(((room - 1) / 2).max(1));
+            self.grow(buf, lane, y - 1, size, Block::Dripstone, Block::SpikeUp);
+        } else {
+            self.grow(buf, lane, y - 1, 1, plant, plant);
+        }
+    }
+
+    fn cave_ceiling(
+        &self,
+        buf: &mut Buffer,
+        habitat: CaveLane,
+        y: i32,
+        open_run: i32,
+        room: caves::StoneSample,
+        mut rock: Block,
+    ) -> Block {
+        let CaveLane { lane, x, z, patch } = habitat;
+        if !room.lush() && !room.karst() {
+            return rock;
+        }
+        let h = self.cave_anchor(x, y, z);
+        let pendant = if room.lush() && patch > -0.22 {
+            rock = if patch > 0.38 {
+                Block::Clay
+            } else {
+                Block::RootedDirt
+            };
+            match h % 61 {
+                0..=4 if patch > 0.08 => Block::BerryVine,
+                5..=11 if patch > 0.0 => Block::Vine,
+                12..=19 => Block::Root,
+                _ => Block::Air,
+            }
+        } else if room.karst() && patch < 0.35 {
+            rock = if patch < -0.38 {
                 Block::Calcite
-            } else if vein.is_multiple_of(5) {
+            } else {
+                Block::Dripstone
+            };
+            if h.is_multiple_of(10) {
+                Block::SpikeDown
+            } else {
+                Block::Air
+            }
+        } else {
+            Block::Air
+        };
+        let (tip, stem, wanted) = if room.karst() && !room.lush() && patch < 0.35 {
+            let size = self.dripstone_height(x, y, z, true);
+            if size > 0 {
+                (Block::SpikeDown, Block::Dripstone, size)
+            } else {
+                (pendant, pendant, 1)
+            }
+        } else if matches!(pendant, Block::Vine | Block::BerryVine) {
+            (pendant, Block::VineBody, 2 + ((h >> 12) % 5) as i32)
+        } else {
+            (pendant, pendant, 1)
+        };
+        if tip != Block::Air {
+            let size = wanted
+                .min(((open_run - 1) / 2).max(1))
+                .min(y - self.floor - 1);
+            self.grow(buf, lane, y, -size, stem, tip);
+        }
+        rock
+    }
+
+    #[inline]
+    fn write_lane(&self, buf: &mut Buffer, lane: usize, y: i32, block: Block) {
+        if (MIN..=MAX).contains(&y) {
+            buf.blocks[(y - MIN) as usize * 256 + lane] = self.mat.id(block);
+        }
+    }
+
+    /// A few broad stalagmites and curtains amid the individual tips. Each
+    /// formation narrows toward a jittered point in its own 15-block cell.
+    fn dripstone_height(&self, x: i64, y: i32, z: i64, ceiling: bool) -> i32 {
+        let seed =
+            self.geode_seeds[(y + 128) as usize / 64] ^ if ceiling { 0x38a5 } else { 0x7d1b };
+        let h = at(seed, x.div_euclid(15), z.div_euclid(15));
+        let dx = x.rem_euclid(15) - (4 + (h % 7) as i64);
+        let dz = z.rem_euclid(15) - (4 + ((h >> 8) % 7) as i64);
+        let d2 = dx * dx + dz * dz;
+        let width = 5 + ((h >> 17) % 10) as i64;
+        ((CAVE_GROWTH as i64 * (width - d2).max(0)) / width) as i32
+    }
+
+    fn grow(
+        &self,
+        buf: &mut Buffer,
+        lane: usize,
+        anchor: i32,
+        length: i32,
+        stem: Block,
+        head: Block,
+    ) {
+        let tip = anchor + length;
+        if head == Block::Air || length == 0 || anchor.min(tip) > MAX || anchor.max(tip) < MIN {
+            return;
+        }
+        for i in 1..=length.abs() {
+            let y = anchor + i * length.signum();
+            self.write_lane(buf, lane, y, if y == tip { head } else { stem });
+        }
+        buf.growth.push(Growth { lane, anchor, tip });
+    }
+
+    fn cave_anchor(&self, x: i64, y: i32, z: i64) -> u64 {
+        let seed = self.section_seeds[(y + 80) as usize / 16];
+        at(seed ^ y.rem_euclid(16) as u64, x, z)
+    }
+
+    fn island_lane(&self, buf: &mut Buffer, lane: usize, x: i64, z: i64, land: Land, seed: u64) {
+        let bedding = noise::noise(seed ^ 7963, x, z, 47);
+        let band = land.top - 11 - (5.0 * bedding) as i32;
+        for y in land.bottom.max(MIN)..=land.top.min(MAX) {
+            if land
+                .arch
+                .is_some_and(|(low, high)| (low..=high).contains(&y))
+            {
+                continue;
+            }
+            let stone = if (band..band + 2).contains(&y) {
+                if bedding > 0.42 {
+                    Block::Calcite
+                } else {
+                    Block::Tuff
+                }
+            } else if y < band && bedding < -0.12 {
                 Block::Andesite
             } else {
                 Block::Stone
             };
             buf.blocks[(y - MIN) as usize * 256 + lane] = self.mat.id(land.block(y, stone));
         }
-        if (MIN..=MAX).contains(&(land.top + 1)) {
+        if land.top > self.floor
+            && land.top + 1 < self.ceiling
+            && (MIN..=MAX).contains(&(land.top + 1))
+        {
             buf.blocks[(land.top + 1 - MIN) as usize * 256 + lane] =
                 self.mat.id(self.plant(seed, x, z, land.biome));
         }
@@ -545,7 +790,7 @@ impl Terrain {
             for low in (MIN..=MAX).step_by(8) {
                 let y = low + 4;
                 let sample = self.caves.sample(&line, y, ground.top - y, false);
-                let block = if sample.open {
+                let block = if sample.open() {
                     Block::Air
                 } else if y < self.zero {
                     Block::Deepslate
@@ -570,7 +815,12 @@ impl Terrain {
         span(ground.top + 1, self.zero + SEA, Block::Water, ground.biome);
         for layer in &self.layers {
             if let Some(land) = layer.land(x, z) {
-                span(land.bottom, land.top - 2, Block::Stone, land.biome);
+                if let Some((lo, hi)) = land.arch {
+                    span(land.bottom, lo - 1, Block::Stone, land.biome);
+                    span(hi + 1, land.top - 2, Block::Stone, land.biome);
+                } else {
+                    span(land.bottom, land.top - 2, Block::Stone, land.biome);
+                }
                 span(land.top - 1, land.top, land.skin, land.biome);
             }
         }
