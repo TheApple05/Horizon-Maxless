@@ -30,6 +30,20 @@ pub const PLAYER_TAG: &str = "MaxlessOrigin";
 pub(crate) const NETHER_RETURN: &str = "MaxlessNetherReturnY";
 pub(crate) const DEATH_ORIGIN: &str = "MaxlessDeathOrigin";
 pub const STRIDE: i32 = 128;
+/// Five slabs leave at least 224 blocks above and below the preferred
+/// single-player band, enough for a twelve-chunk view and its mesh halo.
+pub const SLABS: usize = 5;
+pub const SHAPE: crate::chunk::LevelShape = crate::chunk::LevelShape {
+    min_y: -192,
+    height: STRIDE * SLABS as i32,
+    logical_height: STRIDE * SLABS as i32,
+    ..crate::chunk::LevelShape::OVERWORLD
+};
+
+pub fn covers(y: f64) -> bool {
+    (f64::from(SHAPE.min_y)..f64::from(SHAPE.max_y())).contains(&y)
+}
+
 /// Decoder budget for an untrusted origin packet or save tag, not a dense extent.
 pub const MAX_WIRE_DIGITS: usize = horizon_protocol::packets::custom_payload::MAXLESS_WIRE_DIGITS;
 const INPUT_DIGITS: usize = MAX_WIRE_DIGITS / 2;
@@ -223,10 +237,10 @@ impl Window {
             .settings
             .floor
             .as_ref()
-            .map_or(-64, |b| project(b).saturating_add(1))
-            .max(-64);
-        let high = self.settings.ceiling.as_ref().map_or(320, project).min(320);
-        (low > -64 || high < 320).then_some(low..high)
+            .map_or(SHAPE.min_y, |b| project(b).saturating_add(1))
+            .max(SHAPE.min_y);
+        let high = self.settings.ceiling.as_ref().map_or(SHAPE.max_y(), project).min(SHAPE.max_y());
+        (low > SHAPE.min_y || high < SHAPE.max_y()).then_some(low..high)
     }
 
     /// Creative flight and spectator movement may bypass a configured bedrock
@@ -251,7 +265,7 @@ impl Window {
         None
     }
 
-    /// Every point in the middle slab is at least 128 blocks from a window
+    /// Every point in the middle slab is at least 256 blocks from a window
     /// edge. Hysteresis lets the player reverse direction without thrashing.
     pub fn recenter(&self, local: f64) -> Option<(BigInt, f64)> {
         if (32.0..224.0).contains(&local) || !local.is_finite() {
@@ -307,8 +321,7 @@ pub fn projected_death(
     if from != to {
         block[1] = i32::try_from(from - to + block[1]).ok()?;
     }
-    (-64..320)
-        .contains(&block[1])
+    SHAPE.contains_y(block[1])
         .then(|| ("minecraft:overworld".to_owned(), block))
 }
 

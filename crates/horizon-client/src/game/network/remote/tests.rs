@@ -3010,8 +3010,9 @@ fn maxless_recovery_compass_follows_rebases_and_loses_distant_targets() {
         game.receive_maxless_origin(b"\x000").unwrap();
         for (teleport, marker, expected) in [
             (1, b"\x01128".as_slice(), Some([1, -28, -3])),
-            (2, b"\x02256".as_slice(), None),
-            (3, b"\x020".as_slice(), Some([1, 100, -3])),
+            (2, b"\x02256".as_slice(), Some([1, -156, -3])),
+            (3, b"\x02384".as_slice(), None),
+            (4, b"\x020".as_slice(), Some([1, 100, -3])),
         ] {
             game.receive_maxless_origin(marker).unwrap();
             game.apply_packet(C::PlayerPosition(play::PlayerPosition {

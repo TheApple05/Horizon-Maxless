@@ -169,8 +169,7 @@ fn projection<'a>(
 ) -> Option<(Dim, i32)> {
     windows.into_iter().find_map(|(dim, base)| {
         let offset = i32::try_from(origin - base).ok()?;
-        (-64.0..320.0)
-            .contains(&(y + f64::from(offset)))
+        maxless::covers(y + f64::from(offset))
             .then_some((dim, offset))
     })
 }
@@ -674,7 +673,7 @@ impl Game<'_> {
         let root = self.entity_root_vehicle(self.entity(seat)?)?;
         let [_, y, _] = self.entity_position(root)?;
         let shift = i32::try_from(old - next).ok()?;
-        if !(-64.0..320.0).contains(&(y + f64::from(shift))) {
+        if !maxless::covers(y + f64::from(shift)) {
             return None;
         }
         Some((self.uuid_for(seat), self.uuid_for(root.id())))
@@ -922,15 +921,15 @@ mod recovery_tests {
         let high = BigInt::from(1) << 330usize;
         let low = -&high;
         let windows = [(Dim::Overworld, &high), (slot, &low)];
-        // The saved point is one stride below a different active window.
-        let saved = &low - 128;
-        assert_eq!(projection(&saved, 64.0, windows), Some((slot, -128)));
+        // The saved point is two strides below a different active window.
+        let saved = &low - 256;
+        assert_eq!(projection(&saved, 64.0, windows), Some((slot, -256)));
         assert_eq!(projection(&saved, 63.999, windows), None);
         assert_eq!(
-            projection(&high, 319.999, windows),
+            projection(&high, 447.999, windows),
             Some((Dim::Overworld, 0))
         );
-        assert_eq!(projection(&high, 320.0, windows), None);
+        assert_eq!(projection(&high, 448.0, windows), None);
         assert_eq!(projection(&high, f64::NAN, windows), None);
     }
 

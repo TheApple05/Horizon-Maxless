@@ -246,6 +246,8 @@ impl Game<'_> {
     pub(in crate::game) fn add_maxless_coordinates(&self, player: &mut serde_json::Value, y: f64) {
         if let Some(origin) = self.remote_y_origin() {
             player["origin_y"] = origin.to_string().into();
+            player["window_min_y"] = self.world.shape.min_y.into();
+            player["window_height"] = self.world.shape.height.into();
             player["global_y"] = position_y(origin, y).into();
         }
     }
@@ -282,7 +284,7 @@ fn continued_step(
         && (distance(a, target) < 1e-12
             || distance(b, target) < 1e-12
             || recent.any(|p| distance(shifted(p), target) < 1e-12))
-        && (-64.0..320.0).contains(&b.y))
+        && horizon_client::maxless::covers(b.y))
     .then_some((a, b))
 }
 
@@ -363,17 +365,23 @@ mod tests {
 
     #[test]
     fn maxless_overlap_keeps_the_floor_in_both_directions_without_wrapping() {
-        let mut old = Chunk::empty(-3, 1);
-        for (y, block) in [(-64, 1), (63, 2), (64, 3), (191, 4), (192, 5), (319, 6)] {
+        let mut old = Chunk::with_layout(-3, 1, horizon_client_lib::maxless::SHAPE.column());
+        for (y, block) in [(-192, 11), (-64, 1), (63, 2), (64, 3), (191, 4), (192, 5), (319, 6), (447, 12)] {
             old.set(9, y, 15, block);
         }
         let mut up = translate(&old, 128);
+        assert_eq!(up.get(9, -192, 15), 1);
+        assert_eq!(up.get(9, 319, 15), 12);
+        assert_eq!(up.get(9, 320, 15), 0);
         assert_eq!(up.get(9, -64, 15), 3);
         assert_eq!(up.get(9, 63, 15), 4);
         assert_eq!(up.get(9, 64, 15), 5);
         assert_eq!(up.get(9, 191, 15), 6);
         assert_eq!(up.get(9, 192, 15), 0);
         let down = translate(&old, -128);
+        assert_eq!(down.get(9, -65, 15), 0);
+        assert_eq!(down.get(9, -64, 15), 11);
+        assert_eq!(down.get(9, 447, 15), 6);
         assert_eq!(down.get(9, 63, 15), 0);
         assert_eq!(down.get(9, 64, 15), 1);
         assert_eq!(down.get(9, 191, 15), 2);

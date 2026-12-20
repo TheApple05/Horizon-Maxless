@@ -68,6 +68,8 @@ impl Guest {
         if let Some(origin) = &self.maxless_origin {
             row["dimension"] = "minecraft:overworld".into();
             row["origin_y"] = origin.to_string().into();
+            row["window_min_y"] = crate::maxless::SHAPE.min_y.into();
+            row["window_height"] = crate::maxless::SHAPE.height.into();
             row["global_y"] = crate::maxless::position_y(origin, self.position[1]).into();
         }
         row

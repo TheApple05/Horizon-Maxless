@@ -189,7 +189,12 @@ class Client:
             k: status.get(k)
             for k in ("dimension", "screen", "chunks", "pending_chunks", "terrain_loading", "ticks")
         }
-        self.last.update({k: player.get(k) for k in ("position", "origin_y", "global_y")})
+        self.last.update(
+            {
+                k: player.get(k)
+                for k in ("position", "origin_y", "global_y", "window_min_y", "window_height")
+            }
+        )
         self.last["loaded"] = (status.get("server") or {}).get("loaded")
         return self.last
 
@@ -215,6 +220,13 @@ class Client:
             and all(isinstance(n, (int, float)) for n in self.last["position"]),
             f"{self.label}: no numeric local position",
         )
+        if self.last["window_height"] is not None:
+            actual = self.last["window_height"]
+            expected = getattr(self.args, "window_height", 640)
+            check(
+                actual == expected and self.last["window_min_y"] == 128 - expected // 2,
+                f"{self.label}: unexpected active height {actual}",
+            )
         local = Decimal(str(self.last["position"][1]))
         check(
             abs(Decimal(y) - Decimal(origin) - local) <= Decimal("0.00001"),
@@ -260,7 +272,11 @@ class Client:
         # takes an absolute Y. Verify the origin did not change between calls.
         before = self.snapshot()["origin_y"]
         local = y - int(before)
-        check(-64 <= local < 320, f"{self.label}: {y} outside frame at {before}")
+        width = self.last["window_height"] or 384
+        check(
+            128 - width // 2 <= local < 128 + width // 2,
+            f"{self.label}: {y} outside frame at {before}",
+        )
         result = self.call("block", MARKER[0], local, MARKER[1])
         after = self.snapshot()["origin_y"]
         return {
@@ -782,20 +798,22 @@ def portal_travel(report):
 def lighting(report):
     """An edit hundreds of blocks overhead must change the lower client's sky."""
     # Both probes are above the first island envelope, below the same sky
-    # plane, and cannot be resident in the same 384-block frame.
+    # plane. Verify the server actually selected disjoint windows.
     targets = ("408", "896")
 
-    def sample(pair, label, expected):
+    def sample(pair, label, expected, upper=targets[1]):
         low = pair[0]
-        state = positions(pair, label + "-positions", targets)
+        state = positions(pair, label + "-positions", (targets[0], upper))
         y = 408 - int(state[0]["origin_y"])
-        check(-64 <= y < 320, "sky probe outside the lower frame")
-        check(896 - int(state[0]["origin_y"]) >= 320, "roof is local")
+        width = report.args.window_height
+        end = 128 + width // 2
+        check(end - width <= y < end, "sky probe outside the lower frame")
+        check(896 - int(state[0]["origin_y"]) >= end, "roof is local")
 
         def read():
             return {
                 str(height): low.call("light", 0, height, 0, 0, height, 0)["sky"]
-                for height in (y, 319)
+                for height in (y, end - 1)
             }
 
         start = time.monotonic()
@@ -845,6 +863,20 @@ def lighting(report):
         travel(pair, ("-760", targets[1]), "retire-lower")
         travel(pair, targets, "reload-lower")
         report.stage("returned-sun", pair, lambda: sample(pair, "reloaded", "f"))
+        # Retire the upper owner immediately. The lower owner must not
+        # forget a freshly placed roof or revive a deleted one from disk.
+        away = str(2**65)
+        for block, sky in (("stone", "0"), ("air", "f")):
+            pair[1].command(f"fill -16 896 -16 16 896 16 minecraft:{block}")
+            pair[1].teleport(away)
+            label = "retired-" + block
+            report.stage(
+                label, pair, lambda label=label, sky=sky: sample(pair, label + "-roof", sky, away)
+            )
+            pair[1].teleport(targets[1])
+            positions(pair, "readmit-upper-" + block, targets)
+            markers((pair[1],), [(896, block)])
+            sample(pair, "readmitted-" + block, sky)
 
 
 def tower(report):
@@ -984,7 +1016,7 @@ def main():
     )
     parser.add_argument("--seed", type=int, default=671233)
     parser.add_argument("--distance", type=int, default=3)
-    parser.add_argument("--window-height", type=int, choices=(384, 640), default=384)
+    parser.add_argument("--window-height", type=int, choices=(384, 640), default=640)
     parser.add_argument("--timeout", type=int, default=60, help="seconds per observation")
     parser.add_argument("--startup-timeout", type=int, default=480)
     parser.add_argument("--no-screenshots", action="store_true")

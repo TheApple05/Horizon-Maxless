@@ -1,23 +1,18 @@
-//! Plan a set of nonoverlapping native windows for vertically separated players.
-//! A block belongs to three possible windows (each has three aligned slabs).
-//! Sort the players by absolute Y. Successive windows must either coincide or
-//! be at least three strides apart. Therefore the minimum-cost prefix ending
-//! at one of those three choices is sufficient for the entire suffix.
-//!
-//! The search costs O(n log n) comparisons to sort followed by at most 9n
-//! transitions. A cover always exists, e.g. the aligned tiling with consecutive
-//! origins 384 blocks apart. No state depends on the distance between players.
-use super::{BigInt, STRIDE};
+//! Assign disjoint vertical windows to players sorted by absolute block Y.
+//! For each of the five aligned choices, a legal predecessor has the same
+//! origin or belongs to a suffix of the previous row. Suffix minima make
+//! both passes linear in the number of choices after sorting. No computation
+//! is proportional to the distance between players.
+use super::{BigInt, SHAPE, SLABS, STRIDE};
+use std::cmp::Reverse;
 
-const HEIGHT: i32 = STRIDE * 3;
-/// Of the three possible phases of a regular 384-block tiling, any one
-/// player excludes at most one phase at this margin. Two players therefore
-/// always have a common legal phase. Heights 0 and 128 make it tight.
-const GUARD: i32 = STRIDE / 2;
+// The 192-block preferred interior leaves 224 blocks at either end. Going
+// beyond this cap for one player would lose hysteresis at the middle slab.
+const TARGET: i32 = (SHAPE.height - 192) / 2;
+const SAFETY: i32 = STRIDE / 2;
 
 #[derive(Clone, Copy, Default, Debug, Eq, Ord, PartialOrd, PartialEq)]
 struct Cost {
-    // Keep players away from a physical edge, especially their head and feet.
     near_edge: u64,
     windows: usize,
     outside_preferred: usize,
@@ -25,72 +20,143 @@ struct Cost {
     distance: u64,
 }
 
+fn depth(local: i32) -> i32 {
+    (local - SHAPE.min_y).min(SHAPE.min_y + SHAPE.height - 1 - local)
+}
+
 impl Cost {
     fn add(mut self, local: i32, moved: bool, new: bool) -> Self {
-        let depth = (local + 64).min(319 - local);
-        self.near_edge += (GUARD - depth).max(0).pow(2) as u64;
+        let depth = depth(local);
+        self.near_edge += (SAFETY - depth).max(0).pow(2) as u64;
         self.windows += usize::from(new);
-        self.outside_preferred += usize::from(depth < 96);
+        self.outside_preferred += usize::from(depth < TARGET);
         self.changes += usize::from(moved);
-        self.distance += (2 * local - 255).unsigned_abs() as u64;
+        self.distance += (2 * local - (2 * SHAPE.min_y + SHAPE.height - 1)).unsigned_abs() as u64;
         self
     }
 }
 
-struct Choice {
-    origin: BigInt,
-    path: Option<(Cost, usize)>,
+struct Player {
+    index: usize,
+    /// Largest possible origin. Choice k subtracts k strides from it.
+    top: BigInt,
+    first: i32,
+    gap: usize,
+    preferred: Option<i32>,
 }
 
-/// Each input is (absolute block Y, preferred origin). Return one origin
-/// per input in the same order. Only call on a join, travel or an edge.
+impl Player {
+    fn local(&self, k: usize) -> i32 {
+        self.first + k as i32 * STRIDE
+    }
+}
+
+type Paths<T> = [Option<(T, usize)>; SLABS];
+
+fn advance<T: Ord + Copy>(
+    prev: Option<&Paths<T>>,
+    gap: usize,
+    initial: T,
+    add: impl Fn(T, usize, bool) -> Option<T>,
+) -> Paths<T> {
+    let Some(prev) = prev else {
+        return std::array::from_fn(|k| add(initial, k, true).map(|cost| (cost, 0)));
+    };
+    let mut suffix = [None; SLABS];
+    let mut best: Option<(T, usize)> = None;
+    for j in (0..SLABS).rev() {
+        if let Some((cost, _)) = prev[j] {
+            best = Some(best.map_or((cost, j), |prior| prior.min((cost, j))));
+        }
+        suffix[j] = best;
+    }
+    std::array::from_fn(|k| {
+        // The origin difference in strides is gap + j - k. For a new
+        // window it must be at least SLABS. All other overlaps are illegal.
+        let same = k.checked_sub(gap).and_then(|j| {
+            let (cost, _) = prev[j]?;
+            Some((add(cost, k, false)?, j))
+        });
+        let first = (SLABS + k).saturating_sub(gap);
+        let new = suffix
+            .get(first)
+            .copied()
+            .flatten()
+            .and_then(|(cost, j)| Some((add(cost, k, true)?, j)));
+        same.into_iter().chain(new).min()
+    })
+}
+
+/// Each input is (absolute block Y, preferred origin). The first pass
+/// maximizes the minimum available headroom up to TARGET. With that bound
+/// fixed, every remaining cost is additive, so the second pass can find the
+/// cheapest complete assignment without sacrificing anyone's minimum.
 pub fn arrange(positions: &[(BigInt, BigInt)]) -> Vec<BigInt> {
     if positions.is_empty() {
-        return vec![];
+        return Vec::new();
     }
     let mut order: Vec<_> = (0..positions.len()).collect();
     order.sort_unstable_by(|&a, &b| positions[a].0.cmp(&positions[b].0).then(a.cmp(&b)));
-    let mut rows: Vec<[Choice; 3]> = Vec::with_capacity(order.len());
-    for &index in &order {
+    let mut players: Vec<Player> = Vec::with_capacity(order.len());
+    let mut margins = None;
+    let bits = STRIDE.trailing_zeros() as usize;
+    for index in order {
         let (y, preference) = &positions[index];
-        let top: BigInt = ((y + 64i32) >> 7usize) << 7usize;
-        let previous = rows.last();
-        let row = std::array::from_fn(|k| {
-            let origin = &top - k as i32 * STRIDE;
-            let local = i32::try_from(y - &origin).expect("one of the three containing windows");
-            let moved = &origin != preference;
-            let path = match previous {
-                None => Some((Cost::default().add(local, moved, true), 0)),
-                Some(choices) => choices
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(j, prior)| {
-                        let (cost, _) = prior.path?;
-                        let new = prior.origin != origin;
-                        if new && &origin - &prior.origin < BigInt::from(HEIGHT) {
-                            return None;
-                        }
-                        Some((cost.add(local, moved, new), j))
-                    })
-                    .min(),
-            };
-            Choice { origin, path }
+        let top: BigInt = ((y - SHAPE.min_y) >> bits) << bits;
+        let first = i32::try_from(y - &top).expect("inside the first slab");
+        // Any larger gap already permits every pair of choices.
+        let gap = players.last().map_or(0, |prev| {
+            usize::try_from((&top - &prev.top) >> bits).unwrap_or(2 * SLABS)
         });
-        rows.push(row);
+        let preferred = i32::try_from(&top - preference).ok();
+        let player = Player {
+            index,
+            top,
+            first,
+            gap,
+            preferred,
+        };
+        margins = Some(advance(
+            margins.as_ref(),
+            gap,
+            Reverse(TARGET),
+            |Reverse(prior), k, _| Some(Reverse(prior.min(depth(player.local(k))))),
+        ));
+        players.push(player);
     }
-    let (_, mut k) = rows
-        .last()
+    let (Reverse(minimum), _) = margins
+        .unwrap()
+        .into_iter()
+        .flatten()
+        .min()
+        .expect("a tiling covers the integer line");
+    let mut path = None;
+    let mut predecessors: Vec<[u8; SLABS]> = Vec::with_capacity(players.len());
+    for player in &players {
+        let next = advance(
+            path.as_ref(),
+            player.gap,
+            Cost::default(),
+            |cost, k, new| {
+                let local = player.local(k);
+                (depth(local) >= minimum)
+                    .then(|| cost.add(local, player.preferred != Some(k as i32 * STRIDE), new))
+            },
+        );
+        predecessors.push(next.map(|entry| entry.map_or(0, |(_, j)| j as u8)));
+        path = Some(next);
+    }
+    let (_, mut k) = path
         .unwrap()
         .iter()
         .enumerate()
-        .filter_map(|(j, node)| Some((node.path?.0, j)))
+        .filter_map(|(k, entry)| Some((entry.as_ref()?.0, k)))
         .min()
-        .expect("the aligned tiling covers every altitude");
-    let mut answer = vec![BigInt::default(); order.len()];
-    for (index, row) in order.into_iter().zip(rows).rev() {
-        let chosen = &row[k];
-        answer[index].clone_from(&chosen.origin);
-        k = chosen.path.unwrap().1;
+        .expect("first pass has a witness");
+    let mut answer = vec![BigInt::default(); players.len()];
+    for (player, row) in players.into_iter().zip(predecessors).rev() {
+        answer[player.index] = player.top - k as i32 * STRIDE;
+        k = usize::from(row[k]);
     }
     answer
 }
@@ -108,13 +174,17 @@ mod tests {
         for ((height, _), origin) in points.iter().zip(&origins) {
             assert_eq!(origin % STRIDE, BigInt::default());
             let local = i32::try_from(height - origin).unwrap();
-            assert!((-64..320).contains(&local));
-            if heights.len() <= 2 {
-                assert!((0..256).contains(&local));
-            }
+            assert!((-192..448).contains(&local));
+            let guaranteed = match heights.len() {
+                1 => 224,
+                2 => 128,
+                3 | 4 => 64,
+                _ => 0,
+            };
+            assert!((local + 192).min(447 - local) >= guaranteed);
             for other in &origins {
                 if other > origin {
-                    assert!(other - origin >= HEIGHT.into());
+                    assert!(other - origin >= BigInt::from(640));
                 }
             }
         }
@@ -124,7 +194,7 @@ mod tests {
     #[test]
     fn two_players_always_have_a_guard_even_after_negative_carries() {
         for y in -128..0 {
-            for dy in 0..=514 {
+            for dy in 0..=898 {
                 check(&[y + dy, y], &BigInt::default());
             }
         }
@@ -134,14 +204,14 @@ mod tests {
     /// disjoint windows with different phases, instead of keeping prefixes.
     fn enumerate(y: &[i32], mut visit: impl FnMut(&[i32])) {
         assert!(y.is_sorted());
-        for mut code in 0..3usize.pow(y.len() as u32) {
+        for mut code in 0..5usize.pow(y.len() as u32) {
             let mut cover = Vec::new();
             for &h in y {
-                let origin = (h + 64).div_euclid(128) * 128 - 128 * (code % 3) as i32;
-                code /= 3;
+                let origin = (h + 192).div_euclid(128) * 128 - 128 * (code % 5) as i32;
+                code /= 5;
                 if cover
                     .last()
-                    .is_some_and(|&prev| origin != prev && origin - prev < 384)
+                    .is_some_and(|&prev| origin != prev && origin - prev < 640)
                 {
                     break;
                 }
@@ -154,11 +224,13 @@ mod tests {
     }
 
     #[test]
-    fn best_possible_uniform_margins_for_one_two_and_three_players() {
+    fn best_possible_uniform_margins_for_one_to_five_players() {
         for (points, best) in [
-            (&[64][..], 128),
-            (&[0, 128][..], 64),
-            (&[-64, 64, 192][..], 0),
+            (&[-192][..], 256),
+            (&[-192, 64][..], 128),
+            (&[-192, 0, 256][..], 64),
+            (&[-192, -128, 0, 256][..], 64),
+            (&[-192, -64, 64, 192, 320][..], 0),
         ] {
             let mut optimum = i32::MIN;
             enumerate(points, |cover| {
@@ -167,13 +239,14 @@ mod tests {
                     .zip(cover)
                     .map(|(y, origin)| {
                         let local = y - origin;
-                        (local + 64).min(319 - local)
+                        (local + 192).min(447 - local)
                     })
                     .min()
                     .unwrap();
                 optimum = optimum.max(depth);
             });
             assert_eq!(optimum, best);
+            check(points, &BigInt::default());
         }
     }
 
@@ -202,9 +275,18 @@ mod tests {
                         i == 0 || cover[i - 1] != origin,
                     );
                 }
-                cost
+                let margin = heights
+                    .iter()
+                    .zip(cover)
+                    .map(|(h, origin)| {
+                        let y = h - origin;
+                        (y + 192).min(447 - y)
+                    })
+                    .min()
+                    .unwrap();
+                (Reverse(margin.min(224)), cost)
             };
-            let mut best: Option<Cost> = None;
+            let mut best: Option<(Reverse<i32>, Cost)> = None;
             enumerate(&heights, |cover| {
                 let score = evaluate(cover);
                 best = Some(best.map_or(score, |current| current.min(score)));

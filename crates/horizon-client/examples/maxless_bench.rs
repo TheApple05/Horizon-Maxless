@@ -1,12 +1,11 @@
 //! Real-registry generation throughput and cross-window storage exerciser.
 //! Use the same build, seed and column count for both sides of a comparison.
 use horizon_assets::resource_source::ResourceRoot;
-use horizon_client::{
+use horizon_client_lib::{
     Result,
     assets::Assets,
     biome::Biomes,
     blocks::BlockFacts,
-    chunk::LevelShape,
     light::LightTables,
     maxless::{BigInt, Settings, Window, storage::Store, terrain::Terrain},
     save::SaveDir,
@@ -50,7 +49,7 @@ fn main() -> Result<()> {
         let store = Store::open(root.path(), 671233, &frame, terrain(origin)?, light.clone())?;
         Ok(SaveDir::with_backend(
             root.path().to_path_buf(),
-            LevelShape::OVERWORLD,
+            horizon_client_lib::maxless::SHAPE,
             Arc::new(store),
         ))
     };
@@ -115,7 +114,9 @@ fn main() -> Result<()> {
             );
         }
         let generated = terrain(origin + 128i32)?.column(-1, -2);
-        for (expected, new) in generated.sections[16..].iter().zip(&loaded.sections[16..]) {
+        let overlap = generated.sections.len() - 8;
+        assert_eq!(generated.sections.len(), loaded.sections.len());
+        for (expected, new) in generated.sections[overlap..].iter().zip(&loaded.sections[overlap..]) {
             assert!(
                 (0..4096).all(|k| expected.get(k) == new.get(k)),
                 "new sections differ"

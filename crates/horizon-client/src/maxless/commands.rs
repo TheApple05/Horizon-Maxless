@@ -72,7 +72,7 @@ mod tests {
             entity_types: vec!["minecraft:pig".into()],
             vertical_coordinates: Some(projection(
                 &integer(origin).unwrap(),
-                LevelShape::OVERWORLD,
+                crate::maxless::SHAPE,
                 true,
                 None,
             )),
@@ -98,20 +98,20 @@ mod tests {
         assert_eq!(position(&reg, fill, "from"), [3.0, 1.0, -5.0]);
         assert_eq!(position(&reg, fill, "to"), [3.0, 2.0, -5.0]);
         assert_eq!(
-            position(&reg, "setblock 1 18446744073709551552 2 stone", "pos")[1],
-            -64.0
+            position(&reg, "setblock 1 18446744073709551424 2 stone", "pos")[1],
+            -192.0
         );
         assert_eq!(
-            position(&reg, "data get block 1 18446744073709551935 2", "targetPos")[1],
-            319.0
+            position(&reg, "data get block 1 18446744073709552063 2", "targetPos")[1],
+            447.0
         );
         for command in [
-            "setblock 1 18446744073709551551 2 stone", // -65
-            "setblock 1 18446744073709551936 2 stone", // 320
+            "setblock 1 18446744073709551423 2 stone", // -193
+            "setblock 1 18446744073709552064 2 stone", // 448
             "setblock 1 18446744073709551617.0 2 stone",
             "setblock 1 32 2 stone",
             "setblock 18446744073709551617 ~ ~ stone",
-            "summon pig 0 18446744073709551936.01 0",
+            "summon pig 0 18446744073709552064.01 0",
         ] {
             assert!(!dispatcher().parse(command, &reg).is_valid(), "{command}");
         }
@@ -229,7 +229,7 @@ mod tests {
         };
         let axis = projection(
             &BigInt::default(),
-            LevelShape::OVERWORLD,
+            crate::maxless::SHAPE,
             true,
             Some(&bounds),
         );

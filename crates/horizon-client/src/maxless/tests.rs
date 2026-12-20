@@ -3,7 +3,7 @@ use super::*;
 #[test]
 fn clouds_and_cave_fog_ignore_the_choice_of_origin() {
     for base in [BigInt::from(0), BigInt::from(1) << 207usize] {
-        for y in 64..320 {
+        for y in -64..448 {
             let local = f64::from(y) + 0.25;
             let a = cloud_deck(&base, local, 192.25);
             let b = cloud_deck(&(&base + 128), local - 128.0, 192.25);
@@ -39,7 +39,7 @@ fn editable_layers_keep_the_bedrock_borders_immutable_at_any_origin() {
     ] {
         frame.origin = origin.clone();
         let editable = frame.editable_layers();
-        for y in -64..320 {
+        for y in -192..448 {
             assert_eq!(
                 editable.as_ref().is_none_or(|r| r.contains(&y)),
                 frame.settings.contains(&(&origin + y)),

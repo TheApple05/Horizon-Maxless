@@ -86,7 +86,7 @@ fn project_pearl<'a>(
     let local = f64::from_bits(*y);
     let (dim, origin, placed) = windows.into_iter().find_map(|(dim, origin)| {
         let y = local + f64::from(i32::try_from(&source - origin).ok()?);
-        (-64.0..320.0).contains(&y).then_some((dim, origin, y))
+        horizon_client::maxless::covers(y).then_some((dim, origin, y))
     })?;
     *y = placed.to_bits();
     if let Tag::Compound(fields) = tag {
@@ -670,16 +670,16 @@ mod maxless_tests {
     fn slot_edges_have_one_owner_and_vanilla_pearls_keep_their_dimension() {
         let mut tag = pearl();
         if let Some(Tag::List(pos)) = tag.get_mut("Pos") {
-            pos[1] = Tag::Double(320.0_f64.to_bits());
+            pos[1] = Tag::Double(448.0_f64.to_bits());
         }
         let zero = BigInt::ZERO;
-        let next = BigInt::from(384);
+        let next = BigInt::from(640);
         let mut file = saved_pearl(tag, Dim::Overworld, Some(&zero));
         assert_eq!(
             project_pearl(&mut file, [(Dim::Overworld, &zero), (slot(), &next)]),
             Some(slot())
         );
-        assert_eq!(entity_nbt::position(&file).unwrap().y, -64.0);
+        assert_eq!(entity_nbt::position(&file).unwrap().y, -192.0);
         let vanilla = saved_pearl(pearl(), Dim::End, None);
         assert_eq!(
             vanilla.get(DIMENSION),

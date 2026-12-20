@@ -226,7 +226,7 @@ def check_cruise(call, sample, settle, capture, record, measure, process):
         )
         assert len(edges) >= count * 2, "Not enough continuous transitions"
         assert all(b["origin"] - a["origin"] == sign * 128 for a, b in edges), edges
-        assert all(row["chunks"] > 0 and -64 <= row["y"] - row["origin"] < 320 for row in rows)
+        assert all(row["chunks"] > 0 and -192 <= row["y"] - row["origin"] < 448 for row in rows)
         assert not reverse, reverse[:2]
         call("wait", 20)
         measure(call, process, name + "-settled")
@@ -665,7 +665,7 @@ def run(args):
         def block(x, absolute_y, z, expected):
             origin = int(call("status")["player"]["origin_y"])
             local_y = absolute_y - origin
-            assert -64 <= local_y < 320, (absolute_y, origin)
+            assert -192 <= local_y < 448, (absolute_y, origin)
             for _ in range(10):
                 got = call("block", x, local_y, z)
                 if got["block"] == "minecraft:" + expected:
