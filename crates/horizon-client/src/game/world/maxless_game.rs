@@ -122,6 +122,7 @@ pub(super) fn prepare(
 #[path = "maxless_game/portals.rs"]
 pub(super) mod portals;
 
+#[derive(Clone)]
 pub(super) struct Trip {
     pub(super) origin: BigInt,
     pub(super) position: [f64; 3],

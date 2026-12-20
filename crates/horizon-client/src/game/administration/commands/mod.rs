@@ -2570,23 +2570,31 @@ impl Game<'_> {
                     _ => None,
                 }
                 .ok_or_else(|| err("commands.teleport.invalidPosition", &[]))?;
-                if self.maxless_frame(self.target_level(t)).is_none()
-                    || self.regions.worker
+                let from = self.target_level(t);
+                if self.regions.worker
                     || self.fake_blocks(mod_api::FakeEffect::ChangeDimension)
                     || !(-30_000_000.0..30_000_000.0).contains(&pos[0])
                     || !(-30_000_000.0..30_000_000.0).contains(&pos[2])
-                    || !(0.0..256.0).contains(&pos[1])
+                    || !horizon_client::maxless::covers(pos[1])
                 {
                     return Err(err("commands.teleport.invalidPosition", &[]));
                 }
-                self.levels.maxless_trips.insert(
+                let point = super::maxless_game::Trip {
+                    origin: origin.clone(),
+                    position: pos,
+                    rotation,
+                };
+                if self.maxless_frame(from).is_some() {
+                    self.levels.maxless_trips.insert(conn, point);
+                } else if self.guest_is_virtual_operator(t) {
+                    return Err(err("commands.teleport.invalidPosition", &[]));
+                } else if self.server_player_travel_allowed(
                     conn,
-                    super::maxless_game::Trip {
-                        origin: origin.clone(),
-                        position: pos,
-                        rotation,
-                    },
-                );
+                    super::Dim::Overworld,
+                    super::server_travel::TravelCause::Teleport,
+                ) {
+                    self.queue_maxless_command(conn, from, point);
+                }
                 continue;
             }
             // `TeleportCommand.getRelatives` keeps the direction bits across

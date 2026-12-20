@@ -816,7 +816,7 @@ impl Game<'_> {
     /// resolved once the level it names has loaded (`arrive_server_trips`).
     pub(super) fn trip_respawn(&mut self, conn: u32, respawn: Option<RespawnConfig>) {
         if let Some(route) = self.levels.maxless_portals.get_mut(&conn) {
-            route.respawn = respawn;
+            route.attach_respawn(respawn);
             return;
         }
         // A region's trip waits for the end of its tick, to be the server thread's (region_entities.rs).
@@ -2465,7 +2465,14 @@ impl Game<'_> {
         if self.lan.is_none() {
             return;
         }
-        for t in std::mem::take(&mut self.level_teleports) {
+        let pending = std::mem::take(&mut self.level_teleports);
+        self.apply_level_teleports(pending);
+    }
+
+    /// A Maxless command may be ready only after assigning all players.
+    /// Keep that delivery separate from commands queued by other listeners.
+    pub(super) fn apply_level_teleports(&mut self, pending: Vec<LevelTeleport>) {
+        for t in pending {
             let Some(host) = self.lan.as_mut() else {
                 return;
             };
