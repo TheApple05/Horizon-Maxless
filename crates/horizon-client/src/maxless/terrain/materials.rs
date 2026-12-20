@@ -15,7 +15,11 @@ block_palette! {
     OakLog => "oak_log", BirchLog => "birch_log", SpruceLog => "spruce_log",
     ShortGrass => "short_grass", Fern => "fern", Poppy => "poppy",
     Dandelion => "dandelion", Cornflower => "cornflower", OxeyeDaisy => "oxeye_daisy",
-    Mushroom => "red_mushroom", Glow => "shroomlight", Amethyst => "amethyst_block",
+    Mushroom => "red_mushroom", Amethyst => "amethyst_block",
+    Clay => "clay", RootedDirt => "rooted_dirt", Root => "hanging_roots",
+    BerryVine => "cave_vines", Vine => "cave_vines", VineBody => "cave_vines_plant", Lichen => "glow_lichen", Carpet => "moss_carpet",
+    Azalea => "azalea", Bloom => "flowering_azalea", Dripstone => "dripstone_block",
+    SpikeUp => "pointed_dripstone", SpikeDown => "pointed_dripstone",
     Cluster => "amethyst_cluster",
     Bricks => "stone_bricks", MossyBricks => "mossy_stone_bricks", Cobble => "cobblestone",
     Coal => "coal_ore", Copper => "copper_ore", Iron => "iron_ore",
@@ -55,6 +59,44 @@ impl Materials {
             *state = registry
                 .default_state(name)
                 .ok_or_else(|| format!("Maxless terrain needs block {name}"))?
+                .0;
+        }
+        for (block, properties) in [
+            (Block::BerryVine, &[("age", "25"), ("berries", "true")][..]),
+            (Block::Vine, &[("age", "25"), ("berries", "false")][..]),
+            (
+                Block::Lichen,
+                &[
+                    ("down", "true"),
+                    ("east", "false"),
+                    ("north", "false"),
+                    ("south", "false"),
+                    ("up", "false"),
+                    ("waterlogged", "false"),
+                    ("west", "false"),
+                ][..],
+            ),
+            (
+                Block::SpikeUp,
+                &[
+                    ("thickness", "tip"),
+                    ("vertical_direction", "up"),
+                    ("waterlogged", "false"),
+                ][..],
+            ),
+            (
+                Block::SpikeDown,
+                &[
+                    ("thickness", "tip"),
+                    ("vertical_direction", "down"),
+                    ("waterlogged", "false"),
+                ][..],
+            ),
+        ] {
+            let name = NAMES[block as usize];
+            blocks[block as usize] = registry
+                .id_by_properties(name, properties)
+                .ok_or_else(|| format!("Missing Maxless terrain state {name} {properties:?}"))?
                 .0;
         }
         let mut leaves = [[0; 6]; 3];
@@ -143,5 +185,42 @@ impl BiomeIds {
     #[cfg(test)]
     pub fn for_test() -> Self {
         Self(std::array::from_fn(|i| i as u16))
+    }
+}
+#[cfg(test)]
+mod registry_tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires HORIZON_MAXLESS_TEST_RESOURCES pointing at prepared game assets"]
+    fn generated_palette_transmits_exactly_the_native_skylight_edges() {
+        let root = std::path::PathBuf::from(
+            std::env::var_os("HORIZON_MAXLESS_TEST_RESOURCES").expect("prepared game assets"),
+        );
+        let registry = horizon_world::level::data::load_registry(&root).unwrap();
+        let facts = crate::blocks::BlockFacts::load(&root, &registry).unwrap();
+        let tables = crate::light::LightTables::load(&root, &registry, &facts).unwrap();
+        let mat = Materials::load(&registry).unwrap();
+        let t = super::super::Terrain::with_materials(
+            671233,
+            &0.into(),
+            &crate::maxless::Settings {
+                floor: None,
+                ceiling: None,
+                structures: true,
+                spacing: 512,
+            },
+            mat.clone(),
+            BiomeIds::for_test(),
+        );
+        for &above in mat.blocks.iter().chain(mat.leaves.iter().flatten()) {
+            for &below in mat.blocks.iter().chain(mat.leaves.iter().flatten()) {
+                assert_eq!(
+                    !t.transmits_sky(below),
+                    tables.stops_sky_ray(above, below),
+                    "skylight edge {above} -> {below}"
+                );
+            }
+        }
     }
 }

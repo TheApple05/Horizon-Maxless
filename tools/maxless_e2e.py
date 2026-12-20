@@ -1,15 +1,185 @@
 #!/usr/bin/env python3
 """Exercise an actual game binary in an isolated home via Horizon's control interface."""
+
 import argparse
+import itertools
 import json
 import os
-from pathlib import Path
 import shutil
 import subprocess
 import tempfile
 import time
 from contextlib import contextmanager
 from decimal import Decimal
+from pathlib import Path
+
+from maxless_lan_e2e import isolated_environment
+
+
+def check_limits(call, settle, capture, record):
+    """The menu's optional boundaries must exist physically and constrain spectator flight."""
+    call("command", "gamemode spectator")
+    for edge, key, step in [(512, "space", 1), (-512, "shift", -1)]:
+        name = "floor" if edge < 0 else "ceiling"
+        inside = edge - 2 * step
+        call("command", f"tp @s 0.5 {inside} 0.5")
+        call("wait", 30)
+        before = settle(call)["player"]
+        assert Decimal(before["global_y"]) == inside, before
+        local = edge - int(before["origin_y"])
+
+        def probe(y):
+            return call("block", 0, y, 0)["block"]
+
+        assert probe(local) == "minecraft:bedrock"
+        assert probe(local + step) == "minecraft:air"
+        call("command", f"setblock 0 {edge} 0 minecraft:diamond_block")
+        feedback = call("command", f"tp @s 0.5 {edge + step} 0.5").get("chat", [])
+        call("wait", 6)
+        assert Decimal(call("status")["player"]["global_y"]) == inside
+        assert probe(local) == "minecraft:bedrock"
+        # Relative coordinates are resolved only at execution time. Verify
+        # they cannot mutate the protected skin or the space beyond it.
+        call("command", f"setblock ~ ~{2 * step} ~ air")
+        call("command", f"setblock ~ ~{3 * step} ~ gold_block")
+        call("command", f"fill ~-1 ~{step} ~-1 ~1 ~{4 * step} ~1 iron_block")
+        call("wait", 6)
+        assert probe(local) == "minecraft:bedrock"
+        assert probe(local + step) == "minecraft:air"
+        call("key", key, "down")
+        try:
+            call("wait", 28)
+        finally:
+            call("key", key, "up")
+        call("wait", 20)
+        after = settle(call)["player"]
+        assert 0 < step * (edge - Decimal(after["global_y"])) < 8, after
+        assert probe(edge - int(after["origin_y"])) == "minecraft:bedrock"
+        call("command", f"fill 0 {edge - step} 0 0 {edge - 6 * step} 0 air")
+        call("command", f"tp @s 0.5 {edge - 4 * step} 0.5")
+        call("wait", 10)
+        call("command", "gamemode creative")
+        call("look", 0, -90 * step)
+        call("wait", 4)
+        aimed = call("looking-at").get("block") or {}
+        assert aimed.get("pos") == [0, local, 0], aimed
+        call("mouse", "left", "click")
+        call("wait", 12)
+        assert probe(local) == "minecraft:bedrock"
+        record(name, before=before, after=after, rejected=feedback, protected_block=aimed)
+        capture(call, name)
+        call("command", "gamemode spectator")
+
+
+def check_motion(call, sample, capture, record):
+    """Measure natural falling and a controlled flight under a changing origin."""
+
+    def command(text):
+        call("command", text)
+
+    command("gamemode spectator")
+    command("tp @s 0.5 90 0.5")
+    call("wait", 18)
+    command("fill -7 82 -7 7 82 7 smooth_stone")
+    command("tp @s 0.5 520.5 0.5")
+    call("wait", 35)
+    command("effect give @s minecraft:resistance 180 9 true")
+    call("wait", 4)
+    command("gamemode survival")
+    fall = sample("fall", 206)
+    shifts = [
+        row["origin"]
+        for i, row in enumerate(fall)
+        if not i or row["origin"] != fall[i - 1]["origin"]
+    ]
+    # Gravity accelerates the falling player towards terminal velocity. A second
+    # absolute teleport at each transition used to set their velocity to zero.
+    resets = [
+        (a, b)
+        for a, b in itertools.pairwise(fall)
+        if not b["ground"] and b["y"] > 83.5 and b["vy"] > a["vy"] + 0.10
+    ]
+    landed = fall[-1]
+    record(
+        "drop",
+        origins=shifts,
+        peak_downward=min(p["vy"] for p in fall),
+        resets=resets,
+        landed=landed,
+    )
+    capture(call, "after-drop")
+    assert shifts == [384, 256, 128, 0], shifts
+    assert not resets, resets
+    assert landed["ground"] and landed["y"] == 83 and landed["hp"] == 20, landed
+
+    # Use real interactions to equip and board the mount. It must still be
+    # steerable after the server recreates its entity with a different ID.
+    command("gamemode spectator")
+    command("tp @s 0.5 100 0.5 0 0")
+    call("wait", 25)
+    command("fill -7 214 -7 7 214 7 smooth_stone")
+    command("tp @s 0.5 215 0.5 0 0")
+    call("wait", 12)
+    command("gamemode survival")
+    call("wait", 4)
+    command("item replace entity @s weapon.mainhand with minecraft:white_harness")
+    command(
+        'summon minecraft:happy_ghast 0.5 215 3.2 {Tags:["MaxlessRide"],PersistenceRequired:1b}'
+    )
+    call("wait", 3)
+
+    def mounts():
+        return [
+            m
+            for m in call("mobs", 28)["near"]
+            if m["kind"].endswith("happy_ghast") and m["health"] > 0
+        ]
+
+    found = mounts()
+    assert len(found) == 1, found
+    for item in ("white_harness", "air"):
+        command(f"item replace entity @s weapon.mainhand with minecraft:{item}")
+        call("wait", 2)
+        mob = mounts()[0]
+        x, y, z = mob["pos"]
+        if abs(x - 0.5) > 0.48 or abs(z - 3.2) > 0.48:
+            command(f"tp @s {x:.2f} 215 {z - 2.7:.2f} 0 0")
+            call("wait", 1)
+        call("look-at", x, y + 2, z)
+        call("mouse", "right", "click")
+        call("wait", 5)
+    call("wait", 10)
+    assert call("status").get("riding") == found[0]["id"], "Failed to board the test mount"
+    call("look", 0, -10)
+    call("wait", 4)
+    capture(call, "mounted-before")
+    call("key", "space", "down")
+    try:
+        ride = sample("mounted", 95)
+    finally:
+        call("key", "space", "up")
+    call("wait", 8)
+    capture(call, "mounted-after")
+    final = call("status")
+    remaining = mounts()
+    record(
+        "mounted-flight",
+        initial=ride[0],
+        final=ride[-1],
+        instances=len(remaining),
+        unmounted_samples=sum(p["riding"] is None for p in ride),
+    )
+    assert ride[0]["origin"] == 0 and ride[-1]["origin"] == 128
+    assert max(p["y"] for p in ride) > 226 and len(remaining) == 1, ride[-1]
+    assert final.get("riding") == remaining[0]["id"], "Player lost their seat"
+    assert final["player"]["health"] == 20
+    call("key", "shift", "down")
+    call("wait", 9)
+    call("key", "shift", "up")
+    call("wait", 3)
+    assert call("status").get("riding") is None
+    record("dismounted")
+
 
 def run(args):
     exe = ".exe" if os.name == "nt" else ""
@@ -19,243 +189,450 @@ def run(args):
     out.mkdir(exist_ok=False, parents=True)
     game = out / "game"
     game.mkdir()
-    report = dict(mode=args.mode, seed=args.seed, distance=args.distance, observations=[])
+    fps = "maxFps:30\n" if args.mode in ("motion", "bounded") else ""
+    (game / "options.txt").write_text(f"version:5023\ntutorialStep:none\n{fps}", encoding="utf8")
+    report = {"mode": args.mode, "seed": args.seed, "distance": args.distance, "observations": []}
+
     def record(name, **fields):
-        report['observations'].append(dict(name=name, **fields))
-        (out/'report.json').write_text(json.dumps(report, indent=2), encoding='utf8')
+        report["observations"].append(dict(name=name, **fields))
+        (out / "report.json").write_text(json.dumps(report, indent=2), encoding="utf8")
         print(name, json.dumps(fields)[:400], flush=True)
 
     @contextmanager
     def launch(name, *options):
-        home = Path(tempfile.mkdtemp(prefix=name+'-', dir=out))
-        env = os.environ.copy()
-        for field in ('HORIZON_HOME','HORIZON_LAUNCHER_HOME','XDG_DATA_HOME','XDG_CONFIG_HOME',
-                      'HORIZON_LAUNCHER_TRASH','HORIZON_LAUNCHER_CLIPBOARD','HORIZON_LAUNCHER_DESKTOP'):
-            (home / field).mkdir()
-            env[field] = str(home / field)
-        env.update(HORIZON_NO_AUDIO='1', HORIZON_LAUNCHER_NO_SELF_UPDATE='1',
-                   HORIZON_TEST_LOOPBACK='1', RUST_MIN_STACK='16777216')
-        endpoint = home / 'control.json'
-        cmd = [client, '--game-dir', game, '--resources', resources, '--offscreen',
-               '--control-socket', endpoint, '--width', '1280', '--height', '720',
-               '--world', 'Test', '--seed', str(args.seed), '--creative',
-               '--render-distance', str(args.distance), '--name','MaxlessTest', *options]
+        home = Path(tempfile.mkdtemp(prefix=name + "-", dir=out))
+        env = isolated_environment(home)
+        endpoint = home / "control.json"
+        cmd = [
+            client,
+            "--game-dir",
+            game,
+            "--resources",
+            resources,
+            "--offscreen",
+            "--control-socket",
+            endpoint,
+            "--width",
+            "1280",
+            "--height",
+            "720",
+            "--world",
+            "Test",
+            "--seed",
+            str(args.seed),
+            "--creative",
+            "--render-distance",
+            str(args.distance),
+            "--name",
+            "MaxlessTest",
+            *options,
+        ]
         start = time.perf_counter()
-        with (home/'runtime.log').open('wb') as log:
+        with (home / "runtime.log").open("wb") as log:
             process = subprocess.Popen(cmd, cwd=game, env=env, stdout=log, stderr=log)
+
             def call(*words, timeout=120):
-                command = [ctl, '--socket', endpoint, *map(str, words)]
-                result = subprocess.run(command, cwd=game, env=env, capture_output=True, timeout=timeout)
-                lines = result.stdout.decode('utf8').strip().splitlines()
+                command = [ctl, "--socket", endpoint, *map(str, words)]
+                result = subprocess.run(
+                    command, cwd=game, env=env, capture_output=True, check=False, timeout=timeout
+                )
+                lines = result.stdout.decode("utf8").strip().splitlines()
                 if not lines:
                     raise RuntimeError(f"{words}: no result, exit {result.returncode} ({home})")
                 answer = json.loads(lines[-1])
-                if result.returncode or 'error' in answer:
+                if result.returncode or "error" in answer:
                     raise RuntimeError(f"{words}: {answer}")
                 return answer
+
+            def sample(label, count):
+                lines = ["status"] + ["wait 1", "status"] * count
+                response = subprocess.run(
+                    [ctl, "--socket", endpoint, "script"],
+                    env=env,
+                    cwd=game,
+                    capture_output=True,
+                    input=("\n".join(lines) + "\n").encode(),
+                    check=True,
+                    timeout=180,
+                )
+                trace = []
+                for line in response.stdout.decode("utf8").splitlines():
+                    if not line.strip():
+                        continue
+                    state = json.loads(line)
+                    if "error" in state:
+                        raise RuntimeError(state["error"])
+                    if player := state.get("player"):
+                        trace.append(
+                            {
+                                "tick": state["ticks"],
+                                "y": float(player["global_y"]),
+                                "origin": int(player["origin_y"]),
+                                "vy": round(player["velocity"][1], 5),
+                                "ground": player["on_ground"],
+                                "hp": player["health"],
+                                "riding": state.get("riding"),
+                                "chunks": state["chunks"],
+                            }
+                        )
+                (out / (label + ".json")).write_text(json.dumps(trace, indent=1), encoding="utf8")
+                assert len(trace) == count + 1, len(trace)
+                return trace
+
             try:
-                deadline = time.monotonic()+480
+                deadline = time.monotonic() + 480
                 while not endpoint.exists():
                     if process.poll() is not None or time.monotonic() > deadline:
                         raise RuntimeError(f"Startup failed, see {home}")
-                    time.sleep(.2)
-                call("wait-for","loaded","--timeout","300",timeout=320)
-                elapsed = time.perf_counter()-start
-                status = call('status')
-                record(name, startup_seconds=elapsed, chunks=status.get("chunks"),
-                       player=status.get("player"), screen=status.get("screen"))
-                if args.mode != 'maxless':
-                    assert 'global_y' not in status['player']
+                    time.sleep(0.2)
+                call("wait-for", "loaded", "--timeout", "300", timeout=320)
+                elapsed = time.perf_counter() - start
+                status = call("status")
+                record(
+                    name,
+                    startup_seconds=elapsed,
+                    chunks=status.get("chunks"),
+                    player=status.get("player"),
+                    screen=status.get("screen"),
+                )
+                if args.mode not in ("maxless", "motion", "bounded"):
+                    assert "global_y" not in status["player"]
                 else:
-                    assert 'global_y' in status['player']
-                yield call, process
+                    assert "global_y" in status["player"]
+                yield call, process, sample
             finally:
                 if process.poll() is None:
                     try:
                         if endpoint.exists():
-                            call('quit',timeout=60)
+                            call("quit", timeout=60)
                         process.wait(timeout=60)
-                    except (RuntimeError,subprocess.TimeoutExpired):
+                    except (RuntimeError, subprocess.TimeoutExpired):
                         if process.poll() is None:
                             process.terminate()
                             process.wait(timeout=30)
                         raise
                 if process.returncode:
                     raise RuntimeError(f"Game exited with {process.returncode}, see {home}")
-                record(name+'-shutdown', exit_code=process.returncode)
+                record(name + "-shutdown", exit_code=process.returncode)
 
-    def settle(call, timeout=45):
-        limit = time.monotonic()+timeout
+    def settle(call, timeout=60):
+        limit = time.monotonic() + timeout
+        previous, stable = -1, 0
         while True:
-            status = call('status')
-            if status.get("chunks",0) and not status.get("pending_chunks",0) and not status.get("terrain_loading"):
-                return status
+            status = call("status")
+            chunks = status.get("chunks", 0)
+            # The previous window's small overlap can be visible for one
+            # packet turn with zero pending meshes, before the full stream.
+            if chunks and not status.get("pending_chunks", 0) and not status.get("terrain_loading"):
+                stable = stable + 1 if chunks == previous else 0
+                if stable >= 2:
+                    return status
+            else:
+                stable = 0
+            previous = chunks
             if time.monotonic() > limit:
                 raise RuntimeError(f"Streaming did not settle, {status.get('streaming')}")
-            call('wait', 8)
+            call("wait", 8)
 
     def capture(call, name):
-        call('screenshot', out/(name+'.png'))
-        if not (out/(name+'.png')).is_file():
-            raise RuntimeError('Missing capture '+name)
+        call("screenshot", out / (name + ".png"))
+        if not (out / (name + ".png")).is_file():
+            raise RuntimeError("Missing capture " + name)
 
     def measure(call, process, name):
         status = settle(call)
+
         def cpu_seconds():
-            if os.name != 'nt':
+            if os.name != "nt":
                 return None
             import ctypes
             from ctypes import wintypes
+
             values = [ctypes.c_uint64() for _ in range(4)]
-            if ctypes.windll.kernel32.GetProcessTimes(wintypes.HANDLE(int(process._handle)),
-                                                      *(ctypes.byref(v) for v in values)):
+            if ctypes.windll.kernel32.GetProcessTimes(
+                wintypes.HANDLE(int(process._handle)), *(ctypes.byref(v) for v in values)
+            ):
                 return (values[2].value + values[3].value) / 10_000_000
             return None
+
         cpu_start = cpu_seconds()
         start = time.perf_counter()
-        bench = call('bench',args.seconds)
+        bench = call("bench", args.seconds)
         elapsed = time.perf_counter() - start
         cpu_end = cpu_seconds()
-        cpu_cores = None if cpu_start is None or cpu_end is None else (cpu_end - cpu_start) / elapsed
+        cpu_cores = (
+            None if cpu_start is None or cpu_end is None else (cpu_end - cpu_start) / elapsed
+        )
         rss = None
-        if os.name == 'nt':
+        if os.name == "nt":
             import ctypes
             from ctypes import wintypes
+
             class Memory(ctypes.Structure):
-                _fields_ = [('cb',wintypes.DWORD),('faults',wintypes.DWORD)] + [
-                    (key, ctypes.c_size_t) for key in ('peak','resident','a','b','c','d','e','f')]
+                _fields_ = [("cb", wintypes.DWORD), ("faults", wintypes.DWORD)] + [
+                    (key, ctypes.c_size_t)
+                    for key in ("peak", "resident", "a", "b", "c", "d", "e", "f")
+                ]
+
             counters = Memory()
             counters.cb = ctypes.sizeof(counters)
-            if ctypes.windll.psapi.GetProcessMemoryInfo(wintypes.HANDLE(int(process._handle)),
-                                                        ctypes.byref(counters),counters.cb):
+            if ctypes.windll.psapi.GetProcessMemoryInfo(
+                wintypes.HANDLE(int(process._handle)), ctypes.byref(counters), counters.cb
+            ):
                 rss = counters.resident
         gpu = None
-        if shutil.which('nvidia-smi'):
-            smi = subprocess.run(['nvidia-smi','--query-gpu=memory.used,utilization.gpu',
-                                  '--format=csv,noheader,nounits'],capture_output=True,text=True)
+        if shutil.which("nvidia-smi"):
+            smi = subprocess.run(
+                [
+                    "nvidia-smi",
+                    "--query-gpu=memory.used,utilization.gpu",
+                    "--format=csv,noheader,nounits",
+                ],
+                capture_output=True,
+                check=False,
+                text=True,
+            )
             if smi.returncode == 0:
                 gpu = smi.stdout.strip()
-        record(name, chunks=status['chunks'], pending=status['pending_chunks'],
-               rss_bytes=rss, cpu_cores=cpu_cores, system_gpu_mib_percent=gpu, stats=bench)
+        record(
+            name,
+            chunks=status["chunks"],
+            pending=status["pending_chunks"],
+            rss_bytes=rss,
+            cpu_cores=cpu_cores,
+            system_gpu_mib_percent=gpu,
+            stats=bench,
+        )
 
-    with launch('first', *(['--maxless'] if args.mode=='maxless' else [])) as (call, process):
-        call('command','time set noon')
-        call('command','weather clear')
-        call('look',-38,15)
-        call('wait',25)
-        measure(call,process,'spawn')
-        capture(call,'spawn')
-        if args.mode != 'maxless':
+    options = ["--maxless"] if args.mode in ("maxless", "motion", "bounded") else []
+    if args.mode == "motion":
+        options.extend(["--maxless-spacing", "4096"])
+    if args.mode == "bounded":
+        options.extend(
+            ["--maxless-floor", "-512", "--maxless-ceiling", "512", "--maxless-spacing", "512"]
+        )
+    with launch("first", *options) as (call, process, sample):
+        call("command", "time set noon")
+        call("command", "weather clear")
+        call("look", -38, 15)
+        call("wait", 25)
+        if args.mode == "bounded":
+            check_limits(call, settle, capture, record)
             return
-        call('command','gamemode spectator')
-        call('wait',10)
+        if args.mode == "motion":
+            check_motion(call, sample, capture, record)
+            return
+        measure(call, process, "spawn")
+        capture(call, "spawn")
+        if args.mode != "maxless":
+            return
+        call("command", "gamemode spectator")
+        call("wait", 10)
+
         def teleport(y, name):
             start = time.perf_counter()
-            call('command','tp @s 0.5 '+str(y)+' 0.5')
+            call("command", "tp @s 0.5 " + str(y) + " 0.5")
             for _ in range(60):
-                call('wait',3)
-                player=call('status')['player']
-                if abs(Decimal(player['global_y'])-Decimal(y)) < Decimal('0.001'):
+                call("wait", 3)
+                player = call("status")["player"]
+                if abs(Decimal(player["global_y"]) - Decimal(y)) < Decimal("0.001"):
                     break
             else:
-                raise AssertionError((name,y,player,call('chat-log')))
-            took = time.perf_counter()-start
-            state=settle(call)
-            record(name, to=str(y), arrival_seconds=took, settled_seconds=time.perf_counter()-start,
-                   player=state['player'], chunks=state['chunks'])
-            return state['player']
+                raise AssertionError((name, y, player, call("chat-log")))
+            took = time.perf_counter() - start
+            state = settle(call)
+            record(
+                name,
+                to=str(y),
+                arrival_seconds=took,
+                settled_seconds=time.perf_counter() - start,
+                player=state["player"],
+                chunks=state["chunks"],
+            )
+            return state["player"]
+
         def block(x, absolute_y, z, expected):
-            origin = int(call('status')['player']['origin_y'])
+            origin = int(call("status")["player"]["origin_y"])
             local_y = absolute_y - origin
             assert -64 <= local_y < 320, (absolute_y, origin)
             for _ in range(10):
-                got=call('block',x,local_y,z)
-                if got['block'] == 'minecraft:'+expected:
+                got = call("block", x, local_y, z)
+                if got["block"] == "minecraft:" + expected:
                     return got
-                call('wait',3)
-            raise AssertionError((absolute_y, expected, got, call('messages',6)))
+                call("wait", 3)
+            raise AssertionError((absolute_y, expected, got, call("messages", 6)))
 
         # This marker lies in the overlap, survives the return trip, then leaves
         # the resident window altogether. Query by local Y through the raw probe.
-        first = teleport('210.25','marker-site')
-        assert first['origin_y'] == '0', first
-        call('command','setblock ~1 ~ ~ diamond_block')
-        block(1,210,0,'diamond_block')
-        teleport('224.25','upper')
-        block(1,210,0,'diamond_block')
-        call('command','setblock ~1 ~-14 ~ gold_block')
-        block(1,210,0,'gold_block')
-        teleport('31.75','lower')
-        teleport('210.25','revisit')
-        block(1,210,0,'gold_block')
-        record('overlap-marker', block='gold_block')
-        for y,name in [('2147483648.25','high'),
-                       ('-9223372036854775808.25','deep'),('18446744073709551616.125','distant')]:
-            player=teleport(y,name)
-            if name in ('high','deep','distant'):
-                measure(call,process,name+'-bench')
-                capture(call,name)
-        # A switch from spectator to creative exercises block collision and
-        # stable standing at an altitude the wire format alone cannot hold.
-        call('command','fill ~-1 ~-1 ~-1 ~1 ~-1 ~1 smooth_stone')
-        call('command','fill ~-1 ~ ~-1 ~1 ~2 ~1 air')
-        call('command','setblock ~1 ~ ~ emerald_block')
-        block(1,2**64,0,'emerald_block')
-        call('command','gamemode creative')
-        call('wait',25)
-        grounded = call('status')['player']
-        assert abs(Decimal(grounded['global_y'])-Decimal(2**64)) < Decimal('0.001'), grounded
-        assert grounded['on_ground'], grounded
-        record('collision', player=grounded)
-        call('key','f3','tap')
-        call('wait',4)
-        capture(call,'debug')
-        call('key','f3','tap')
-        call('save')
-    with launch('reopen') as (call, process):
-        status=settle(call)
-        assert Decimal(status['player']['global_y']) == Decimal(2**64),status['player']
-        block(1,2**64,0,'emerald_block')
-        record('recovered', player=status['player'])
-        call('command','gamemode spectator')
-        call('wait',8)
-        teleport('210.25','return-home')
-        block(1,210,0,'gold_block')
-        teleport('100','center')
-        start=teleport('222.5','below-threshold')
-        assert int(start['origin_y']) == 0, start
-        call('key','space','down')
+        first = teleport("210.25", "marker-site")
+        assert first["origin_y"] == "0", first
+        call("command", "setblock ~1 ~ ~ diamond_block")
+        block(1, 210, 0, "diamond_block")
+        teleport("224.25", "upper")
+        block(1, 210, 0, "diamond_block")
+        call("command", "setblock ~1 ~-14 ~ gold_block")
+        block(1, 210, 0, "gold_block")
+        teleport("31.75", "lower")
+        teleport("210.25", "revisit")
+        block(1, 210, 0, "gold_block")
+        record("overlap-marker", block="gold_block")
+        for y, name in [
+            ("2147483648.25", "high"),
+            ("-9223372036854775808.25", "deep"),
+            ("18446744073709551616.125", "distant"),
+        ]:
+            teleport(y, name)
+            measure(call, process, name + "-bench")
+            capture(call, name)
+        # Survival disables spectator flight so actual collision resolves the
+        # fraction onto an edited floor at a coordinate too large for the wire.
+        call("command", "fill ~-2 ~-1 ~-2 ~2 ~-1 ~2 smooth_stone")
+        call("command", "fill ~-2 ~ ~-2 ~2 ~2 ~2 air")
+        call("command", "setblock ~1 ~ ~ emerald_block")
+        block(1, 2**64, 0, "emerald_block")
+        call("command", "gamemode survival")
+        call("wait", 25)
+        grounded = call("status")["player"]
+        assert abs(Decimal(grounded["global_y"]) - Decimal(2**64)) < Decimal("0.001"), grounded
+        assert grounded["on_ground"], grounded
+        record("collision", player=grounded)
+        if args.gameplay:
+            h = 2**64
+            local = h - int(grounded["origin_y"])
+            call("command", "give @s lapis_block 2")
+            call("wait", 5)
+            placed = call("place", -1, local, 0, "--item", "lapis_block")
+            block(-1, h, 0, "lapis_block")
+            call("command", "give @s diamond_pickaxe")
+            call("wait", 5)
+            call("select", "diamond_pickaxe")
+            broken = call("break", -1, local, 0, "--timeout", 8)
+            block(-1, h, 0, "air")
+            assert placed["inventory_change"]["minecraft:lapis_block"] == -1, placed
+            assert broken["drops"]["minecraft:lapis_block"] == 1, broken
+            record("survival-place-break", placed=placed, broken=broken)
+
+            # Exercise absolute command coordinates beyond u64. A lit lamp,
+            # an inventory and a named marker entity survive independently.
+            for command in (
+                f"setblock -1 {h} 0 redstone_lamp",
+                f"setblock -2 {h} 0 redstone_block",
+                f"setblock 0 {h} 1 barrel",
+                f"item replace block 0 {h} 1 container.0 with minecraft:diamond 7",
+                'summon minecraft:armor_stand ~ ~ ~-1 {NoGravity:1b,Tags:["MaxlessStand"]}',
+                "gamerule keep_inventory true",
+                "spawnpoint @s ~ ~ ~",
+            ):
+                call("command", command)
+            call("wait", 12)
+            lamp = block(-1, h, 0, "redstone_lamp")
+            assert "lit=true" in lamp["state"], lamp
+            light = call("light", -1, local, 0, -1, local, 0)
+            assert light["block"] == "f", light
+            record("powered-before-save", lamp=lamp, light=light)
+        call("command", "gamemode creative")
+        call("look", -63, 44)
+        call("wait", 6)
+        call("key", "f3", "tap")
+        call("wait", 4)
+        capture(call, "debug")
+        call("key", "f3", "tap")
+        call("save")
+    with launch("reopen") as (call, process, _sample):
+        status = settle(call)
+        assert Decimal(status["player"]["global_y"]) == Decimal(2**64), status["player"]
+        block(1, 2**64, 0, "emerald_block")
+        record("recovered", player=status["player"])
+        if args.gameplay:
+            h = 2**64
+            local = h - int(status["player"]["origin_y"])
+            lamp = block(-1, h, 0, "redstone_lamp")
+            assert "lit=true" in lamp["state"], lamp
+            call("command", "setblock ~-2 ~ ~ air")
+            call("wait", 12)
+            lamp = block(-1, h, 0, "redstone_lamp")
+            light = call("light", -1, local, 0, -1, local, 0)
+            assert "lit=false" in lamp["state"] and light["block"] == "0", (lamp, light)
+            call(
+                "command",
+                "execute if entity @e[type=armor_stand,tag=MaxlessStand,distance=..6] run setblock ~1 ~ ~-1 copper_block",
+            )
+            block(1, h, -1, "copper_block")
+            record("recovered-redstone-and-entity", lamp=lamp, light=light)
+            call("interact", 0, local, 1)
+            call("wait", 6)
+            screen = call("screen")
+            slots = [s for s in screen.get("slots", []) if s.get("slot") == 300]
+            assert (
+                slots and slots[0].get("item") == "minecraft:diamond" and slots[0].get("count") == 7
+            ), slots
+            capture(call, "restored-barrel")
+            record("recovered-inventory", slot=slots[0])
+            call("key", "esc", "tap")
+            call("wait", 5)
+            call("command", "gamemode survival")
+            call("command", "tp @s 0.5 79 0.5")
+            settle(call)
+            away = call("status")["player"]
+            assert abs(Decimal(away["global_y"])) < 200, away
+            call("command", "kill @s")
+            call("wait", 30)
+            assert call("status")["screen"] == "dead"
+            call("click", "respawn")
+            call("wait", 30)
+            respawned = settle(call)["player"]
+            assert Decimal(respawned["global_y"]) == h and respawned["health"] > 0, respawned
+            record("global-respawn", player=respawned)
+        call("command", "gamemode spectator")
+        call("wait", 8)
+        teleport("210.25", "return-home")
+        block(1, 210, 0, "gold_block")
+        teleport("100", "center")
+        start = teleport("222.5", "below-threshold")
+        assert int(start["origin_y"]) == 0, start
+        call("key", "space", "down")
         try:
-            call('wait',14)
+            call("wait", 14)
         finally:
-            call('key','space','up')
-        call('wait',15)
-        shifted=settle(call)['player']
-        assert int(shifted['origin_y']) == 128 and Decimal(shifted['global_y']) > 224, shifted
-        block(1,210,0,'gold_block')
-        record('flight', player=shifted)
-        call('command','tp @s 0.5 161.5 0.5')
-        call('wait',20)
-        call('key','shift','down')
+            call("key", "space", "up")
+        call("wait", 15)
+        shifted = settle(call)["player"]
+        assert int(shifted["origin_y"]) == 128 and Decimal(shifted["global_y"]) > 224, shifted
+        block(1, 210, 0, "gold_block")
+        record("flight", player=shifted)
+        call("command", "tp @s 0.5 161.5 0.5")
+        call("wait", 20)
+        call("key", "shift", "down")
         try:
-            call('wait',14)
+            call("wait", 14)
         finally:
-            call('key','shift','up')
-        call('wait',15)
-        descended=settle(call)['player']
-        assert int(descended['origin_y']) == 0 and Decimal(descended['global_y']) < 160, descended
-        block(1,210,0,'gold_block')
-        record('descent', player=descended)
+            call("key", "shift", "up")
+        call("wait", 15)
+        descended = settle(call)["player"]
+        assert int(descended["origin_y"]) == 0 and Decimal(descended["global_y"]) < 160, descended
+        block(1, 210, 0, "gold_block")
+        record("descent", player=descended)
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for flag in ('bins','resources','out'):
-        parser.add_argument('--'+flag, type=Path,required=True)
-    parser.add_argument('--mode',choices=['baseline','vanilla','maxless'],required=True)
-    parser.add_argument('--seed',type=int,default=671233)
-    parser.add_argument('--distance',type=int,default=5)
-    parser.add_argument('--seconds',type=int,default=8)
+    for flag in ("bins", "resources", "out"):
+        parser.add_argument("--" + flag, type=Path, required=True)
+    parser.add_argument(
+        "--mode", choices=["baseline", "vanilla", "maxless", "motion", "bounded"], required=True
+    )
+    parser.add_argument("--seed", type=int, default=671233)
+    parser.add_argument("--distance", type=int, default=5)
+    parser.add_argument("--seconds", type=int, default=8)
+    parser.add_argument(
+        "--gameplay",
+        action="store_true",
+        help="test survival edits, redstone, a container, an entity and respawn across restart",
+    )
+    if not __debug__:
+        parser.error("run without -O to enable assertions")
     run(parser.parse_args())
 
-if __name__=='__main__':
+
+if __name__ == "__main__":
     main()

@@ -13,7 +13,7 @@ impl Game<'_> {
         if dimension != self.dim || !self.world.chunks.contains_key(&(p[0] >> 4, p[2] >> 4)) {
             return Err(err("argument.pos.unloaded", &[]));
         }
-        if p[1] < self.world.bottom_y() || p[1] >= self.world.top_y() {
+        if p[1] < self.world.bottom_y() || p[1] >= self.world.top_y() || !self.world.allows_edit_at_y(p[1]) {
             return Err(err("argument.pos.outofworld", &[]));
         }
         Ok(p)
@@ -29,6 +29,9 @@ impl Game<'_> {
     ) -> R<()> {
         for (dim, a, b) in boxes {
             self.clone_enter(dim)?;
+            if !self.world.allows_edit_at_y(a[1]) || !self.world.allows_edit_at_y(b[1]) {
+                return Err(err("argument.pos.outofworld", &[]));
+            }
             let (min_y, max_y) = (self.world.shape.min_y, self.world.shape.max_y());
             if !(b[1] >= min_y
                 && a[1] < max_y
@@ -45,7 +48,8 @@ impl Game<'_> {
     /// chunks' wider column, and the chunk is resident): a write it refuses
     /// changes nothing, so `CloneCommands.clone` does not count it.
     pub(in crate::game) fn clone_writable(&self, pos: [i32; 3]) -> bool {
-        pos[1] >= self.world.shape.min_y
+        self.world.allows_edit_at_y(pos[1])
+            && pos[1] >= self.world.shape.min_y
             && pos[1] < self.world.shape.max_y()
             && self.world.chunks.contains_key(&(pos[0] >> 4, pos[2] >> 4))
     }
@@ -59,6 +63,7 @@ impl Game<'_> {
         if !(-30_000_000..30_000_000).contains(&p[0])
             || !(-30_000_000..30_000_000).contains(&p[2])
             || !(-20_000_000..20_000_000).contains(&p[1])
+            || !self.world.allows_edit_at_y(p[1])
         {
             return Err(err("argument.pos.outofbounds", &[]));
         }

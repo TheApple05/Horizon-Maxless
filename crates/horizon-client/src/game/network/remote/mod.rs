@@ -1229,7 +1229,7 @@ impl Game<'_> {
         gone: &mut horizon_client::fast_hash::FxHashSet<(i32, i32)>,
         keep_terrain: bool,
     ) -> Vec<(i32, i32)> {
-        self.forget_remote_columns_body(gone, keep_terrain)
+        self.forget_remote_columns_body(gone, keep_terrain, None)
     }
     fn remote_animate(&mut self, id: i32, action: u8) {
         self.remote_animate_body(id, action)

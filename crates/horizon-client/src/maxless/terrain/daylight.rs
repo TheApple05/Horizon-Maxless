@@ -110,10 +110,7 @@ impl Terrain {
         self.install_sky(chunk, std::iter::empty(), |_, bottom| {
             // These are the generated palette's non-occluding shapes. The
             // leaves and water in this recipe attenuate direct sky.
-            !(bottom == self.mat.id(Block::Air)
-                || self.is_plant(bottom)
-                || bottom == self.mat.id(Block::Mushroom)
-                || bottom == self.mat.id(Block::Cluster))
+            !self.transmits_sky(bottom)
         });
     }
 

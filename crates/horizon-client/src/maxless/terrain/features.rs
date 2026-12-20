@@ -85,7 +85,11 @@ impl Terrain {
     }
 
     fn fertile(&self, land: Land, layer: Option<SkyLayer>, x: i64, z: i64) -> bool {
-        if !matches!(land.skin, Block::Grass | Block::Podzol) || !(-77..320).contains(&land.top) {
+        if !matches!(land.skin, Block::Grass | Block::Podzol)
+            || !(-77..320).contains(&land.top)
+            || land.top <= self.floor
+            || land.top + 1 >= self.ceiling
+        {
             return false;
         }
         if layer.is_some() || !self.entrances(land, x, z) {
@@ -158,6 +162,27 @@ impl Terrain {
         .any(|b| self.mat.id(b) == id)
     }
 
+    pub(super) fn transmits_sky(&self, id: u32) -> bool {
+        id == self.mat.id(Block::Air)
+            || self.is_plant(id)
+            || [
+                Block::Cluster,
+                Block::Mushroom,
+                Block::Root,
+                Block::BerryVine,
+                Block::Vine,
+                Block::VineBody,
+                Block::Lichen,
+                Block::Carpet,
+                Block::Azalea,
+                Block::Bloom,
+                Block::SpikeUp,
+                Block::SpikeDown,
+            ]
+            .into_iter()
+            .any(|plant| self.mat.id(plant) == id)
+    }
+
     fn ruin(&self, buf: &mut Buffer, x: i64, base: i32, z: i64, hash: u64) {
         for dz in -3_i32..=3 {
             for dx in -3_i32..=3 {
@@ -195,7 +220,7 @@ impl Terrain {
 
     /// Hollow geodes can intersect existing cave passages. A narrow fracture
     /// opens the shell on one side; floor crystals always point upward.
-    pub(super) fn geodes(&self, buf: &mut Buffer) {
+    pub(super) fn geodes(&self, buf: &mut Buffer, low: i32, high: i32) {
         for (i, &seed) in self.geode_seeds.iter().enumerate() {
             for gz in (buf.z - 8).div_euclid(64)..=(buf.z + 23).div_euclid(64) {
                 for gx in (buf.x - 8).div_euclid(64)..=(buf.x + 23).div_euclid(64) {
@@ -207,12 +232,16 @@ impl Terrain {
                     let z = gz * 64 + ((h >> 16) & 63) as i64;
                     let y = -128 + i as i32 * 64 + ((h >> 26) & 63) as i32;
                     let radius: i32 = 5 + ((h >> 36) % 4) as i32;
-                    if !buf.near(x, z, i64::from(radius)) || y + radius < -64 || y - radius > 319 {
+                    if !buf.near(x, z, i64::from(radius))
+                        || y + radius + super::CAVE_GROWTH < low
+                        || y - radius - super::CAVE_GROWTH > high
+                    {
                         continue;
                     }
                     if y + radius > super::land::mainland(self.seed, self.zero, x, z).top - 18 {
                         continue;
                     }
+                    buf.clear_growth_for_geode(x, y, z, radius);
                     for dz in -radius..=radius {
                         for dx in -radius..=radius {
                             let gx = x + i64::from(dx);
@@ -239,6 +268,7 @@ impl Terrain {
                                     Block::Amethyst
                                 } else if dy < 0
                                     && horizontal + (dy - 1).pow(2) > (radius - 3).pow(2)
+                                    && !((dx - (dy - 1)).abs() <= 1 && dz > 1)
                                     && at(h, gx, gz).is_multiple_of(6)
                                 {
                                     Block::Cluster
@@ -246,6 +276,13 @@ impl Terrain {
                                     Block::Air
                                 };
                                 buf.blocks[ix] = self.mat.id(shell);
+                                if shell == Block::Cluster {
+                                    buf.growth.push(super::Growth {
+                                        lane: ix % 256,
+                                        anchor: y + dy - 1,
+                                        tip: y + dy,
+                                    });
+                                }
                             }
                         }
                     }
@@ -256,9 +293,12 @@ impl Terrain {
 
     /// Each 16Â³ cell owns a short, slanted vein. Neighbor cells are queried
     /// when the vein crosses a face, edge or corner of the requested volume.
-    pub(super) fn ores(&self, buf: &mut Buffer, cx: i32, cz: i32) {
+    pub(super) fn ores(&self, buf: &mut Buffer, cx: i32, cz: i32, low: i32, high: i32) {
         for (section, seed) in self.section_seeds.iter().copied().enumerate() {
             let y0 = -80 + section as i32 * 16;
+            if y0 + 19 < low || y0 - 3 > high {
+                continue;
+            }
             for uz in i64::from(cz) - 1..=i64::from(cz) + 1 {
                 for ux in i64::from(cx) - 1..=i64::from(cx) + 1 {
                     let h = at(seed ^ 4751, ux, uz);

@@ -133,6 +133,7 @@ impl Game<'_> {
         }
         let (min_y, max_y) = (self.world.shape.min_y, self.world.shape.max_y() - 1);
         if !(min_y..=max_y).contains(&pos[1])
+            || !self.world.allows_edit_at_y(pos[1])
             || self.under_spawn_protection(gi, pos)
             || !self.border.contains(f64::from(pos[0]), f64::from(pos[2]))
         {

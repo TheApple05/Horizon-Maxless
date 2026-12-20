@@ -255,7 +255,7 @@ impl Game<'_> {
                     // `handleBlockBreakAction` fails, sending the block back:
                     // no dig starts (before the spectator and restricted
                     // returns below).
-                    if a.pos[1] > self.world.shape.max_y() - 1 {
+                    if a.pos[1] > self.world.shape.max_y() - 1 || !self.world.allows_edit_at_y(a.pos[1]) {
                         host.hub.send_block_correction(conn, &self.world, a.pos);
                         return;
                     }
@@ -385,7 +385,7 @@ impl Game<'_> {
                     {
                         return;
                     }
-                    if a.pos[1] > self.world.shape.max_y() - 1 {
+                    if a.pos[1] > self.world.shape.max_y() - 1 || !self.world.allows_edit_at_y(a.pos[1]) {
                         host.hub.send_block_correction(conn, &self.world, a.pos);
                         return;
                     }
@@ -403,7 +403,7 @@ impl Game<'_> {
                     // Past the reach check (inside `apply_dig_end_action`), an action
                     // above the build limit is sent the block back and its dig is left
                     // untouched: `handleBlockBreakAction`'s maxY branch.
-                    let above_limit = a.pos[1] > self.world.shape.max_y() - 1;
+                    let above_limit = a.pos[1] > self.world.shape.max_y() - 1 || !self.world.allows_edit_at_y(a.pos[1]);
                     let outcome = {
                         let context = &host.hub.loop_context;
                         let play = host.play.entry(conn).or_default();

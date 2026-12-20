@@ -574,8 +574,10 @@ pub(super) struct Levels {
     pub(super) parked: HashMap<Dim, Parked>,
     /// Active secondary Overworld windows. Each owns three disjoint slabs.
     pub(super) maxless_windows: HashMap<Dim, horizon_client::maxless::Window>,
-    pub(super) maxless_trip: Option<super::maxless_game::Trip>,
-    pub(super) maxless_respawn: Option<u32>,
+    /// One final destination per connection. Concurrent commands and deaths
+    /// share one assignment, so no player observes a temporary empty level.
+    pub(super) maxless_trips: std::collections::BTreeMap<u32, super::maxless_game::Trip>,
+    pub(super) maxless_respawns: std::collections::BTreeSet<u32>,
     /// The levels whose open the mods heard (`native_level_load`), each to
     /// be told closed once.
     heard_open: Vec<Dim>,
@@ -697,8 +699,8 @@ impl Levels {
         for (dim, _) in self.maxless_windows.drain() {
             Dim::remove_extra(dim.id());
         }
-        self.maxless_trip = None;
-        self.maxless_respawn = None;
+        self.maxless_trips.clear();
+        self.maxless_respawns.clear();
         self.heard_open.clear();
         self.requested_saves.clear();
         self.runtime.clear();
@@ -1044,6 +1046,7 @@ impl Game<'_> {
         let mut world = Game::world_for_mods(self.res.facts().air, seed);
         world.attachments = save.load_attachments();
         world.shape = self.level_shapes.get(dim.id());
+        world.editable_y = window.and_then(|w| w.editable_layers());
         world.set_alias(horizon_core::chunk_alias::LevelAlias::new(
             super::chunk_alias::level_chunk_alias_for(dim.id(), seed),
         ));

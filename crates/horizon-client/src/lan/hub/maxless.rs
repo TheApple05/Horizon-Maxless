@@ -55,6 +55,19 @@ pub fn decode(data: &[u8]) -> Option<(Change, BigInt)> {
     Some((change, origin))
 }
 
+impl Guest {
+    /// Keep local numeric positions usable by existing controllers. JSON
+    /// numbers would lose precision for large global block coordinates.
+    pub fn maxless_status(&self, mut row: serde_json::Value) -> serde_json::Value {
+        if let Some(origin) = &self.maxless_origin {
+            row["dimension"] = "minecraft:overworld".into();
+            row["origin_y"] = origin.to_string().into();
+            row["global_y"] = crate::maxless::global_y(origin, self.position[1], 5).into();
+        }
+        row
+    }
+}
+
 impl Hub {
     /// Announce an already-entered overworld without invalidating its chunks.
     pub fn maxless_origin(&self, i: usize, origin: &str) {
@@ -62,6 +75,26 @@ impl Hub {
         if negotiated(g) {
             g.send(&packet(Change::Join, origin));
         }
+    }
+
+    /// Stop riding before saving, so a privately ridden tree is written with
+    /// its chunk. A mounted client ignores its own teleport packet. Preserve
+    /// the seat UUID and the original boarding order for continuous travel.
+    pub fn leave_maxless_vehicle(&mut self, conn: u32, ride: Option<([i32; 4], [i32; 4])>) {
+        self.update_guest(conn, |g| {
+            if let Some(vehicle) = g.vehicle {
+                g.send(&C::SetPassengers(play::SetPassengers {
+                    vehicle: vehicle as i32,
+                    passengers: Vec::new(),
+                }));
+                g.stop_riding();
+                if let Some((seat, root)) = ride {
+                    g.saved_vehicle = Some(seat);
+                    g.maxless_vehicle_root = Some(root);
+                    g.saved_vehicle_waited = 0;
+                }
+            }
+        });
     }
 
     /// Called between player turns, after the server has adopted the new window.
@@ -92,13 +125,9 @@ impl Hub {
                     camera_id: g.entity_id,
                 }));
             }
-            if let Some(vehicle) = g.vehicle {
-                // A client still mounted ignores its own position packet.
-                g.send(&C::SetPassengers(play::SetPassengers {
-                    vehicle: vehicle as i32,
-                    passengers: Vec::new(),
-                }));
-                g.stop_riding();
+            if !keep_motion && g.maxless_vehicle_root.take().is_some() {
+                g.saved_vehicle = None;
+                g.saved_vehicle_waited = 0;
             }
             for id in g.tracker.ids() {
                 g.send(&C::RemoveEntities(play::RemoveEntities { ids: vec![id] }));
@@ -247,6 +276,30 @@ mod tests {
     }
 
     #[test]
+    fn a_flying_seat_dismounts_before_save_and_keeps_stable_ids_only_for_continuous_moves() {
+        let (mut hub, rx) = hub_with_a_guest();
+        let id = hub.guests[0].conn;
+        let seat = [11, 12, 13, 14];
+        let root = [-1, 2, 3, 4];
+        hub.guests.update(0, |g| {
+            g.vehicle = Some(108);
+            g.vehicle_order = -3;
+        });
+        hub.leave_maxless_vehicle(id, Some((seat, root)));
+        assert!(
+            matches!(next(&rx), C::SetPassengers(p) if p.vehicle == 108 && p.passengers.is_empty())
+        );
+        assert_eq!(hub.guests[0].vehicle, None);
+        hub.maxless_shift(0, [2.0, 102.0, 1.0], "128", true);
+        assert_eq!(hub.guests[0].saved_vehicle, Some(seat));
+        assert_eq!(hub.guests[0].maxless_vehicle_root, Some(root));
+        assert_eq!(hub.guests[0].vehicle_order, -3);
+        hub.maxless_shift(0, [2.0, 100.0, 1.0], "256", false);
+        assert_eq!(hub.guests[0].saved_vehicle, None);
+        assert_eq!(hub.guests[0].maxless_vehicle_root, None);
+    }
+
+    #[test]
     fn unnegotiated_client_forgets_columns_without_a_private_packet_or_respawn() {
         let (mut hub, rx) = hub_with_a_guest();
         hub.guests.update(0, |g| {
@@ -257,6 +310,22 @@ mod tests {
         assert!(matches!(next(&rx), C::ForgetLevelChunk(p) if p.pos == [-2, 3]));
         assert!(matches!(next(&rx), C::PlayerPosition(p) if p.relatives == 0));
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn admin_status_exposes_the_absolute_coordinate_and_hides_slot_names() {
+        let (mut hub, _rx) = hub_with_a_guest();
+        let input = serde_json::json!({"position":[4.0,96.25,3.0],"dimension":"minecraft:overworld"});
+        assert_eq!(hub.guests[0].maxless_status(input.clone()),input);
+        hub.guests.update(0, |g| {
+            g.maxless_origin = Some(BigInt::from(-1) << 64usize);
+            g.position = [4.0,96.25,3.0];
+        });
+        let row=hub.guests[0].maxless_status(serde_json::json!({"position":[4.0,96.25,3.0],"dimension":"maxless:frame/7"}));
+        assert_eq!(row["position"],input["position"]);
+        assert_eq!(row["dimension"],"minecraft:overworld");
+        assert_eq!(row["origin_y"],"-18446744073709551616");
+        assert_eq!(row["global_y"],"-18446744073709551519.75000");
     }
 
     #[test]

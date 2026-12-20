@@ -13,6 +13,9 @@ pub mod terrain;
 
 pub const SERIES: &str = "horizon_maxless_1";
 pub const PRESET: &str = "maxless:terrain";
+/// Covers density, surface decoration and the placement of sky sources.
+/// Never silently stitch different procedural recipes into an existing save.
+pub const GENERATOR_VERSION: i32 = 2;
 /// Private server cursors. Only registered slots in a Maxless game use these
 /// names. Players see the same Overworld key in packets and in player data.
 pub const SLOT_PREFIX: &str = "maxless:frame/";
@@ -100,7 +103,7 @@ impl Window {
         let option =
             |n: &Option<BigInt>| string(&n.as_ref().map(ToString::to_string).unwrap_or_default());
         Tag::compound([
-            ("Generator", Tag::Int(1)),
+            ("Generator", Tag::Int(GENERATOR_VERSION)),
             ("WorldId", Tag::ByteArray(self.world_id.to_vec())),
             ("Origin", string(&self.origin.to_string())),
             ("SpawnOrigin", string(&self.spawn_origin.to_string())),
@@ -117,7 +120,7 @@ impl Window {
             let value = field(key)?;
             (!value.is_empty()).then(|| integer(&value)).transpose()
         };
-        if tag.get("Generator") != Some(&Tag::Int(1)) {
+        if tag.get("Generator") != Some(&Tag::Int(GENERATOR_VERSION)) {
             return Err("Unsupported Maxless generator version".into());
         }
         let Some(Tag::Int(spacing)) = tag.get("Spacing") else {
@@ -199,6 +202,20 @@ impl Window {
         }
         let (origin, local) = self.locate(&y)?;
         Ok((origin, f64::from(local) + fraction))
+    }
+
+    /// Restrict writes only when a physical bound intersects this window.
+    /// Translate once during level creation, outside the block-update hot path.
+    pub fn editable_layers(&self) -> Option<std::ops::Range<i32>> {
+        let project = |bound: &BigInt| {
+            let y = bound - &self.origin;
+            y.to_i32().unwrap_or_else(|| {
+                if y.sign() == num_bigint::Sign::Minus { i32::MIN } else { i32::MAX }
+            })
+        };
+        let low = self.settings.floor.as_ref().map_or(-64, |b| project(b).saturating_add(1)).max(-64);
+        let high = self.settings.ceiling.as_ref().map_or(320, project).min(320);
+        (low > -64 || high < 320).then_some(low..high)
     }
 
     /// Creative flight and spectator movement may bypass a configured bedrock
@@ -303,6 +320,41 @@ pub fn global_y(origin: &BigInt, local: f64, decimals: usize) -> String {
         scaled.magnitude() % scale as u64,
     );
     format!("{sign}{whole}.{part:0digits$}")
+}
+
+/// Absolute environment sampling, also for remote clients. At great depths
+/// the sky must not show through the fog or through spectator camera clipping.
+pub fn sky_visibility(origin: &BigInt, local: f64) -> f32 {
+    let y = origin.to_i32().map_or_else(
+        || {
+            if origin.sign() == num_bigint::Sign::Minus {
+                -256.0
+            } else {
+                256.0
+            }
+        },
+        |whole| f64::from(whole) + local,
+    );
+    ((y + 128.0) / 128.0).clamp(0.0, 1.0) as f32
+}
+
+/// Keep clouds in world space while the native column moves. The renderer
+/// draws one deck, so cross-fade to empty before changing to the next one.
+/// The first deck keeps the resource pack's cloud height. Weather layers
+/// repeat every 256 blocks, independently of the terrain spacing.
+pub fn cloud_deck(origin: &BigInt, local: f64, base: f32) -> (f32, f32) {
+    let base = f64::from(base);
+    if let Some(y) = origin.to_i32()
+        && f64::from(y) + local < base
+    {
+        return ((base - f64::from(y)) as f32, 1.0);
+    }
+    let phase = if origin.bit(7) { 128.0 } else { 0.0 };
+    let delta = (base - phase - local + 128.0).rem_euclid(256.0) - 128.0;
+    (
+        (local + delta) as f32,
+        ((128.0 - delta.abs()) / 20.0).clamp(0.0, 1.0) as f32,
+    )
 }
 
 #[cfg(test)]

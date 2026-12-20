@@ -1176,6 +1176,10 @@ impl Occlusion {
             resync: false,
         }
     }
+    pub(super) fn section_visibility(&self, key: SectionKey) -> u64 {
+        self.columns.get(key)
+    }
+
     pub fn set(&mut self, key: SectionKey, vis: u64) {
         if self.columns.set(key, vis) {
             self.changed(key, vis);

@@ -1,6 +1,42 @@
 use super::*;
 
 #[test]
+fn clouds_and_cave_fog_ignore_the_choice_of_origin() {
+    for base in [BigInt::from(0), BigInt::from(1) << 207usize] {
+        for y in 64..320 {
+            let local = f64::from(y) + 0.25;
+            let a = cloud_deck(&base, local, 192.25);
+            let b = cloud_deck(&(&base + 128), local - 128.0, 192.25);
+            assert_eq!(a, (b.0 + 128.0, b.1));
+        }
+    }
+    assert_eq!(sky_visibility(&(-256).into(), 192.0), 0.5);
+    assert_eq!(sky_visibility(&(-128).into(), 64.0), 0.5);
+    assert_eq!(sky_visibility(&(BigInt::from(-1) << 207), 128.0), 0.0);
+    assert_eq!(sky_visibility(&(BigInt::from(1) << 207), 128.0), 1.0);
+}
+
+#[test]
+fn editable_layers_keep_the_bedrock_borders_immutable_at_any_origin() {
+    let mut frame = Window::new(Settings::default()).unwrap();
+    assert_eq!(frame.editable_layers(), None);
+    let far = BigInt::from(1) << 207usize;
+    frame.settings.floor = Some(-&far + 1i32);
+    frame.settings.ceiling = Some(&far + 123i32);
+    for origin in [-&far,-&far-128i32,BigInt::from(0),far.clone(),&far+128i32] {
+        frame.origin = origin.clone();
+        let editable = frame.editable_layers();
+        for y in -64..320 {
+            assert_eq!(
+                editable.as_ref().is_none_or(|r| r.contains(&y)),
+                frame.settings.contains(&(&origin + y)),
+                "origin {origin}, y {y}",
+            );
+        }
+    }
+}
+
+#[test]
 fn exact_teleports_round_trip_without_global_floats() {
     let w = Window::new(Settings::default()).unwrap();
     for (input, floor, printed) in [
@@ -63,6 +99,13 @@ fn settings_survive_save_and_malformed_coordinates_are_rejected() {
     .unwrap();
     w.origin = (-128).into();
     assert_eq!(Window::from_tag(&w.to_tag()).unwrap(), w);
+    for old in [0, GENERATOR_VERSION - 1, GENERATOR_VERSION + 1] {
+        let mut incompatible = w.to_tag();
+        if let Tag::Compound(fields) = &mut incompatible {
+            fields.insert("Generator".into(), Tag::Int(old));
+        }
+        assert!(Window::from_tag(&incompatible).is_err());
+    }
     assert!(w.locate(&(-512).into()).is_err());
     assert_eq!(w.clamped_y(-385.0), Some(-383.0));
     assert_eq!(w.clamped_y(1152.0), Some(1150.0));

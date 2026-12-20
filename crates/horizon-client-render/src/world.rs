@@ -119,6 +119,9 @@ pub struct World {
     /// The level's build range and skylight (its dimension type); its
     /// chunks hold `shape.column()`.
     pub shape: LevelShape,
+    /// Optional server-side editable interval inside the column. Its boundary
+    /// blocks remain loaded and collidable even when edits are prohibited.
+    pub editable_y: Option<std::ops::Range<i32>>,
     /// The chunk generator that built this server level (`BuiltInRegistries.CHUNK_GENERATOR`:
     /// `minecraft:noise`, `minecraft:flat`, `minecraft:debug`, or a mod's registered generator
     /// id). `None` before a server level is built or on a client.
@@ -409,6 +412,7 @@ impl World {
             infiniburn: None,
             golem_heads: None,
             shape: LevelShape::OVERWORLD,
+            editable_y: None,
             generator_type: None,
             chunks: Default::default(),
             random: LevelRandom::for_level(LegacyRandom::new(seed)),
@@ -625,6 +629,7 @@ impl World {
     pub fn stand_in(&self) -> World {
         let mut w = World::new(self.air, 0);
         w.shape = self.shape;
+        w.editable_y.clone_from(&self.editable_y);
         w.fast_lava = self.fast_lava;
         w.infiniburn.clone_from(&self.infiniburn);
         w.health_rules = self.health_rules;
@@ -765,6 +770,12 @@ impl World {
     /// The column the level's chunks hold.
     pub fn layout(&self) -> ColumnLayout {
         self.shape.column()
+    }
+    /// Extra protection inside otherwise valid chunk storage. The ordinary
+    /// layout and each caller's usual reach and build-height checks still apply.
+    #[inline]
+    pub fn allows_edit_at_y(&self, y: i32) -> bool {
+        self.editable_y.as_ref().is_none_or(|range| range.contains(&y))
     }
     /// The lowest block Y the level's chunks hold.
     pub fn bottom_y(&self) -> i32 {
@@ -989,6 +1000,9 @@ impl World {
         state: BlockStateId,
         notify: bool,
     ) -> crate::Result<()> {
+        if !self.allows_edit_at_y(y) {
+            return Err("write outside editable world height".into());
+        }
         // An aliased position's write lands, and is logged, at the stored one.
         let (x, z) = self.stored_column(x, z);
         let Some(write) = self.chunks.mutate_chunk((x >> 4, z >> 4), |chunk| {
@@ -2026,6 +2040,23 @@ mod region_stamp_tests {
             w.chunks.insert((x, z), Arc::new(Chunk::empty(x, z)));
         }
         w
+    }
+
+    #[test]
+    fn protected_y_stays_loaded_and_rejects_both_kinds_of_write() {
+        let mut w = world();
+        w.set(2, 70, 3, BlockStateId(1)).unwrap();
+        w.editable_y = Some(71..100);
+        assert!(w.is_loaded_at(2, 70, 3));
+        let before = w.region_stamp([2, 70, 3], [2, 70, 3]).unwrap();
+        assert!(w.set(2, 70, 3, BlockStateId(0)).is_err());
+        assert!(w.set_with_notification(2, 100, 3, BlockStateId(1), false).is_err());
+        assert_eq!(w.block(2,70,3),BlockStateId(1));
+        assert_eq!(w.block(2,100,3),BlockStateId(0));
+        assert_eq!(w.region_stamp([2, 70, 3], [2, 70, 3]).unwrap(), before);
+        w.set(2, 71, 3, BlockStateId(1)).unwrap();
+        w.set(2, 99, 3, BlockStateId(1)).unwrap();
+        assert!(!w.stand_in().allows_edit_at_y(100));
     }
 
     /// A stamp changes when a block of the box is written (even to the same value's neighbour in

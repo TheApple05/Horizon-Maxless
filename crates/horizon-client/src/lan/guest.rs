@@ -585,6 +585,9 @@ pub struct Guest {
     pub carried_ticks: Option<i32>,
     /// The vehicle the player's file names (`saveParentVehicle`'s "RootVehicle"), for the next login.
     pub saved_vehicle: Option<[i32; 4]>,
+    /// During a continuous Maxless move only the chunk owns the vehicle.
+    /// Check its root as well as its direct seat UUID before reconnecting.
+    pub maxless_vehicle_root: Option<[i32; 4]>,
     /// Server ticks `saved_vehicle` has waited, the guest ready to ride, for its vehicle to be in the world.
     pub saved_vehicle_waited: u32,
     /// The hurt and attack logs of the body it had before it respawned,
@@ -1186,6 +1189,7 @@ impl Guest {
             carried_hit: None,
             carried_ticks: None,
             saved_vehicle: None,
+            maxless_vehicle_root: None,
             saved_vehicle_waited: 0,
             logs_kept: None,
             inventory: vec![None; 36],

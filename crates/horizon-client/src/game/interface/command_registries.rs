@@ -9,7 +9,8 @@ impl Game<'_> {
     /// the commands sent from the player's current view.
     pub(in crate::game) fn sync_maxless_command_y(&mut self) {
         let shape = self.level_shapes.overworld;
-        let overworld = self.dim == Dim::Overworld || self.levels.maxless_windows.contains_key(&self.dim);
+        let overworld =
+            self.dim == Dim::Overworld || self.levels.maxless_windows.contains_key(&self.dim);
         self.ui.registries.vertical_coordinates = if self.is_logical_server() {
             self.maxless_frame(self.dim)
                 .or(self.level.maxless.as_ref())

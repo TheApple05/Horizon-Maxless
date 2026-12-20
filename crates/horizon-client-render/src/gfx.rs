@@ -316,6 +316,7 @@ mod sprite_arrays_tests;
 mod terrain_model;
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) mod test_gpu;
+mod vertical_shift;
 mod weather;
 mod world_text;
 use cull::occlusion_culling_requested;

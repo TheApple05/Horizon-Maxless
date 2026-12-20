@@ -9,6 +9,8 @@ pub struct Land {
     pub bottom: i32,
     pub biome: Biome,
     pub skin: Block,
+    /// Air passage through the underside of a rock bridge, inclusive.
+    pub arch: Option<(i32, i32)>,
 }
 
 impl Land {
@@ -45,10 +47,22 @@ pub fn mainland(seed: u64, zero: i32, x: i64, z: i64) -> Land {
     let relief = 69.0 + continent * 37.0 + hills * 11.0 + crags * 3.3 + highland;
     let watercourse = (noise(seed ^ 79, x, z, 189) + 0.18 * noise(seed ^ 83, x, z, 61)).abs();
     let valley = smooth((0.18 - watercourse) / 0.14) * (1.0 - smooth(highland / 48.0));
+    let shore = smooth(1.0 - (relief - SEA as f32).abs() / 19.0);
+    let relief = if shore > 0.0 {
+        relief + shore * (6.5 * noise(seed ^ 89, x, z, 42) + crags * 2.0)
+    } else {
+        relief
+    };
     let relief = blend(relief, relief.min(SEA as f32 - 3.0 + 1.8 * crags), valley);
     // Preserve a gently sloping, dry arrival site. Distance is bounded before
     // converting to float, so extreme X/Z never overflow.
-    let distance = x.unsigned_abs().max(z.unsigned_abs()).min(96) as f32;
+    let distance = if x.unsigned_abs().max(z.unsigned_abs()) >= 110 {
+        110.0
+    } else {
+        (x as f32).hypot(z as f32)
+            + smooth((x.unsigned_abs().max(z.unsigned_abs()) as f32 - 10.0) / 48.0)
+                * (11.0 * hills + 5.0 * crags)
+    };
     let top = blend(76.0 + hills * 2.5, relief, smooth((distance - 10.0) / 78.0)).round() as i32;
     let (biome, skin) = if top < SEA - 3 {
         (
@@ -60,7 +74,16 @@ pub fn mainland(seed: u64, zero: i32, x: i64, z: i64) -> Land {
             },
         )
     } else if top <= SEA + 2 {
-        (Biome::Beach, Block::Sand)
+        (
+            Biome::Beach,
+            if hills + crags * 0.5 > 0.23 {
+                Block::Gravel
+            } else if climate < -0.23 && top > SEA {
+                Block::Grass
+            } else {
+                Block::Sand
+            },
+        )
     } else if top >= 128 + (hills * 6.0) as i32 {
         (Biome::Peaks, Block::Snow)
     } else if top >= 115 && ridge > 0.82 {
@@ -86,6 +109,7 @@ pub fn mainland(seed: u64, zero: i32, x: i64, z: i64) -> Land {
     Land {
         top: zero + top,
         bottom: -2_000_000,
+        arch: None,
         biome,
         skin,
     }
@@ -105,7 +129,7 @@ impl SkyLayer {
     /// No search for an island's top or bottom is needed after a teleport.
     pub fn land(self, x: i64, z: i64) -> Option<Land> {
         // No first-tier island directly over the arrival meadow.
-        if self.first && x.unsigned_abs().max(z.unsigned_abs()) < 48 {
+        if self.first && x.unsigned_abs().max(z.unsigned_abs()) < 48 && x * x + z * z < 48 * 48 {
             return None;
         }
         const CELL: i64 = 160;
@@ -147,9 +171,23 @@ impl SkyLayer {
         }
         let erosion = noise(self.seed ^ 293, x, z, 27);
         let spine = noise(self.seed ^ 983, x, z, 51);
-        let mut inside = 1.0 - radius + erosion * 0.23 + spine * 0.11;
-        if self.first {
-            let distance = x.unsigned_abs().max(z.unsigned_abs()).min(112) as f32;
+        let shape = (second >> 36) & 3;
+        let fault = dz + 0.27 * dx + 0.25 * spine;
+        let ridge = smooth(1.0 - (fault + 0.19 * erosion).abs() * 2.4);
+        let mut inside = 1.0 - radius + erosion * 0.25 + spine * 0.10;
+        match shape {
+            // A sheltered cove open to one end, with a pair of promontories.
+            0 => {
+                let u = (dx - 0.78) / 0.85;
+                let v = (dz + 0.25 * spine) / 0.56;
+                inside = inside.min(u * u + v * v - 0.68 + 0.17 * erosion);
+            }
+            // A fault divides the ridge into two arms or detached stacks.
+            1 => inside -= 1.45 * smooth(1.0 - fault.abs() * 4.0) * smooth((dx + 1.05) * 1.3),
+            _ => {}
+        }
+        if self.first && x.unsigned_abs().max(z.unsigned_abs()) < 112 {
+            let distance = (x as f32).hypot(z as f32);
             inside -= 1.4 * (1.0 - smooth((distance - 48.0) / 64.0));
         }
         if inside <= 0.0 {
@@ -158,21 +196,63 @@ impl SkyLayer {
         let relief = (self.spacing as f32 / 240.0).clamp(0.55, 1.0);
         let spread = (self.spacing as f32 * 0.22).min(100.0);
         let mid = self.datum + ((unit(third) - 0.5) * spread + spine * 4.0) as i32;
-        let top = mid
-            + (relief * inside * (7.0 + unit(h.rotate_left(19)) * 13.0 + erosion * 3.0)).round()
-                as i32;
-        let bottom = mid
+        let shelf = smooth(inside * (2.8 + unit(h.rotate_left(19)) * 3.2));
+        let keel = smooth(1.0 - (dx + 0.32 * dz + 0.34 * spine - 0.24).abs() * 3.5);
+        let crown = match shape {
+            0 => shelf * (7.0 + 8.0 * spine) + ridge * inside * 11.0,
+            1 => shelf * (8.0 + 12.0 * (dx + 0.5)) + 6.0 * erosion,
+            2 => shelf * (12.0 + 7.0 * spine + 6.0 * erosion),
+            _ => shelf * 7.0 + ridge * inside * 22.0 + 5.0 * spine,
+        };
+        let top = mid + (relief * crown).round() as i32;
+        let mut bottom = mid
             - (relief
-                * (inside.sqrt() * (11.0 + 18.0 * unit(third.rotate_left(17)))
-                    + inside * (1.0 - erosion.abs()).powi(5) * 15.0)) as i32;
-        let (biome, skin) = match third % 9 {
-            0 | 1 => (Biome::Birch, Block::Grass),
-            2 => (Biome::Taiga, Block::Podzol),
-            3 if inside > 0.64 => (Biome::Stony, Block::Calcite),
-            4 | 5 => (Biome::Forest, Block::Grass),
-            _ => (Biome::Meadow, Block::Grass),
+                * (4.0
+                    + 16.0 * shelf
+                    + 8.0 * inside
+                    + 22.0 * keel * shelf
+                    + 9.0 * smooth(inside * 2.0) * (1.0 - erosion.abs()).powi(3)))
+                as i32;
+        let mut arch = None;
+        if shape == 2 {
+            // The bore runs right through the cliff. Where it meets the
+            // underside it leaves a high overhang instead of a sealed pocket.
+            let span = 1.0 - ((dz + 0.20 * spine - 0.13) / 0.40).powi(2);
+            if span > 0.0 {
+                let half = (relief * (8.0 + 7.0 * unit(h)) * span.sqrt()) as i32;
+                let middle = mid - (11.0 * relief) as i32;
+                let (low, high) = (middle - half, (middle + half).min(top - 4));
+                if high >= bottom && high >= low {
+                    if low <= bottom {
+                        bottom = high + 1;
+                    } else {
+                        arch = Some((low, high));
+                    }
+                }
+            }
+        }
+        let (biome, skin) = if (inside < 0.15 && erosion + 0.45 * spine > -0.25)
+            || (shape == 3 && ridge > 0.85 && erosion > 0.12)
+        {
+            (
+                Biome::Stony,
+                if spine > 0.25 {
+                    Block::Andesite
+                } else {
+                    Block::Stone
+                },
+            )
+        } else {
+            match third % 9 {
+                0 | 1 => (Biome::Birch, Block::Grass),
+                2 => (Biome::Taiga, Block::Podzol),
+                3 if inside > 0.64 => (Biome::Stony, Block::Calcite),
+                4 | 5 => (Biome::Forest, Block::Grass),
+                _ => (Biome::Meadow, Block::Grass),
+            }
         };
         Some(Land {
+            arch,
             top,
             bottom,
             biome,

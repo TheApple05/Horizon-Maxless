@@ -2096,6 +2096,22 @@ impl Game<'_> {
         ) {
             return Ok(true);
         }
+        // Two Maxless cursors are the same public dimension. Resolve the
+        // destination before the next assignment can recycle the slot name.
+        if self.maxless_frame(at).is_some()
+            && let Some(frame) = self.maxless_frame(level)
+        {
+            let origin = frame.origin.clone();
+            self.levels.maxless_trips.insert(
+                conn,
+                super::maxless_game::Trip {
+                    origin,
+                    position: pos,
+                    rotation,
+                },
+            );
+            return Ok(true);
+        }
         self.level_teleports
             .push(super::server_travel::LevelTeleport {
                 conn,
@@ -2464,9 +2480,7 @@ impl Game<'_> {
                     _ => None,
                 }
                 .ok_or_else(|| err("commands.teleport.invalidPosition", &[]))?;
-                if targets.len() != 1
-                    || self.levels.maxless_trip.is_some()
-                    || self.maxless_frame(self.dim).is_none()
+                if self.maxless_frame(self.target_level(t)).is_none()
                     || self.regions.worker
                     || self.fake_blocks(mod_api::FakeEffect::ChangeDimension)
                     || !(-30_000_000.0..30_000_000.0).contains(&pos[0])
@@ -2475,12 +2489,14 @@ impl Game<'_> {
                 {
                     return Err(err("commands.teleport.invalidPosition", &[]));
                 }
-                self.levels.maxless_trip = Some(super::maxless_game::Trip {
+                self.levels.maxless_trips.insert(
                     conn,
-                    origin: origin.clone(),
-                    position: pos,
-                    rotation,
-                });
+                    super::maxless_game::Trip {
+                        origin: origin.clone(),
+                        position: pos,
+                        rotation,
+                    },
+                );
                 continue;
             }
             // `TeleportCommand.getRelatives` keeps the direction bits across
@@ -3172,12 +3188,21 @@ impl Game<'_> {
         Ok(1)
     }
 
+    /// A private simulation slot never changes the public Overworld key.
+    fn command_dimension_id(&self, dim: Dim) -> &'static str {
+        if self.levels.maxless_windows.contains_key(&dim) {
+            Dim::Overworld.id()
+        } else {
+            dim.id()
+        }
+    }
+
     /// The player sees the same block coordinate they can pass to another
     /// command. Block entity data itself stays in its native simulation frame.
     fn command_block_y(&self, local: i32) -> String {
         self.ui
             .registries
-            .y_projection(Some(self.dim.id()))
+            .y_projection(Some(self.command_dimension_id(self.dim)))
             .map_or_else(
                 || local.to_string(),
                 |axis| axis.global_y(f64::from(local), 0),
@@ -3672,12 +3697,11 @@ impl Game<'_> {
                 )));
             });
         }
-        let dim = Text::literal(self.dim.id());
-        let p = pos.map(|v| Text::literal(v.to_string()));
+        let dim = Text::literal(self.command_dimension_id(level));
         let mut args = vec![
-            p[0].clone(),
-            p[1].clone(),
-            p[2].clone(),
+            Text::literal(pos[0].to_string()),
+            Text::literal(self.command_block_y(pos[1])),
+            Text::literal(pos[2].to_string()),
             Text::literal(float_to_string(yaw)),
             Text::literal(float_to_string(pitch)),
             dim,
@@ -3766,11 +3790,11 @@ impl Game<'_> {
         let [yaw, pitch] = self.set_world_spawn_in(level, pos, rot);
         let args = [
             Text::literal(pos[0].to_string()),
-            Text::literal(pos[1].to_string()),
+            Text::literal(self.command_block_y(pos[1])),
             Text::literal(pos[2].to_string()),
             Text::literal(float_to_string(yaw)),
             Text::literal(float_to_string(pitch)),
-            Text::literal(level.id()),
+            Text::literal(self.command_dimension_id(level)),
         ];
         self.feedback(Text::translate("commands.setworldspawn.success", &args));
         Ok(1)

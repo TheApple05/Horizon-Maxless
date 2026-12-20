@@ -357,6 +357,7 @@ impl Game<'_> {
         &mut self,
         gone: &mut horizon_client::fast_hash::FxHashSet<(i32, i32)>,
         keep_terrain: bool,
+        shift: Option<(i32, &horizon_client::fast_hash::FxHashSet<(i32, i32)>)>,
     ) -> Vec<(i32, i32)> {
         if gone.is_empty() {
             return Vec::new();
@@ -386,7 +387,10 @@ impl Game<'_> {
             }
         }
         if let Some(renderer) = self.renderer.as_mut() {
-            renderer.remove_columns(gone.iter().copied());
+            match shift {
+                Some((dy, retained)) => renderer.shift_columns(gone, retained, dy),
+                None => renderer.remove_columns(gone.iter().copied()),
+            }
         }
         horizon_client::chunk::free_columns(freed, gone.len());
         let gone_chunks: Vec<(i32, i32)> = gone.iter().copied().collect();

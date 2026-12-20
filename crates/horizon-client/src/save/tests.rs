@@ -11,9 +11,23 @@ fn maxless_recovery_preserves_the_store_and_local_position_pair() {
     assert!(dedicated_world_needs_creation(world).is_err());
     assert!(horizon_world::world_storage::require_anvil(world, "upgrade").is_err());
     assert_eq!(fs::read(db).unwrap(), b"existing terrain");
+    let partial = world.join("only-header");
+    fs::create_dir(&partial).unwrap();
+    write_dat(
+        &partial.join("level.dat"),
+        Tag::compound([("Data", Tag::compound([("MaxlessSeed", Tag::Long(703))]))]),
+    )
+    .unwrap();
+    assert!(horizon_world::world_storage::require_anvil(&partial, "upgrade").is_err());
+    assert!(horizon_world::world_storage::require_no_maxless(&partial, "convert").is_err());
     let file = world.join("players/data/player.dat");
     fs::create_dir_all(file.parent().unwrap()).unwrap();
-    for (origin, valid) in [("4294967296", true), ("-128", true), ("1", false), ("broken", false)] {
+    for (origin, valid) in [
+        ("4294967296", true),
+        ("-128", true),
+        ("1", false),
+        ("broken", false),
+    ] {
         let data = Tag::compound([
             ("DataVersion", Tag::Int(DATA_VERSION)),
             ("MaxlessOrigin", Tag::String(origin.into())),
