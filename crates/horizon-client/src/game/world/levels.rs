@@ -578,6 +578,7 @@ pub(super) struct Levels {
     /// Active secondary Overworld windows. Each owns disjoint slabs.
     pub(super) maxless_windows: HashMap<Dim, horizon_client::maxless::Window>,
     frame_sky: frame_sky::Projection,
+    pub(super) maxless_events: horizon_client::maxless::storage::BlockEvents,
     /// One final destination per connection. Concurrent commands and deaths
     /// share one assignment, so no player observes a temporary empty level.
     pub(super) maxless_trips: std::collections::BTreeMap<u32, super::maxless_game::Trip>,
@@ -721,6 +722,7 @@ impl Levels {
         self.parked.clear();
         self.clear_maxless_slots();
         self.frame_sky = Default::default();
+        self.maxless_events = Default::default();
         self.maxless_trips.clear();
         self.maxless_respawns.clear();
         self.maxless_portals.clear();
@@ -1876,7 +1878,9 @@ impl Game<'_> {
         }
         // The levels mods asked to open or close: now that no level is in the middle of a tick.
         self.apply_runtime_levels();
-        if server && running == Some(true) && self.level.maxless.is_some() {
+        // /tick freeze still lets players and their mounts travel. A pause
+        // or a held server pass has no running state and stays untouched.
+        if server && running.is_some() && self.level.maxless.is_some() {
             horizon_client::spans::time("tick_maxless", || self.tick_maxless())?;
             horizon_client::spans::time("tick_frame_sky", || self.tick_frame_sky())?;
         }
@@ -2418,10 +2422,14 @@ impl Game<'_> {
         self.enter_level(back)?;
         // The level leaves memory after its save: its failed entity reads are
         // forgotten with it, not carried into a later open of the level.
-        if let Some(parked) = self.levels.parked.get(&dim) {
+        if let Some(mut parked) = self.levels.parked.remove(&dim) {
             parked.save.clear_failed_entity_reads();
+            if let Some(store) = parked.save.maxless_store() {
+                self.levels
+                    .maxless_events
+                    .park(store, &mut parked.block_ticks);
+            }
         }
-        self.levels.parked.remove(&dim);
         if let Some(census) = census {
             self.publish_provenance_census(horizon_core::provenance::Pass::Unload, &census);
         }

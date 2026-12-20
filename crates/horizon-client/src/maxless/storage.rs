@@ -25,6 +25,8 @@ use std::{
 
 mod address;
 mod adjacent;
+mod events;
+pub use events::BlockEvents;
 #[cfg(test)]
 mod native_tests;
 mod page;

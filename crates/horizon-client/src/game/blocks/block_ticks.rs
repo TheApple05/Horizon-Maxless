@@ -491,6 +491,13 @@ impl Game<'_> {
         let sent = self.lan_broadcast_changes();
         laps.lap("tb_broadcast");
         self.save_chunks_eagerly();
+        if self.world.vertical_window
+            && let Some(store) = self.save.maxless_store()
+        {
+            self.levels
+                .maxless_events
+                .resume(store, &mut self.block_ticks);
+        }
         if !self.block_ticks.block_events.is_empty() {
             self.with_level(|b, level, ticks| {
                 b.run_block_events(level, ticks);

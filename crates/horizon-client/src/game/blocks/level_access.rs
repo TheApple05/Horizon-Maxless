@@ -1215,9 +1215,13 @@ impl LevelAccess for GameLevel<'_> {
         )
         .unwrap_or(false)
     }
-    /// `ServerLevel.shouldTickBlocksAt`: only the block-ticking ticket range.
+    /// Maxless can restore an event before its replacement chunks arrive.
+    /// Don't run a piston against the temporary air of an unloaded neighbor.
     fn should_tick_blocks_at(&self, chunk: horizon_core::position::ChunkPos) -> bool {
         self.tickets.block_ticking(chunk.x, chunk.z)
+            && (!self.world.vertical_window
+                || (ticking_chunk(self.world, chunk.x, chunk.z)
+                    && !self.world.entities_pending.contains(&(chunk.x, chunk.z))))
     }
     /// `ServerLevel.isPositionTickingWithEntitiesLoaded`: block ticking, a
     /// ticking chunk, and its entities loaded.

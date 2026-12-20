@@ -13,6 +13,58 @@ fn open(dir: &TempDir, origin: impl Into<BigInt>) -> Store {
     Store::with_generator(dir.path(), origin.into(), empty_column).unwrap()
 }
 
+#[test]
+fn maxless_block_events_wait_for_their_exact_sections_and_preserve_order_across_pages() {
+    use horizon_core::position::BlockPos;
+    use horizon_world::level::{BlockEventData, BlockId, Ticks};
+    let dir = create();
+    let anchor = (BigInt::from(1) << 65_536usize) - 128i32;
+    let event = |y| BlockEventData {
+        pos: BlockPos::new(8, y, -4),
+        block: BlockId(19),
+        param_a: 1,
+        param_b: 5,
+        note_override: Some((1, 7)),
+    };
+    let mut pending = BlockEvents::default();
+    let mut ticks = Ticks::new(0);
+    for y in [447, -177, 272, -178, 0, -176, -192] {
+        assert!(ticks.queue_block_event(event(y)));
+    }
+    pending.park(&open(&dir, anchor.clone()), &mut ticks);
+    assert!(ticks.block_events.is_empty());
+    // A matching low word or the opposite sign is insufficient.
+    for origin in [-&anchor, &anchor + 65_536] {
+        pending.resume(&open(&dir, origin), &mut ticks);
+        assert!(ticks.block_events.is_empty());
+    }
+    let upper = open(&dir, &anchor + 16);
+    ticks.queue_block_event(event(256));
+    ticks.queue_block_event(event(40));
+    // Another frozen retirement, including one duplicate and one new event.
+    pending.park(&upper, &mut ticks);
+    ticks.queue_block_event(event(-16));
+    ticks.queue_block_event(event(43));
+    pending.resume(&upper, &mut ticks);
+    assert_eq!(
+        ticks.block_events.iter().copied().collect::<Vec<_>>(),
+        [431, 256, -16, -192, 40, 43].map(event)
+    );
+    // The lower writer takes the rest of the shared physical page.
+    let mut lower = Ticks::new(0);
+    pending.resume(&open(&dir, &anchor - 624), &mut lower);
+    assert_eq!(
+        lower.block_events.iter().copied().collect::<Vec<_>>(),
+        [447, 446, 432].map(event)
+    );
+    pending.resume(&upper, &mut lower);
+    assert_eq!(lower.block_events.len(), 3);
+    for y in [447, 446, 432] {
+        assert_eq!(lower.pop_block_event(), Some(event(y)));
+    }
+    assert!(lower.queue_block_event(event(447)));
+}
+
 fn root(entries: impl IntoIterator<Item = (&'static str, Tag)>) -> NamedTag {
     NamedTag {
         name: "".into(),

@@ -1106,6 +1106,11 @@ impl Game<'_> {
         self.remember_retiring_sky();
         // The primary owns the logical Overworld's last sleep announcement.
         let sleep_seen = self.sleep_seen;
+        if let Some(store) = self.save.maxless_store() {
+            self.levels
+                .maxless_events
+                .park(store, &mut self.block_ticks);
+        }
         self.swap_level(&mut fresh);
         self.sleep_seen = sleep_seen;
         // This replaces the data of an already-open dimension. There is no
