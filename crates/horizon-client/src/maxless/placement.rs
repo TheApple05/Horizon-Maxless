@@ -301,6 +301,8 @@ fn preferred_shift(y: i32, bounds: Option<(i32, i32)>) -> i32 {
 
 pub struct Plan {
     pub origins: Vec<BigInt>,
+    /// Foot blocks in their chosen windows, in the input order.
+    pub local: Vec<i32>,
     minimum: i32,
 }
 
@@ -316,6 +318,20 @@ impl Plan {
                 self.origins.len(),
                 local.map(depth).min().unwrap_or(0),
             )
+    }
+}
+
+/// One placed player in a writable window, without commands or reserved
+/// writers. The preferred shift centers the player and incurs no change
+/// cost. If an encoding edge prevents centering, clipping gives the unique
+/// greatest margin. Either way the full solver chooses this same window.
+pub(super) fn solo_step(origin: &BigInt, y: i32) -> Plan {
+    let shift = preferred_shift(y, shift_limits(origin));
+    let local = y - shift;
+    Plan {
+        origins: vec![origin + shift],
+        local: vec![local],
+        minimum: depth(local).min(TARGET),
     }
 }
 
@@ -346,6 +362,7 @@ fn search(positions: &[(BigInt, BigInt)], writable: bool, fixed: usize) -> Optio
     if positions.is_empty() {
         return Some(Plan {
             origins: Vec::new(),
+            local: Vec::new(),
             minimum: 0,
         });
     }
@@ -405,12 +422,16 @@ fn search(positions: &[(BigInt, BigInt)], writable: bool, fixed: usize) -> Optio
     }
     let mut k = winner(&path?).expect("first pass has a witness");
     let mut answer = vec![BigInt::default(); players.len()];
+    let mut local = vec![0; players.len()];
     for (player, row) in players.into_iter().zip(predecessors).rev() {
-        answer[player.index] = player.top - k as i32 * SLAB_HEIGHT;
+        let offset = k as i32 * SLAB_HEIGHT;
+        local[player.index] = player.choices.first + offset;
+        answer[player.index] = player.top - offset;
         k = usize::from(row[k]);
     }
     Some(Plan {
         origins: answer,
+        local,
         minimum,
     })
 }
@@ -424,8 +445,10 @@ mod tests {
             .iter()
             .map(|&y| (offset + y, offset.clone()))
             .collect();
-        let origins = arrange(&points).origins;
-        for ((height, _), origin) in points.iter().zip(&origins) {
+        let plan = arrange(&points);
+        let origins = plan.origins;
+        for (((height, _), origin), local) in points.iter().zip(&origins).zip(plan.local) {
+            assert_eq!(&(origin + local), height);
             assert_eq!(origin % SLAB_HEIGHT, BigInt::default());
             let local = i32::try_from(height - origin).unwrap();
             assert!((-192..448).contains(&local));

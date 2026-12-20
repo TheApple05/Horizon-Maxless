@@ -100,6 +100,44 @@ fn last_writable_windows_accept_the_whole_interval_and_allow_turning_back() {
 }
 
 #[test]
+fn maxless_solo_steps_match_the_full_planner_and_signed_local_translation() {
+    let mut frame = Window::new(Settings::default()).unwrap();
+    let high = BigInt::from(1u8) << (8 * ADDRESS_BYTES - 1);
+    let (first, last) = storage_edges(&high).unwrap();
+    let verify = |frame: &Window, local: i32| {
+        let absolute = &frame.origin + local;
+        let feet = f64::from(local) + 0.875;
+        let preferred = frame
+            .recenter(feet)
+            .map_or_else(|| frame.origin.clone(), |p| p.0);
+        let expected = placement::arrange_writable(&[(absolute, preferred)]).unwrap();
+        let direct = frame.solo_step(local).unwrap();
+        assert_eq!(direct.origins, expected.origins);
+        assert_eq!(direct.local, expected.local);
+        let delta = i32::try_from(&frame.origin - &direct.origins[0]).unwrap();
+        assert_eq!(direct.local[0] - local, delta);
+    };
+    for origin in [
+        BigInt::ZERO,
+        (-16).into(),
+        (BigInt::from(1u8) << 207usize) + 112,
+    ] {
+        frame.origin = origin;
+        assert!(frame.solo_step(-193).is_none());
+        assert!(frame.solo_step(448).is_none());
+        for y in SHAPE.min_y..SHAPE.max_y() {
+            verify(&frame, y);
+        }
+    }
+    for origin in [first.clone(), first + 48, last - 32, last.clone()] {
+        frame.origin = origin;
+        for y in [-192, 31, 224, 447] {
+            verify(&frame, y);
+        }
+    }
+}
+
+#[test]
 fn maxless_tight_live_writers_require_the_full_winning_path() {
     let mut frame = Window::new(Settings::default()).unwrap();
     let base = -(BigInt::from(1u8) << 513usize);

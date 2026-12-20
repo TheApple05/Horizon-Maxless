@@ -615,6 +615,7 @@ impl Game<'_> {
         }
         let mut occupants = Vec::new();
         let mut points = Vec::new();
+        let mut direct = None;
         for guest in host.hub.guests.iter() {
             let Some(old) = &guest.maxless_origin else {
                 continue;
@@ -643,15 +644,28 @@ impl Game<'_> {
                 return Err("Invalid local Maxless player position".into());
             }
             let ground = y.floor();
-            let absolute = origin + ground as i64;
-            let preference = if command.is_none() && guest.placed {
-                frame
-                    .recenter(y)
-                    .map_or_else(|| origin.clone(), |(base, _)| base)
-            } else {
-                origin.clone()
-            };
-            points.push((absolute, preference));
+            if keep
+                && guest.placed
+                && host.hub.guests.len() == 1
+                && requested.is_empty()
+                && dim == Dim::Overworld
+                && self.levels.maxless_windows.is_empty()
+                && !self.vehicle_waits_in(dim)
+                && origin == &frame.origin
+            {
+                direct = frame.solo_step(ground as i32);
+            }
+            if direct.is_none() {
+                let absolute = origin + ground as i64;
+                let preference = if command.is_none() && guest.placed {
+                    frame
+                        .recenter(y)
+                        .map_or_else(|| origin.clone(), |(base, _)| base)
+                } else {
+                    origin.clone()
+                };
+                points.push((absolute, preference));
+            }
             occupants.push(Occupant {
                 conn: guest.conn,
                 position,
@@ -680,7 +694,7 @@ impl Game<'_> {
         // On a mounted departure the player changes dimensions before
         // the vehicle tree. Keep that exact writer and slot until the
         // destination is ready. Other players can still move and join.
-        let fixed = points.len();
+        let fixed = points.len() + usize::from(direct.is_some());
         for dim in
             std::iter::once(Dim::Overworld).chain(self.levels.maxless_windows.keys().copied())
         {
@@ -690,7 +704,10 @@ impl Game<'_> {
                 points.push((&frame.origin + 128i32, frame.origin.clone()));
             }
         }
-        let plan = if points.len() == fixed {
+        let plan = if let Some(plan) = direct {
+            debug_assert!(points.is_empty());
+            plan
+        } else if points.len() == fixed {
             maxless::placement::arrange_writable(&points)
                 .ok_or("No writable Maxless window covers the requested positions")?
         } else if let Some(plan) = maxless::placement::arrange_with_reservations(&points, fixed) {
@@ -698,6 +715,7 @@ impl Game<'_> {
         } else {
             return Ok(false);
         };
+        drop(points);
         // Keep only complete, already valid assignments. A new connection,
         // portal, clamp, respawn or teleport always gets a fresh placement.
         if occupants.len() == plan.origins.len()
@@ -822,9 +840,13 @@ impl Game<'_> {
         // Capture seats for every rider before any rocket tree leaves its
         // source. Exactly one writer must own each in-flight boost.
         let mut boosts = self.take_maxless_boosts(gliding, &staying)?;
-        let assignments = self.assign_maxless_windows(&origins, &occupants, promote)?;
+        let targets = self.assign_maxless_windows(&origins, &occupants, promote)?;
         let mut moved_beds = std::collections::HashMap::new();
-        for ((guest, (y, _)), origin) in occupants.into_iter().zip(points).zip(origins) {
+        for ((guest, local), (origin, target)) in occupants
+            .into_iter()
+            .zip(plan.local)
+            .zip(origins.into_iter().zip(targets))
+        {
             let Occupant {
                 conn,
                 mut position,
@@ -835,7 +857,6 @@ impl Game<'_> {
                 dim,
                 old,
             } = guest;
-            let target = assignments[&origin];
             if let Some(tree) = vehicles.remove(&conn)
                 && let Some(host) = self.lan.as_mut()
             {
@@ -845,13 +866,14 @@ impl Game<'_> {
                     }
                 });
             }
-            position[1] = f64::from(i32::try_from(y - &origin)?) + fraction;
+            // The same physical foot block has two local coordinates.
+            // Their difference is exactly old_origin - new_origin for a
+            // continuous move. Both are within the validated local range.
+            let shift = keep.then(|| local - position[1].floor() as i32);
+            position[1] = f64::from(local) + fraction;
             if placed && keep && origin == old && target == dim {
                 continue;
             }
-            // Only a continuous move is a bounded translation. A command
-            // can put the two origins arbitrarily far apart.
-            let shift = keep.then(|| i32::try_from(&old - &origin)).transpose()?;
             if let Some(delta) = shift
                 && (delta != 0 || dim != target)
                 && let Some(host) = self.lan.as_mut()
@@ -945,17 +967,25 @@ impl Game<'_> {
         origins: &[BigInt],
         occupants: &[Occupant],
         promote: Option<&BigInt>,
-    ) -> Result<std::collections::BTreeMap<BigInt, Dim>> {
+    ) -> Result<Vec<Dim>> {
+        // Borrow the input addresses while assigning their slots, then
+        // return just the slot indices. A key can be a full MiB.
         let mut assigned = std::collections::BTreeMap::new();
-        let Some(main) = &self.level.maxless else {
-            return Ok(assigned);
-        };
-        let primary = promote.unwrap_or(&main.origin).clone();
-        assigned.insert(primary.clone(), Dim::Overworld);
+        let main = self
+            .level
+            .maxless
+            .as_ref()
+            .ok_or("Missing Maxless settings")?;
+        let primary = promote.unwrap_or(&main.origin);
+        if let Some(origin) = origins.iter().find(|&origin| origin == primary) {
+            assigned.insert(origin, Dim::Overworld);
+        }
         let mut close = Vec::new();
         for (&dim, window) in &self.levels.maxless_windows {
-            if window.origin != primary && origins.contains(&window.origin) {
-                assigned.insert(window.origin.clone(), dim);
+            if &window.origin != primary
+                && let Some(origin) = origins.iter().find(|&origin| origin == &window.origin)
+            {
+                assigned.insert(origin, dim);
             } else {
                 close.push(dim);
             }
@@ -972,17 +1002,12 @@ impl Game<'_> {
             }
             unregister_slot(dim);
         }
-        if self
-            .level
-            .maxless
-            .as_ref()
-            .is_some_and(|f| f.origin != primary)
-        {
+        if let Some(primary) = promote {
             let centers: Vec<_> = occupants
                 .iter()
                 .zip(origins)
                 .filter(|(guest, origin)| {
-                    guest.placed && guest.dim == Dim::Overworld && *origin == &primary
+                    guest.placed && guest.dim == Dim::Overworld && *origin == primary
                 })
                 .map(|(guest, _)| {
                     (
@@ -991,12 +1016,14 @@ impl Game<'_> {
                     )
                 })
                 .collect();
-            self.replace_maxless_window(&primary, &centers)?;
+            self.replace_maxless_window(primary, &centers)?;
         }
         let overworld = DimensionFacts::of_level(horizon_core::LevelKey::OVERWORLD);
         let mut slot = 0usize;
+        let mut targets = Vec::with_capacity(origins.len());
         for origin in origins {
-            if assigned.contains_key(origin) {
+            if let Some(&dim) = assigned.get(origin) {
+                targets.push(dim);
                 continue;
             }
             let id = loop {
@@ -1006,12 +1033,12 @@ impl Game<'_> {
                     break name;
                 }
             };
-            let mut frame = self
+            let frame = self
                 .level
                 .maxless
-                .clone()
-                .ok_or("Missing Maxless settings")?;
-            frame.origin.clone_from(origin);
+                .as_ref()
+                .ok_or("Missing Maxless settings")?
+                .with_origin(origin);
             let dim = register_slot(&id, overworld)?;
             self.levels.maxless_windows.insert(dim, frame);
             if let Err(why) = self.enter_level(dim) {
@@ -1019,10 +1046,11 @@ impl Game<'_> {
                 unregister_slot(dim);
                 return Err(why);
             }
-            assigned.insert(origin.clone(), dim);
+            assigned.insert(origin, dim);
+            targets.push(dim);
         }
         self.retarget_maxless_pearls();
-        Ok(assigned)
+        Ok(targets)
     }
 
     /// Prefer each player's feet before increasingly distant rings. Cap the
@@ -1061,12 +1089,12 @@ impl Game<'_> {
     }
 
     fn replace_maxless_window(&mut self, origin: &BigInt, centers: &[(i32, i32)]) -> Result<()> {
-        let mut next = self
+        let next = self
             .level
             .maxless
-            .clone()
-            .ok_or("Missing Maxless settings")?;
-        next.origin.clone_from(origin);
+            .as_ref()
+            .ok_or("Missing Maxless settings")?
+            .with_origin(origin);
         let started = std::time::Instant::now();
         // Finish pending writes, including entities and scheduled ticks, before
         // the next set of workers can read the overlapping slabs.

@@ -432,6 +432,25 @@ impl Window {
         true
     }
 
+    /// Copy immutable world data without first duplicating the outgoing
+    /// address. The caller has already admitted the replacement origin.
+    pub fn with_origin(&self, origin: &BigInt) -> Self {
+        Self {
+            world_id: self.world_id,
+            origin: origin.clone(),
+            spawn_origin: self.spawn_origin.clone(),
+            settings: self.settings.clone(),
+        }
+    }
+
+    /// Plan an ordinary solo step directly from a resident foot block.
+    /// The caller has already excluded corrections, trips and reservations.
+    pub fn solo_step(&self, local: i32) -> Option<placement::Plan> {
+        SHAPE
+            .contains_y(local)
+            .then(|| placement::solo_step(&self.origin, local))
+    }
+
     /// Every point in the center band is at least 224 blocks from a window
     /// edge. Hysteresis lets the player reverse direction without thrashing.
     pub fn recenter(&self, local: f64) -> Option<(BigInt, f64)> {
