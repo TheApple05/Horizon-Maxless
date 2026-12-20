@@ -168,23 +168,15 @@ impl Game<'_> {
                 }
                 None => Held::Gone,
             },
-            Holder::Knot(pos) => {
-                let name = self
-                    .res
-                    .facts()
-                    .get(self.world.block(pos[0], pos[1], pos[2]));
-                let fence = self
-                    .res
+            Holder::Knot(pos) => leash::attached_knot(&self.world, pos, |state| {
+                let name = self.res.facts().get(state);
+                self.res
                     .items()
                     .block_tags
                     .get("minecraft:fences")
-                    .is_some_and(|s| s.contains(&*name.name));
-                if fence {
-                    Held::At(leash::knot_state(pos), false)
-                } else {
-                    Held::Gone
-                }
-            }
+                    .is_some_and(|s| s.contains(&*name.name))
+            })
+            .map_or(Held::Gone, |state| Held::At(state, false)),
         }
     }
 
