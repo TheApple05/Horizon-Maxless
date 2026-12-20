@@ -476,7 +476,9 @@ impl Game<'_> {
     /// A `clone` level argument, when it names one.
     fn clone_level(&self, ctx: &Context, name: &str) -> Option<Dim> {
         match ctx.get(name) {
-            Some(Arg::Resource(id)) => Some(Dim::from_id(id)),
+            Some(Arg::Resource(id)) => self
+                .levels
+                .command_dimension(self.source_dim(), Dim::from_id(id)),
             _ => None,
         }
     }

@@ -175,6 +175,94 @@ mod tests {
     }
 
     #[test]
+    fn execute_forks_cannot_reuse_another_players_local_y() {
+        let d = dispatcher();
+        let (low, high) = (registry("0"), registry(HIGH));
+        for (caller, other, input) in [
+            (&low, &high, "execute at B run setblock 1 85 0 stone"),
+            (
+                &high,
+                &low,
+                "execute at A run setblock 1 18446744073709551701 0 stone",
+            ),
+            (
+                &low,
+                &high,
+                "execute at B run execute as @s run fill 1 ~ 0 2 85 0 stone",
+            ),
+            (
+                &low,
+                &high,
+                "execute at B run clone from the_nether 1 85 0 2 85 0 to overworld 3 85 0",
+            ),
+            (&low, &high, "execute at B run kill @e[y=85.5,dy=2]"),
+            (&low, &high, "execute at B run summon pig 1 85.125 0"),
+        ] {
+            let parsed = d.parse(input, caller);
+            assert!(parsed.is_valid(), "{input}: {:?}", parsed.error());
+            let leaf = parsed.context.last_child();
+            assert!(d.bind_vertical(leaf, input, caller).is_ok(), "{input}");
+            let error = d.bind_vertical(leaf, input, other).unwrap_err();
+            assert_eq!(error.key, "argument.pos.outofworld", "{input}");
+        }
+    }
+
+    #[test]
+    fn execute_modifiers_validate_their_own_absolute_positions() {
+        let d = dispatcher();
+        let (low, high) = (registry("0"), registry(HIGH));
+        for modifier in [
+            "positioned 1 85 0",
+            "if block 1 85 0 stone",
+            "store result block 1 85 0 value int 1",
+            "as @a[y=85,dy=1]",
+        ] {
+            let line = format!("execute at B {modifier} run setblock 1 ~ 0 stone");
+            let parsed = d.parse(&line, &low);
+            assert!(parsed.is_valid(), "{line}: {:?}", parsed.error());
+            let stage = std::iter::successors(Some(&parsed.context), |c| c.child.as_deref())
+                .find(|c| c.has(modifier.split_ascii_whitespace().next().unwrap()))
+                .unwrap();
+            assert_eq!(
+                d.bind_vertical(stage, &line, &high).unwrap_err().key,
+                "argument.pos.outofworld",
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
+    fn rebinding_uses_the_lexical_y_and_leaves_offsets_and_teleports_alone() {
+        let d = dispatcher();
+        let (low, high) = (registry("0"), registry(HIGH));
+        let input = "execute at B run summon pig ~ 85.125 ~";
+        let parsed = d.parse(input, &low);
+        let leaf = parsed.context.last_child();
+        let bound = d.bind_vertical(leaf, input, &registry("128")).unwrap();
+        let Some(Arg::Coords(position)) = bound.get("pos") else {
+            panic!("missing summoned position");
+        };
+        assert_eq!(
+            position.position([4.0, 0.0, 8.0], [0.0; 2]),
+            [4.0, -42.875, 8.0]
+        );
+        assert!(d.bind_vertical(leaf, "", &high).is_err());
+        for line in [
+            "execute at B run setblock 1 ~-1 0 stone",
+            "execute at B run setblock ^1 ^2 ^3 stone",
+            "execute at B run tp @s 1 85 0",
+            "execute at B run teleport 1 85 0",
+        ] {
+            let parsed = d.parse(line, &low);
+            assert!(parsed.is_valid(), "{line}: {:?}", parsed.error());
+            let leaf = parsed.context.last_child();
+            let rebound = d.bind_vertical(leaf, line, &high).unwrap();
+            assert_eq!(rebound.get("pos"), leaf.get("pos"));
+            assert_eq!(rebound.get("location"), leaf.get("location"));
+        }
+    }
+
+    #[test]
     fn teleport_keeps_its_original_destination_token() {
         let reg = registry(HIGH);
         for prefix in ["tp", "teleport @s", "execute as @s run tp @s"] {

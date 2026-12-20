@@ -87,6 +87,8 @@ pub(in crate::game) struct StoreEntry {
     /// `store result` (true) or `store success`.
     result: bool,
     target: StoreTarget,
+    /// A later `at` can change which Overworld slot owns the same local XYZ.
+    block_level: Option<Dim>,
     parent: Option<u32>,
 }
 /// Command execution state shared across nested commands and functions.
@@ -596,11 +598,32 @@ impl Game<'_> {
             }
         }
     }
+    /// Each execute fork runs with its own level in place. The first parse
+    /// belonged to the caller, whose local Y can mean a different block here.
+    fn vertical_arguments<'a>(&self, ctx: &'a Context) -> R<std::borrow::Cow<'a, Context>> {
+        if self.level.maxless.is_none() {
+            return Ok(std::borrow::Cow::Borrowed(ctx));
+        }
+        if self.command_source.is_some_and(|s| s.dimension != self.dim) {
+            return Err(err("argument.pos.unloaded", &[]));
+        }
+        self.ui.dispatcher.0.bind_vertical(
+            ctx,
+            self.exec
+                .native_command_input
+                .as_deref()
+                .unwrap_or_default(),
+            &self.ui.registries,
+        )
+    }
+
     /// Run a leaf command and report its outcome to the `store` callbacks.
     pub(in crate::game) fn run_leaf(&mut self, id: &str, ctx: &Context) -> R<i32> {
         self.exec.callback = None;
         let store = self.command_source.and_then(|s| s.store);
-        let result = self.execute_command(id, ctx);
+        let result = self
+            .vertical_arguments(ctx)
+            .and_then(|bound| self.execute_command(id, &bound));
         let custom = self.exec.callback.take();
         let outcome = match (&result, custom) {
             (_, Some(c)) => c,
@@ -647,7 +670,20 @@ impl Game<'_> {
     pub(in crate::game) fn store_chain(&mut self, chain: &[StoreEntry], success: bool, value: i32) {
         for e in chain {
             let v = if e.result { value } else { i32::from(success) };
+            let back = if let Some(dim) = e.block_level
+                && dim != self.dim
+            {
+                let Some(back) = self.enter_command_level(dim) else {
+                    continue;
+                };
+                Some(back)
+            } else {
+                None
+            };
             self.store_value(&e.target, v);
+            if let Some(back) = back {
+                self.enter_command_level(back);
+            }
         }
     }
     /// The `store` results `held` of a command this game also sent to other regions (the answers it is owed are
@@ -983,6 +1019,8 @@ impl Game<'_> {
 
     /// The sources one modifier produces from `s`.
     fn modify(&mut self, word: &str, c: &Context, s: Source) -> R<Vec<Source>> {
+        let bound = self.vertical_arguments(c)?;
+        let c = bound.as_ref();
         let targets = |g: &mut Self| -> R<Vec<Target>> {
             // An empty selection forks to nothing rather than failing.
             match c.get("targets") {
@@ -1019,11 +1057,23 @@ impl Game<'_> {
                 .into_iter()
                 .filter_map(|t| {
                     // withPosition keeps the anchor (only `positioned <pos>`
-                    // resets it to the feet).
-                    Some(Source {
+                    // resets it to the feet). The same public Overworld
+                    // position must follow its owning simulation slot.
+                    let mut positioned = Source {
                         pos: self.target_position(t)?,
                         ..s
-                    })
+                    };
+                    if self.level.maxless.is_some() {
+                        let level = self.target_level(t);
+                        if level != s.dimension
+                            && self.levels.command_dimension_id(level)
+                                == self.levels.command_dimension_id(s.dimension)
+                        {
+                            positioned.dimension = level;
+                            positioned.level = Some(level);
+                        }
+                    }
+                    Some(positioned)
                 })
                 .collect(),
             "positioned" if c.has("over") => {
@@ -1110,7 +1160,10 @@ impl Game<'_> {
                 if !Dim::exists(dim) {
                     return Err(err("argument.dimension.invalid", &[dim]));
                 }
-                let dimension = Dim::from_id(dim);
+                let dimension = self
+                    .levels
+                    .command_dimension(s.dimension, Dim::from_id(dim))
+                    .ok_or_else(|| err("argument.dimension.invalid", &[dim]))?;
                 let scale = horizon_world::dimension_type::DimensionFacts::teleportation_scale(
                     self.dimension_type_of(s.dimension),
                     self.dimension_type_of(dimension),
@@ -1460,6 +1513,9 @@ impl Game<'_> {
         };
         self.exec.stores.push(StoreEntry {
             result,
+            block_level: (self.level.maxless.is_some()
+                && matches!(target, StoreTarget::Data(DataRef::Block(_), ..)))
+            .then_some(self.dim),
             target,
             parent: s.store,
         });
@@ -1489,6 +1545,8 @@ impl Game<'_> {
     /// Whether the source stays for `if`/`unless` (`want`), and the count the
     /// numeric conditions report.
     fn condition(&mut self, c: &Context, want: bool) -> R<(bool, i32)> {
+        let bound = self.vertical_arguments(c)?;
+        let c = bound.as_ref();
         if c.has("function") {
             return self.condition_function(c, want);
         }
@@ -1563,7 +1621,7 @@ impl Game<'_> {
         if c.has("dimension") {
             let dimension = self.command_source.map_or(self.dim, |s| s.dimension);
             return Ok(flag(matches!(c.get("dimension"), Some(Arg::Resource(d))
-                if d.as_str() == dimension.id())));
+                if d.as_str() == self.levels.command_dimension_id(dimension))));
         }
         if c.has("block") {
             let p = self.block_pos_arg(c, "pos")?;
@@ -1771,6 +1829,36 @@ mod execute_facing_tests;
 mod tests {
     use super::is_player_in_place;
     use horizon_client::lan::playerdata::ints_uuid;
+
+    #[test]
+    fn maxless_public_overworld_resolves_to_each_callers_own_slot() {
+        use crate::game::{Dim, levels::Levels};
+        use horizon_client::maxless::Window;
+        let slot = Dim::Extra(mod_api::__private::dimension_key(
+            "maxless:frame/4000000002",
+        ));
+        let mut levels = Levels::default();
+        levels
+            .maxless_windows
+            .insert(slot, Window::new(Default::default()).unwrap());
+        assert_eq!(levels.command_dimension_id(slot), "minecraft:overworld");
+        assert_eq!(levels.command_dimension(slot, Dim::Overworld), Some(slot));
+        assert_eq!(
+            levels.command_dimension(slot, Dim::Nether),
+            Some(Dim::Nether)
+        );
+        assert_eq!(
+            levels.command_dimension(Dim::Overworld, Dim::Overworld),
+            Some(Dim::Overworld)
+        );
+        assert_eq!(levels.command_dimension(Dim::Overworld, slot), None);
+        levels.maxless_windows.clear();
+        assert_eq!(
+            levels.command_dimension(slot, Dim::Overworld),
+            Some(Dim::Overworld)
+        );
+        assert_eq!(levels.command_dimension(Dim::Overworld, slot), Some(slot));
+    }
 
     const OWNER: [i32; 4] = [0, 0, 0, 12];
     const GUEST: [i32; 4] = [0, 0, 0, 13];
