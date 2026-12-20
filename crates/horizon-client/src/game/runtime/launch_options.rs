@@ -539,9 +539,19 @@ mod tests {
         assert_eq!(maxless.world.as_deref(), Some("Maxless"));
         assert_eq!(maxless.maxless, Some(Default::default()));
         let chosen = parse(&[
-            "--world", "Vertical", "--maxless-floor", "-18446744073709551616",
-            "--maxless-ceiling", "4096", "--maxless-spacing", "512",
-        ]).unwrap().unwrap().maxless.unwrap();
+            "--world",
+            "Vertical",
+            "--maxless-floor",
+            "-18446744073709551616",
+            "--maxless-ceiling",
+            "4096",
+            "--maxless-spacing",
+            "512",
+        ])
+        .unwrap()
+        .unwrap()
+        .maxless
+        .unwrap();
         assert_eq!(chosen.floor.unwrap().to_string(), "-18446744073709551616");
         assert_eq!(chosen.ceiling, Some(4096.into()));
         assert_eq!(chosen.spacing, 512);

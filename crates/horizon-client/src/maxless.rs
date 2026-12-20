@@ -312,7 +312,13 @@ pub fn global_y(origin: &BigInt, local: f64, decimals: usize) -> String {
 /// the sky must not show through the fog or through spectator camera clipping.
 pub fn sky_visibility(origin: &BigInt, local: f64) -> f32 {
     let y = origin.to_i32().map_or_else(
-        || if origin.sign() == num_bigint::Sign::Minus { -256.0 } else { 256.0 },
+        || {
+            if origin.sign() == num_bigint::Sign::Minus {
+                -256.0
+            } else {
+                256.0
+            }
+        },
         |whole| f64::from(whole) + local,
     );
     ((y + 128.0) / 128.0).clamp(0.0, 1.0) as f32
@@ -331,7 +337,10 @@ pub fn cloud_deck(origin: &BigInt, local: f64, base: f32) -> (f32, f32) {
     }
     let phase = if origin.bit(7) { 128.0 } else { 0.0 };
     let delta = (base - phase - local + 128.0).rem_euclid(256.0) - 128.0;
-    ((local + delta) as f32, ((128.0 - delta.abs()) / 20.0).clamp(0.0, 1.0) as f32)
+    (
+        (local + delta) as f32,
+        ((128.0 - delta.abs()) / 20.0).clamp(0.0, 1.0) as f32,
+    )
 }
 
 #[cfg(test)]

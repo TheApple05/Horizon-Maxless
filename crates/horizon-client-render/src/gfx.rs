@@ -303,7 +303,6 @@ pub use prepared_model::{
     test_prepared_generation,
 };
 mod block_entity_positions;
-mod vertical_shift;
 #[cfg(test)]
 mod inter_stage_tests;
 #[cfg(test)]

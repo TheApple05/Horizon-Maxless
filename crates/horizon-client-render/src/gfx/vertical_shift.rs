@@ -14,7 +14,10 @@ fn destination((x, sy, z): SectionKey, stride: i32, count: i32) -> Option<Sectio
 }
 
 fn shifted(entries: &[([i32; 3], u32)], delta: i32) -> Vec<([i32; 3], u32)> {
-    entries.iter().map(|&([x, y, z], id)| ([x, y - delta, z], id)).collect()
+    entries
+        .iter()
+        .map(|&([x, y, z], id)| ([x, y - delta, z], id))
+        .collect()
 }
 
 impl Renderer {
@@ -30,32 +33,49 @@ impl Renderer {
         // Scene capture requires CPU copies with the original key layout.
         // A capture or an unaligned delta takes the ordinary rebuild path.
         let count = self.layout.sections() as i32;
-        if delta == 0 || delta % 16 != 0 || delta.unsigned_abs() >= count as u32 * 16
+        if delta == 0
+            || delta % 16 != 0
+            || delta.unsigned_abs() >= count as u32 * 16
             || self.capture_copies.is_some()
         {
             self.remove_columns(gone.iter().copied());
             return;
         }
         let stride = delta / 16;
-        let keys: Vec<_> = self.sections.iter().filter_map(|(old, section, bounds)| {
-            let column = (old.0, old.2);
-            if section.leaving.is_some() || !gone.contains(&column) || !retained.contains(&column) {
-                return None;
-            }
-            Some((old, destination(old, stride, count)?, bounds))
-        }).collect();
+        let keys: Vec<_> = self
+            .sections
+            .iter()
+            .filter_map(|(old, section, bounds)| {
+                let column = (old.0, old.2);
+                if section.leaving.is_some()
+                    || !gone.contains(&column)
+                    || !retained.contains(&column)
+                {
+                    return None;
+                }
+                Some((old, destination(old, stride, count)?, bounds))
+            })
+            .collect();
 
         // Detach everything before re-inserting any key. An upward shift
         // often reuses the very same keys a lower slab previously occupied.
         let mut moved = Vec::with_capacity(keys.len());
         for (old, new, bounds) in keys {
-            let Some(mut section) = self.sections.remove(old) else { continue };
+            let Some(mut section) = self.sections.remove(old) else {
+                continue;
+            };
             if let (Some(gpu), Some(id)) = (&mut self.gpu_culling, section.gpu_id.take()) {
                 gpu.records.remove(id);
             }
             self.ray_mark(old);
-            let entities = self.block_entities.get(&old).map_or_else(Vec::new, |v| shifted(v, delta));
-            let lights = self.light_blocks.get(&old).map_or_else(Vec::new, |v| shifted(v, delta));
+            let entities = self
+                .block_entities
+                .get(&old)
+                .map_or_else(Vec::new, |v| shifted(v, delta));
+            let lights = self
+                .light_blocks
+                .get(&old)
+                .map_or_else(Vec::new, |v| shifted(v, delta));
             let visibility = self.occlusion.section_visibility(old);
             moved.push((new, section, bounds, entities, lights, visibility));
         }

@@ -3586,7 +3586,11 @@ impl Streaming {
         for (x, sy, z) in changed.sections() {
             // A frame's light is derived. Notify viewers and remesh as usual,
             // without persisting untouched terrain just because light crossed it.
-            if world.chunks.get(&(x, z)).is_none_or(|c| c.sky_frame.is_none()) {
+            if world
+                .chunks
+                .get(&(x, z))
+                .is_none_or(|c| c.sky_frame.is_none())
+            {
                 world.modified.insert((x, z));
             }
             if let Some(log) = &mut world.light_log {
@@ -8099,16 +8103,24 @@ mod tests {
         use crate::chunk::sky_frame::SkyFrame;
         use crate::light::tests::{AIR, TORCH, tables, world};
         let mut w = World::new(horizon_world::registry::BlockStateId(0), 0);
-        for (key, mut chunk) in world(|c| { c.set(14, 0, 8, TORCH); }) {
-            Arc::make_mut(&mut chunk).sky_frame = Some(Arc::new(
-                SkyFrame::new(Box::new([]), -64, [Some(AIR); 256]),
-            ));
+        for (key, mut chunk) in world(|c| {
+            c.set(14, 0, 8, TORCH);
+        }) {
+            Arc::make_mut(&mut chunk).sky_frame =
+                Some(Arc::new(SkyFrame::new(Box::new([]), -64, [Some(AIR); 256])));
             w.chunks.insert(key, chunk);
         }
         Arc::make_mut(w.chunks.get_mut(&(0, 0)).unwrap()).set(14, 0, 8, AIR);
         w.mark_dirty((0, 0));
         let mut changed = crate::light::LightChanges::default();
-        crate::light::relight(&mut w.chunks, &tables(), true, &[(14, 0, 8)], false, &mut changed);
+        crate::light::relight(
+            &mut w.chunks,
+            &tables(),
+            true,
+            &[(14, 0, 8)],
+            false,
+            &mut changed,
+        );
         assert!(changed.sections().any(|(x, _, z)| (x, z) == (1, 0)));
         Streaming::mark_light_changes(&mut w, &changed);
         assert!(w.modified.contains(&(0, 0)));

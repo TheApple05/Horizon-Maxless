@@ -2102,11 +2102,14 @@ impl Game<'_> {
             && let Some(frame) = self.maxless_frame(level)
         {
             let origin = frame.origin.clone();
-            self.levels.maxless_trips.insert(conn, super::maxless_game::Trip {
-                origin,
-                position: pos,
-                rotation,
-            });
+            self.levels.maxless_trips.insert(
+                conn,
+                super::maxless_game::Trip {
+                    origin,
+                    position: pos,
+                    rotation,
+                },
+            );
             return Ok(true);
         }
         self.level_teleports
@@ -2486,11 +2489,14 @@ impl Game<'_> {
                 {
                     return Err(err("commands.teleport.invalidPosition", &[]));
                 }
-                self.levels.maxless_trips.insert(conn, super::maxless_game::Trip {
-                    origin: origin.clone(),
-                    position: pos,
-                    rotation,
-                });
+                self.levels.maxless_trips.insert(
+                    conn,
+                    super::maxless_game::Trip {
+                        origin: origin.clone(),
+                        position: pos,
+                        rotation,
+                    },
+                );
                 continue;
             }
             // `TeleportCommand.getRelatives` keeps the direction bits across

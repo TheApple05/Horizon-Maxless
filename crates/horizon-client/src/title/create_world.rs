@@ -440,7 +440,9 @@ impl WorldOptions {
             (&self.maxless.ceiling, 320, 1)
         };
         let choices: [i32; 8] = [0, first, 512, 1024, 4096, 16384, 65536, 1048576];
-        let index = value.as_ref().and_then(|y| i32::try_from(y).ok())
+        let index = value
+            .as_ref()
+            .and_then(|y| i32::try_from(y).ok())
             .and_then(|y| choices.iter().position(|n| n * sign == y))
             .unwrap_or(0);
         let next = (index as i32 + step.signum()).rem_euclid(choices.len() as i32) as usize;
@@ -626,7 +628,8 @@ fn labelled(key: &str, value: String) -> String {
 fn limit_label(limit: Option<&crate::maxless::BigInt>) -> String {
     match limit {
         None => tr("horizon.maxless.unlimited"),
-        Some(y) => i32::try_from(y).map_or_else(|_| tr("horizon.maxless.custom"), |value| value.to_string()),
+        Some(y) => i32::try_from(y)
+            .map_or_else(|_| tr("horizon.maxless.custom"), |value| value.to_string()),
     }
 }
 fn on_off(on: bool) -> String {
@@ -759,12 +762,34 @@ pub(super) fn buttons(
         .collect(),
     };
     if o.tab == 1 && o.is_maxless() {
-        buttons.push(b(gx, gy + 125.0, 150.0,
-            labelled("horizon.maxless.floor", limit_label(o.maxless.floor.as_ref())), true, 32)
-            .identified("maxless-floor"));
-        buttons.push(b(gx + 160.0, gy + 125.0, 150.0,
-            labelled("horizon.maxless.ceiling", limit_label(o.maxless.ceiling.as_ref())), true, 33)
-            .identified("maxless-ceiling"));
+        buttons.push(
+            b(
+                gx,
+                gy + 125.0,
+                150.0,
+                labelled(
+                    "horizon.maxless.floor",
+                    limit_label(o.maxless.floor.as_ref()),
+                ),
+                true,
+                32,
+            )
+            .identified("maxless-floor"),
+        );
+        buttons.push(
+            b(
+                gx + 160.0,
+                gy + 125.0,
+                150.0,
+                labelled(
+                    "horizon.maxless.ceiling",
+                    limit_label(o.maxless.ceiling.as_ref()),
+                ),
+                true,
+                33,
+            )
+            .identified("maxless-ceiling"),
+        );
     }
     // The footer: two 150-wide buttons 8 apart, centred in its 33 pixels.
     let x = ((w - 308.0) * 0.5).trunc();
@@ -873,7 +898,11 @@ pub(super) fn button_narration(
         ),
         28 => switch("selectWorld.bonusItems", None, o.bonus_chest()),
         32 | 33 if o.is_maxless() => {
-            let hint = if b.id == 32 { "horizon.maxless.floor.info" } else { "horizon.maxless.ceiling.info" };
+            let hint = if b.id == 32 {
+                "horizon.maxless.floor.info"
+            } else {
+                "horizon.maxless.ceiling.info"
+            };
             cycle(limit_label(o.next_limit(b.id, 1).as_ref())).hint(tr(hint))
         }
         _ => Narratable::button(b.label.clone(), rect, b.enabled),

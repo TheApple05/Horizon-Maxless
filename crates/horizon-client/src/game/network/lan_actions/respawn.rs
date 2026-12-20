@@ -252,7 +252,9 @@ impl Game<'_> {
         if let Some(host) = self.lan.as_mut() {
             // A private secondary window still uses the Overworld level
             // name. Install its origin before building the respawn packet.
-            host.hub.guests.update(i, |g| g.maxless_origin.clone_from(&respawn_frame));
+            host.hub
+                .guests
+                .update(i, |g| g.maxless_origin.clone_from(&respawn_frame));
             host.hub.respawn_with(i, spawn, rotation, &ctx, !defer);
             if let Some(origin) = respawn_frame {
                 host.hub.maxless_origin(i, &origin.to_string());

@@ -170,12 +170,13 @@ pub fn require_no_maxless(world: &Path, operation: &str) -> io::Result<()> {
         if !fs::symlink_metadata(&file).is_ok_and(|meta| meta.is_file()) {
             return false;
         }
-        crate::datafix::files::read_dat(&file)
-            .is_ok_and(|header| header.is_some_and(|root| {
+        crate::datafix::files::read_dat(&file).is_ok_and(|header| {
+            header.is_some_and(|root| {
                 root.get("Data").is_some_and(|data| {
                     data.get("HorizonMaxless").is_some() || data.get("MaxlessSeed").is_some()
                 })
-            }))
+            })
+        })
     };
     if directory || has_metadata() {
         return Err(io::Error::other(format!(

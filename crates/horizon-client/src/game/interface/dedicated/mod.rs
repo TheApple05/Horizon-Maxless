@@ -39,7 +39,6 @@ use std::{
 };
 
 mod backup_recovery;
-mod maxless_preset;
 pub(in crate::game) mod ban_screen;
 mod biome_regions;
 mod missing_mods;
@@ -2503,7 +2502,8 @@ impl Game<'_> {
         horizon_client::title::world_management::validate_world_folder(&world_dir)?;
         if props.level_type == horizon_client::maxless::PRESET {
             self.options.maxless = Some(maxless_preset::settings(
-                &props.generator_settings, props.generate_structures,
+                &props.generator_settings,
+                props.generate_structures,
             )?);
         }
         // Dedicated startup writes the dimensions before WorldRequest. Do

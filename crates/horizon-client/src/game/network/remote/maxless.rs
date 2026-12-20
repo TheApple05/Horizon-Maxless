@@ -50,7 +50,9 @@ impl Game<'_> {
         };
         let [x, y, z] = teleport.position;
         let center = (x.floor() as i32 >> 4, z.floor() as i32 >> 4);
-        let stride = remote.maxless_origin.as_ref()
+        let stride = remote
+            .maxless_origin
+            .as_ref()
             .filter(|_| change == Change::Rebase)
             .and_then(|old| i32::try_from(&origin - old).ok())
             .filter(|dy| dy.unsigned_abs() == STRIDE as u32);

@@ -1054,7 +1054,12 @@ impl Game<'_> {
             },
             Owner::Block(p) => Holder {
                 name: String::new(),
-                text: Text::literal(format!("{}, {}, {}", p[0], self.command_block_y(p[1]), p[2])),
+                text: Text::literal(format!(
+                    "{}, {}, {}",
+                    p[0],
+                    self.command_block_y(p[1]),
+                    p[2]
+                )),
                 display: None,
             },
         }

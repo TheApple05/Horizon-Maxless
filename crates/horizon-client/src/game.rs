@@ -9004,9 +9004,12 @@ impl Game<'_> {
             sky.sky_light_factor = 1.0;
             sky.lightning_flash = true;
         }
-        if !self.shows_panorama() && let Some(origin) = self.remote_y_origin() {
+        if !self.shows_panorama()
+            && let Some(origin) = self.remote_y_origin()
+        {
             let sun = horizon_client::maxless::sky_visibility(origin, camera.y);
-            let (height, fade) = horizon_client::maxless::cloud_deck(origin, camera.y, sky.cloud_height);
+            let (height, fade) =
+                horizon_client::maxless::cloud_deck(origin, camera.y, sky.cloud_height);
             sky.cloud_height = height;
             sky.cloud_color[3] *= fade * sun;
             sky.sunrise_color[3] *= sun;

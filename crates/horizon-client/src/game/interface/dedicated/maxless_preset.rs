@@ -10,7 +10,10 @@ pub(super) fn settings(json: &Json, structures: bool) -> Result<Settings> {
     let Json::Object(fields) = json else {
         return Err("Maxless generator-settings must be a JSON object".into());
     };
-    let mut recipe = Settings { structures, ..Default::default() };
+    let mut recipe = Settings {
+        structures,
+        ..Default::default()
+    };
     for (field, value) in fields {
         let number = || match value {
             Json::String(s) | Json::Number(s) => Ok(s.as_str()),
@@ -43,11 +46,12 @@ mod tests {
         let fields = json::parse(
             r#"{"floor":-9223372036854775809,"ceiling":"18446744073709551617","spacing":512}"#,
             true,
-        ).unwrap();
+        )
+        .unwrap();
         let got = settings(&fields, false).unwrap();
         assert_eq!(got.floor, Some(integer("-9223372036854775809").unwrap()));
         assert_eq!(got.ceiling, Some(integer("18446744073709551617").unwrap()));
-        assert_eq!(got.spacing,512);
+        assert_eq!(got.spacing, 512);
         assert!(!got.structures);
         let fields = json::parse(r#"{"floor":null,"ceiling":null}"#, true).unwrap();
         assert_eq!(settings(&fields, true).unwrap(), Settings::default());
@@ -55,10 +59,19 @@ mod tests {
 
     #[test]
     fn malformed_server_settings_do_not_silently_select_default_terrain() {
-        for input in [r#"{"floor":1}"#,r#"{"floor":-1.2}"#,r#"{"spacing":true}"#,
-            r#"{"spacing":127}"#,r#"{"ceiling":90}"#,r#"{"ceiling":1e6}"#,
-            r#"{"spacign":512}"#] {
-            assert!(settings(&json::parse(input,true).unwrap(),true).is_err(), "{input}");
+        for input in [
+            r#"{"floor":1}"#,
+            r#"{"floor":-1.2}"#,
+            r#"{"spacing":true}"#,
+            r#"{"spacing":127}"#,
+            r#"{"ceiling":90}"#,
+            r#"{"ceiling":1e6}"#,
+            r#"{"spacign":512}"#,
+        ] {
+            assert!(
+                settings(&json::parse(input, true).unwrap(), true).is_err(),
+                "{input}"
+            );
         }
     }
 }

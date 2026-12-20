@@ -137,9 +137,12 @@ mod tests {
         for mut code in 0..3usize.pow(y.len() as u32) {
             let mut cover = Vec::new();
             for &h in y {
-                let origin = (h+64).div_euclid(128)*128 - 128*(code%3) as i32;
+                let origin = (h + 64).div_euclid(128) * 128 - 128 * (code % 3) as i32;
                 code /= 3;
-                if cover.last().is_some_and(|&prev| origin != prev && origin - prev < 384) {
+                if cover
+                    .last()
+                    .is_some_and(|&prev| origin != prev && origin - prev < 384)
+                {
                     break;
                 }
                 cover.push(origin);
@@ -154,18 +157,23 @@ mod tests {
     fn best_possible_uniform_margins_for_one_two_and_three_players() {
         for (points, best) in [
             (&[64][..], 128),
-            (&[0,128][..], 64),
-            (&[-64,64,192][..], 0),
+            (&[0, 128][..], 64),
+            (&[-64, 64, 192][..], 0),
         ] {
             let mut optimum = i32::MIN;
             enumerate(points, |cover| {
-                let depth = points.iter().zip(cover).map(|(y, origin)| {
-                    let local = y-origin;
-                    (local+64).min(319-local)
-                }).min().unwrap();
-                optimum=optimum.max(depth);
+                let depth = points
+                    .iter()
+                    .zip(cover)
+                    .map(|(y, origin)| {
+                        let local = y - origin;
+                        (local + 64).min(319 - local)
+                    })
+                    .min()
+                    .unwrap();
+                optimum = optimum.max(depth);
             });
-            assert_eq!(optimum,best);
+            assert_eq!(optimum, best);
         }
     }
 
@@ -173,27 +181,39 @@ mod tests {
     fn recurrence_matches_complete_cover_search() {
         for seed in 0..32i32 {
             let mut heights: Vec<_> = (0..6)
-                .map(|i| ((i+5)*(seed*73+17)+i*i*191).rem_euclid(1501)-750)
+                .map(|i| ((i + 5) * (seed * 73 + 17) + i * i * 191).rem_euclid(1501) - 750)
                 .collect();
             heights.sort_unstable();
-            let points: Vec<_> = heights.iter().map(|&y| {
-                (BigInt::from(y), BigInt::from((y-64).div_euclid(128)*128))
-            }).collect();
+            let points: Vec<_> = heights
+                .iter()
+                .map(|&y| {
+                    (
+                        BigInt::from(y),
+                        BigInt::from((y - 64).div_euclid(128) * 128),
+                    )
+                })
+                .collect();
             let evaluate = |cover: &[i32]| {
-                let mut cost=Cost::default();
-                for (i,&origin) in cover.iter().enumerate() {
-                    cost=cost.add(heights[i]-origin,points[i].1!=BigInt::from(origin),
-                        i==0 || cover[i-1]!=origin);
+                let mut cost = Cost::default();
+                for (i, &origin) in cover.iter().enumerate() {
+                    cost = cost.add(
+                        heights[i] - origin,
+                        points[i].1 != BigInt::from(origin),
+                        i == 0 || cover[i - 1] != origin,
+                    );
                 }
                 cost
             };
-            let mut best:Option<Cost>=None;
+            let mut best: Option<Cost> = None;
             enumerate(&heights, |cover| {
-                let score=evaluate(cover);
-                best=Some(best.map_or(score,|current| current.min(score)));
+                let score = evaluate(cover);
+                best = Some(best.map_or(score, |current| current.min(score)));
             });
-            let found:Vec<_>=arrange(&points).into_iter().map(|v|i32::try_from(v).unwrap()).collect();
-            assert_eq!(Some(evaluate(&found)),best,"{heights:?}");
+            let found: Vec<_> = arrange(&points)
+                .into_iter()
+                .map(|v| i32::try_from(v).unwrap())
+                .collect();
+            assert_eq!(Some(evaluate(&found)), best, "{heights:?}");
         }
     }
 

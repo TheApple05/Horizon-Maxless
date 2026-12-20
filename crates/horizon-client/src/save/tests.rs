@@ -16,7 +16,8 @@ fn maxless_recovery_preserves_the_store_and_local_position_pair() {
     write_dat(
         &partial.join("level.dat"),
         Tag::compound([("Data", Tag::compound([("MaxlessSeed", Tag::Long(703))]))]),
-    ).unwrap();
+    )
+    .unwrap();
     assert!(horizon_world::world_storage::require_anvil(&partial, "upgrade").is_err());
     assert!(horizon_world::world_storage::require_no_maxless(&partial, "convert").is_err());
     let file = world.join("players/data/player.dat");

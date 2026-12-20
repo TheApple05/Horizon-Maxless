@@ -273,7 +273,9 @@ mod tests {
             g.vehicle_order = -3;
         });
         hub.leave_maxless_vehicle(id, Some((seat, root)));
-        assert!(matches!(next(&rx), C::SetPassengers(p) if p.vehicle == 108 && p.passengers.is_empty()));
+        assert!(
+            matches!(next(&rx), C::SetPassengers(p) if p.vehicle == 108 && p.passengers.is_empty())
+        );
         assert_eq!(hub.guests[0].vehicle, None);
         hub.maxless_shift(0, [2.0, 102.0, 1.0], "128", true);
         assert_eq!(hub.guests[0].saved_vehicle, Some(seat));

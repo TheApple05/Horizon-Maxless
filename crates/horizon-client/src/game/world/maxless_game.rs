@@ -17,7 +17,9 @@ pub(super) fn preflight(root: &Path, requested: bool) -> Result<()> {
         // lock might modify this world. The locked open rechecks the identity.
         let header = save::read_current_level_dat(root).ok_or("Missing Maxless world metadata")?;
         let data = header.get("Data").ok_or("Missing Maxless world metadata")?;
-        let recipe = data.get(maxless::WORLD_TAG).ok_or("Missing Maxless world metadata")?;
+        let recipe = data
+            .get(maxless::WORLD_TAG)
+            .ok_or("Missing Maxless world metadata")?;
         Window::from_tag(recipe)?;
     } else if root.join("maxless/terrain.sqlite3-wal").try_exists()? {
         return Err("Maxless terrain is missing. Restore the complete world from backup.".into());
@@ -196,10 +198,16 @@ impl Game<'_> {
         let point = self.maxless_respawn_trip(conn)?;
         let main = self.level.maxless.as_ref()?;
         std::iter::once((Dim::Overworld, main))
-            .chain(self.levels.maxless_windows.iter().map(|(&dim, frame)| (dim, frame)))
+            .chain(
+                self.levels
+                    .maxless_windows
+                    .iter()
+                    .map(|(&dim, frame)| (dim, frame)),
+            )
             .find_map(|(slot, frame)| {
                 let offset = i32::try_from(&point.origin - &frame.origin).ok()?;
-                (-64.0..320.0).contains(&(point.position[1] + f64::from(offset)))
+                (-64.0..320.0)
+                    .contains(&(point.position[1] + f64::from(offset)))
                     .then_some((slot, offset))
             })
     }
@@ -253,7 +261,9 @@ impl Game<'_> {
         let mut trips = std::mem::take(&mut self.levels.maxless_trips);
         let Some(host) = &self.lan else { return Ok(()) };
         trips.retain(|&conn, _| {
-            host.hub.guest(conn).is_some_and(|g| g.placed && !g.dead && g.maxless_origin.is_some())
+            host.hub
+                .guest(conn)
+                .is_some_and(|g| g.placed && !g.dead && g.maxless_origin.is_some())
         });
         for &conn in &revive {
             if let Some(destination) = self.maxless_respawn_trip(conn) {
@@ -365,22 +375,31 @@ impl Game<'_> {
         // Vanilla's respawn packet, not a Maxless teleport in the old level,
         // places their body after the destination is open.
         for (&conn, trip) in requested {
-            if host.hub.guest(conn).is_some_and(|g| g.dead && g.maxless_origin.is_none()) {
-                points.push((&trip.origin + trip.position[1].floor() as i64, trip.origin.clone()));
+            if host
+                .hub
+                .guest(conn)
+                .is_some_and(|g| g.dead && g.maxless_origin.is_none())
+            {
+                points.push((
+                    &trip.origin + trip.position[1].floor() as i64,
+                    trip.origin.clone(),
+                ));
             }
         }
         let origins = maxless::placement::arrange(&points);
-        if occupants.len() == origins.len() && occupants.iter().zip(&origins).all(|(guest, origin)| {
-            guest.keep
-                && &guest.old == origin
-                && self
-                    .maxless_frame(guest.dim)
-                    .is_some_and(|w| &w.origin == origin)
-        }) && self.levels.maxless_windows.len() + 1
-            == origins
-                .iter()
-                .collect::<std::collections::BTreeSet<_>>()
-                .len()
+        if occupants.len() == origins.len()
+            && occupants.iter().zip(&origins).all(|(guest, origin)| {
+                guest.keep
+                    && &guest.old == origin
+                    && self
+                        .maxless_frame(guest.dim)
+                        .is_some_and(|w| &w.origin == origin)
+            })
+            && self.levels.maxless_windows.len() + 1
+                == origins
+                    .iter()
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .len()
         {
             return Ok(());
         }
@@ -388,12 +407,16 @@ impl Game<'_> {
         // A reader which becomes the primary cursor has a new simulation
         // even when its own numeric origin did not change. Close menus in
         // the OLD level, while trades, mounts and container owners exist.
-        let promote = self.level.maxless.as_ref()
+        let promote = self
+            .level
+            .maxless
+            .as_ref()
             .filter(|main| !origins.contains(&main.origin))
             .and_then(|_| origins.first());
         let mut vehicles = std::collections::BTreeMap::new();
         for (guest, origin) in occupants.iter().zip(&origins) {
-            if guest.keep && guest.old != *origin
+            if guest.keep
+                && guest.old != *origin
                 && let Some(g) = self.lan.as_ref().and_then(|h| h.hub.guest(guest.conn))
                 && g.saved_vehicle.is_some()
                 && let Some(tree) = g.saved.as_ref().and_then(|raw| raw.get("RootVehicle"))
@@ -408,15 +431,20 @@ impl Game<'_> {
                     vehicles.insert(guest.conn, tree);
                 }
             }
-            if !guest.placed || (guest.keep && guest.old == *origin
-                && (guest.dim == Dim::Overworld || promote != Some(origin)))
+            if !guest.placed
+                || (guest.keep
+                    && guest.old == *origin
+                    && (guest.dim == Dim::Overworld || promote != Some(origin)))
             {
                 continue;
             }
             self.enter_level(guest.dim)?;
             if !guest.keep
                 && let Some(i) = self.lan.as_ref().and_then(|host| {
-                    host.hub.guests.iter().position(|g| g.conn == guest.conn && g.sleeping)
+                    host.hub
+                        .guests
+                        .iter()
+                        .position(|g| g.conn == guest.conn && g.sleeping)
                 })
             {
                 self.wake_guest(i, true, true);
@@ -424,11 +452,15 @@ impl Game<'_> {
             self.guest_close_menus_and_tell(guest.conn);
             // Leave the vehicle in the chunk stream, never in two storage
             // owners. Only stable UUIDs and the boarding order cross a save.
-            let seat = self.lan.as_ref().and_then(|host| {
-                host.hub.guest(guest.conn).and_then(|g| g.vehicle)
-            });
+            let seat = self
+                .lan
+                .as_ref()
+                .and_then(|host| host.hub.guest(guest.conn).and_then(|g| g.vehicle));
             if let Some(seat) = seat {
-                let ride = guest.keep.then(|| self.maxless_ride(seat, &guest.old, origin)).flatten();
+                let ride = guest
+                    .keep
+                    .then(|| self.maxless_ride(seat, &guest.old, origin))
+                    .flatten();
                 if let Some(host) = self.lan.as_mut() {
                     host.hub.leave_maxless_vehicle(guest.conn, ride);
                 }
@@ -457,7 +489,8 @@ impl Game<'_> {
                 });
             }
             position[1] = f64::from(i32::try_from(y - &origin)?) + fraction;
-            if keep && old != origin
+            if keep
+                && old != origin
                 && let Some(host) = self.lan.as_mut()
                 && let Ok(delta) = i32::try_from(&old - &origin)
             {
