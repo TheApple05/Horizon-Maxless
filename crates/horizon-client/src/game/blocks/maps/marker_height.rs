@@ -2,7 +2,7 @@
 //! extra height identifies the same physical marker after a frame changes.
 use horizon_client::maxless::{
     self, BigInt,
-    compact::{INLINE_BYTES, Prefix},
+    compact::{INLINE_BYTES, Prefix, Projection},
 };
 use horizon_core::nbt::Tag;
 
@@ -15,19 +15,31 @@ pub(in crate::game) enum MarkerHeight {
 impl MarkerHeight {
     /// Make the fallback position independent of the writer's origin. Heights
     /// outside the vanilla integer range are distinguished by the extra field.
-    pub(super) fn bind(pos: &mut [i32; 3], origin: Option<&BigInt>) -> Option<Self> {
-        let y = origin? + pos[1];
+    pub(super) fn bind(pos: &mut [i32; 3], frame: Option<Projection<'_>>) -> Option<Self> {
+        let frame = frame?;
+        let local = pos[1];
+        let prefix = match i16::try_from(local) {
+            Ok(y) => frame.prefix(y),
+            Err(_) => Prefix::for_block(&(frame.origin() + local)),
+        };
+        if let Some(prefix) = prefix {
+            pos[1] = 0;
+            return Some(Self::Interval(prefix));
+        }
+        let y = frame.origin() + local;
         pos[1] = i32::try_from(&y).unwrap_or(0);
-        Some(match Prefix::for_block(&y) {
-            Some(prefix) => Self::Interval(prefix),
-            None => Self::Inline(y),
-        })
+        Some(Self::Inline(y))
     }
 
-    pub(super) fn project(&self, origin: &BigInt) -> Option<i32> {
+    pub(super) fn project(&self, frame: Projection<'_>) -> Option<i32> {
         let y = match self {
-            Self::Inline(y) => i32::try_from(y - origin).ok()?,
-            Self::Interval(prefix) => prefix.project(origin)?,
+            Self::Inline(y) => {
+                if frame.origin().bits() > (INLINE_BYTES * 8 + 1) as u64 {
+                    return None;
+                }
+                i32::try_from(y - frame.origin()).ok()?
+            }
+            Self::Interval(prefix) => frame.project(*prefix)?,
         };
         maxless::covers(f64::from(y)).then_some(y)
     }

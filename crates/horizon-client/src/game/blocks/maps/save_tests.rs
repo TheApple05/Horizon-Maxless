@@ -1,4 +1,4 @@
-use super::{MapBanner, MapData, MapFrame};
+use super::{MapBanner, MapData, MapFrame, Projection};
 use horizon_core::nbt::Tag;
 
 const OPTIONAL: [&str; 6] = [
@@ -249,7 +249,7 @@ fn maxless_banner_validation_waits_for_its_own_height_and_toggle_survives_reload
         };
         let bound = |origin: &BigInt, pos| {
             let mut b = banner(pos);
-            b.height = MarkerHeight::bind(&mut b.pos, Some(origin));
+            b.height = MarkerHeight::bind(&mut b.pos, Some(Projection::uncached(origin)));
             b
         };
         let shifted = &origin + 128;
@@ -265,7 +265,7 @@ fn maxless_banner_validation_waits_for_its_own_height_and_toggle_survives_reload
             2,
             "coincident X/Z in separate intervals"
         );
-        loaded.check_banners(7, -11, Some(&shifted), |p| {
+        loaded.check_banners(7, -11, Some(Projection::uncached(&shifted)), |p| {
             assert_eq!(p, [7, 87, -11], "unloaded markers must not be probed");
             Some(banner(p))
         });
@@ -273,7 +273,7 @@ fn maxless_banner_validation_waits_for_its_own_height_and_toggle_survives_reload
         assert!(loaded.toggle_banner([7, 87, -11], Some(bound(&shifted, [7, 87, -11])), 1));
         assert_eq!(loaded.banners, vec![bound(&distant, local)]);
         assert_eq!(loaded.decorations.len(), 1);
-        loaded.check_banners(7, -11, Some(&distant), |p| {
+        loaded.check_banners(7, -11, Some(Projection::uncached(&distant)), |p| {
             assert_eq!(p, local);
             None
         });
@@ -294,7 +294,7 @@ fn maxless_framed_maps_survive_id_reuse_and_remove_the_correct_frame() {
             10,
             false,
             false,
-            MapFrame::at([8, 215, 5], 2, 81, Some(origin)),
+            MapFrame::at([8, 215, 5], 2, 81, Some(Projection::uncached(origin))),
         );
     }
     let mut loaded = MapData::from_nbt(&map.to_nbt()).unwrap();
@@ -305,11 +305,11 @@ fn maxless_framed_maps_survive_id_reuse_and_remove_the_correct_frame() {
         "entity IDs alone cannot identify saved frames"
     );
     let regrouped = &near + 128;
-    let frame = MapFrame::at([8, 87, 5], 2, 99, Some(&regrouped));
+    let frame = MapFrame::at([8, 87, 5], 2, 99, Some(Projection::uncached(&regrouped)));
     loaded.tick_framed(2, 20, false, false, frame.clone());
     assert_eq!(loaded.frames.len(), 2);
     loaded.removed_from_frame(frame);
-    let remaining = MapFrame::at([8, 215, 5], 2, 81, Some(&distant));
+    let remaining = MapFrame::at([8, 215, 5], 2, 81, Some(Projection::uncached(&distant)));
     assert_eq!(loaded.decorations.len(), 1);
     assert_eq!(loaded.decorations[0].key, remaining.key());
     assert_eq!(loaded.frames, vec![remaining]);
@@ -329,9 +329,11 @@ fn a_legacy_banner_is_removed_only_by_an_explicit_matching_click_in_maxless() {
     let origin = BigInt::from(128);
     let mut map = MapData::fresh(0., 0., 0, "minecraft:overworld");
     map.toggle_banner(local, Some(legacy.clone()), 0);
-    map.check_banners(1, 2, Some(&origin), |_| panic!("unknown legacy origin"));
+    map.check_banners(1, 2, Some(Projection::uncached(&origin)), |_| {
+        panic!("unknown legacy origin")
+    });
     let mut bound = legacy;
-    bound.height = MarkerHeight::bind(&mut bound.pos, Some(&origin));
+    bound.height = MarkerHeight::bind(&mut bound.pos, Some(Projection::uncached(&origin)));
     assert!(map.toggle_banner(local, Some(bound), 1));
     assert!(map.banners.is_empty());
     assert!(map.decorations.is_empty());

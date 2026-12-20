@@ -43,7 +43,7 @@ pub(in crate::game) fn frame<'a>(
     let origin = origin(dim, primary, levels)?;
     Some(save.maxless_store().map_or_else(
         || Projection::uncached(origin),
-        |store| store.compass_frame(),
+        |store| store.item_projection(),
     ))
 }
 

@@ -22,6 +22,7 @@ mod marker_height;
 mod part_color;
 mod store;
 
+use horizon_client::maxless::compact::Projection;
 use marker_height::MarkerHeight;
 
 /// What a decoration is filed under in `MapItemSavedData.decorations` (a
@@ -132,9 +133,9 @@ impl MapFrame {
         mut pos: [i32; 3],
         facing: u8,
         entity_id: i32,
-        origin: Option<&horizon_client::maxless::BigInt>,
+        projection: Option<Projection<'_>>,
     ) -> Self {
-        let height = MarkerHeight::bind(&mut pos, origin);
+        let height = MarkerHeight::bind(&mut pos, projection);
         Self {
             pos,
             rotation: direction_2d(facing) * 90,
@@ -658,7 +659,7 @@ impl MapData {
         &mut self,
         x: i32,
         z: i32,
-        origin: Option<&horizon_client::maxless::BigInt>,
+        projection: Option<Projection<'_>>,
         current: impl Fn([i32; 3]) -> Option<MapBanner>,
     ) {
         let stale: Vec<MapBanner> = self
@@ -668,8 +669,8 @@ impl MapData {
                 if b.pos[0] != x || b.pos[2] != z {
                     return false;
                 }
-                let y = match (&b.height, origin) {
-                    (Some(height), Some(origin)) => match height.project(origin) {
+                let y = match (&b.height, projection) {
+                    (Some(height), Some(frame)) => match height.project(frame) {
                         Some(y) => y,
                         None => return false,
                     },
@@ -1548,7 +1549,7 @@ impl Game<'_> {
             frame.pos,
             frame.facing,
             frame.id as i32,
-            self.lodestone_y_origin(),
+            self.item_y_projection(),
         )
     }
     /// `MapItem.useOn`: a map used on a banner toggles that banner's marker
@@ -1572,7 +1573,7 @@ impl Game<'_> {
             return false;
         }
         let current = self.map_banner_at(hit.pos).map(|mut banner| {
-            banner.height = MarkerHeight::bind(&mut banner.pos, self.lodestone_y_origin());
+            banner.height = MarkerHeight::bind(&mut banner.pos, self.item_y_projection());
             banner
         });
         let game_time = self.world.game_time;
@@ -1587,10 +1588,11 @@ impl Game<'_> {
         self.swing_arm();
         true
     }
-    pub(super) fn lodestone_y_origin(&self) -> Option<&horizon_client::maxless::BigInt> {
-        match &self.remote {
-            Some(remote) => remote.maxless_origin.as_ref(),
-            None => self.maxless_frame(self.dim).map(|window| &window.origin),
+    pub(super) fn item_y_projection(&self) -> Option<Projection<'_>> {
+        if self.remote.is_some() {
+            self.remote_item_projection()
+        } else {
+            super::inventory_tick::lodestone::frame(self.dim, &self.level, &self.levels, &self.save)
         }
     }
 
@@ -1616,7 +1618,7 @@ impl Game<'_> {
         {
             return false;
         }
-        let origin = self.lodestone_y_origin();
+        let origin = self.item_y_projection().map(Projection::origin);
         let Some(binding) =
             super::inventory_tick::lodestone::Binding::new(self.dimension_id(), origin, [x, y, z])
         else {
@@ -1870,8 +1872,13 @@ impl Game<'_> {
         if m.banners.is_empty() {
             return;
         }
-        let origin = super::inventory_tick::lodestone::origin(self.dim, &self.level, &self.levels);
-        m.check_banners(x, z, origin, |pos| {
+        let frame = super::inventory_tick::lodestone::frame(
+            self.dim,
+            &self.level,
+            &self.levels,
+            &self.save,
+        );
+        m.check_banners(x, z, frame, |pos| {
             let state = world.block(pos[0], pos[1], pos[2]);
             super::banners::map_banner(
                 pos,

@@ -177,18 +177,29 @@ impl<'a> Projection<'a> {
         self.origin
     }
 
-    pub fn project(self, prefix: Prefix) -> Option<i32> {
+    /// A marker in an active frame can name its absolute interval without
+    /// re-reading the origin's high bytes. Inline positions have no prefix.
+    pub fn prefix(self, local: i16) -> Option<Prefix> {
+        if self.origin.bits() < (INLINE_BYTES * 8 - 2) as u64 {
+            return None;
+        }
         let Some(cache) = self.prefixes else {
-            return prefix.project(self.origin);
+            return Prefix::for_block(&(self.origin + i32::from(local)));
         };
-        let low = low16(self.origin);
-        let keys = cache.get_or_init(|| FramePrefixes::new(self.origin, low));
-        let digest = if prefix.low >= keys.first_low {
+        let here = low16(self.origin);
+        let low = here.wrapping_add_signed(local);
+        let keys = cache.get_or_init(|| FramePrefixes::new(self.origin, here));
+        let digest = if low >= keys.first_low {
             keys.first
         } else {
             keys.second
-        };
-        (digest == Some(prefix.digest)).then_some(i32::from(prefix.low.wrapping_sub(low) as i16))
+        }?;
+        Some(Prefix { digest, low })
+    }
+
+    pub fn project(self, prefix: Prefix) -> Option<i32> {
+        let local = prefix.low.wrapping_sub(low16(self.origin)) as i16;
+        (self.prefix(local)? == prefix).then_some(i32::from(local))
     }
 }
 
@@ -454,7 +465,9 @@ mod tests {
                 let frame = Projection::cached(&origin, &cache);
                 for dy in [i16::MIN as i32, -1, 0, 1, i16::MAX as i32] {
                     let absolute = &origin + dy;
-                    if let Some(prefix) = Prefix::for_block(&absolute) {
+                    let full = Prefix::for_block(&absolute);
+                    assert_eq!(frame.prefix(dy as i16), full);
+                    if let Some(prefix) = full {
                         assert_eq!(frame.project(prefix), Some(dy));
                     }
                     if let Some(distant) = Prefix::for_block(&(&absolute + 65536i32)) {

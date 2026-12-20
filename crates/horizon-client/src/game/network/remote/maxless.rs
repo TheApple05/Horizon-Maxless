@@ -110,17 +110,17 @@ impl super::Remote {
         self.maxless_seen |= origin.is_some();
         if self.maxless_origin != origin {
             self.debug_query.forget_target();
-            self.maxless_compass_prefixes = Default::default();
+            self.maxless_item_prefixes = Default::default();
             self.maxless_origin = origin;
         }
     }
 }
 
 impl Game<'_> {
-    pub(in crate::game) fn remote_compass_frame(&self) -> Option<Projection<'_>> {
+    pub(in crate::game) fn remote_item_projection(&self) -> Option<Projection<'_>> {
         let remote = self.remote.as_ref()?;
         let origin = remote.maxless_origin.as_ref()?;
-        Some(Projection::cached(origin, &remote.maxless_compass_prefixes))
+        Some(Projection::cached(origin, &remote.maxless_item_prefixes))
     }
 
     /// Roll back only the denied start. Running the normal release would

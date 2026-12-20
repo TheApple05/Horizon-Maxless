@@ -80,7 +80,7 @@ pub struct Store {
     /// Physical page addresses covering the window and its overhead light probes.
     keys: Vec<address::Key>,
     owner: BigInt,
-    compass_prefixes: OnceLock<super::compact::FramePrefixes>,
+    item_prefixes: OnceLock<super::compact::FramePrefixes>,
     phase: usize,
     sky_end: i32,
     reader: Mutex<Connection>,
@@ -380,7 +380,7 @@ impl Store {
         Ok(Self {
             keys,
             owner: origin.clone(),
-            compass_prefixes: OnceLock::new(),
+            item_prefixes: OnceLock::new(),
             phase,
             sky_end,
             reader: Mutex::new(reader),
@@ -391,8 +391,8 @@ impl Store {
     }
 
     /// The writer and its absolute origin share one lifetime, including when parked.
-    pub fn compass_frame(&self) -> super::compact::Projection<'_> {
-        super::compact::Projection::cached(&self.owner, &self.compass_prefixes)
+    pub fn item_projection(&self) -> super::compact::Projection<'_> {
+        super::compact::Projection::cached(&self.owner, &self.item_prefixes)
     }
 
     pub fn return_block(&self, address: &super::compact::Prefix) -> Result<BigInt> {

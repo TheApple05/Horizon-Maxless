@@ -624,7 +624,7 @@ pub(super) struct Remote {
     /// Exact Y of local zero in the server's current Maxless window. Connection-owned,
     /// so another server, replay, or world never inherits a previous origin.
     pub(in crate::game) maxless_origin: Option<horizon_client::maxless::BigInt>,
-    maxless_compass_prefixes: std::sync::OnceLock<horizon_client::maxless::compact::FramePrefixes>,
+    maxless_item_prefixes: std::sync::OnceLock<horizon_client::maxless::compact::FramePrefixes>,
     /// This login has received a Maxless Overworld join, even when the player
     /// has since entered the Nether or End.
     pub(in crate::game) maxless_seen: bool,
