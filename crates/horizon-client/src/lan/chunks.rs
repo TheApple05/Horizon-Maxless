@@ -2,7 +2,7 @@
 //! (sections with their paletted containers, block entities and the sky and
 //! block DataLayers) and the section block-change batches.
 use crate::{
-    chunk::{Chunk, ColumnLayout, LevelShape, Light, Section},
+    chunk::{Chunk, ColumnLayout, LevelShape, Light, Section, sky_frame::SkyFrame},
     containers::{BlockEntity, ModBlockEntity},
     fast_hash::{FxHashMap, FxHashSet},
     mobs::spawner::{SpawnDataExt, SpawnerExt},
@@ -1033,6 +1033,7 @@ impl TerrainEncoder {
             wires,
             tags: vec![0],
             sections: chunk.sections[self.sections.clone()].to_vec(),
+            sky_frame: chunk.sky_frame.clone(),
             around,
             sky: self.sky,
         };
@@ -1061,6 +1062,7 @@ struct Prepared {
     tags: Vec<u8>,
     /// The level's sections of the column.
     sections: Vec<Arc<Section>>,
+    sky_frame: Option<Arc<SkyFrame>>,
     around: SectionMask,
     sky: bool,
 }
@@ -1072,7 +1074,7 @@ impl Prepared {
     }
 
     fn write_with_tag_slot(&self) -> (Vec<u8>, usize) {
-        let lights = light_sections(&self.sections, self.around, SectionLight::of);
+        let lights = light_sections(&self.sections, self.around, self.sky_frame.as_deref());
         let buffer: usize = self.wires.iter().map(|w| w.len()).sum();
         // The masks, counts and lengths fit the 64 bytes.
         let size = 64
@@ -2125,6 +2127,7 @@ impl ChunkEncoder {
             wires,
             tags: tags.data,
             sections: chunk.sections[self.sections.clone()].to_vec(),
+            sky_frame: chunk.sky_frame.clone(),
             around,
             sky: self.sky,
         }
@@ -2335,7 +2338,7 @@ impl ChunkEncoder {
         light_sections(
             &chunk.sections[self.sections.clone()],
             around,
-            SectionLight::of,
+            chunk.sky_frame.as_deref(),
         )
     }
 }
@@ -2544,7 +2547,7 @@ pub fn pot_tag(chunk: &Chunk, pos: (i32, i32, i32)) -> Option<Tag> {
 /// layer is sent, or marked empty when all dark; the others are left out.
 #[cfg(test)]
 fn light_data(sections: &[Arc<Section>], around: SectionMask) -> LightData {
-    let lights = light_sections(sections, around, SectionLight::of);
+    let lights = light_sections(sections, around, None);
     light_data_of(&lights, true)
 }
 
@@ -2555,8 +2558,26 @@ enum SectionLight {
     Of(Arc<Section>, bool, bool),
     /// Sky light in the high nibble, block light in the low one.
     Uniform(u8),
+    /// Mixed incoming sunlight at a frame's top, repeated vertically in
+    /// the above-world sky layer. A dark or clear sky uses Uniform instead.
+    SkyRow(Box<[u8; 128]>),
 }
 impl SectionLight {
+    fn above(frame: &SkyFrame) -> Self {
+        let mut row = [0_u8; 128];
+        for i in 0..256 {
+            if frame.above((i & 15) as i32, (i >> 4) as i32).is_some() {
+                row[i >> 1] |= 15 << ((i & 1) * 4);
+            }
+        }
+        if row == [0; 128] {
+            Self::Uniform(0)
+        } else if row == [255; 128] {
+            Self::Uniform(0xf0)
+        } else {
+            Self::SkyRow(Box::new(row))
+        }
+    }
     fn of(section: &Arc<Section>) -> Self {
         match section.light {
             Light::Uniform(v) => Self::Uniform(v),
@@ -2568,6 +2589,7 @@ impl SectionLight {
         match self {
             Self::Of(_, sky, block) => (*sky, *block),
             Self::Uniform(v) => (v >> 4 != 0, v & 15 != 0),
+            Self::SkyRow(_) => (true, false),
         }
     }
     /// Append the sky or the block layer's 2048 bytes.
@@ -2576,6 +2598,12 @@ impl SectionLight {
         match self {
             Self::Uniform(v) => fill(out, if sky { v >> 4 } else { v & 15 }),
             Self::Of(section, ..) => section.light.extend_layer(sky, out),
+            Self::SkyRow(row) => {
+                debug_assert!(sky);
+                for _ in 0..16 {
+                    out.extend_from_slice(row.as_ref());
+                }
+            }
         }
     }
 }
@@ -2585,12 +2613,35 @@ impl SectionLight {
 fn light_sections(
     sections: &[Arc<Section>],
     around: SectionMask,
-    section: impl Fn(&Arc<Section>) -> SectionLight,
+    frame: Option<&SkyFrame>,
 ) -> Vec<(usize, SectionLight)> {
     let n = sections.len();
     // Light section b holds chunk section b - 1.
     let exists =
         |b: usize| (b.saturating_sub(2)..=b.min(n - 1)).any(|s| s + 2 >= b && around.contains(s));
+    if let Some(frame) = frame {
+        // In a full column an omitted layer inherits the bottom sky row
+        // of the layer above. A daylight band can start or stop in empty
+        // space. Send those transitions even with no nearby block geometry.
+        let top = SectionLight::above(frame);
+        let mut full = matches!(top, SectionLight::Uniform(0xf0));
+        let mut layers = Vec::with_capacity(n + 2);
+        if !full || exists(n + 1) {
+            layers.push((n + 1, top));
+        }
+        for (i, section) in sections.iter().enumerate().rev() {
+            let bright = matches!(section.light, Light::Uniform(0xf0));
+            if !bright || !full || exists(i + 1) {
+                layers.push((i + 1, SectionLight::of(section)));
+            }
+            full = bright;
+        }
+        if exists(0) {
+            layers.push((0, SectionLight::Uniform(0)));
+        }
+        layers.reverse();
+        return layers;
+    }
     (0..n + 2)
         .filter(|&b| exists(b))
         .map(|b| {
@@ -2598,7 +2649,7 @@ fn light_sections(
                 // Below the world nothing is lit; above it the sky is full.
                 0 => SectionLight::Uniform(0),
                 _ if b == n + 1 => SectionLight::Uniform(0xF0),
-                _ => section(&sections[b - 1]),
+                _ => SectionLight::of(&sections[b - 1]),
             };
             (b, light)
         })

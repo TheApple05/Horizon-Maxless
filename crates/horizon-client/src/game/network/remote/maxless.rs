@@ -3,9 +3,11 @@
 //! collision scene and the player in one ordered packet turn.
 use super::{Chunk, Game, Result, Vec3, play};
 use horizon_client::{
+    chunk::{Light, Section, sky_frame::SkyFrame},
     lan::hub::maxless::{Change, decode},
     maxless::{BigInt, STRIDE, global_y},
 };
+use std::sync::Arc;
 
 impl Game<'_> {
     pub(super) fn receive_maxless_origin(&mut self, data: &[u8]) -> Result<()> {
@@ -28,6 +30,7 @@ impl Game<'_> {
                 return Err("Maxless origin changed without a teleport".into());
             }
             remote.maxless_origin = Some(origin);
+            self.streaming.use_server_lighting();
             self.sync_maxless_command_y();
         } else {
             remote.maxless_pending = Some((change, origin));
@@ -63,6 +66,7 @@ impl Game<'_> {
 
         // Forgetting all columns also retires worker job sequence numbers.
         // Late old meshes/lights cannot attach to newly reused column keys.
+        self.streaming.use_server_lighting();
         self.clear_lod();
         if let Some(dy) = reuse {
             let retained = overlap.iter().map(|c| (c.x, c.z)).collect();
@@ -200,13 +204,22 @@ impl Game<'_> {
 
 fn translate(chunk: &Chunk, dy: i32) -> Chunk {
     let mut translated = Chunk::with_layout(chunk.x, chunk.z, chunk.layout());
+    // New air is unknown, not open sky. Keep the copied sections' solved
+    // light and pad the edges from their boundary cells until the full
+    // packet arrives. Do not reuse an incoming sky row at another height.
+    let unseen = Arc::new(Section {
+        light: Light::Uniform(0),
+        ..Section::default()
+    });
+    translated.sky_frame = Some(Arc::new(SkyFrame::new(Box::new([]), i32::MAX, [None; 256])));
     for (i, section) in translated.sections.iter_mut().enumerate() {
-        if let Some(source) = i.checked_add_signed((dy >> 4) as isize)
-            && let Some(old) = chunk.sections.get(source)
-        {
-            *section = old.clone();
-        }
+        *section = i
+            .checked_add_signed((dy >> 4) as isize)
+            .and_then(|source| chunk.sections.get(source))
+            .unwrap_or(&unseen)
+            .clone();
     }
+    translated.light_loaded = chunk.light_loaded;
     translated.lit = true;
     translated
 }

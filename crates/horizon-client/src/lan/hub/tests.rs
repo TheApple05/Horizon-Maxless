@@ -218,6 +218,53 @@ fn light_broadcast_reaches_direct_holders_once_in_order() {
     assert!(second_rx.try_recv().is_err());
 }
 
+#[test]
+fn framed_light_reaches_interior_holders_and_adjacent_columns() {
+    use crate::chunk::sky_frame::SkyFrame;
+    use crate::section_mask::SectionMask;
+    let (mut hub, rx) = hub_with_a_guest();
+    hub.guests.update(0, |g| {
+        for x in -1..=2 {
+            for z in -1..=1 {
+                g.sent_chunks.insert((x, z));
+            }
+        }
+    });
+    let mut world = World::new(horizon_world::registry::BlockStateId(0), 0);
+    for framed in [false, true] {
+        for x in 0..=1 {
+            let mut chunk = Chunk::empty(x, 0);
+            chunk.lit = true;
+            if framed {
+                chunk.sky_frame = Some(Arc::new(SkyFrame::new(Box::new([]), 320, [None; 256])));
+            }
+            world.chunks.insert((x, 0), Arc::new(chunk));
+            world
+                .light_log
+                .get_or_insert_default()
+                .insert((x, 0), SectionMask::single(2));
+        }
+        hub.broadcast_light_changes(&mut world);
+        if framed {
+            for x in 0..=1 {
+                let crate::lan::Out::Packet(body) = rx.try_recv().unwrap() else {
+                    panic!("expected a light update");
+                };
+                let mut reader = horizon_protocol::buf::Reader::new(&body);
+                let id = reader.varint().unwrap();
+                let C::LightUpdate(p) = C::decode(id, reader.rest()).unwrap() else {
+                    panic!("expected a light update");
+                };
+                assert_eq!((p.x, p.z), (x, 0));
+            }
+        }
+        assert!(
+            rx.try_recv().is_err(),
+            "only framed interiors need server light"
+        );
+    }
+}
+
 /// Queued one-shot fields wait out a change nobody sees, go in one built tag to
 /// every viewer, and are not sent again; a column sent whole doesn't lose them.
 #[test]
