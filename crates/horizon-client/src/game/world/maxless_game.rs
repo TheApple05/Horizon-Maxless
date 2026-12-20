@@ -567,6 +567,36 @@ impl Game<'_> {
         Ok(())
     }
 
+    fn maxless_layout_balanced(&self) -> bool {
+        let Some(host) = &self.lan else { return false };
+        if host.hub.guests.len() < 2
+            || std::iter::once(Dim::Overworld)
+                .chain(self.levels.maxless_windows.keys().copied())
+                .any(|dim| self.vehicle_waits_in(dim))
+        {
+            return false;
+        }
+        let mut live = Vec::with_capacity(host.hub.guests.len());
+        for guest in host.hub.guests.iter() {
+            let Some(old) = &guest.maxless_origin else {
+                continue;
+            };
+            let Some(frame) = self.maxless_frame(Dim::from_name(guest.dimension)) else {
+                return false;
+            };
+            let y = guest.position[1];
+            if !guest.placed
+                || !maxless::covers(y)
+                || frame.clamped_y(y).is_some()
+                || &frame.origin != old
+            {
+                return false;
+            }
+            live.push((&frame.origin, y.floor() as i32));
+        }
+        maxless::placement::balanced_live(&mut live, self.levels.maxless_windows.len() + 1)
+    }
+
     /// Select all destinations before transferring a writer. Pending logins
     /// participate in the same plan, preventing a stale player.dat from being
     /// decoded against another guest's altitude.
@@ -580,6 +610,9 @@ impl Game<'_> {
         let Some(host) = &self.lan else {
             return Ok(true);
         };
+        if requested.is_empty() && self.maxless_layout_balanced() {
+            return Ok(true);
+        }
         let mut occupants = Vec::new();
         let mut points = Vec::new();
         for guest in host.hub.guests.iter() {

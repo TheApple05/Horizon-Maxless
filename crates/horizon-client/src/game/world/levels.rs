@@ -1872,8 +1872,8 @@ impl Game<'_> {
         // The levels mods asked to open or close: now that no level is in the middle of a tick.
         self.apply_runtime_levels();
         if server && running == Some(true) && self.level.maxless.is_some() {
-            self.tick_maxless()?;
-            self.tick_frame_sky()?;
+            horizon_client::spans::time("tick_maxless", || self.tick_maxless())?;
+            horizon_client::spans::time("tick_frame_sky", || self.tick_frame_sky())?;
         }
         let closed = {
             let _span = horizon_client::spans::guard("close_idle_levels");

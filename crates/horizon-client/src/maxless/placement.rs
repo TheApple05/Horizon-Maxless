@@ -95,6 +95,133 @@ fn advance<T: Ord + Copy>(
     })
 }
 
+// A group can already occupy the best windows while at least one player
+// is outside the solo band. Recomputing absolute positions there can copy
+// several MiB per player on every tick. For live, disjoint writers, the
+// first pass needs only local residues and gaps between consecutive rows.
+fn margin_row(
+    prior: Option<&Paths<Reverse<i32>>>,
+    gap: usize,
+    first: i32,
+    admitted: &[bool; SLABS],
+) -> Paths<Reverse<i32>> {
+    advance(prior, gap, Reverse(TARGET), |Reverse(margin), k, _| {
+        let local = first + k as i32 * SLAB_HEIGHT;
+        admitted[k].then(|| Reverse(margin.min(depth(local))))
+    })
+}
+
+fn can_keep(best: i32, count: usize, actual: i32) -> bool {
+    let keep = (best - SLAB_HEIGHT)
+        .max(SAFETY)
+        .max(guaranteed_margin(count));
+    count > 1 && (SAFETY..TARGET).contains(&best) && actual >= keep
+}
+
+/// Distance between ordered origins, saturated once every pair of local
+/// choices is disjoint. No temporary large integer, even across a carry.
+fn writer_gap(lower: &BigInt, upper: &BigInt) -> i32 {
+    const LIMIT: i32 = 3 * SHAPE.height;
+    let low = super::compact::low16;
+    let delta = i32::from(low(upper).wrapping_sub(low(lower)));
+    if delta >= LIMIT {
+        return LIMIT;
+    }
+    if lower.sign() != upper.sign() {
+        // Crossing zero makes the distance at least either magnitude.
+        return i32::try_from(upper)
+            .unwrap_or(LIMIT)
+            .saturating_sub(i32::try_from(lower).unwrap_or(-LIMIT))
+            .min(LIMIT);
+    }
+    // Any exact gap below LIMIT must be the residue above. Verify that
+    // |small| + delta == |large|, propagating a carry only as far as
+    // needed. All remaining words, including the length, must match.
+    let (small, large) = if lower.sign() == num_bigint::Sign::Minus {
+        (upper, lower)
+    } else {
+        (lower, upper)
+    };
+    let mut a = small.iter_u64_digits();
+    let mut b = large.iter_u64_digits();
+    let mut carry = delta as u64;
+    while carry != 0 {
+        let (word, next) = a.next().unwrap_or_default().overflowing_add(carry);
+        if b.next() != Some(word) {
+            return LIMIT;
+        }
+        carry = u64::from(next);
+    }
+    if a.eq(b) { delta } else { LIMIT }
+}
+
+/// A sufficient test for retaining an already valid, fully occupied
+/// layout. The caller excludes commands, unplaced guests, corrections and
+/// pending vehicle transfers. No result survives this tick.
+pub fn balanced_live(positions: &mut [(&BigInt, i32)], writers: usize) -> bool {
+    let n = positions.len();
+    if n < 2 || n < writers {
+        return false;
+    }
+    let mut actual = TARGET;
+    for &(_, y) in positions.iter() {
+        if !(SHAPE.min_y..SHAPE.min_y + SHAPE.height).contains(&y) {
+            return false;
+        }
+        actual = actual.min(depth(y));
+    }
+    if actual < SAFETY.max(guaranteed_margin(n)) || actual == TARGET {
+        return false;
+    }
+    // Within one writer the same origin reference occurs many times.
+    // Local Y orders its occupants. Disjoint writers cannot interleave.
+    let same = |a: &BigInt, b: &BigInt| std::ptr::eq(a, b) || a == b;
+    positions.sort_unstable_by(|&(a, y), &(b, z)| {
+        if std::ptr::eq(a, b) {
+            y.cmp(&z)
+        } else {
+            a.cmp(b).then(y.cmp(&z))
+        }
+    });
+    let mut prior = None;
+    let mut used = 0;
+    let mut rows = None;
+    for &(origin, y) in positions.iter() {
+        let offset = (y - SHAPE.min_y).div_euclid(SLAB_HEIGHT);
+        let first = y - offset * SLAB_HEIGHT;
+        let gap = if let Some((prev, last)) = prior {
+            let distance = if same(origin, prev) {
+                0
+            } else {
+                used += 1;
+                // Above three heights, even after either local offset,
+                // all pairs of candidate origins are disjoint.
+                let delta = writer_gap(prev, origin);
+                if delta < SHAPE.height {
+                    return false;
+                }
+                delta / SLAB_HEIGHT
+            };
+            (distance + offset - last) as usize
+        } else {
+            used = 1;
+            0
+        };
+        prior = Some((origin, offset));
+        // Ignoring storage edges can only raise the optimum. If even
+        // this upper bound permits the current minimum, the constrained
+        // optimum does too. The live writers are a feasible lower bound.
+        rows = Some(margin_row(rows.as_ref(), gap, first, &[true; SLABS]));
+    }
+    used == writers
+        && rows.is_some_and(|row| {
+            row.into_iter()
+                .flatten()
+                .min()
+                .is_some_and(|(Reverse(upper), _)| can_keep(upper, n, actual))
+        })
+}
+
 pub struct Plan {
     pub origins: Vec<BigInt>,
     minimum: i32,
@@ -105,14 +232,13 @@ impl Plan {
     /// vertical separation can swap a shared writer with two disjoint writers
     /// every tick. Retain the current assignment within one section of optimum,
     /// preserving the safety margin and never delaying a normal solo step.
-    pub fn can_stay(&self, mut local: impl ExactSizeIterator<Item = i32>) -> bool {
-        let keep = (self.minimum - SLAB_HEIGHT)
-            .max(SAFETY)
-            .max(guaranteed_margin(self.origins.len()));
-        self.origins.len() > 1
-            && local.len() == self.origins.len()
-            && (SAFETY..TARGET).contains(&self.minimum)
-            && local.all(|y| depth(y) >= keep)
+    pub fn can_stay(&self, local: impl ExactSizeIterator<Item = i32>) -> bool {
+        local.len() == self.origins.len()
+            && can_keep(
+                self.minimum,
+                self.origins.len(),
+                local.map(depth).min().unwrap_or(0),
+            )
     }
 }
 
@@ -187,14 +313,7 @@ fn search(positions: &[(BigInt, BigInt)], writable: bool, fixed: usize) -> Optio
             gap,
             preferred,
         };
-        margins = Some(advance(
-            margins.as_ref(),
-            gap,
-            Reverse(TARGET),
-            |Reverse(prior), k, _| {
-                player.admitted[k].then(|| Reverse(prior.min(depth(player.local(k)))))
-            },
-        ));
+        margins = Some(margin_row(margins.as_ref(), gap, first, &player.admitted));
         players.push(player);
     }
     let (Reverse(minimum), _) = margins?.into_iter().flatten().min()?;
@@ -276,6 +395,58 @@ mod tests {
             assert_eq!(freed.origins[1], base);
             assert!(freed.origins[0] >= &base + 640i32);
         }
+    }
+
+    #[test]
+    fn maxless_distance_checks_every_high_word_at_a_carry_and_its_low_word_alias() {
+        for k in [16usize, 63, 64, 127, 128, 129, 32511] {
+            let p = BigInt::from(1u8) << k;
+            for origin in [BigInt::ZERO, p.clone(), -p] {
+                let lower = &origin - 240;
+                for gap in [0, 16, 640, 656, 1919, 1920, 65536, 66176, i32::MAX] {
+                    assert_eq!(writer_gap(&lower, &(&lower + gap)), gap.min(1920));
+                }
+            }
+        }
+        let far = BigInt::from(1u8) << 150_000usize;
+        assert_eq!(writer_gap(&(-&far), &far), 1920);
+    }
+
+    #[test]
+    fn maxless_local_margins_agree_with_complete_placements() {
+        let narrow = BigInt::ZERO;
+        let wide = -(BigInt::from(1u8) << 27_401usize);
+        for base in [&narrow, &wide] {
+            for offsets in [[0, 0], [0, 640], [0, 656], [0, 16_384]] {
+                let origins = offsets.map(|d: i32| base + d);
+                let writers = if offsets[0] == offsets[1] { 1 } else { 2 };
+                for y in [-130, -16, -1, 0, 15, 31, 32, 64] {
+                    for z in [272, 255, 240, 224, 208, 339, 402] {
+                        let mut locations = [(&origins[1], y), (&origins[0], z)];
+                        let inputs = locations.map(|(o, p)| (o + p, o.clone()));
+                        let full = arrange_writable(&inputs).unwrap();
+                        assert_eq!(
+                            balanced_live(&mut locations, writers),
+                            full.can_stay([y, z].into_iter()),
+                            "{offsets:?} with {y} and {z}"
+                        );
+                    }
+                }
+            }
+        }
+        let lo = BigInt::ZERO;
+        let hi = BigInt::from(640);
+        // The occupied frames should share a writer after approaching
+        // further. An empty writer must always be handled by the full plan.
+        assert!(balanced_live(&mut [(&hi, -16), (&lo, 272)], 2));
+        assert!(!balanced_live(&mut [(&hi, -54), (&lo, 310)], 2));
+        assert!(!balanced_live(&mut [(&lo, -16), (&lo, 272)], 2));
+        assert!(!balanced_live(&mut [(&lo, 200), (&lo, 448)], 1));
+        let distant = BigInt::from(1u8) << 27_401usize;
+        assert!(balanced_live(
+            &mut [(&distant, 112), (&hi, -16), (&lo, 272)],
+            3
+        ));
     }
 
     #[test]
