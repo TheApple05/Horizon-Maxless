@@ -16,6 +16,10 @@ pub struct BlockEvents {
 }
 
 impl BlockEvents {
+    pub fn is_empty(&self) -> bool {
+        self.pages.is_empty()
+    }
+
     /// Called once at retirement, when the old queue no longer runs.
     pub fn park(&mut self, store: &Store, ticks: &mut Ticks) {
         while let Some(mut event) = ticks.pop_block_event() {
@@ -40,7 +44,12 @@ impl BlockEvents {
 
     /// Run only at the ordinary block-event phase. Newly queued events
     /// follow the earlier ones, using the level's own deduplication.
-    pub fn resume(&mut self, store: &Store, ticks: &mut Ticks) {
+    pub fn resume(
+        &mut self,
+        store: &Store,
+        ticks: &mut Ticks,
+        mut eligible: impl FnMut(&BlockEventData) -> bool,
+    ) {
         if self.pages.is_empty() {
             return;
         }
@@ -56,10 +65,17 @@ impl BlockEvents {
                 if !(0..COUNT as i32).contains(&local) || events.is_empty() {
                     continue;
                 }
-                for (mut event, order) in std::mem::take(events) {
+                // Unticketed events keep their original order even if
+                // the writer closes again before their chunk can tick.
+                events.retain(|original, order| {
+                    let mut event = *original;
                     event.pos.y += BOTTOM + local * HEIGHT;
-                    ready.push((order, event));
-                }
+                    if !eligible(&event) {
+                        return true;
+                    }
+                    ready.push((*order, event));
+                    false
+                });
             }
             // Another writer can own the other end of a shared page.
             if sections.iter().all(HashMap::is_empty) {

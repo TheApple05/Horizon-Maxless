@@ -146,7 +146,7 @@ impl LevelAccess for GameLevel<'_> {
         }
         !canceled
     }
-    fn unloaded_below_floor(&self) -> bool {
+    fn moving_vertical_window(&self) -> bool {
         self.world.vertical_window
     }
     fn wait_for_fluid_neighbor(

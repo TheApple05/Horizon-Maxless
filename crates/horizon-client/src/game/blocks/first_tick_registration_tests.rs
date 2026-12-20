@@ -84,6 +84,7 @@ fn maxless_bubble_currents_rejoin_without_polling_or_replacing_a_pending_tick() 
         (-12, column, column),
         (-11, stone, column),
         (-10, column, stone),
+        (-9, column, water),
     ] {
         chunk.set(x, -33, 21, lower.0);
         chunk.set(x, -32, 21, upper.0);
@@ -94,8 +95,14 @@ fn maxless_bubble_currents_rejoin_without_polling_or_replacing_a_pending_tick() 
         delay: 13,
         priority: TickPriority::High,
     };
+    let driver = SavedTick {
+        kind: TickTypeId(u32::from(game.res.behaviours().block(column).0)),
+        pos: BlockPos::new(-9, -33, 21),
+        delay: 5,
+        priority: TickPriority::Normal,
+    };
     chunk.saved = Some(Arc::new(horizon_client::chunk::ChunkExtras {
-        block_ticks: vec![pending],
+        block_ticks: vec![pending, driver],
         ..Default::default()
     }));
     let bottom = BlockPos::new(-8, SHAPE.min_y, 21);
@@ -108,8 +115,8 @@ fn maxless_bubble_currents_rejoin_without_polling_or_replacing_a_pending_tick() 
     game.register_chunk_ticks(key);
     let pos = ChunkPos::new(key.0, key.1);
     let saved = game.block_ticks.blocks.chunk(pos).unwrap().pack(0);
-    assert_eq!(saved.len(), 3);
-    assert_eq!(saved[0], pending);
+    assert_eq!(saved.len(), 4);
+    assert_eq!(&saved[..2], &[pending, driver]);
     for (x, block) in [(-14, water), (-11, column)] {
         let target = BlockPos::new(x, -32, 21);
         let kind = TickTypeId(u32::from(game.res.behaviours().block(block).0));
@@ -122,7 +129,7 @@ fn maxless_bubble_currents_rejoin_without_polling_or_replacing_a_pending_tick() 
     // A tick on the first visible bubble must not drain the entire shaft.
     game.with_level(|b, level, ticks| b.scheduled_block_tick(level, ticks, bottom));
     assert_eq!(game.world.block(bottom.x, bottom.y + 2, bottom.z), column);
-    assert_eq!(game.block_ticks.blocks.chunk(pos).unwrap().count(), 3);
+    assert_eq!(game.block_ticks.blocks.chunk(pos).unwrap().count(), 4);
     game.world.vertical_window = false;
     game.with_level(|b, level, ticks| b.scheduled_block_tick(level, ticks, bottom));
     assert_eq!(game.world.block(bottom.x, bottom.y + 2, bottom.z), water);

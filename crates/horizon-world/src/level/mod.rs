@@ -521,9 +521,9 @@ pub trait LevelAccess: BlockEntityNeighbors {
     fn allow_spread(&self, _kind: Spread, _from: BlockPos, _to: BlockPos) -> bool {
         true
     }
-    /// The bottom row may have an unloaded supporting block below it.
-    /// Such a level rechecks bubble currents when the two rows next meet.
-    fn unloaded_below_floor(&self) -> bool {
+    /// Both outer faces can hide real blocks. A moving level rechecks
+    /// currents and resumes pending pistons when their neighbors return.
+    fn moving_vertical_window(&self) -> bool {
         false
     }
     /// A moving level boundary can temporarily hide a fluid's next cell

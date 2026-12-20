@@ -675,7 +675,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         }
         // Don't turn an entire working elevator into still water when an
         // update samples the absent row just below a moving window.
-        let column_state = if pos.y == self.level.min_y() && self.level.unloaded_below_floor() {
+        let column_state = if pos.y == self.level.min_y() && self.level.moving_vertical_window() {
             occupy
         } else {
             b.bubble_column_state(column, occupy, below_state)

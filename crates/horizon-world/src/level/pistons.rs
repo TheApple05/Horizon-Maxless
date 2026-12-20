@@ -86,6 +86,13 @@ pub struct BlockEventData {
     pub note_override: Option<(u8, i32)>,
 }
 
+// A piston can pull starting two blocks ahead and can resolve twelve
+// pushed blocks plus the next face and a sticking neighbor. Reserve one
+// whole section, which also covers direct power and quasi-connectivity.
+fn incomplete_piston_neighborhood<L: LevelAccess + ?Sized>(level: &L, pos: BlockPos) -> bool {
+    level.moving_vertical_window() && (pos.y < level.min_y() + 16 || pos.y >= level.max_y() - 16)
+}
+
 #[derive(PartialEq, Eq)]
 struct PosKey(BlockPos);
 impl JavaKey for PosKey {
@@ -309,9 +316,15 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         }
         let b = self.b;
         let direction = b.facing(state);
-        let extend = self.piston_neighbor_signal(pos, direction);
         let extended = b.table.bool(state, b.props.extended);
         let block = b.block(state);
+        if incomplete_piston_neighborhood(self.level, pos) {
+            // Resolve the signal and push list against real blocks on
+            // delivery, even if the missing target looks like air now.
+            self.block_event(pos, block, i32::from(extended), direction as i32);
+            return;
+        }
+        let extend = self.piston_neighbor_signal(pos, direction);
         if extend && !extended {
             if self.piston_resolve(pos, direction, true).is_some() {
                 self.block_event(pos, block, 0, direction as i32);
@@ -1049,6 +1062,20 @@ impl Behaviours {
         self.run_block_events(level, ticks);
         ticks.end_handling_tick();
     }
+    /// A frozen event that lost its neighborhood in a vertical shift must
+    /// remain queued, including when the base itself is still in the level.
+    pub fn block_event_ready<L: LevelAccess + ?Sized>(
+        &self,
+        level: &L,
+        event: &BlockEventData,
+    ) -> bool {
+        level.should_tick_blocks_at(event.pos.chunk())
+            && !(incomplete_piston_neighborhood(level, event.pos)
+                && self
+                    .block_data(event.block)
+                    .is(super::classes::Class::PistonBase))
+    }
+
     /// `ServerLevel.runBlockEvents`: run queued block events (piston moves).
     /// Call once per tick after scheduled and random ticks, inside the level
     /// tick's `handlingTick` ([`Ticks::begin_handling_tick`]): vanilla runs
@@ -1056,7 +1083,7 @@ impl Behaviours {
     pub fn run_block_events<L: LevelAccess + ?Sized>(&self, level: &mut L, ticks: &mut Ticks) {
         let mut reschedule = Vec::new();
         while let Some(event) = ticks.pop_block_event() {
-            if !level.should_tick_blocks_at(event.pos.chunk()) {
+            if !self.block_event_ready(level, &event) {
                 reschedule.push(event);
                 continue;
             }

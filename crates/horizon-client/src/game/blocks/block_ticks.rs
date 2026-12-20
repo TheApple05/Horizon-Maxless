@@ -491,12 +491,15 @@ impl Game<'_> {
         let sent = self.lan_broadcast_changes();
         laps.lap("tb_broadcast");
         self.save_chunks_eagerly();
-        if self.world.vertical_window
-            && let Some(store) = self.save.maxless_store()
-        {
-            self.levels
-                .maxless_events
-                .resume(store, &mut self.block_ticks);
+        if self.world.vertical_window && !self.levels.maxless_events.is_empty() {
+            let save = self.save.clone();
+            if let Some(store) = save.maxless_store() {
+                let mut waiting = std::mem::take(&mut self.levels.maxless_events);
+                self.with_level(|b, level, ticks| {
+                    waiting.resume(store, ticks, |event| b.block_event_ready(level, event));
+                });
+                self.levels.maxless_events = waiting;
+            }
         }
         if !self.block_ticks.block_events.is_empty() {
             self.with_level(|b, level, ticks| {

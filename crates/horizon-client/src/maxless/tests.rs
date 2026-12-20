@@ -280,6 +280,29 @@ fn natural_motion_keeps_position_across_both_edges_and_reversals() {
 }
 
 #[test]
+fn maxless_optional_bounds_keep_exact_offsets_across_magnitude_changes() {
+    for bit in [0, 30, 31, 32, 33, 63, 64, 127, 128, 207, 32719usize] {
+        for sign in [-1, 1] {
+            let power = BigInt::from(sign) << bit;
+            for origin in [&power - 16, power.clone(), &power + 16] {
+                for delta in [i32::MIN, -192, -1, 0, 1, 447, i32::MAX] {
+                    assert_eq!(
+                        local_bound(&(&power + delta), &origin),
+                        i32::try_from(&power + delta - &origin).ok()
+                    );
+                }
+                for edge in [i32::MIN, -1, 0, 1, i32::MAX] {
+                    assert_eq!(
+                        local_bound(&edge.into(), &origin),
+                        i32::try_from(BigInt::from(edge) - &origin).ok()
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn settings_survive_save_and_malformed_coordinates_are_rejected() {
     let mut w = Window::new(Settings {
         floor: Some((-512).into()),

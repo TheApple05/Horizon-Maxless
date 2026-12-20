@@ -728,7 +728,13 @@ fn reconnect_bubble_columns(
                             .map(|t| (t.pos, t.kind))
                             .collect::<HashSet<_>>()
                     });
-                    if !saved.contains(&(pos, kind)) {
+                    // Placing source water over an active bubble schedules
+                    // the bubble below. Don't race that five-tick update.
+                    let driver = BlockPos::new(x, y - 1, z);
+                    let lower_kind = TickTypeId(u32::from(behaviours.block(below).0));
+                    let delayed = behaviours.bubble_column_or_source(below)
+                        && saved.contains(&(driver, lower_kind));
+                    if !delayed && !saved.contains(&(pos, kind)) {
                         ticks.push(SavedTick {
                             pos,
                             kind,

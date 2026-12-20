@@ -194,6 +194,17 @@ pub struct Window {
     pub settings: Settings,
 }
 
+// Optional bedrock bounds are tested on every movement tick. Skip a
+// subtraction that would copy a wide origin only to reject the result.
+// With two bits of separation the smallest such gap is 2^32 - (2^31 - 1).
+fn local_bound(bound: &BigInt, origin: &BigInt) -> Option<i32> {
+    let (a, b) = (bound.bits(), origin.bits());
+    if a.max(b) >= 33 && (a.abs_diff(b) >= 2 || bound.sign() != origin.sign()) {
+        return None;
+    }
+    i32::try_from(bound - origin).ok()
+}
+
 impl Window {
     pub fn new(settings: Settings) -> Result<Self> {
         settings.validate()?;
@@ -343,9 +354,8 @@ impl Window {
     /// Translate once during level creation, outside the block-update hot path.
     pub fn editable_layers(&self) -> Option<std::ops::Range<i32>> {
         let project = |bound: &BigInt| {
-            let y = bound - &self.origin;
-            y.to_i32().unwrap_or_else(|| {
-                if y.sign() == num_bigint::Sign::Minus {
+            local_bound(bound, &self.origin).unwrap_or_else(|| {
+                if bound < &self.origin {
                     i32::MIN
                 } else {
                     i32::MAX
@@ -375,13 +385,13 @@ impl Window {
             return None;
         }
         if let Some(floor) = &self.settings.floor
-            && let Ok(edge) = i32::try_from(floor - &self.origin)
+            && let Some(edge) = local_bound(floor, &self.origin)
             && local < f64::from(edge) + 1.0
         {
             return Some(f64::from(edge) + 1.0);
         }
         if let Some(ceiling) = &self.settings.ceiling
-            && let Ok(edge) = i32::try_from(ceiling - &self.origin)
+            && let Some(edge) = local_bound(ceiling, &self.origin)
             && local >= f64::from(edge)
         {
             return Some(f64::from(edge) - 2.0);

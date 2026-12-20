@@ -35,7 +35,7 @@ fn maxless_block_events_wait_for_their_exact_sections_and_preserve_order_across_
     assert!(ticks.block_events.is_empty());
     // A matching low word or the opposite sign is insufficient.
     for origin in [-&anchor, &anchor + 65_536] {
-        pending.resume(&open(&dir, origin), &mut ticks);
+        pending.resume(&open(&dir, origin), &mut ticks, |_| true);
         assert!(ticks.block_events.is_empty());
     }
     let upper = open(&dir, &anchor + 16);
@@ -45,24 +45,46 @@ fn maxless_block_events_wait_for_their_exact_sections_and_preserve_order_across_
     pending.park(&upper, &mut ticks);
     ticks.queue_block_event(event(-16));
     ticks.queue_block_event(event(43));
-    pending.resume(&upper, &mut ticks);
+    pending.resume(&upper, &mut ticks, |_| true);
     assert_eq!(
         ticks.block_events.iter().copied().collect::<Vec<_>>(),
         [431, 256, -16, -192, 40, 43].map(event)
     );
     // The lower writer takes the rest of the shared physical page.
     let mut lower = Ticks::new(0);
-    pending.resume(&open(&dir, &anchor - 624), &mut lower);
+    pending.resume(&open(&dir, &anchor - 624), &mut lower, |_| true);
     assert_eq!(
         lower.block_events.iter().copied().collect::<Vec<_>>(),
         [447, 446, 432].map(event)
     );
-    pending.resume(&upper, &mut lower);
+    pending.resume(&upper, &mut lower, |_| true);
     assert_eq!(lower.block_events.len(), 3);
     for y in [447, 446, 432] {
         assert_eq!(lower.pop_block_event(), Some(event(y)));
     }
     assert!(lower.queue_block_event(event(447)));
+    assert!(pending.is_empty());
+
+    // Two adjacent events initially owned by one writer. The first is
+    // visible alone for a tick but its horizontal ticket is still missing.
+    let home = open(&dir, anchor.clone());
+    let edge = open(&dir, &anchor + 128);
+    let mut same = Ticks::new(0);
+    same.queue_block_event(event(-64));
+    same.queue_block_event(event(-65));
+    pending.park(&home, &mut same);
+    pending.resume(&edge, &mut same, |e| {
+        assert_eq!(e.pos.y, -192);
+        false
+    });
+    assert!(same.block_events.is_empty());
+    pending.park(&edge, &mut same);
+    pending.resume(&home, &mut same, |_| true);
+    assert_eq!(
+        same.block_events.iter().copied().collect::<Vec<_>>(),
+        [event(-64), event(-65)]
+    );
+    assert!(pending.is_empty());
 }
 
 fn root(entries: impl IntoIterator<Item = (&'static str, Tag)>) -> NamedTag {
