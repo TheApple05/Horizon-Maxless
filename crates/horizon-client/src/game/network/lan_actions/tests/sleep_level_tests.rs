@@ -297,6 +297,11 @@ fn maxless_sleep_votes_once_and_wakes_both_windows_at_their_own_beds() {
             game.lan.as_ref().unwrap().hub.guest(14).unwrap().bed,
             Some(HEAD)
         );
+        // The mod's ignored player stops voting again on wake. Restore
+        // both votes before testing a separate one-of-two threshold.
+        assert_eq!(game.sleep_counts(), (1, 0, 0));
+        assert!(game.lan.as_mut().unwrap().sleep_ignored.remove(&12));
+        assert_eq!(game.sleep_counts(), (2, 0, 0));
         // With the clock and weather locked, 50% deep sleep still gets
         // everyone up, including a shallow sleeper in the other window.
         assert!(

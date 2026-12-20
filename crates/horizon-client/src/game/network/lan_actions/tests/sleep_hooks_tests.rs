@@ -7,6 +7,7 @@ use crate::game::native_sound_refs::tests::packets;
 use horizon_client::gamerules::Value as RuleValue;
 use horizon_client::lan::PlayerSender;
 use horizon_client::text::Text;
+use horizon_core::nbt::Tag;
 use horizon_gameplay::commands::time::TimeHost;
 use horizon_protocol::packets::play::Clientbound;
 use mod_api::{Hooks, ModEntry, SleepStatusAnnounceEvent, SleepersNeededEvent};
@@ -43,11 +44,11 @@ fn attach_receivers(game: &mut Game<'_>) -> Vec<mpsc::Receiver<horizon_client::l
     receivers
 }
 
-fn overlay_packets(rx: &mpsc::Receiver<horizon_client::lan::Out>) -> Vec<String> {
+fn overlay_packets(rx: &mpsc::Receiver<horizon_client::lan::Out>) -> Vec<Tag> {
     packets(rx)
         .into_iter()
         .filter_map(|p| match p {
-            Clientbound::SystemChat(chat) if chat.overlay => Some(format!("{:?}", chat.content)),
+            Clientbound::SystemChat(chat) if chat.overlay => Some(chat.content),
             _ => None,
         })
         .collect()
@@ -253,7 +254,7 @@ fn sleep_status_announce_can_suppress_or_replace_overlay() {
             for rx in &receivers {
                 let sent = overlay_packets(rx);
                 assert_eq!(sent.len(), 1);
-                assert!(sent[0].contains("Custom nap"), "got {:?}", sent[0]);
+                assert_eq!(sent[0].get("text"), Some(&Tag::String("Custom nap".into())));
             }
         });
     });
