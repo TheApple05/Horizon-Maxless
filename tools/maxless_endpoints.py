@@ -6,6 +6,7 @@ import math
 import sqlite3
 import struct
 import time
+import zlib
 
 
 def endpoints(launch, settle, capture, record, game):
@@ -192,6 +193,28 @@ def endpoints(launch, settle, capture, record, game):
     path = world / "maxless/terrain.sqlite3"
     with sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True) as db:
         assert db.execute("pragma integrity_check").fetchall() == [("ok",)]
-        rows = db.execute("select length(prefix),count(*) from prefixes group by 1").fetchall()
-        record("verified", prefixes=rows, database=path.stat().st_size, ok=True)
-        assert max(n for n, _ in rows) >= width - 2
+        assert db.execute("pragma user_version").fetchone() == (8,)
+        data = db.execute("select id,prefix,crc,digest from prefixes").fetchall()
+        expected = {}
+        # Include the two physical intervals outside the player range.
+        # Derive the high bytes independently from exact signed arithmetic.
+        for sign in [1, -1]:
+            tag = (8 * width - 17) | (0x800000 if sign < 0 else 0)
+            for delta in [-1, 0]:
+                q = (sign * limit >> 16) + delta
+                size = ((q if q >= 0 else ~q).bit_length() + 8) // 8
+                key = tag.to_bytes(3, "big") + (b"\xff" if delta else b"")
+                expected[key] = q.to_bytes(size, "big", signed=True)
+        assert len(data) == 4 and {row[1] for row in data} == set(expected)
+        for number, key, crc, digest in data:
+            high = expected[key]
+            assert zlib.crc32(high, zlib.crc32(number.to_bytes(8, "big"))) == crc
+            assert hashlib.sha256(high).digest() == digest
+        record(
+            "verified",
+            codes=sorted(key.hex() for key in expected),
+            stored=sum(map(len, expected)),
+            expanded=sum(map(len, expected.values())),
+            database=path.stat().st_size,
+            ok=True,
+        )

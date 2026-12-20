@@ -30,6 +30,7 @@ mod native_tests;
 mod page;
 mod raids;
 mod slabs;
+mod sparse;
 pub use slabs::{rebase_vehicle, shift_entity};
 #[cfg(test)]
 mod tests;
@@ -38,6 +39,9 @@ mod tests;
 // requirements must never reinterpret an existing page.
 const PAGE_FORMAT: i32 = 6;
 const FORMAT: i32 = 7;
+// Announce the new feature only when the first short prefix is installed.
+// A v7 reader must reject the store before looking up a key in the raw form.
+const SPARSE_FORMAT: i32 = 8;
 const ADD_LOOKUP: &str =
     "ALTER TABLE prefixes ADD COLUMN digest BLOB CHECK(digest IS NULL OR length(digest)=32);
      CREATE UNIQUE INDEX returns_by_digest ON prefixes(digest) WHERE digest IS NOT NULL;";
@@ -162,13 +166,14 @@ fn verified_connection(path: &Path, seed: i64, window: &Window) -> Result<Connec
         return Err("Maxless storage v3 uses eight-section records. Use the matching build or create a new world.".into());
     }
     let mode: String = db.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
-    if application != APPLICATION || !matches!(version, 6 | FORMAT) || mode != "wal" {
+    if application != APPLICATION || !matches!(version, 6 | FORMAT | SPARSE_FORMAT) || mode != "wal"
+    {
         return Err(format!("unsupported or damaged Maxless store at {}", path.display()).into());
     }
     verify_identity(&db, seed, window)?;
     db.prepare("SELECT kind, bottom, x, z, payload FROM slabs LIMIT 0")?;
     db.prepare("SELECT id, prefix, crc FROM prefixes LIMIT 0")?;
-    if version == FORMAT {
+    if matches!(version, FORMAT | SPARSE_FORMAT) {
         verify_lookup(&db)?;
     }
     Ok(db)
@@ -185,8 +190,10 @@ fn verify_lookup(db: &Connection) -> Result<()> {
 /// Probes, world lists, failed identity matches and damaged files stay read-only.
 fn prepare_writer(db: &mut Connection, seed: i64, window: &Window) -> Result<()> {
     let version = |db: &Connection| db.query_row("PRAGMA user_version", [], |r| r.get::<_, i32>(0));
-    if version(db)? == FORMAT && !address::missing_legacy_digest(db)? {
-        return Ok(());
+    match version(db)? {
+        SPARSE_FORMAT => return Ok(()),
+        FORMAT if !address::missing_legacy_digest(db)? => return Ok(()),
+        _ => {}
     }
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     verify_identity(&tx, seed, window)?;
@@ -196,7 +203,7 @@ fn prepare_writer(db: &mut Connection, seed: i64, window: &Window) -> Result<()>
             tx.execute_batch(ADD_LOOKUP)?;
             tx.pragma_update(None, "user_version", FORMAT)?;
         }
-        FORMAT => (),
+        FORMAT | SPARSE_FORMAT => (),
         _ => return Err("Maxless store changed during open".into()),
     }
     verify_lookup(&tx)?;

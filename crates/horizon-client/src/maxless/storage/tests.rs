@@ -203,6 +203,71 @@ fn maxless_corrupt_v6_prefixes_cannot_advance_the_schema() {
 }
 
 #[test]
+fn maxless_short_prefix_promotion_preserves_raw_ids_and_rolls_back_failed_writes() {
+    use crate::maxless::compact::Prefix;
+    let dir = create();
+    let db = connect(&dir.path().join(DIRECTORY).join(FILE)).unwrap();
+    let version = || {
+        db.query_row("PRAGMA user_version", [], |r| r.get::<_, i32>(0))
+            .unwrap()
+    };
+    let first: BigInt = (BigInt::from(1u8) << 40_000usize) + 512i32;
+    let original = Prefix::for_block(&first).unwrap();
+    let raw = (&first >> 16usize).to_signed_bytes_be();
+    let mut crc = crc32fast::Hasher::new();
+    crc.update(&1i64.to_be_bytes());
+    crc.update(&raw);
+    db.execute(
+        "INSERT INTO prefixes(id,prefix,crc,digest) VALUES(1,?1,?2,?3)",
+        params![raw, crc.finalize(), original.digest],
+    )
+    .unwrap();
+    // Existing raw addresses must be found before attempting any insertion.
+    db.execute_batch(
+        "CREATE TRIGGER no_new BEFORE INSERT ON prefixes BEGIN
+        SELECT RAISE(ABORT, 'hold registration'); END;",
+    )
+    .unwrap();
+    let store = open(&dir, first.clone());
+    store
+        .write("region", &[((0, 0), BackendRecord::Tag(&column(0, 0)))])
+        .unwrap();
+    let second = -&first;
+    assert!(Store::with_generator(dir.path(), second.clone(), empty_column).is_err());
+    assert_eq!(version(), FORMAT);
+    assert_eq!(store.return_block(&original).unwrap(), first);
+    db.execute_batch("DROP TRIGGER no_new").unwrap();
+    let other = open(&dir, second.clone());
+    assert_eq!(version(), SPARSE_FORMAT);
+    let address = Prefix::for_block(&second).unwrap();
+    assert_eq!(store.return_block(&address).unwrap(), second);
+    assert_eq!(other.return_block(&original).unwrap(), first);
+    let lengths = db
+        .prepare("SELECT id, length(prefix) FROM prefixes ORDER BY id")
+        .unwrap()
+        .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(lengths, vec![(1, raw.len() as i64), (2, 4)]);
+    assert!(
+        open(&dir, first.clone())
+            .read_tag("region", 0, 0)
+            .unwrap()
+            .is_some()
+    );
+
+    // The exact physical key was altered but the original digest remains.
+    // A read-only lookup cannot treat the missing key as unexplored land.
+    db.execute("UPDATE prefixes SET prefix=X'008000' WHERE id=2", [])
+        .unwrap();
+    assert!(address::reader(&db, &second)(0).is_err());
+    assert!(store.return_block(&address).is_err());
+    assert!(Store::with_generator(dir.path(), second, empty_column).is_err());
+    assert_eq!(version(), SPARSE_FORMAT);
+}
+
+#[test]
 fn compact_returns_cover_both_sides_of_a_page_and_fail_closed_on_corruption() {
     use crate::maxless::compact::Prefix;
     let h = BigInt::from(1u8) << 110000usize;
@@ -1089,8 +1154,14 @@ fn maxless_wide_page_crc_matches_canonical_bytes_across_suffix_carries() {
 
 #[test]
 fn concurrent_windows_intern_one_prefix_and_detect_a_corrupt_id() {
+    for bits in [4096usize, 40_000] {
+        concurrent_registration(bits);
+    }
+}
+
+fn concurrent_registration(bits: usize) {
     let dir = create();
-    let base = (BigInt::from(1u8) << 4096usize) + 2048_i32;
+    let base = (BigInt::from(1u8) << bits) + 2048_i32;
     let barrier = std::sync::Barrier::new(2);
     std::thread::scope(|scope| {
         for offset in [0_i32, 640] {

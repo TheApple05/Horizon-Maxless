@@ -2,6 +2,7 @@
 //! prefix across every column and storage kind in a 65,536-block interval.
 //! Only the database index uses the short key. The checksum is always
 //! computed against the real absolute address.
+use super::{FORMAT, SPARSE_FORMAT, sparse};
 use crate::{
     Result,
     maxless::{ADDRESS_BYTES, BigInt, compact::Prefix, signed_value},
@@ -177,35 +178,104 @@ pub(super) fn backfill_legacy(tx: &rusqlite::Transaction<'_>) -> Result<()> {
     Ok(())
 }
 
-fn find(db: &Connection, prefix: &[u8]) -> Result<Option<i64>> {
-    let row = db
-        .prepare_cached("SELECT id, crc, digest FROM prefixes WHERE prefix=?1")?
-        .query_row([prefix], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, u32>(1)?,
-                r.get::<_, Option<[u8; 32]>>(2)?,
-            ))
-        })
-        .optional()?;
-    let Some((id, crc, digest)) = row else {
-        return Ok(None);
-    };
-    if id <= 0 || crc != checksum(id, prefix) || digest != Prefix::digest(prefix) {
-        return Err("Invalid Maxless altitude prefix".into());
+fn schema(db: &Connection) -> Result<i32> {
+    Ok(db.query_row("PRAGMA user_version", [], |r| r.get(0))?)
+}
+
+fn check_sparse_schema(db: &Connection) -> Result<()> {
+    if schema(db)? != SPARSE_FORMAT {
+        return Err("Invalid Maxless prefix for the current storage version".into());
     }
-    Ok(Some(id))
+    Ok(())
+}
+
+/// Old raw keys remain valid, even after the first short insertion. Try the
+/// compact primary lookup before falling back to the exact original bytes.
+/// Hashes and checksums are always over the logical, unabridged prefix.
+struct Address<'a> {
+    full: &'a [u8],
+    short: Option<sparse::Code>,
+    digest: Option<[u8; 32]>,
+}
+
+impl<'a> Address<'a> {
+    fn new(full: &'a [u8]) -> Self {
+        Self {
+            full,
+            short: sparse::encode(full),
+            digest: Prefix::digest(full),
+        }
+    }
+
+    fn lookup(&self, db: &Connection) -> Result<Option<i64>> {
+        let mut query =
+            db.prepare_cached("SELECT id, crc, digest FROM prefixes WHERE prefix=?1")?;
+        for key in self.short.as_deref().into_iter().chain([self.full]) {
+            let row = query
+                .query_row([key], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, u32>(1)?,
+                        r.get::<_, Option<[u8; 32]>>(2)?,
+                    ))
+                })
+                .optional()?;
+            let Some((id, crc, digest)) = row else {
+                continue;
+            };
+            if key.len() <= INLINE - SUFFIX {
+                check_sparse_schema(db)?;
+            }
+            if id <= 0 || crc != checksum(id, self.full) || digest != self.digest {
+                return Err("Invalid Maxless altitude prefix".into());
+            }
+            return Ok(Some(id));
+        }
+        Ok(None)
+    }
+
+    fn find(&self, db: &Connection) -> Result<Option<i64>> {
+        let found = self.lookup(db)?;
+        // An altered physical key must not look like unexplored terrain
+        // while its original digest is still present. A concurrent writer
+        // may have committed between the two probes. Recheck the binding
+        // before rejecting it. Registered IDs are append-only.
+        if found.is_none()
+            && let Some(digest) = self.digest
+            && db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM prefixes WHERE digest=?1)",
+                [digest],
+                |r| r.get::<_, bool>(0),
+            )?
+        {
+            return self
+                .lookup(db)?
+                .map(Some)
+                .ok_or_else(|| "Invalid Maxless altitude prefix".into());
+        }
+        Ok(found)
+    }
+}
+
+fn find(db: &Connection, prefix: &[u8]) -> Result<Option<i64>> {
+    Address::new(prefix).find(db)
 }
 
 /// Resolve a return only against a prefix registered by this world.
 /// The unique index prevents admitting two distinct matching prefixes.
 /// Check the binding and canonical signed encoding again on every read.
 pub(super) fn resolve(db: &Connection, prefix: &Prefix) -> Result<BigInt> {
-    let (id, mut high, crc): (i64, Vec<u8>, u32) = db.query_row(
+    let (id, stored, crc): (i64, Vec<u8>, u32) = db.query_row(
         "SELECT id,prefix,crc FROM prefixes WHERE digest=?1 AND length(prefix)<=?2",
         params![prefix.digest, (ADDRESS_BYTES - SUFFIX) as i64],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
+    let mut high = if stored.len() <= INLINE - SUFFIX {
+        check_sparse_schema(db)?;
+        sparse::expand(&stored, ADDRESS_BYTES - SUFFIX)?
+    } else {
+        stored
+    };
     if id <= 0 || crc != checksum(id, &high) || Prefix::digest(&high) != Some(prefix.digest) {
         return Err("Invalid Maxless return address".into());
     }
@@ -225,11 +295,12 @@ fn pack(id: i64, suffix: &[u8]) -> [u8; PACKED] {
 /// Multiple live windows at a distant height can share the same prefix.
 /// Query again inside the write transaction after a concurrent insertion.
 fn intern(db: &mut Connection, prefix: &[u8]) -> Result<i64> {
-    if let Some(id) = find(db, prefix)? {
+    let address = Address::new(prefix);
+    if let Some(id) = address.find(db)? {
         return Ok(id);
     }
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let id = if let Some(id) = find(&tx, prefix)? {
+    let id = if let Some(id) = address.find(&tx)? {
         id
     } else {
         let last: i64 =
@@ -238,9 +309,17 @@ fn intern(db: &mut Connection, prefix: &[u8]) -> Result<i64> {
             .checked_add(1)
             .filter(|&i| i > 0)
             .ok_or("Invalid Maxless altitude prefix index")?;
+        if address.short.is_some() {
+            match schema(&tx)? {
+                FORMAT => tx.pragma_update(None, "user_version", SPARSE_FORMAT)?,
+                SPARSE_FORMAT => {}
+                _ => return Err("Maxless store changed during prefix registration".into()),
+            }
+        }
+        let stored = address.short.as_deref().unwrap_or(prefix);
         tx.execute(
             "INSERT INTO prefixes(id,prefix,crc,digest) VALUES (?1,?2,?3,?4)",
-            params![id, prefix, checksum(id, prefix), Prefix::digest(prefix)],
+            params![id, stored, checksum(id, prefix), address.digest],
         )?;
         id
     };
