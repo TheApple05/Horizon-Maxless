@@ -1052,7 +1052,7 @@ impl Chunk {
     }
     pub fn with_layout(x: i32, z: i32, layout: ColumnLayout) -> Self {
         let empty = shared_empty_section();
-        Self::new_with_sections(x, z, layout, vec![empty; layout.sections()])
+        Self::from_shared_sections(x, z, layout, vec![empty; layout.sections()])
     }
     /// Builds a chunk directly from owned sections, resolving uniform sections
     /// from the shared pool without allocating throwaway `Arc<Section>`s.
@@ -1109,14 +1109,16 @@ impl Chunk {
         if had_miss {
             insert_shared_uniform(&mut out, Some(generation));
         }
-        Self::new_with_sections(x, z, layout, out)
+        Self::from_shared_sections(x, z, layout, out)
     }
-    fn new_with_sections(
+    /// Starts a column with one shared section per slot in the layout and fresh per-column state.
+    pub fn from_shared_sections(
         x: i32,
         z: i32,
         layout: ColumnLayout,
         sections: Vec<Arc<Section>>,
     ) -> Self {
+        debug_assert_eq!(sections.len(), layout.sections());
         Self {
             x,
             z,
