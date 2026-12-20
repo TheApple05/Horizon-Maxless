@@ -242,7 +242,13 @@ pub(super) fn wait_for_seat(left: &mut u8, finished: bool) -> bool {
     true
 }
 
-fn continued_step(previous: Vec3, current: Vec3, target: Vec3, dy: i32, mut recent: impl Iterator<Item=Vec3>) -> Option<(Vec3, Vec3)> {
+fn continued_step(
+    previous: Vec3,
+    current: Vec3,
+    target: Vec3,
+    dy: i32,
+    mut recent: impl Iterator<Item = Vec3>,
+) -> Option<(Vec3, Vec3)> {
     let shifted = |v: Vec3| Vec3::new(v.x, v.y - f64::from(dy), v.z);
     let (a, b) = (shifted(previous), shifted(current));
     let distance = |p: Vec3, q: Vec3| Vec3::new(p.x - q.x, p.y - q.y, p.z - q.z).length_squared();
@@ -251,8 +257,10 @@ fn continued_step(previous: Vec3, current: Vec3, target: Vec3, dy: i32, mut rece
     // The target may be several client ticks behind after durable disk I/O.
     // Keep at most six blocks of already simulated displacement and leave
     // headroom for the next tick. Never advance past an unmatched correction.
-    (distance(a, b) <= 16.0 && distance(b,target) <= 36.0
-        && (distance(a, target) < 1e-12 || distance(b, target) < 1e-12
+    (distance(a, b) <= 16.0
+        && distance(b, target) <= 36.0
+        && (distance(a, target) < 1e-12
+            || distance(b, target) < 1e-12
             || recent.any(|p| distance(shifted(p), target) < 1e-12))
         && (-64.0..320.0).contains(&b.y))
     .then_some((a, b))
@@ -292,9 +300,21 @@ mod tests {
         let predicted = Vec3::new(0.5, 155.5, 0.6);
         let saved = Vec3::new(0.5, 32.0, 0.5);
         let during_io = Vec3::new(0.5, 160.0, 0.5);
-        assert_eq!(continued_step(before, after, during_io, -128, [saved].into_iter()), Some((to, predicted)));
+        assert_eq!(
+            continued_step(before, after, during_io, -128, [saved].into_iter()),
+            Some((to, predicted))
+        );
         let distant = Vec3::new(0.5, 50.0, 0.5);
-        assert!(continued_step(before, after, Vec3::new(0.5, 178.0, 0.5), -128, [distant].into_iter()).is_none());
+        assert!(
+            continued_step(
+                before,
+                after,
+                Vec3::new(0.5, 178.0, 0.5),
+                -128,
+                [distant].into_iter()
+            )
+            .is_none()
+        );
         let continued_step = |a, b, c, dy| continued_step(a, b, c, dy, std::iter::empty());
         assert_eq!(
             continued_step(before, after, to, -128),

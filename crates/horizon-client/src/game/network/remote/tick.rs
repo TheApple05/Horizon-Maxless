@@ -201,7 +201,9 @@ impl Game<'_> {
         }
         if let Some(remote) = self.remote.as_mut() {
             remote.creative_drops = remote.creative_drops.saturating_sub(1);
-            if remote.maxless_origin.is_some() && let Some(body) = &self.player {
+            if remote.maxless_origin.is_some()
+                && let Some(body) = &self.player
+            {
                 // Bound the prediction history even if a save takes longer
                 // than an entire second of the client's simulation.
                 if remote.maxless_steps.len() >= 32 {
