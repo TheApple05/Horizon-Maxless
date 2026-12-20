@@ -1162,7 +1162,15 @@ impl Game<'_> {
         // This replaces the data of an already-open dimension. There is no
         // LevelEvent.Load to bind the new lists. Retire the old producers
         // before publishing UUIDs for the arriving entities and their riders.
-        drop(fresh);
+        // Keep the field drop order. Distinguish joining the old workers
+        // from releasing the world and closing the remaining state.
+        let (world_done, stream_done) = {
+            let old = fresh;
+            drop(old.world);
+            let world_done = elapsed_ms();
+            drop(old.streaming);
+            (world_done, elapsed_ms())
+        };
         self.streaming.release_previous_window(columns);
         let retired = elapsed_ms();
         let journal = self.resident_entities.table.borrow().producer();
@@ -1179,7 +1187,7 @@ impl Game<'_> {
         self.sync_hub_clocks();
         let total = elapsed_ms();
         log::info!(
-            "Maxless: frame origin {} after {} columns in {total:.2} ms ({reused} overlapping columns retained, save {saved:.2}, capture {:.2}, open {:.2}, retire {:.2}, resume {:.2} ms) [notify {:.2}, swap {:.2}, drop {:.2}]",
+            "Maxless: frame origin {} after {} columns in {total:.2} ms ({reused} overlapping columns retained, save {saved:.2}, capture {:.2}, open {:.2}, retire {:.2}, resume {:.2} ms) [notify {:.2}, swap {:.2}, drop {:.2}] [world {:.2}, stream {:.2}, rest {:.2}]",
             maxless::compact::log_y(origin),
             column_count,
             captured - saved,
@@ -1189,6 +1197,9 @@ impl Game<'_> {
             notified - opened,
             swapped - notified,
             retired - swapped,
+            world_done - swapped,
+            stream_done - world_done,
+            retired - stream_done,
         );
         Ok(())
     }
