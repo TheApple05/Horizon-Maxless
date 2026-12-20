@@ -645,6 +645,73 @@ pub(super) fn read_inhabited_time(
     }
 }
 
+/// Remember only real flow attempts at the two moving faces, at most one
+/// per cell. Keep them out of the running scheduler so they neither poll
+/// an absent row nor block a subsequent update from a visible neighbor.
+pub(super) fn wait_for_edge_fluid(
+    world: &mut horizon_client::world::World,
+    pos: BlockPos,
+    kind: horizon_world::fluid::FluidKind,
+) -> bool {
+    use horizon_core::ticks::{SavedTick, TickPriority, TickTypeId};
+    use horizon_world::fluid::FluidKind;
+
+    if !world.vertical_window
+        || (pos.y != world.shape.min_y && pos.y != world.shape.max_y() - 1)
+        || !matches!(
+            kind,
+            FluidKind::Water | FluidKind::FlowingWater | FluidKind::Lava | FluidKind::FlowingLava
+        )
+    {
+        return false;
+    }
+    let (x, z) = world.stored_column(pos.x, pos.z);
+    let Some(column) = world.chunks.get_chunk(x >> 4, z >> 4) else {
+        return false;
+    };
+    let tick = SavedTick {
+        pos: BlockPos::new(x, pos.y, z),
+        kind: TickTypeId(kind.tick_id()),
+        // This tick already waited for its delay before reaching the edge.
+        delay: 0,
+        priority: TickPriority::Normal,
+    };
+    if column
+        .saved
+        .as_ref()
+        .is_some_and(|s| s.edge_fluid_ticks.contains(&tick))
+    {
+        return true;
+    }
+    world.with_chunk_extras((x, pos.y, z), |s| {
+        s.edge_fluid_ticks.retain(|old| old.pos != tick.pos);
+        s.edge_fluid_ticks.push(tick);
+    });
+    true
+}
+
+/// Only the save snapshot gets the retries as normal fluid ticks. An
+/// existing scheduled or pending tick always keeps its delay and order.
+fn pack_fluid_ticks(extras: &mut ChunkExtras, live: Option<&ChunkTicks>, time: i64) {
+    if let Some(ticks) = live {
+        extras.fluid_ticks = ticks.pack(time);
+    }
+    for wait in std::mem::take(&mut extras.edge_fluid_ticks) {
+        let pending = live.map_or_else(
+            || {
+                extras
+                    .fluid_ticks
+                    .iter()
+                    .any(|t| t.pos == wait.pos && t.kind == wait.kind)
+            },
+            |ticks| ticks.has_scheduled(wait.pos, wait.kind),
+        );
+        if !pending {
+            extras.fluid_ticks.push(wait);
+        }
+    }
+}
+
 impl Game<'_> {
     /// Saved ticks and the save time for a chunk about to be written.
     pub(super) fn attach_save_data(&self, chunk: &mut Chunk) {
@@ -748,9 +815,7 @@ impl Game<'_> {
         if let Some(t) = self.block_ticks.blocks.chunk(pos) {
             extras.block_ticks = t.pack(time);
         }
-        if let Some(t) = self.block_ticks.fluids.chunk(pos) {
-            extras.fluid_ticks = t.pack(time);
-        }
+        pack_fluid_ticks(&mut extras, self.block_ticks.fluids.chunk(pos), time);
         extras.last_update = time;
         // PistonMovingBlockEntity.saveAdditional: a block caught mid-move is
         // saved with its chunk (arismoko/horizon#3310).

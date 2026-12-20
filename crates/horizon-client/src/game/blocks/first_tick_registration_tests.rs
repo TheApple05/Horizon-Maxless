@@ -58,6 +58,136 @@ fn fluid_ticks(game: &Game<'_>, key: (i32, i32)) -> Option<usize> {
         .map(|c| c.count())
 }
 
+#[test]
+#[ignore = "daily"]
+fn maxless_water_and_lava_resume_at_both_edges_after_a_window_save() {
+    use horizon_client::maxless::{SHAPE, Window, storage::Store, terrain::Terrain};
+    use horizon_client::motion::PlayerMotion;
+    use horizon_client::save::SaveDir;
+    use horizon_core::{geometry::Vec3, position::BlockPos};
+    use horizon_world::fluid::FluidKind;
+
+    let mut resources = None;
+    let mut game = game(&mut resources);
+    game.world.shape = SHAPE;
+    game.world.vertical_window = true;
+    game.player = Some(PlayerMotion::new(game.motion, Vec3::new(8.5, 106.0, 8.5)).unwrap());
+    let key = (0, 0);
+    for x in -2..=2 {
+        for z in -2..=2 {
+            let mut chunk = Chunk::with_layout(x, z, SHAPE.column());
+            chunk.lit = true;
+            game.world.chunks.insert((x, z), Arc::new(chunk));
+        }
+    }
+    game.sync_tick_chunks();
+    game.update_chunk_tickets();
+    let registry = game.pack.assets.registry;
+    let glass = registry.default_state("minecraft:glass").unwrap();
+    let water = registry.default_state("minecraft:water").unwrap();
+    let lava = registry.default_state("minecraft:lava").unwrap();
+    // At origin 1024 the water source is Y841 and the last visible row is Y832.
+    for (x, source) in [(4, water), (11, lava)] {
+        for y in -192..=-183 {
+            for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                game.world.set(x + dx, y, 8 + dz, glass).unwrap();
+            }
+        }
+        game.world.set(x, -183, 8, source).unwrap();
+        game.with_level(|b, level, ticks| {
+            b.scheduled_fluid_tick(level, ticks, BlockPos::new(x, -183, 8))
+        });
+    }
+    for _ in 0..350 {
+        game.world.game_time += 1;
+        game.tick_scheduled().unwrap();
+    }
+    for (x, kind) in [(4, FluidKind::FlowingWater), (11, FluidKind::FlowingLava)] {
+        let falling = game.world.block(x, -192, 8);
+        assert_eq!(game.res.behaviours().fluid_kind(falling), kind);
+        // A pending tick at the ceiling must not drain a stream whose
+        // supplying row is temporarily invisible.
+        game.world.set(x, 447, 8, falling).unwrap();
+        game.with_level(|b, level, ticks| {
+            b.scheduled_fluid_tick(level, ticks, BlockPos::new(x, 447, 8))
+        });
+        assert_eq!(game.world.block(x, 447, 8), falling);
+    }
+    assert_eq!(
+        fluid_ticks(&game, key),
+        Some(0),
+        "no polling at either edge"
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut window = Window::new(horizon_client::maxless::Settings {
+        spacing: 4096,
+        ..Default::default()
+    })
+    .unwrap();
+    window.origin = 1024.into();
+    let seed = 671233;
+    Store::create(dir.path(), seed, &window).unwrap();
+    let open = |game: &Game<'_>, window: &Window| {
+        let terrain = Terrain::new(
+            seed,
+            window.origin.clone(),
+            registry,
+            world_biomes!(game),
+            &window.settings,
+        )
+        .unwrap();
+        let store = Store::open(
+            dir.path(),
+            seed,
+            window,
+            Arc::new(terrain),
+            game.pack.context.light.clone(),
+        )
+        .unwrap();
+        SaveDir::with_backend(window.auxiliary_dir(dir.path()), SHAPE, Arc::new(store))
+    };
+    let save = open(&game, &window);
+    let snapshot = game.with_entities([&game.world.chunks[&key]]);
+    assert_eq!(snapshot[0].saved.as_ref().unwrap().fluid_ticks.len(), 4);
+    save.save(&snapshot, registry, world_biomes!(game)).unwrap();
+    save.flush_durable().unwrap();
+    drop(save);
+
+    for origin in [896, 1152] {
+        window.origin = origin.into();
+        let mut loaded = open(&game, &window)
+            .load(0, 0, registry, world_biomes!(game))
+            .unwrap();
+        loaded.lit = true;
+        if origin == 1152 {
+            // One stream still has a supply, the other has dried up.
+            loaded.set(4, 320, 8, water.0);
+            loaded.set(11, 320, 8, game.world.air.0);
+        }
+        game.world.chunks.remove(&key);
+        game.sync_tick_chunks();
+        game.world.chunks.insert(key, Arc::new(loaded));
+        game.sync_tick_chunks();
+        assert_eq!(fluid_ticks(&game, key), Some(2));
+        game.world.game_time += 1;
+        game.start_ticking_chunks();
+        game.tick_scheduled().unwrap();
+        let kind = |x, y| game.res.behaviours().fluid_kind(game.world.block(x, y, 8));
+        if origin == 896 {
+            assert_eq!(
+                kind(4, -65),
+                FluidKind::FlowingWater,
+                "automatic flow into Y831"
+            );
+            assert_eq!(kind(11, -65), FluidKind::FlowingLava);
+        } else {
+            assert_eq!(kind(4, 318), FluidKind::FlowingWater);
+            assert_eq!(kind(11, 319), FluidKind::Empty);
+        }
+    }
+}
+
 /// A chunk that becomes resident is registered with both tick schedulers by
 /// the time the next command runs, with no world tick in between.
 #[test]

@@ -1259,6 +1259,16 @@ impl Chunk {
         // `Heightmap.update`: a write two or more below a map's height can't
         // move it. Any other change rebuilds that map on the next read.
         if previous != v {
+            // A waiting flow belongs to the cell that tried to spread.
+            // Replacing it, even if later restored, cancels that retry.
+            if (y == self.min_y || y == self.max_y() - 1)
+                && let Some(saved) = &mut self.saved
+                && !saved.edge_fluid_ticks.is_empty()
+            {
+                Arc::make_mut(saved)
+                    .edge_fluid_ticks
+                    .retain(|t| t.pos.y != y || index(t.pos.x, y, t.pos.z) != i);
+            }
             // A part's answer was for the state the cell held.
             if !self.dynamic_emission.is_empty() {
                 self.dynamic_emission.remove(&((s as u32) << 12 | i as u32));
@@ -1274,6 +1284,16 @@ impl Chunk {
     pub fn replace_blocks(&mut self, s: usize, values: &[u32; 4096]) {
         // The parts' answers of the cells whose state changes go with it.
         let old = &self.sections[s];
+        if (s == 0 || s + 1 == self.sections.len())
+            && let Some(saved) = &mut self.saved
+            && !saved.edge_fluid_ticks.is_empty()
+        {
+            let sy = (self.min_y >> 4) + s as i32;
+            Arc::make_mut(saved).edge_fluid_ticks.retain(|t| {
+                let i = index(t.pos.x, t.pos.y, t.pos.z);
+                t.pos.y >> 4 != sy || old.get(i) == values[i]
+            });
+        }
         self.dynamic_emission.retain(|&cell, _| {
             let i = (cell & 4095) as usize;
             cell >> 12 != s as u32 || old.get(i) == values[i]
@@ -1688,6 +1708,9 @@ pub struct ChunkExtras {
     /// replaced with the scheduler's pending ticks when saving.
     pub block_ticks: Vec<horizon_core::ticks::SavedTick>,
     pub fluid_ticks: Vec<horizon_core::ticks::SavedTick>,
+    /// Live water/lava attempts waiting on a moving window boundary.
+    /// The save snapshot merges them into ordinary fluid ticks on disk.
+    pub edge_fluid_ticks: Vec<horizon_core::ticks::SavedTick>,
     /// Game time written as `LastUpdate`.
     pub last_update: i64,
     /// Unopened tables, owned only here and indexed by absolute block position.

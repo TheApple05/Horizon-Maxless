@@ -719,6 +719,14 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         if !self.level.allow_spread(Spread::Fluid, from, pos) {
             return;
         }
+        // Remember the loaded origin, never a tick or write in the
+        // unavailable destination. Other valid spread directions still run.
+        if direction == Direction::Down
+            && from.y == self.level.min_y()
+            && self.level.wait_for_fluid_neighbor(from, kind)
+        {
+            return;
+        }
         let lava = kind.same_family(FluidKind::Lava);
         if lava && direction == Direction::Down && b.is_water_fluid(self.fluid_at(pos).kind()) {
             if b.instance_of(state, Class::Liquid)
@@ -811,6 +819,14 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             return true;
         }
         if !fluid.is_source() {
+            // An ongoing fall at the upper edge cannot tell whether the
+            // stream above it has dried up until that row is visible.
+            if fluid.falling()
+                && pos.y == self.level.max_y() - 1
+                && self.level.wait_for_fluid_neighbor(pos, kind)
+            {
+                return false;
+            }
             let new_fluid = self.new_liquid(kind, pos, state);
             let delay = self.spread_delay(kind, pos, fluid, new_fluid);
             if new_fluid != fluid
