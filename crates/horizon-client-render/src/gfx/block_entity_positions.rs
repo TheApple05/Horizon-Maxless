@@ -43,7 +43,7 @@ impl Renderer {
         self.shrink_gate.mesh_arrived(Instant::now(), was_resident);
         let fading = match self.sections.find(key) {
             Some(old) => old.fading,
-            None if !self.lods.is_empty() => {
+            None if !self.lods.base_is_empty() => {
                 let now = std::time::Instant::now();
                 self.newest_lod_fade = Some(now);
                 Some(now)

@@ -1,6 +1,8 @@
 //! Group resident fine tiles at upload, not at every draw. Each tile lives in
 //! just one map. Tiles at least a cell wide have nothing to share a test with.
-use super::{Bounds, DVec3, Frustum, FxHashMap, Instant, SectionGpu, Tile, TileKey, Visible};
+use super::{
+    Bounds, DVec3, DrawKey, Frustum, FxHashMap, Instant, SectionGpu, Tile, TileKey, Visible,
+};
 
 const WIDTH: i32 = 128;
 type Coord = (i32, i32);
@@ -39,6 +41,9 @@ impl<M> Cell<M> {
 pub(in crate::gfx) struct Tiles<M = SectionGpu> {
     coarse: Members<M>,
     fine: FxHashMap<Coord, Cell<M>>,
+    /// The bounded set of donor tiles has no overlap with the active
+    /// height range. It shares neither cells nor the column fade tracker.
+    pub(super) vertical: FxHashMap<DrawKey, Tile<M>>,
     len: usize,
 }
 
@@ -47,6 +52,7 @@ impl<M> Default for Tiles<M> {
         Self {
             coarse: Default::default(),
             fine: Default::default(),
+            vertical: Default::default(),
             len: 0,
         }
     }
@@ -87,6 +93,10 @@ impl<M> Tiles<M> {
     }
 
     pub(in crate::gfx) fn is_empty(&self) -> bool {
+        self.base_is_empty() && self.vertical.is_empty()
+    }
+
+    pub(in crate::gfx) fn base_is_empty(&self) -> bool {
         self.len == 0
     }
 
@@ -104,26 +114,50 @@ impl<M> Tiles<M> {
         }
     }
 
-    pub(in crate::gfx) fn iter(&self) -> impl Iterator<Item = (&TileKey, &Tile<M>)> {
+    pub(in crate::gfx) fn get_drawn(&self, key: &DrawKey) -> Option<&Tile<M>> {
+        if key.dy == 0 {
+            self.get(&key.tile)
+        } else {
+            self.vertical.get(key)
+        }
+    }
+
+    pub(in crate::gfx) fn get_drawn_mut(&mut self, key: &DrawKey) -> Option<&mut Tile<M>> {
+        if key.dy == 0 {
+            self.get_mut(&key.tile)
+        } else {
+            self.vertical.get_mut(key)
+        }
+    }
+
+    pub(super) fn iter(&self) -> impl Iterator<Item = (&TileKey, &Tile<M>)> {
         self.coarse
             .iter()
             .chain(self.fine.values().flat_map(|c| &c.tiles))
     }
 
+    pub(in crate::gfx) fn draw_tiles(&self) -> impl Iterator<Item = (DrawKey, &Tile<M>)> {
+        self.iter()
+            .map(|(&key, tile)| (key.into(), tile))
+            .chain(self.vertical.iter().map(|(&key, tile)| (key, tile)))
+    }
+
     pub(in crate::gfx) fn values(&self) -> impl Iterator<Item = &Tile<M>> {
-        self.iter().map(|(_, t)| t)
+        self.draw_tiles().map(|(_, t)| t)
     }
 
     pub(in crate::gfx) fn values_mut(&mut self) -> impl Iterator<Item = &mut Tile<M>> {
         self.coarse
             .values_mut()
             .chain(self.fine.values_mut().flat_map(|c| c.tiles.values_mut()))
+            .chain(self.vertical.values_mut())
     }
 
     pub(super) fn into_tiles(self) -> impl Iterator<Item = Tile<M>> {
         self.coarse
             .into_values()
             .chain(self.fine.into_values().flat_map(|c| c.tiles.into_values()))
+            .chain(self.vertical.into_values())
     }
 
     /// Gives back the capacity a larger far view grew the maps to but the
@@ -132,6 +166,7 @@ impl<M> Tiles<M> {
     pub(in crate::gfx) fn shrink_to_fit(&mut self) {
         self.coarse.shrink_to_fit();
         self.fine.shrink_to_fit();
+        self.vertical.shrink_to_fit();
         for cell in self.fine.values_mut() {
             cell.tiles.shrink_to_fit();
         }
@@ -146,6 +181,7 @@ impl<M> Tiles<M> {
                 .sum::<usize>();
         capacity * (size_of::<TileKey>() + size_of::<Tile<M>>() + 1)
             + self.fine.capacity() * (size_of::<Coord>() + size_of::<Cell<M>>() + 1)
+            + self.vertical.capacity() * (size_of::<DrawKey>() + size_of::<Tile<M>>() + 1)
     }
 
     pub(in crate::gfx) fn visible(
@@ -163,9 +199,16 @@ impl<M> Tiles<M> {
         });
         for tiles in std::iter::once(&self.coarse).chain(fine) {
             for (&key, tile) in tiles {
-                if let Some(v) = tile.visible(key, camera, view, now, whole) {
+                if let Some(v) = tile.visible(key.into(), camera, view, now, whole) {
                     out.push(v);
                 }
+            }
+        }
+        // The cell broad phase assumes y=0. Test each translated mesh at
+        // its own origin, even directly above or below full-detail terrain.
+        for (&key, tile) in &self.vertical {
+            if let Some(v) = tile.visible(key, camera, view, now, whole) {
+                out.push(v);
             }
         }
     }
@@ -175,14 +218,14 @@ impl super::LodTracker {
     /// During the first upload job there may be many residents but none
     /// eligible for a leaf test. A tile leaving alone can draw while unshown.
     pub(in crate::gfx) fn waiting_for_batch<M>(&self, tiles: &Tiles<M>) -> bool {
-        self.unshown.len() == tiles.len && self.dying.is_empty()
+        self.unshown.len() == tiles.len && self.dying.is_empty() && tiles.vertical.is_empty()
     }
 }
 
-impl<M> std::ops::Index<&TileKey> for Tiles<M> {
+impl<M> std::ops::Index<&DrawKey> for Tiles<M> {
     type Output = Tile<M>;
 
-    fn index(&self, key: &TileKey) -> &Self::Output {
-        self.get(key).expect("resident far tile")
+    fn index(&self, key: &DrawKey) -> &Self::Output {
+        self.get_drawn(key).expect("resident far tile")
     }
 }

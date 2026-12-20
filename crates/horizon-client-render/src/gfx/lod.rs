@@ -13,6 +13,7 @@ use std::{
 };
 
 mod cells;
+mod vertical;
 pub(super) use cells::Tiles;
 
 /// Finished tile meshes not uploaded yet, the tiles they replace (removed
@@ -424,8 +425,29 @@ pub(super) fn instance(origin: [f32; 3], fade: u32) -> [f32; 4] {
     ]
 }
 
+/// A resident mesh and its translation in the active world's coordinates.
+/// Only the zero-offset layer participates in coverage and replacements.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(super) struct DrawKey {
+    pub tile: TileKey,
+    pub dy: i32,
+}
+
+impl From<TileKey> for DrawKey {
+    fn from(tile: TileKey) -> Self {
+        Self { tile, dy: 0 }
+    }
+}
+
+impl DrawKey {
+    pub fn origin(self) -> [i32; 3] {
+        let [x, _, z] = self.tile.origin();
+        [x, self.dy, z]
+    }
+}
+
 pub(super) struct Visible {
-    pub key: TileKey,
+    pub key: DrawKey,
     pub distance: u64,
     pub origin: [f32; 3],
     pub fade: u32,
@@ -446,18 +468,6 @@ impl Tile {
             None => &mut self.mesh,
         }
     }
-    /// The box occlusion culling tests (`cull::Cull`), around its origin: its
-    /// mesh's bounds grown by a block, while that mesh is the one drawn
-    /// whole (no stand-in, no fade). A fading tile's dither moves its depth
-    /// toward the camera (terrain.wgsl's `fade_depth`), out of the box.
-    pub fn cull_bounds(&self, fade: u32) -> Option<[[f32; 3]; 2]> {
-        (fade == 0 && self.previous.is_none()).then(|| {
-            [
-                (self.bounds.min - 1.0).to_array(),
-                (self.bounds.max + 1.0).to_array(),
-            ]
-        })
-    }
     /// Whether either mesh it holds is in the compact layout: a stand-in drawn in its place can
     /// hide a compact replacement (`Renderer::follow_packed_layout`).
     pub fn holds_packed(&self) -> bool {
@@ -470,10 +480,23 @@ impl Tile {
 }
 
 impl<M> Tile<M> {
+    /// The box occlusion culling tests (`cull::Cull`), around its origin: its
+    /// mesh's bounds grown by a block, while that mesh is the one drawn
+    /// whole (no stand-in, no fade). A fading tile's dither moves its depth
+    /// toward the camera (terrain.wgsl's `fade_depth`), out of the box.
+    pub fn cull_bounds(&self, fade: u32) -> Option<[[f32; 3]; 2]> {
+        (fade == 0 && self.previous.is_none()).then(|| {
+            [
+                (self.bounds.min - 1.0).to_array(),
+                (self.bounds.max + 1.0).to_array(),
+            ]
+        })
+    }
+
     #[inline]
     fn visible(
         &self,
-        key: TileKey,
+        key: DrawKey,
         camera: DVec3,
         frustum: &Frustum,
         now: Instant,
@@ -487,11 +510,11 @@ impl<M> Tile<M> {
         let origin = DVec3::from(key.origin().map(f64::from)) - camera;
         let distance = self.bounds.visible(origin, frustum)?;
         let fade = match self.dying {
-            Some(since) if self.alone => fade_out_code(since, key.level, now),
+            Some(since) if self.alone => fade_out_code(since, key.tile.level, now),
             // Past FADE the code is always zero. Compare against one
             // cutoff per frame instead of converting every age to seconds.
             _ if self.shown <= whole => 0,
-            _ => fade_code(self.shown, key.level, now)?,
+            _ => fade_code(self.shown, key.tile.level, now)?,
         };
         Some(Visible {
             key,
@@ -506,14 +529,14 @@ impl<M> Tile<M> {
     /// the same camera-relative origin and drawable state as `visible`.
     pub fn shadow_caster(
         &self,
-        key: TileKey,
+        key: DrawKey,
         camera: DVec3,
         cull: &ShadowCull,
         now: Instant,
     ) -> Option<Visible> {
         let fade = match self.dying {
-            Some(since) if self.alone => fade_out_code(since, key.level, now),
-            _ => fade_code(self.shown, key.level, now)?,
+            Some(since) if self.alone => fade_out_code(since, key.tile.level, now),
+            _ => fade_code(self.shown, key.tile.level, now)?,
         };
         let origin = DVec3::from(key.origin().map(f64::from)) - camera;
         // Cull the mesh drawn this frame: while a stand-in stands in, that
@@ -536,13 +559,20 @@ impl<M> Tile<M> {
 }
 
 impl Renderer {
+    fn allocate_lod_cull_slot(&mut self) -> u32 {
+        self.lod_cull_free.pop().unwrap_or_else(|| {
+            self.lod_cull_next += 1;
+            self.lod_cull_next - 1
+        })
+    }
+
     /// A tile meshed again (finer detail) takes its place at once, but for
     /// one meshed around near chunks or finer tiles that are new (`keep`):
     /// its old mesh stands in while they fade in. A new one waits for the rest of its job
     /// (`upload_lods`), then fades in.
     pub fn upload_lod(&mut self, key: TileKey, mesh: &SectionMesh, keep: bool) {
         if let Some(copies) = &mut self.capture_copies {
-            copies.tile(key, mesh);
+            copies.tile(key.into(), mesh);
         }
         let old_slot = self.lods.get(&key).map(|tile| tile.cull_slot);
         let (shown, previous) = match self.lods.remove(&key) {
@@ -572,12 +602,7 @@ impl Renderer {
         };
         match Bounds::mesh(mesh).zip(self.upload_mesh(mesh, crate::mesher::TILED_UV_STEPS as u16)) {
             Some((bounds, mesh)) => {
-                let cull_slot = old_slot.unwrap_or_else(|| {
-                    self.lod_cull_free.pop().unwrap_or_else(|| {
-                        self.lod_cull_next += 1;
-                        self.lod_cull_next - 1
-                    })
-                });
+                let cull_slot = old_slot.unwrap_or_else(|| self.allocate_lod_cull_slot());
                 self.lod_tracker
                     .record_uploaded(key, shown.is_some(), previous.is_some());
                 self.lods.insert(
@@ -612,7 +637,7 @@ impl Renderer {
 
     pub fn remove_lod(&mut self, key: TileKey) {
         if let Some(copies) = &mut self.capture_copies {
-            copies.forget_tile(key);
+            copies.forget_tile(key.into());
         }
         self.lod_tracker.remove(&key);
         if let Some(tile) = self.lods.remove(&key) {
@@ -737,11 +762,11 @@ impl Renderer {
     }
 
     /// The tiles drawn for good, not fading out (`render-capture`).
-    pub(super) fn standing_lods(&self) -> FxHashSet<TileKey> {
+    pub(super) fn standing_lods(&self) -> FxHashSet<DrawKey> {
         self.lods
-            .iter()
+            .draw_tiles()
             .filter(|(_, tile)| tile.dying.is_none())
-            .map(|(&key, _)| key)
+            .map(|(key, _)| key)
             .collect()
     }
 
@@ -1077,10 +1102,10 @@ mod tests {
             actual.sort_unstable_by_key(|v| (v.distance, v.key));
             let got: Vec<_> = actual
                 .iter()
-                .map(|v| (v.distance, v.key, v.origin, v.fade, v.old))
+                .map(|v| (v.distance, v.key.tile, v.origin, v.fade, v.old))
                 .collect();
             assert_eq!(got, expected);
-            actual.into_iter().map(|v| v.key).collect::<Vec<_>>()
+            actual.into_iter().map(|v| v.key.tile).collect::<Vec<_>>()
         };
         // Exactly touching the replacement; then only the stand-in touches:
         // the broad phase must not change the original leaf decision.
