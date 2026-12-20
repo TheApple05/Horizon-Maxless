@@ -11,7 +11,7 @@ use horizon_shaders::Shadow;
 
 use super::external::ShadowDraws;
 use super::native_material::TerrainShape;
-use super::wgsl_prefix::{TERRAIN, prefixed, section};
+use super::wgsl_prefix::{prefixed, terrain_stage};
 
 const PREFIX: &str = "horizon_terrain_";
 
@@ -604,11 +604,7 @@ fn shader_source(
     };
     format!(
         "{head}// Horizon's terrain (terrain.wgsl)\n{}{solid}{}{displace}{}{ENTRIES}",
-        super::world_warp::with_warp(&prefixed(
-            &(super::wgsl_prefix::HDR_LIGHT.to_owned()
-                + section(TERRAIN, "struct Globals {", "// Sky (SkyRenderer)")),
-            PREFIX
-        )),
+        super::world_warp::with_warp(&prefixed(&terrain_stage(), PREFIX)),
         super::native_post::line_helpers(false),
         super::native_material::section_corner(),
     )

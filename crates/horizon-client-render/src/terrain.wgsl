@@ -42,9 +42,8 @@ struct Globals {
     hdr_settings: vec4<f32>,
     // The eye fog is measured from, camera-relative: zero but in a mod's world view.
     view_origin: vec4<f32>,
-    // A mod's world view's own, zero outside one (gfx/world_views.rs's `ViewCamera`): x -1 when
-    // mirrored (its screen runs right to left), else 1; y the clip-space depth its clip plane's
-    // entities come forward (`fs_entity_clipped`), 0 without one; z 1 with a clip plane.
+    // For a mod's world view: x -1 when mirrored and 1 otherwise, y the entity depth
+    // adjustment, z 1 for a clip plane. For the main view: w 1 for directional sky fog.
     world_view: vec4<f32>,
     // The world warp (gfx/world_warp.rs `WorldWarp::uniform`): [0].x 1 with one, [1] its
     // parameters.
@@ -752,6 +751,24 @@ fn apply_fog(color: vec4<f32>, spherical: f32, cylindrical: f32) -> vec4<f32> {
                 linear_fog(cylindrical, globals.fog.z, globals.fog.w));
     return vec4(mix(color.rgb, globals.fog_color.rgb, f * globals.fog_color.a), color.a);
 }
+// A floating island at the render limit can sit in front of the sunrise fan.
+// Fading to the flat horizon colour there would leave its entire silhouette.
+// Use the same ray as fs_sky for just the distance contribution. The excess
+// of environmental fog over distance fog keeps the ordinary environment tint.
+fn terrain_fog(in: TerrainOut) -> vec4<f32> {
+    let far = linear_fog(in.cylindrical, globals.fog.z, globals.fog.w);
+    let amount = max(linear_fog(in.spherical, globals.fog.x, globals.fog.y), far);
+    var tint = globals.fog_color.rgb;
+    if globals.world_view.w > 0.0 && far > 0.0 {
+        let ndc = (in.clip.xy / globals.outline_params.xy - 0.5) * vec2(2.0, -2.0);
+        tint = mix(tint, sky_along_ray(view_ray(ndc)), far / amount);
+    }
+    return vec4(tint, amount * globals.fog_color.a);
+}
+fn apply_terrain_fog(color: vec4<f32>, in: TerrainOut) -> vec4<f32> {
+    let fog = terrain_fog(in);
+    return vec4(mix(color.rgb, fog.rgb, fog.a), color.a);
+}
 @fragment fn fs_solid(wire: TerrainWire) -> @location(0) vec4<f32> {
     let in = from_wire(wire);
     return solid_color(in);
@@ -880,9 +897,9 @@ fn solid_finish_at(in: TerrainOut, texel: vec4<f32>, color: vec4<f32>, du: vec2<
         if HDR_WRITE_LIGHT {
             emissive_mark = hdr_mark(3u, 1.0);
         }
-        return apply_fog(vec4(mix(lit, mask.rgb, mask.a), mix(emissive, emissive_mark, mask.a)), in.spherical, in.cylindrical);
+        return apply_terrain_fog(vec4(mix(lit, mask.rgb, mask.a), mix(emissive, emissive_mark, mask.a)), in);
     }
-    return apply_fog(vec4(lit, emissive), in.spherical, in.cylindrical);
+    return apply_terrain_fog(vec4(lit, emissive), in);
 }
 // Water, glass and other see-through faces draw whole as they fade in, the
 // layer drawn first in front (gfx.rs's water tiers): dithered, the faded-out
@@ -893,7 +910,7 @@ fn solid_finish_at(in: TerrainOut, texel: vec4<f32>, color: vec4<f32>, du: vec2<
     var color = texel * in.color;
     color = mix(globals.fog_color * vec4(1.0, 1.0, 1.0, color.a), color, in.visibility);
     if color.a < 0.01 { discard; }
-    let finished = apply_fog(color, in.spherical, in.cylindrical);
+    let finished = apply_terrain_fog(color, in);
     if HDR_WRITE_LIGHT && globals.hdr_light.w != 0.0 {
         // The surface's own light, whatever its texel's alpha: what is behind it is light already.
         return vec4(hdr_written(finished.rgb, 1.0, globals.hdr_settings), finished.a);

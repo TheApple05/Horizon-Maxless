@@ -16,7 +16,7 @@ use super::native_post::kept::StageReads;
 use super::native_post::trace::{TerrainTrace, TraceShape, Traced};
 use super::native_post::{NativeFrame, NativePost, present_constants};
 use super::surface_setup::mesh_shader;
-use super::wgsl_prefix::{TERRAIN, prefixed, section};
+use super::wgsl_prefix::{prefixed, terrain_stage};
 
 const PREFIX: &str = "horizon_terrain_";
 
@@ -599,11 +599,7 @@ pub(super) fn terrain_entries() -> Vec<wgpu::BindGroupLayoutEntry> {
 /// terrain.wgsl's terrain section (its globals, bindings, sampling, lighting and fog), with
 /// every name it declares prefixed, and the world warp's functions it calls.
 fn vanilla_terrain() -> String {
-    super::world_warp::with_warp(&prefixed(
-        &(super::wgsl_prefix::HDR_LIGHT.to_owned()
-            + section(TERRAIN, "struct Globals {", "// Sky (SkyRenderer)")),
-        PREFIX,
-    ))
+    super::world_warp::with_warp(&prefixed(&terrain_stage(), PREFIX))
 }
 
 /// The function `name(layer)`, the value of each sprite layer in `table` and 0 for the rest:
@@ -2875,11 +2871,7 @@ struct TestOut {{
 "
             )
         };
-        let engine = super::super::world_warp::with_warp(
-            &(super::super::wgsl_prefix::HDR_LIGHT.to_owned()
-                + section(TERRAIN, "struct Globals {", "// Sky (SkyRenderer)")
-                + &entries("")),
-        );
+        let engine = super::super::world_warp::with_warp(&(terrain_stage() + &entries("")));
         let stage = stage(
             "override gain: f32 = 1.0;\n\
              fn material(input: MaterialInput) -> Surface { return Surface(input.albedo * gain); }\n",

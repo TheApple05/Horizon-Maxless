@@ -70,13 +70,12 @@ fn oit_terrain_alpha(in: OitAlphaWire) -> f32 {
     let seen = oit_sample_transmittance(vec2<i32>(in.clip.xy),
         oit_normalize_depth(in.clip.z, in.clip.xy), 1.0 - color.a);
     let weighted = vec4(color.rgb * color.a, color.a) * seen;
-    let f = max(linear_fog(in.spherical, globals.fog.x, globals.fog.y),
-                linear_fog(in.cylindrical, globals.fog.z, globals.fog.w));
+    let fog = terrain_fog(in);
     // The fog colour is premultiplied by the same weight.
-    let rgb = mix(weighted.rgb, globals.fog_color.rgb * weighted.a, f * globals.fog_color.a);
+    let rgb = mix(weighted.rgb, fog.rgb * weighted.a, fog.a);
     if HDR_WRITE_LIGHT && globals.hdr_light.w != 0.0 {
         // Convert the surface before weighting: the light behind it is never its own.
-        let fogged = mix(color.rgb, globals.fog_color.rgb, f * globals.fog_color.a);
+        let fogged = mix(color.rgb, fog.rgb, fog.a);
         return vec4(hdr_written(fogged, 1.0, globals.hdr_settings) * weighted.a, weighted.a);
     }
     return vec4(rgb, weighted.a);

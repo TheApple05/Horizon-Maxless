@@ -926,6 +926,9 @@ pub struct CelestialVisibility {
     pub hide_sun: bool,
     pub hide_moon: bool,
     pub hide_sunrise: bool,
+    /// Floating terrain can be silhouetted against the sky below the camera.
+    #[serde(default)]
+    pub fog_to_sky: bool,
 }
 
 /// The world pass's part that draws a shader pack's solid terrain: the world's colour and
@@ -1046,8 +1049,9 @@ struct Globals {
     hdr_settings: [f32; 4],
     /// The camera-relative eye fog is measured from: zero but in a mod's world view.
     view_origin: [f32; 4],
-    /// A mod's world view's own (`world_views::ViewCamera`), zero outside one: x -1 when it is
-    /// mirrored, else 1; y the clip-space depth its entities come forward; z 1 with a clip plane.
+    /// For a mod's world view: x −1 when mirrored and 1 otherwise, y the entity
+    /// depth adjustment, z 1 for a clip plane. Only a primary view may use w,
+    /// which switches distant terrain to the sky's directional fog.
     world_view: [f32; 4],
     /// The world warp (`world_warp::WorldWarp::uniform`): `[0].x` 1 with one, `[1]` its
     /// parameters; zero draws the world flat.
@@ -10444,6 +10448,14 @@ impl Renderer {
         let sun = Vec3::new(0.0, sun_angle.cos(), -sun_angle.sin());
         let (fog_color, fog) = fog_uniform(frame);
         let sky_visible = sky_open(frame);
+        let fog_to_sky = frame.celestial_visibility.fog_to_sky
+            && !frame.celestial_visibility.hide_sunrise
+            && !frame.dark_disc
+            && !frame.underwater
+            && !frame.title
+            && frame.skybox
+            && sky_visible
+            && self.shader_pack_kind().is_none();
         let globals = Globals {
             view_proj: jittered.to_cols_array_2d(),
             fog_color,
@@ -10545,7 +10557,7 @@ impl Renderer {
             ],
             hdr_settings,
             view_origin: [0.0; 4],
-            world_view: [0.0; 4],
+            world_view: [0.0, 0.0, 0.0, f32::from(u8::from(fog_to_sky))],
             world_warp: WorldWarp::uniform(frame.world_warp),
         };
         self.uploads
@@ -13432,6 +13444,7 @@ impl Renderer {
                 let mirrored = jitter * view::mirror_view_projection(view_proj, plane);
                 let mirror_globals = Globals {
                     view_proj: mirrored.to_cols_array_2d(),
+                    world_view: [0.0; 4],
                     inverse_view,
                     fog_ends,
                     hdr_light: [0.0, 0.0, globals.hdr_light[2], 0.0],

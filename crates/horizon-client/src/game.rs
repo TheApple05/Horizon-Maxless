@@ -9538,6 +9538,7 @@ impl Game<'_> {
                 hide_sun: self.dimension_type().hide_sun,
                 hide_moon: self.dimension_type().hide_moon,
                 hide_sunrise: self.dimension_type().hide_sunrise,
+                fog_to_sky: self.remote_y_origin().is_some(),
             },
             shadow_scene_revision: (self.world.revision, self.world.chunks.membership_revision()),
             shadow_cache: self.settings.horizon.shadow_cache,

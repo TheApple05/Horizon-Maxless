@@ -428,6 +428,7 @@ fn vis_corner(pos: vec3<f32>, rest: vec3<u32>, uv_step: f32) -> VisCorner {
     let inst_vis = instance_visibility(origin.w);
     let layer = r0.y & 0xffffu;
     var t: TerrainOut;
+    t.clip = in.clip;
     t.layer = layer;
     t.emission = 7u - ((r0.z >> 24u) & 7u);
     t.emissive_layer = vis_emissive_layer(layer & 0x7fffu);

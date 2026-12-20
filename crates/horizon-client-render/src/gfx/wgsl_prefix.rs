@@ -30,6 +30,17 @@ pub fn section<'a>(source: &'a str, start: &str, end: &str) -> &'a str {
     &source[from..to]
 }
 
+/// Terrain stages also reference the sky colour along a ray for distant fog.
+/// Keep the sky's separate vertex and fragment entry points out of these copies.
+pub fn terrain_stage() -> String {
+    [
+        HDR_LIGHT,
+        section(TERRAIN, "struct Globals {", "// Sky (SkyRenderer)"),
+        section(TERRAIN, "fn view_ray(", "fn sky_finished("),
+    ]
+    .concat()
+}
+
 /// The names `text` declares at its top level: functions, structs, constants, overrides and
 /// module variables (bindings).
 fn declared(text: &str) -> Vec<&str> {
