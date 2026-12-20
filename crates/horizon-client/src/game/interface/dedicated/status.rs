@@ -246,14 +246,14 @@ impl Game<'_> {
                 .iter()
                 .filter(|g| g.participates_online())
                 .map(|g| {
-                    player_status(
+                    g.maxless_status(player_status(
                         &g.name,
                         g.uuid,
                         &g.address.ip().to_string(),
                         g.latency.load(Ordering::Relaxed),
                         &g.dimension,
                         g.position,
-                    )
+                    ))
                 })
                 .collect();
             (players, h.hub.lan.shared.max_players())

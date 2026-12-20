@@ -1024,6 +1024,7 @@ impl LevelAccess for GameLevel<'_> {
         if !self.world.loaded(pos.x, pos.z)
             || pos.y < self.world.bottom_y()
             || pos.y >= self.world.top_y()
+            || !self.world.allows_edit_at_y(pos.y)
         {
             return None;
         }

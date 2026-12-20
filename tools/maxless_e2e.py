@@ -13,6 +13,8 @@ from contextlib import contextmanager
 from decimal import Decimal
 from pathlib import Path
 
+from maxless_lan_e2e import isolated_environment
+
 
 def check_limits(call, settle, capture, record):
     """The menu's optional boundaries must exist physically and constrain spectator flight."""
@@ -36,6 +38,14 @@ def check_limits(call, settle, capture, record):
         call("wait", 6)
         assert Decimal(call("status")["player"]["global_y"]) == inside
         assert probe(local) == "minecraft:bedrock"
+        # Relative coordinates are resolved only at execution time. Verify
+        # they cannot mutate the protected skin or the space beyond it.
+        call("command", f"setblock ~ ~{2 * step} ~ air")
+        call("command", f"setblock ~ ~{3 * step} ~ gold_block")
+        call("command", f"fill ~-1 ~{step} ~-1 ~1 ~{4 * step} ~1 iron_block")
+        call("wait", 6)
+        assert probe(local) == "minecraft:bedrock"
+        assert probe(local + step) == "minecraft:air"
         call("key", key, "down")
         try:
             call("wait", 28)
@@ -45,8 +55,20 @@ def check_limits(call, settle, capture, record):
         after = settle(call)["player"]
         assert 0 < step * (edge - Decimal(after["global_y"])) < 8, after
         assert probe(edge - int(after["origin_y"])) == "minecraft:bedrock"
-        record(name, before=before, after=after, rejected=feedback)
+        call("command", f"fill 0 {edge - step} 0 0 {edge - 6 * step} 0 air")
+        call("command", f"tp @s 0.5 {edge - 4 * step} 0.5")
+        call("wait", 10)
+        call("command", "gamemode creative")
+        call("look", 0, -90 * step)
+        call("wait", 4)
+        aimed = call("looking-at").get("block") or {}
+        assert aimed.get("pos") == [0, local, 0], aimed
+        call("mouse", "left", "click")
+        call("wait", 12)
+        assert probe(local) == "minecraft:bedrock"
+        record(name, before=before, after=after, rejected=feedback, protected_block=aimed)
         capture(call, name)
+        call("command", "gamemode spectator")
 
 
 def check_motion(call, sample, capture, record):
@@ -179,24 +201,7 @@ def run(args):
     @contextmanager
     def launch(name, *options):
         home = Path(tempfile.mkdtemp(prefix=name + "-", dir=out))
-        env = os.environ.copy()
-        for field in (
-            "HORIZON_HOME",
-            "HORIZON_LAUNCHER_HOME",
-            "XDG_DATA_HOME",
-            "XDG_CONFIG_HOME",
-            "HORIZON_LAUNCHER_TRASH",
-            "HORIZON_LAUNCHER_CLIPBOARD",
-            "HORIZON_LAUNCHER_DESKTOP",
-        ):
-            (home / field).mkdir()
-            env[field] = str(home / field)
-        env.update(
-            HORIZON_NO_AUDIO="1",
-            HORIZON_LAUNCHER_NO_SELF_UPDATE="1",
-            HORIZON_TEST_LOOPBACK="1",
-            RUST_MIN_STACK="16777216",
-        )
+        env = isolated_environment(home)
         endpoint = home / "control.json"
         cmd = [
             client,
