@@ -420,6 +420,9 @@ pub struct Guest {
     /// Pending ClientboundPlayerPositionPacket id; movement is ignored until
     /// the client accepts it (ServerGamePacketListenerImpl.awaitingPositionFromClient).
     pub awaiting_teleport: Option<(i32, [f64; 3])>,
+    /// Until the client confirms the origin change, its positions still
+    /// refer to the previous window, including pending dig and use packets.
+    pub(in crate::lan) maxless_shift_pending: bool,
     /// Whether a teleport was awaited when each `UseItemOn` still in the game's queue was read: the acceptance behind
     /// it in the same batch clears `awaiting_teleport` before the game handles the use, which vanilla judges in
     /// packet order (`handleUseItemOn`).
@@ -582,6 +585,9 @@ pub struct Guest {
     pub carried_ticks: Option<i32>,
     /// The vehicle the player's file names (`saveParentVehicle`'s "RootVehicle"), for the next login.
     pub saved_vehicle: Option<[i32; 4]>,
+    /// During a continuous Maxless move only the chunk owns the vehicle.
+    /// Check its root as well as its direct seat UUID before reconnecting.
+    pub maxless_vehicle_root: Option<[i32; 4]>,
     /// Server ticks `saved_vehicle` has waited, the guest ready to ride, for its vehicle to be in the world.
     pub saved_vehicle_waited: u32,
     /// The hurt and attack logs of the body it had before it respawned,
@@ -794,6 +800,13 @@ pub struct Guest {
     /// Interned (`horizon_core::LevelName`): it reads as a `str`, and comparing two players' levels
     /// compares two ids, not two heap strings, on the per-player passes of a crowd.
     pub dimension: horizon_core::LevelName,
+    /// Immutable origin paired with the local Pos in this player's disk record.
+    pub maxless_origin: Option<crate::maxless::BigInt>,
+    /// Paired with the player's bed or forced respawn point, not current Pos.
+    pub maxless_respawn_origin: Option<crate::maxless::BigInt>,
+    /// Absolute block height of the Overworld side of this player's last
+    /// Nether trip. Two players may share a Nether portal at different heights.
+    pub maxless_nether_return: Option<crate::maxless::BigInt>,
     /// The open block container, if any.
     pub menu: Option<super::menu::Menu>,
     pub next_window: i32,
@@ -1114,6 +1127,7 @@ impl Guest {
             spawn: None,
             respawn_elsewhere: None,
             awaiting_teleport: None,
+            maxless_shift_pending: false,
             use_on_waits: VecDeque::new(),
             use_on_waiting: None,
             awaiting_keeps_motion: false,
@@ -1178,6 +1192,7 @@ impl Guest {
             carried_hit: None,
             carried_ticks: None,
             saved_vehicle: None,
+            maxless_vehicle_root: None,
             saved_vehicle_waited: 0,
             logs_kept: None,
             inventory: vec![None; 36],
@@ -1264,6 +1279,9 @@ impl Guest {
             hidden_command_paths: Vec::new(),
             abilities: Default::default(),
             dimension: "minecraft:overworld".into(),
+            maxless_origin: None,
+            maxless_respawn_origin: None,
+            maxless_nether_return: None,
             menu: None,
             next_window: 0,
             menu_generation: menu_generation(),

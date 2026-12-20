@@ -6533,6 +6533,7 @@ impl Game<'_> {
         // The ride the player's file names, once the vehicle is in the world.
         self.pending_vehicle = level.root_vehicle;
         self.level = level;
+        self.sync_maxless_command_y();
         self.cmds.waypoint_icons.clear();
         if let Some(icon) = Self::waypoint_icon_from_saved(self.level.player_extra.as_ref()) {
             self.cmds
@@ -7798,14 +7799,12 @@ impl Game<'_> {
             let config = respawn_anchor::RespawnConfig::wrapped(self.dim, head, yaw, false);
             // ServerPlayer.setRespawnPosition: the chat message only when the
             // point moved (`isSamePosition`).
-            let moved = self
-                .respawn_config
-                .is_none_or(|c| (c.dim, c.pos) != (config.dim, config.pos));
+            let moved = !self.same_respawn_point(config);
             // `canSetSpawn` calls the setter every time, the same bed too (it
             // refreshes the angle).
             let cancel = self.spawn_point_change(self.dim, Some(head), false);
             if !cancel {
-                self.respawn_config = Some(config);
+                self.record_respawn_point(Some(config));
                 if moved {
                     self.tell_sleeper("block.minecraft.set_spawn", "Respawn point set", false);
                 }
@@ -9002,6 +9001,20 @@ impl Game<'_> {
                 std::array::from_fn(|i| sky.sky_color[i] + (flash[i] - sky.sky_color[i]) * 0.22);
             sky.sky_light_factor = 1.0;
             sky.lightning_flash = true;
+        }
+        if !self.shows_panorama()
+            && let Some(origin) = self.remote_y_origin()
+        {
+            let sun = horizon_client::maxless::sky_visibility(origin, camera.y);
+            let (height, fade) =
+                horizon_client::maxless::cloud_deck(origin, camera.y, sky.cloud_height);
+            sky.cloud_height = height;
+            sky.cloud_color[3] *= fade * sun;
+            sky.sunrise_color[3] *= sun;
+            sky.star_brightness *= sun;
+            for channel in sky.sky_color.iter_mut().chain(&mut sky.fog_color) {
+                *channel *= sun;
+            }
         }
         pr.lap("pr_environment");
         let mut lines = self.fishing_line(alpha, size);

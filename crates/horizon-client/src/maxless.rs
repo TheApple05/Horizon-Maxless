@@ -1,0 +1,375 @@
+//! Maxless addresses terrain by absolute integer Y. Simulation, rendering and
+//! packets use a bounded local frame, never a floating-point world altitude.
+use crate::{Result, save::text};
+use horizon_client_core::nbt_value::string;
+use horizon_core::nbt::Tag;
+pub use num_bigint::BigInt;
+use num_traits::ToPrimitive;
+
+pub mod commands;
+pub mod placement;
+pub mod storage;
+pub mod terrain;
+
+pub const SERIES: &str = "horizon_maxless_1";
+pub const PRESET: &str = "maxless:terrain";
+/// Covers density, surface decoration and the placement of sky sources.
+/// Never silently stitch different procedural recipes into an existing save.
+pub const GENERATOR_VERSION: i32 = 2;
+/// Private server cursors. Only registered slots in a Maxless game use these
+/// names. Players see the same Overworld key in packets and in player data.
+pub const SLOT_PREFIX: &str = "maxless:frame/";
+
+pub fn slot_name(id: &str) -> bool {
+    id.strip_prefix(SLOT_PREFIX)
+        .is_some_and(|s| s.parse::<u32>().is_ok_and(|n| n != 0))
+}
+pub static REGISTER_PRESET: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+pub const WORLD_TAG: &str = "HorizonMaxless";
+pub const PLAYER_TAG: &str = "MaxlessOrigin";
+pub(crate) const NETHER_RETURN: &str = "MaxlessNetherReturnY";
+pub const STRIDE: i32 = 128;
+/// Decoder budget for an untrusted origin packet or save tag, not a dense extent.
+pub const MAX_WIRE_DIGITS: usize = horizon_protocol::packets::custom_payload::MAXLESS_WIRE_DIGITS;
+const INPUT_DIGITS: usize = MAX_WIRE_DIGITS / 2;
+
+/// The generator recipe is immutable once any section has been generated.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Settings {
+    pub floor: Option<BigInt>,
+    pub ceiling: Option<BigInt>,
+    pub spacing: u32,
+    pub structures: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            floor: None,
+            ceiling: None,
+            spacing: 256,
+            structures: true,
+        }
+    }
+}
+
+impl Settings {
+    pub fn validate(&self) -> Result<()> {
+        if !(128..=4096).contains(&self.spacing) {
+            return Err("Maxless sky spacing must be in 128..=4096".into());
+        }
+        // Keep the starting meadow and space for a standing player.
+        if self.floor.as_ref().is_some_and(|y| y > &BigInt::from(0))
+            || self
+                .ceiling
+                .as_ref()
+                .is_some_and(|y| y < &BigInt::from(128))
+        {
+            return Err("Maxless bounds must include the spawn region from Y=0 through 128".into());
+        }
+        Ok(())
+    }
+
+    pub fn contains(&self, y: &BigInt) -> bool {
+        self.floor.as_ref().is_none_or(|min| y > min)
+            && self.ceiling.as_ref().is_none_or(|max| y < max)
+    }
+}
+
+/// Immutable for the lifetime of a stream and its deferred save queue. A new
+/// window is published only after the previous writer has completed its barrier.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Window {
+    /// Identifies this save independently from the generator and the seed.
+    pub world_id: [u8; 16],
+    pub origin: BigInt,
+    pub spawn_origin: BigInt,
+    pub settings: Settings,
+}
+
+impl Window {
+    pub fn new(settings: Settings) -> Result<Self> {
+        settings.validate()?;
+        let mut world_id = [0u8; 16];
+        getrandom::fill(&mut world_id).map_err(|e| format!("Creating Maxless world ID: {e}"))?;
+        Ok(Self {
+            world_id,
+            origin: BigInt::default(),
+            spawn_origin: BigInt::default(),
+            settings,
+        })
+    }
+
+    pub fn to_tag(&self) -> Tag {
+        let option =
+            |n: &Option<BigInt>| string(&n.as_ref().map(ToString::to_string).unwrap_or_default());
+        Tag::compound([
+            ("Generator", Tag::Int(GENERATOR_VERSION)),
+            ("WorldId", Tag::ByteArray(self.world_id.to_vec())),
+            ("Origin", string(&self.origin.to_string())),
+            ("SpawnOrigin", string(&self.spawn_origin.to_string())),
+            ("Floor", option(&self.settings.floor)),
+            ("Ceiling", option(&self.settings.ceiling)),
+            ("Spacing", Tag::Int(self.settings.spacing as i32)),
+            ("Structures", Tag::Byte(i8::from(self.settings.structures))),
+        ])
+    }
+
+    pub fn from_tag(tag: &Tag) -> Result<Self> {
+        let field = |key| text(tag.get(key)).ok_or("Missing Maxless field");
+        let optional = |key| -> Result<Option<BigInt>> {
+            let value = field(key)?;
+            (!value.is_empty()).then(|| integer(&value)).transpose()
+        };
+        if tag.get("Generator") != Some(&Tag::Int(GENERATOR_VERSION)) {
+            return Err("Unsupported Maxless generator version".into());
+        }
+        let Some(Tag::Int(spacing)) = tag.get("Spacing") else {
+            return Err("Missing Maxless spacing".into());
+        };
+        let settings = Settings {
+            floor: optional("Floor")?,
+            ceiling: optional("Ceiling")?,
+            spacing: u32::try_from(*spacing)?,
+            structures: match tag.get("Structures") {
+                Some(Tag::Byte(value @ (0 | 1))) => *value != 0,
+                _ => return Err("Invalid Maxless structure choice".into()),
+            },
+        };
+        settings.validate()?;
+        let Some(Tag::ByteArray(id)) = tag.get("WorldId") else {
+            return Err("Missing Maxless world ID".into());
+        };
+        Ok(Self {
+            world_id: id
+                .as_slice()
+                .try_into()
+                .map_err(|_| "Invalid Maxless world ID")?,
+            settings,
+            origin: read_origin(&field("Origin")?)?,
+            spawn_origin: read_origin(&field("SpawnOrigin")?)?,
+        })
+    }
+
+    /// Auxiliary data that names a whole simulation window (portal tickets,
+    /// forced columns and mod tickets) follows its address, not the reusable
+    /// server slot. A fixed-width directory name avoids Windows path limits.
+    /// The terrain, entity, POI and raid keys in SQLite use the full integer.
+    pub fn auxiliary_dir(&self, world_root: &std::path::Path) -> std::path::PathBuf {
+        use sha2::{Digest, Sha256};
+        let digest = Sha256::digest(self.origin.to_signed_bytes_be());
+        world_root
+            .join("maxless")
+            .join("windows")
+            .join(format!("{digest:x}"))
+    }
+
+    /// Return the frame and exact bounded Y for a destination, including at
+    /// negative slab boundaries. Arithmetic right shift rounds toward -infinity.
+    pub fn locate(&self, y: &BigInt) -> Result<(BigInt, i32)> {
+        if !self.settings.contains(y) {
+            return Err("Outside the configured Maxless boundaries".into());
+        }
+        let local = y - &self.origin;
+        if let Some(v @ 32..=223) = local.to_i32() {
+            return Ok((self.origin.clone(), v));
+        }
+        let origin: BigInt = ((y - 64i32) >> 7usize) << 7usize;
+        let local = (y - &origin).to_i32().expect("destination within one slab");
+        Ok((origin, local))
+    }
+
+    /// Resolve the lexical Y of an already permission-checked teleport. Keep
+    /// Brigadier's local coordinates for ^ axes and offsets near the player.
+    pub fn destination(
+        &self,
+        raw: Option<&str>,
+        resolved: f64,
+        relative: bool,
+    ) -> Result<(BigInt, f64)> {
+        let (mut y, fraction) = if !relative && let Some(input) = raw {
+            split_y(input)?
+        } else {
+            if !resolved.is_finite() || resolved.abs() >= 9_007_199_254_740_992. {
+                return Err("Use an exact absolute Maxless coordinate".into());
+            }
+            (
+                BigInt::from(resolved.floor() as i64),
+                resolved - resolved.floor(),
+            )
+        };
+        if relative {
+            y += &self.origin;
+        }
+        let (origin, local) = self.locate(&y)?;
+        Ok((origin, f64::from(local) + fraction))
+    }
+
+    /// Restrict writes only when a physical bound intersects this window.
+    /// Translate once during level creation, outside the block-update hot path.
+    pub fn editable_layers(&self) -> Option<std::ops::Range<i32>> {
+        let project = |bound: &BigInt| {
+            let y = bound - &self.origin;
+            y.to_i32().unwrap_or_else(|| {
+                if y.sign() == num_bigint::Sign::Minus {
+                    i32::MIN
+                } else {
+                    i32::MAX
+                }
+            })
+        };
+        let low = self
+            .settings
+            .floor
+            .as_ref()
+            .map_or(-64, |b| project(b).saturating_add(1))
+            .max(-64);
+        let high = self.settings.ceiling.as_ref().map_or(320, project).min(320);
+        (low > -64 || high < 320).then_some(low..high)
+    }
+
+    /// Creative flight and spectator movement may bypass a configured bedrock
+    /// skin. Keep the player inside that opt-in world, including in a window
+    /// whose origin cannot be represented as a float.
+    pub fn clamped_y(&self, local: f64) -> Option<f64> {
+        if !local.is_finite() {
+            return None;
+        }
+        if let Some(floor) = &self.settings.floor
+            && let Ok(edge) = i32::try_from(floor - &self.origin)
+            && local < f64::from(edge) + 1.0
+        {
+            return Some(f64::from(edge) + 1.0);
+        }
+        if let Some(ceiling) = &self.settings.ceiling
+            && let Ok(edge) = i32::try_from(ceiling - &self.origin)
+            && local >= f64::from(edge)
+        {
+            return Some(f64::from(edge) - 2.0);
+        }
+        None
+    }
+
+    /// Every point in the middle slab is at least 128 blocks from a window
+    /// edge. Hysteresis lets the player reverse direction without thrashing.
+    pub fn recenter(&self, local: f64) -> Option<(BigInt, f64)> {
+        if (32.0..224.0).contains(&local) || !local.is_finite() {
+            return None;
+        }
+        let block = local.floor();
+        let y = &self.origin + block.to_i64()?;
+        let (origin, offset) = self.locate(&y).ok()?;
+        Some((origin, offset as f64 + (local - block)))
+    }
+}
+
+fn decimal(s: &str, digits: usize) -> Result<BigInt> {
+    let body = s.strip_prefix('-').unwrap_or(s);
+    if body.is_empty() || body.len() > digits || !body.bytes().all(|c| c.is_ascii_digit()) {
+        return Err("Expected a signed decimal integer for Maxless Y".into());
+    }
+    Ok(s.parse()?)
+}
+
+pub fn integer(s: &str) -> Result<BigInt> {
+    decimal(s, INPUT_DIGITS)
+}
+
+pub(crate) fn read_block_y(s: &str) -> Result<BigInt> {
+    decimal(s, MAX_WIRE_DIGITS)
+}
+
+pub fn read_origin(s: &str) -> Result<BigInt> {
+    let origin = read_block_y(s)?;
+    if (&origin % STRIDE) != BigInt::default() {
+        return Err("Misaligned Maxless origin".into());
+    }
+    Ok(origin)
+}
+
+/// Parse the whole part separately. In particular, -0.25 is block -1 with
+/// fraction 0.75 and remains exact even beyond 2^53.
+pub fn split_y(s: &str) -> Result<(BigInt, f64)> {
+    let Some((whole, fraction)) = s.split_once('.') else {
+        return Ok((integer(s)?, 0.0));
+    };
+    if fraction.is_empty() {
+        return Ok((integer(whole)?, 0.0));
+    }
+    if fraction.len() > 12 || !fraction.bytes().all(|c| c.is_ascii_digit()) {
+        return Err("Expected 1 to 12 fractional digits for Maxless Y".into());
+    }
+    let value = if matches!(whole, "" | "-") {
+        BigInt::default()
+    } else {
+        integer(whole)?
+    };
+    let part = fraction.parse::<u64>()? as f64 / 10f64.powi(fraction.len() as i32);
+    Ok(if whole.starts_with('-') && part > 0.0 {
+        (value - 1i32, 1.0 - part)
+    } else {
+        (value, part)
+    })
+}
+
+/// Render the integer and fraction together without ever narrowing the origin.
+/// Zero decimals returns a block coordinate (floor, including below zero).
+pub fn global_y(origin: &BigInt, local: f64, decimals: usize) -> String {
+    if !local.is_finite() {
+        return local.to_string();
+    }
+    if decimals == 0 {
+        return (origin + local.floor() as i64).to_string();
+    }
+    let digits = decimals.min(12);
+    let scale = 10_i64.pow(digits as u32);
+    let scaled = origin * scale + (local * scale as f64).round() as i64;
+    let sign = if scaled.sign() == num_bigint::Sign::Minus {
+        "-"
+    } else {
+        ""
+    };
+    let (whole, part) = (
+        scaled.magnitude() / scale as u64,
+        scaled.magnitude() % scale as u64,
+    );
+    format!("{sign}{whole}.{part:0digits$}")
+}
+
+/// Absolute environment sampling, also for remote clients. At great depths
+/// the sky must not show through the fog or through spectator camera clipping.
+pub fn sky_visibility(origin: &BigInt, local: f64) -> f32 {
+    let y = origin.to_i32().map_or_else(
+        || {
+            if origin.sign() == num_bigint::Sign::Minus {
+                -256.0
+            } else {
+                256.0
+            }
+        },
+        |whole| f64::from(whole) + local,
+    );
+    ((y + 128.0) / 128.0).clamp(0.0, 1.0) as f32
+}
+
+/// Keep clouds in world space while the native column moves. The renderer
+/// draws one deck, so cross-fade to empty before changing to the next one.
+/// The first deck keeps the resource pack's cloud height. Weather layers
+/// repeat every 256 blocks, independently of the terrain spacing.
+pub fn cloud_deck(origin: &BigInt, local: f64, base: f32) -> (f32, f32) {
+    let base = f64::from(base);
+    if let Some(y) = origin.to_i32()
+        && f64::from(y) + local < base
+    {
+        return ((base - f64::from(y)) as f32, 1.0);
+    }
+    let phase = if origin.bit(7) { 128.0 } else { 0.0 };
+    let delta = (base - phase - local + 128.0).rem_euclid(256.0) - 128.0;
+    (
+        (local + delta) as f32,
+        ((128.0 - delta.abs()) / 20.0).clamp(0.0, 1.0) as f32,
+    )
+}
+
+#[cfg(test)]
+mod tests;

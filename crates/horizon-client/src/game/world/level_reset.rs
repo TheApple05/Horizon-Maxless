@@ -57,7 +57,7 @@ impl Game<'_> {
         let owner = owner
             .filter(|_| permitted)
             .ok_or(LevelResetError::NotPermitted)?;
-        if horizon_client::save::is_native_world(&self.world_root) {
+        if self.level.maxless.is_some() || horizon_client::save::is_native_world(&self.world_root) {
             return Err(LevelResetError::Unavailable);
         }
         if VANILLA.iter().any(|dim| self.level_has_players(*dim)) {

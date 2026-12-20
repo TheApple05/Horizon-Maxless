@@ -9,10 +9,11 @@ use crate::game::region_tasks::SERVER;
 use horizon_client::{
     entity_nbt,
     lan::{guest::Guest, playerdata},
+    maxless::{self, BigInt},
     projectiles::{Projectile, ProjectileKind},
 };
 use horizon_core::nbt::Tag;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 
@@ -20,10 +21,14 @@ use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 const PEARLS: &str = "ender_pearls";
 /// The level each saved pearl was in (`Level.RESOURCE_KEY_CODEC`).
 const DIMENSION: &str = "ender_pearl_dimension";
+/// The thrower's current window can differ from the pearl's. Save the
+/// pearl's own origin, even in the primary Overworld.
+const ORIGIN: &str = "MaxlessPearlOrigin";
 
 /// A pearl from a player's file that waits for its chunk to load: it joins its
 /// level then, as an entity added to a section that is not loaded yet only
 /// ticks once its chunk is. Its `ENDER_PEARL` ticket loads the chunk.
+#[derive(Clone)]
 pub(super) struct WaitingPearl {
     pub(super) owner: [i32; 4],
     pub(super) dim: Dim,
@@ -34,11 +39,78 @@ pub(super) struct WaitingPearl {
 impl WaitingPearl {
     /// Back in the form of the player's file.
     fn into_saved(self) -> Tag {
-        let mut tag = self.tag;
-        if let Tag::Compound(map) = &mut tag {
-            map.insert(DIMENSION.into(), Tag::String(self.dim.id().into()));
+        saved_pearl(self.tag, self.dim, None)
+    }
+
+    /// If no window covers this altitude the pearl retains its on-disk
+    /// dimension until a later assignment can give its chunk a ticket.
+    fn deferred(&self) -> bool {
+        self.tag.get(ORIGIN).is_some() && self.tag.get(DIMENSION).is_some()
+    }
+}
+
+fn saved_pearl(mut tag: Tag, dim: Dim, origin: Option<&BigInt>) -> Tag {
+    if let Tag::Compound(map) = &mut tag {
+        if let Some(origin) = origin {
+            map.insert(
+                ORIGIN.into(),
+                Tag::String(origin.to_string().as_str().into()),
+            );
         }
-        tag
+        let saved = if map.contains_key(&ORIGIN.into()) {
+            Dim::Overworld
+        } else {
+            dim
+        };
+        map.insert(DIMENSION.into(), Tag::String(saved.id().into()));
+    }
+    tag
+}
+
+/// Find the one active window containing the pearl. Keep the original tag
+/// on a miss and never convert a global altitude to floating point.
+fn project_pearl<'a>(
+    tag: &mut Tag,
+    windows: impl IntoIterator<Item = (Dim, &'a BigInt)>,
+) -> Option<Dim> {
+    let Tag::String(source) = tag.get(ORIGIN)? else {
+        return None;
+    };
+    let source = maxless::read_origin(&source.to_string_lossy()).ok()?;
+    let Tag::List(pos) = tag.get_mut("Pos")? else {
+        return None;
+    };
+    let [Tag::Double(_), Tag::Double(y), Tag::Double(_)] = &mut pos[..] else {
+        return None;
+    };
+    let local = f64::from_bits(*y);
+    let (dim, origin, placed) = windows.into_iter().find_map(|(dim, origin)| {
+        let y = local + f64::from(i32::try_from(&source - origin).ok()?);
+        (-64.0..320.0).contains(&y).then_some((dim, origin, y))
+    })?;
+    *y = placed.to_bits();
+    if let Tag::Compound(fields) = tag {
+        fields.remove(&DIMENSION.into());
+        fields.insert(
+            ORIGIN.into(),
+            Tag::String(origin.to_string().as_str().into()),
+        );
+    }
+    Some(dim)
+}
+
+fn store_pearls(guest: &mut Guest, saved: Vec<Tag>) {
+    if saved.is_empty() {
+        if let Some(Tag::Compound(file)) = &mut guest.saved {
+            file.remove(&PEARLS.into());
+        }
+        return;
+    }
+    let file = guest
+        .saved
+        .get_or_insert_with(|| Tag::Compound(Default::default()));
+    if let Tag::Compound(file) = file {
+        file.insert(PEARLS.into(), Tag::List(saved));
     }
 }
 
@@ -77,18 +149,7 @@ impl Game<'_> {
         }
         let saved = self.take_pearls_of(playerdata::uuid_ints(guest.uuid));
         // `saveEnderPearls` writes the list only when the player has a pearl.
-        if saved.is_empty() {
-            if let Some(Tag::Compound(file)) = &mut guest.saved {
-                file.remove(&PEARLS.into());
-            }
-            return;
-        }
-        let file = guest
-            .saved
-            .get_or_insert_with(|| Tag::Compound(Default::default()));
-        if let Tag::Compound(file) = file {
-            file.insert(PEARLS.into(), Tag::List(saved));
-        }
+        store_pearls(guest, saved);
     }
 
     /// The pearls `owner` threw that this game holds, in every level it has open and still waiting for their
@@ -216,10 +277,8 @@ impl Game<'_> {
             let chunk = Self::chunk_of(self.creatures.projectiles[i].position);
             if let Some((_, mut tag)) = self.save_projectile(i, &HashSet::from([chunk])) {
                 super::persist::write_attachments(&mut tag, id, &self.entity_attachments);
-                if let Tag::Compound(map) = &mut tag {
-                    map.insert(DIMENSION.into(), Tag::String(self.dim.id().into()));
-                }
-                saved.push(tag);
+                let origin = self.maxless_frame(self.dim).map(|frame| &frame.origin);
+                saved.push(saved_pearl(tag, self.dim, origin));
             }
             self.remove_projectile(id);
         }
@@ -268,6 +327,63 @@ impl Game<'_> {
         for pearl in pearls {
             self.load_and_spawn_ender_pearl(owner, pearl);
         }
+        self.mirror_waiting_maxless_pearls();
+    }
+
+    /// A sleeping window has no chunk to save its pearl. Keep an on-disk
+    /// copy in the owner's autosaves for as long as the ticket is waiting.
+    fn mirror_waiting_maxless_pearls(&mut self) {
+        if self.level.maxless.is_none() {
+            return;
+        }
+        let Some(host) = &mut self.lan else { return };
+        let mut waiting: HashMap<_, Vec<_>> = HashMap::new();
+        for pearl in &host.ender_pearls {
+            if pearl.tag.get(ORIGIN).is_some() {
+                waiting
+                    .entry(pearl.owner)
+                    .or_default()
+                    .push(pearl.clone().into_saved());
+            }
+        }
+        for i in 0..host.hub.guests.len() {
+            let guest = &host.hub.guests[i];
+            if !guest.placed {
+                continue;
+            }
+            let saved = waiting.remove(&playerdata::uuid_ints(guest.uuid));
+            let previous = guest.saved.as_ref().and_then(|f| f.get(PEARLS));
+            if saved.is_some()
+                || matches!(previous,
+                Some(Tag::List(tags)) if tags.iter().any(|t| t.get(ORIGIN).is_some()))
+            {
+                host.hub
+                    .guests
+                    .update(i, |g| store_pearls(g, saved.unwrap_or_default()));
+            }
+        }
+    }
+
+    /// Called after publishing the new set of non-overlapping windows.
+    /// A slot can be reused for a completely unrelated altitude, so even
+    /// waiting pearls that kept the same dimension key need a new projection.
+    pub(super) fn retarget_maxless_pearls(&mut self) {
+        let Some(host) = &mut self.lan else { return };
+        if !host
+            .ender_pearls
+            .iter()
+            .any(|w| w.tag.get(ORIGIN).is_some())
+        {
+            return;
+        }
+        let (shifted, unchanged) = std::mem::take(&mut host.ender_pearls)
+            .into_iter()
+            .partition::<Vec<_>, _>(|w| w.tag.get(ORIGIN).is_some());
+        host.ender_pearls = unchanged;
+        for pearl in shifted {
+            self.load_and_spawn_ender_pearl(pearl.owner, pearl.into_saved());
+        }
+        self.mirror_waiting_maxless_pearls();
     }
 
     /// `ServerPlayer.loadAndSpawnEnderPearl`: the pearl loads into the level its
@@ -287,6 +403,32 @@ impl Game<'_> {
         } else {
             format!("minecraft:{id}")
         };
+        if id == Dim::Overworld.id()
+            && tag.get(ORIGIN).is_some()
+            && let Some(main) = &self.level.maxless
+        {
+            let windows = std::iter::once((Dim::Overworld, &main.origin)).chain(
+                self.levels
+                    .maxless_windows
+                    .iter()
+                    .map(|(&dim, frame)| (dim, &frame.origin)),
+            );
+            // Secondary slots are private and absent from the network level
+            // registry. Resolve them only via the active Maxless frames.
+            if let Some(dim) = project_pearl(&mut tag, windows) {
+                self.place_ender_pearl(owner, dim, tag);
+            } else if let Some(host) = &mut self.lan
+                && let Some(at) = entity_nbt::position(&tag)
+            {
+                host.ender_pearls.push(WaitingPearl {
+                    owner,
+                    dim: Dim::Overworld,
+                    chunk: Self::chunk_of(at),
+                    tag,
+                });
+            }
+            return;
+        }
         if let Tag::Compound(map) = &mut tag {
             map.remove(&DIMENSION.into());
         }
@@ -381,7 +523,9 @@ impl Game<'_> {
         let (dim, chunks) = (self.dim, &self.world.chunks);
         let (ready, waiting) = std::mem::take(&mut host.ender_pearls)
             .into_iter()
-            .partition::<Vec<_>, _>(|w| w.dim == dim && chunks.contains_key(&w.chunk));
+            .partition::<Vec<_>, _>(|w| {
+                w.dim == dim && !w.deferred() && chunks.contains_key(&w.chunk)
+            });
         host.ender_pearls = waiting;
         // A pearl whose chunk went to another game (its region split) waits there.
         let me = self.regions.link.as_ref().map_or(SERVER, |l| l.id);
@@ -397,8 +541,12 @@ impl Game<'_> {
                 .tasks
                 .region(owns, move |g| g.wait_for_ender_pearl(w));
         }
+        let update = ready.iter().any(|w| w.tag.get(ORIGIN).is_some());
         for w in ready {
             self.spawn_saved_ender_pearl(w.owner, w.chunk, w.tag, dim.id());
+        }
+        if update {
+            self.mirror_waiting_maxless_pearls();
         }
     }
 
@@ -411,7 +559,11 @@ impl Game<'_> {
         };
         let waiting = std::mem::take(&mut host.ender_pearls);
         for pearl in waiting {
-            self.place_ender_pearl(pearl.owner, pearl.dim, pearl.tag);
+            if pearl.tag.get(ORIGIN).is_some() {
+                self.load_and_spawn_ender_pearl(pearl.owner, pearl.into_saved());
+            } else {
+                self.place_ender_pearl(pearl.owner, pearl.dim, pearl.tag);
+            }
         }
     }
 
@@ -436,6 +588,11 @@ impl Game<'_> {
             log::warn!("Failed to spawn player ender pearl in level ({level}), skipping");
             return false;
         }
+        if self.level.maxless.is_some()
+            && let Tag::Compound(map) = &mut tag
+        {
+            map.remove(&ORIGIN.into());
+        }
         // A saved pearl with no owner link (its file held none): the player whose file it came
         // from is its thrower, so it teleports them when it lands, as `loadAndSpawnEnderPearl`'s
         // pearl does for the player it is loaded for.
@@ -447,5 +604,87 @@ impl Game<'_> {
         self.world.queue_entity_nbt(chunk, vec![tag]);
         self.spawn_loaded_entities();
         true
+    }
+}
+
+#[cfg(test)]
+mod maxless_tests {
+    use super::*;
+    use horizon_core::nbt::parse_snbt;
+
+    fn pearl() -> Tag {
+        parse_snbt(r#"{id:"minecraft:ender_pearl",Pos:[1d,72.125d,3d],Motion:[0d,-0.25d,0d],UUID:[I;1,2,3,4]}"#)
+            .unwrap().0
+    }
+
+    fn slot() -> Dim {
+        Dim::Extra(mod_api::__private::dimension_key("maxless:frame/7"))
+    }
+
+    fn waiting(dim: Dim, tag: &Tag) -> WaitingPearl {
+        WaitingPearl {
+            owner: [1, 2, 3, 4],
+            dim,
+            chunk: (0, 0),
+            tag: tag.clone(),
+        }
+    }
+
+    #[test]
+    fn a_secondary_pearl_survives_a_reused_slot_and_pending_logouts() {
+        let high = BigInt::from(1) << 330usize;
+        let mut file = saved_pearl(pearl(), slot(), Some(&high));
+        assert_eq!(
+            file.get(DIMENSION),
+            Some(&Tag::String("minecraft:overworld".into()))
+        );
+        let original = file.clone();
+        let far = -&high;
+        let zero = BigInt::ZERO;
+        assert_eq!(
+            project_pearl(&mut file, [(slot(), &far), (Dim::Overworld, &zero)]),
+            None
+        );
+        let sleeping = waiting(Dim::Overworld, &file);
+        assert!(sleeping.deferred());
+        file = sleeping.into_saved();
+        assert_eq!(file, original);
+
+        let next = &high + 128;
+        assert_eq!(
+            project_pearl(&mut file, [(Dim::Overworld, &zero), (slot(), &next)]),
+            Some(slot())
+        );
+        assert_eq!(entity_nbt::position(&file).unwrap().y, -55.875);
+        let ticketed = waiting(slot(), &file);
+        assert!(!ticketed.deferred());
+        file = ticketed.into_saved();
+        assert_eq!(
+            project_pearl(&mut file, [(Dim::Overworld, &high)]),
+            Some(Dim::Overworld)
+        );
+        assert_eq!(waiting(Dim::Overworld, &file).into_saved(), original);
+    }
+
+    #[test]
+    fn slot_edges_have_one_owner_and_vanilla_pearls_keep_their_dimension() {
+        let mut tag = pearl();
+        if let Some(Tag::List(pos)) = tag.get_mut("Pos") {
+            pos[1] = Tag::Double(320.0_f64.to_bits());
+        }
+        let zero = BigInt::ZERO;
+        let next = BigInt::from(384);
+        let mut file = saved_pearl(tag, Dim::Overworld, Some(&zero));
+        assert_eq!(
+            project_pearl(&mut file, [(Dim::Overworld, &zero), (slot(), &next)]),
+            Some(slot())
+        );
+        assert_eq!(entity_nbt::position(&file).unwrap().y, -64.0);
+        let vanilla = saved_pearl(pearl(), Dim::End, None);
+        assert_eq!(
+            vanilla.get(DIMENSION),
+            Some(&Tag::String("minecraft:the_end".into()))
+        );
+        assert!(vanilla.get(ORIGIN).is_none());
     }
 }

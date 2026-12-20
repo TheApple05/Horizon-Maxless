@@ -293,7 +293,8 @@ impl Game<'_> {
                 }
             };
             let ctx = ctx.clone();
-            game.exec.native_command_input = (id == "native_mod_command").then_some(parse.input);
+            game.exec.native_command_input =
+                (id == "native_mod_command" || game.level.maxless.is_some()).then_some(parse.input);
             let result = game.run_chain(&parse.context, &ctx);
             let ok = result.is_ok();
             if let Err(e) = result {
@@ -2095,6 +2096,22 @@ impl Game<'_> {
         ) {
             return Ok(true);
         }
+        // Two Maxless cursors are the same public dimension. Resolve the
+        // destination before the next assignment can recycle the slot name.
+        if self.maxless_frame(at).is_some()
+            && let Some(frame) = self.maxless_frame(level)
+        {
+            let origin = frame.origin.clone();
+            self.levels.maxless_trips.insert(
+                conn,
+                super::maxless_game::Trip {
+                    origin,
+                    position: pos,
+                    rotation,
+                },
+            );
+            return Ok(true);
+        }
         self.level_teleports
             .push(super::server_travel::LevelTeleport {
                 conn,
@@ -2355,9 +2372,27 @@ impl Game<'_> {
             self.feedback(message);
             return Ok(targets.len() as i32);
         }
-        let pos = self
+        let mut pos = self
             .position_arg(ctx, "location")
             .unwrap_or(self.source_position());
+        let frame = self.maxless_frame(self.source_level());
+        let destination = if let Some(frame) = frame {
+            let raw = self.exec.native_command_input.as_deref().and_then(|input| {
+                let a = ctx.args.iter().find(|a| a.name == "location")?;
+                input
+                    .get(a.range.0..a.range.1)?
+                    .split_ascii_whitespace()
+                    .nth(1)
+            });
+            let relative_y = !matches!(ctx.get("location"), Some(Arg::Coords(Coordinates::World(c))) if !c[1].relative);
+            let (origin, local) = frame
+                .destination(raw, pos[1], relative_y)
+                .map_err(|_| err("commands.teleport.invalidPosition", &[]))?;
+            pos[1] = local;
+            Some((origin.clone(), origin != frame.origin))
+        } else {
+            None
+        };
         if !(-30_000_000.0..30_000_000.0).contains(&pos[0])
             || !(-30_000_000.0..30_000_000.0).contains(&pos[2])
             || !(-20_000_000.0..20_000_000.0).contains(&pos[1])
@@ -2438,6 +2473,32 @@ impl Game<'_> {
                     }
                 }))
             });
+            if let Some((origin, true)) = &destination {
+                let conn = match t {
+                    Target::Player => self.lan_acting,
+                    Target::Guest(conn) => Some(conn),
+                    _ => None,
+                }
+                .ok_or_else(|| err("commands.teleport.invalidPosition", &[]))?;
+                if self.maxless_frame(self.target_level(t)).is_none()
+                    || self.regions.worker
+                    || self.fake_blocks(mod_api::FakeEffect::ChangeDimension)
+                    || !(-30_000_000.0..30_000_000.0).contains(&pos[0])
+                    || !(-30_000_000.0..30_000_000.0).contains(&pos[2])
+                    || !(0.0..256.0).contains(&pos[1])
+                {
+                    return Err(err("commands.teleport.invalidPosition", &[]));
+                }
+                self.levels.maxless_trips.insert(
+                    conn,
+                    super::maxless_game::Trip {
+                        origin: origin.clone(),
+                        position: pos,
+                        rotation,
+                    },
+                );
+                continue;
+            }
             // `TeleportCommand.getRelatives` keeps the direction bits across
             // levels (`Relative.direction`; only `Relative.position` is dropped
             // there), so a relative destination carries the motion of its axes.
@@ -2460,6 +2521,12 @@ impl Game<'_> {
             self.tp_lands(t);
         }
         let [x, y, z] = pos.map(|v| Text::literal(format_double(v)));
+        let y = match destination {
+            Some((origin, _)) => {
+                Text::literal(horizon_client::maxless::global_y(&origin, pos[1], 6))
+            }
+            None => y,
+        };
         let message = if targets.len() == 1 {
             Text::translate(
                 "commands.teleport.success.location.single",
@@ -3116,10 +3183,32 @@ impl Game<'_> {
         }
         self.feedback(Text::tr(
             "commands.setblock.success",
-            &[&pos[0], &pos[1], &pos[2]],
+            &[&pos[0], &self.command_block_y(pos[1]), &pos[2]],
         ));
         Ok(1)
     }
+
+    /// A private simulation slot never changes the public Overworld key.
+    fn command_dimension_id(&self, dim: Dim) -> &'static str {
+        if self.levels.maxless_windows.contains_key(&dim) {
+            Dim::Overworld.id()
+        } else {
+            dim.id()
+        }
+    }
+
+    /// The player sees the same block coordinate they can pass to another
+    /// command. Block entity data itself stays in its native simulation frame.
+    fn command_block_y(&self, local: i32) -> String {
+        self.ui
+            .registries
+            .y_projection(Some(self.command_dimension_id(self.dim)))
+            .map_or_else(
+                || local.to_string(),
+                |axis| axis.global_y(f64::from(local), 0),
+            )
+    }
+
     /// `ServerLevel.updateNeighboursOnBlockSet` (`Behaviours::update_neighbours_on_block_set`) for the
     /// block now at `pos`, which replaced `old`.
     fn update_neighbours_on_block_set(&mut self, pos: [i32; 3], old: BlockStateId) -> R<()> {
@@ -3608,12 +3697,11 @@ impl Game<'_> {
                 )));
             });
         }
-        let dim = Text::literal(self.dim.id());
-        let p = pos.map(|v| Text::literal(v.to_string()));
+        let dim = Text::literal(self.command_dimension_id(level));
         let mut args = vec![
-            p[0].clone(),
-            p[1].clone(),
-            p[2].clone(),
+            Text::literal(pos[0].to_string()),
+            Text::literal(self.command_block_y(pos[1])),
+            Text::literal(pos[2].to_string()),
             Text::literal(float_to_string(yaw)),
             Text::literal(float_to_string(pitch)),
             dim,
@@ -3647,6 +3735,14 @@ impl Game<'_> {
         let old_angle = self.level.world_spawn_angle;
         let moved_level = self.level.spawn_dimension() != level.id();
         let old = self.level.world_spawn.replace(pos);
+        let level = if let Some(origin) = self.maxless_frame(level).map(|w| w.origin.clone()) {
+            if let Some(window) = &mut self.level.maxless {
+                window.spawn_origin = origin;
+            }
+            Dim::Overworld
+        } else {
+            level
+        };
         self.level.world_spawn_angle = rot;
         self.level.world_spawn_dimension = Some(level.id().to_string());
         // The acting body's spawn square follows the spawn it just moved.
@@ -3694,11 +3790,11 @@ impl Game<'_> {
         let [yaw, pitch] = self.set_world_spawn_in(level, pos, rot);
         let args = [
             Text::literal(pos[0].to_string()),
-            Text::literal(pos[1].to_string()),
+            Text::literal(self.command_block_y(pos[1])),
             Text::literal(pos[2].to_string()),
             Text::literal(float_to_string(yaw)),
             Text::literal(float_to_string(pitch)),
-            Text::literal(level.id()),
+            Text::literal(self.command_dimension_id(level)),
         ];
         self.feedback(Text::translate("commands.setworldspawn.success", &args));
         Ok(1)

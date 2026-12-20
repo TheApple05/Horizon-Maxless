@@ -551,7 +551,7 @@ impl Game<'_> {
 
     pub(super) fn state_value(&self) -> Value {
         let player = self.player.as_ref().map(|p| {
-            json!({
+            let mut player = json!({
                 "position": [p.position.x, p.position.y, p.position.z],
                 "block_pos": [p.position.x.floor() as i32, p.position.y.floor() as i32, p.position.z.floor() as i32],
                 "eye": self.eye_position(),
@@ -581,7 +581,9 @@ impl Game<'_> {
                 "shield_cooldown_shown": self.cooldowns.percent("minecraft:shield", 0.0),
                 "xp": { "level": self.experience.level, "progress": self.experience.progress, "total": self.experience.total },
                 "effects": self.potions.effects.list.iter().map(|e| json!({ "id": e.id, "duration_ticks": e.duration, "amplifier": e.amplifier })).collect::<Vec<_>>(),
-            })
+            });
+            self.add_maxless_coordinates(&mut player, p.position.y);
+            player
         });
         let mut state = json!({
             "dialog": self.dialog_status(),

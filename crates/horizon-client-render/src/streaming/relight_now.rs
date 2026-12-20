@@ -31,9 +31,11 @@ impl Streaming {
             } else {
                 apply_relighting(chunk, sections, &mut changed);
             }
-            // Saved unlit (at the edge of what was loaded), or its light
-            // changed: saved again.
-            let mark_modified = (first && !chunk.light_loaded) || !changed.is_empty();
+            // Framed daylight is reconstructed from absolute source planes
+            // and saved terrain. Its light arrays are never a disk input.
+            // Preserve the dirty flag of real block, tick and entity edits.
+            let mark_modified = chunk.sky_frame.is_none()
+                && ((first && !chunk.light_loaded) || !changed.is_empty());
             chunk.lit = true;
             (first, mark_modified, changed)
         }) else {

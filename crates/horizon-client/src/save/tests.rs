@@ -1,6 +1,63 @@
 use crate::mobs::spawner::SpawnDataExt;
 
 #[test]
+fn maxless_nether_return_keeps_exact_unaligned_height_without_a_current_frame() {
+    use super::Level;
+    let y: crate::maxless::BigInt = -(crate::maxless::BigInt::from(1u8) << 207usize) - 25i32;
+    let player = Level {
+        maxless_nether_return: Some(y.clone()),
+        dimension: "minecraft:the_nether".into(),
+        ..Default::default()
+    };
+    let tag = player.player_tag();
+    let mut restored = Level::default();
+    restored.read_player(&tag);
+    assert_eq!(restored.maxless_nether_return, Some(y));
+    assert!(restored.maxless_player_origin.is_none());
+    restored.player_extra = Some(tag);
+    restored.maxless_nether_return = None;
+    assert!(restored.player_tag().get(crate::maxless::NETHER_RETURN).is_none());
+}
+
+
+#[test]
+fn maxless_recovery_preserves_the_store_and_local_position_pair() {
+    use super::*;
+    let temp = tempfile::tempdir().unwrap();
+    let world = temp.path();
+    let db = world.join("maxless/terrain.sqlite3");
+    fs::create_dir_all(db.parent().unwrap()).unwrap();
+    fs::write(&db, b"existing terrain").unwrap();
+    assert!(dedicated_world_needs_creation(world).is_err());
+    assert!(horizon_world::world_storage::require_anvil(world, "upgrade").is_err());
+    assert_eq!(fs::read(db).unwrap(), b"existing terrain");
+    let partial = world.join("only-header");
+    fs::create_dir(&partial).unwrap();
+    write_dat(
+        &partial.join("level.dat"),
+        Tag::compound([("Data", Tag::compound([("MaxlessSeed", Tag::Long(703))]))]),
+    )
+    .unwrap();
+    assert!(horizon_world::world_storage::require_anvil(&partial, "upgrade").is_err());
+    assert!(horizon_world::world_storage::require_no_maxless(&partial, "convert").is_err());
+    let file = world.join("players/data/player.dat");
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    for (origin, valid) in [
+        ("4294967296", true),
+        ("-128", true),
+        ("1", false),
+        ("broken", false),
+    ] {
+        let data = Tag::compound([
+            ("DataVersion", Tag::Int(DATA_VERSION)),
+            ("MaxlessOrigin", Tag::String(origin.into())),
+        ]);
+        write_dat(&file, data).unwrap();
+        assert_eq!(read_player_dat(&file).is_some(), valid, "{origin}");
+    }
+}
+
+#[test]
 fn dedicated_startup_refuses_incomplete_native_worlds_before_creation() {
     use super::*;
     let temp = tempfile::tempdir().unwrap();

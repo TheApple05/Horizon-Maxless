@@ -2098,7 +2098,7 @@ impl Game<'_> {
 
     pub(super) fn control_status(&self) -> Value {
         let player = self.player.as_ref().map(|p| {
-            json!({
+            let mut player = json!({
                 "position": [p.position.x, p.position.y, p.position.z],
                 "velocity": [p.velocity.x, p.velocity.y, p.velocity.z],
                 "on_ground": p.ground.on_ground,
@@ -2110,7 +2110,9 @@ impl Game<'_> {
                     .and_then(|h| p.attributes.instance(&h).ok())
                     .map(|i| i.cached_value()),
                 "food": p.health.food.food,
-            })
+            });
+            self.add_maxless_coordinates(&mut player, p.position.y);
+            player
         });
         let target = self.pick().map(|hit| {
             let state = self.world.block(hit.pos[0], hit.pos[1], hit.pos[2]);

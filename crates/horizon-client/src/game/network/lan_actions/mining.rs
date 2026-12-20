@@ -133,6 +133,7 @@ impl Game<'_> {
         }
         let (min_y, max_y) = (self.world.shape.min_y, self.world.shape.max_y() - 1);
         if !(min_y..=max_y).contains(&pos[1])
+            || !self.world.allows_edit_at_y(pos[1])
             || self.under_spawn_protection(gi, pos)
             || !self.border.contains(f64::from(pos[0]), f64::from(pos[2]))
         {
@@ -214,6 +215,17 @@ impl Game<'_> {
     /// breaking, or had left to break (`hasDelayedDestroy`), stays, and its
     /// crack goes. Respawning gives it a new ServerPlayerGameMode (arismoko/horizon#1315).
     pub(super) fn guest_forget_digging(&mut self, conn: u32) {
+        self.guest_forget_frame_digging(conn);
+        if let Some(play) = self.lan.as_mut().and_then(|host| host.play.get_mut(&conn)) {
+            // A respawn creates a fresh ServerPlayerGameMode.
+            play.game_ticks = 0;
+            play.using = None;
+        }
+    }
+
+    /// Forget both current and delayed block targets before changing the
+    /// coordinate frame. The player's clock, item use and cooldowns continue.
+    pub(in crate::game) fn guest_forget_frame_digging(&mut self, conn: u32) {
         let Some(play) = self.lan.as_mut().and_then(|host| host.play.get_mut(&conn)) else {
             return;
         };
@@ -222,12 +234,9 @@ impl Game<'_> {
         // again after another dig was aborted.
         let delayed = play.delayed.take();
         play.mining = None;
-        // Respawning gives it a new ServerPlayerGameMode: the clock goes with the body, and its
-        // `gameTicks` count again from 0 (a dead guest's tick doesn't advance them meanwhile).
-        play.game_ticks = 0;
+        play.dig_start = 0;
         play.destroy_pos = None;
         play.destroy_delay = 0;
-        play.using = None;
         play.last_progress = -1;
         // `destroyBlockProgress(id, pos, -1)` drops the breaker's one crack wherever it is.
         if let Some(pos) = cracked.map(|(pos, _)| pos).or(delayed.map(|(pos, _)| pos)) {

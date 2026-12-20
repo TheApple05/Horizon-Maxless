@@ -2,8 +2,8 @@
 //! player names and UUIDs, with the suggestion state vanilla keeps while
 //! parsing (`fillSuggestions`).
 use super::args::{
-    AdvCondition, GameMode, Registries, Selector, Sort, read_double_bounds, read_float_bounds,
-    read_identifier, read_int_bounds, suggest_resources,
+    AdvCondition, GameMode, Registries, Selector, Sort, VerticalCoordinates, parse_vertical,
+    read_double_bounds, read_float_bounds, read_identifier, read_int_bounds, suggest_resources,
 };
 use super::{CmdResult, CommandError, Reader, SuggestionsBuilder};
 use std::borrow::Cow;
@@ -100,6 +100,7 @@ enum Sugg {
 pub struct SelectorParser<'r, 'a> {
     pub reader: &'r mut Reader<'a>,
     reg: &'r Registries,
+    projection: Option<&'r dyn VerticalCoordinates>,
     allow_selectors: bool,
     s: Selector,
     sugg: Sugg,
@@ -145,6 +146,7 @@ impl<'r, 'a> SelectorParser<'r, 'a> {
         Self {
             reader,
             reg,
+            projection: reg.y_projection(None),
             allow_selectors,
             s: Selector::default(),
             sugg: Sugg::Nothing,
@@ -484,7 +486,15 @@ impl<'r, 'a> SelectorParser<'r, 'a> {
             }
             "x" | "y" | "z" => {
                 let i = usize::from(key.as_bytes()[0] - b'x');
-                self.s.pos[i] = Some(self.reader.read_double()?);
+                self.s.pos[i] = Some(
+                    if i == 1
+                        && let Some(axis) = self.projection
+                    {
+                        parse_vertical(self.reader, false, axis)?.value
+                    } else {
+                        self.reader.read_double()?
+                    },
+                );
             }
             "dx" | "dy" | "dz" => {
                 let i = usize::from(key.as_bytes()[1] - b'x');
@@ -839,10 +849,30 @@ pub fn parse(reader: &mut Reader, reg: &Registries, allow_selectors: bool) -> Cm
     SelectorParser::new(reader, reg, allow_selectors).into_parsed()
 }
 
+pub(super) fn parse_projected(
+    reader: &mut Reader,
+    reg: &Registries,
+    allow_selectors: bool,
+    projection: Option<&dyn VerticalCoordinates>,
+) -> CmdResult<Selector> {
+    let mut parser = SelectorParser::new(reader, reg, allow_selectors);
+    parser.projection = projection;
+    parser.into_parsed()
+}
+
 /// Re-parse the text from `builder.start` and fill the selector suggestions.
 pub fn suggest(
     builder: &mut SuggestionsBuilder,
     reg: &Registries,
+    names: &dyn Fn(&mut SuggestionsBuilder),
+) {
+    suggest_projected(builder, reg, reg.y_projection(None), names);
+}
+
+pub(super) fn suggest_projected(
+    builder: &mut SuggestionsBuilder,
+    reg: &Registries,
+    projection: Option<&dyn VerticalCoordinates>,
     names: &dyn Fn(&mut SuggestionsBuilder),
 ) {
     let mut reader = Reader {
@@ -850,6 +880,7 @@ pub fn suggest(
         cursor: builder.start,
     };
     let mut parser = SelectorParser::new(&mut reader, reg, reg.permission >= 2);
+    parser.projection = projection;
     let _ = parser.parse_internal();
     parser.fill_suggestions(builder, names);
 }

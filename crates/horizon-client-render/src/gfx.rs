@@ -316,6 +316,7 @@ mod sprite_arrays_tests;
 mod terrain_model;
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) mod test_gpu;
+mod vertical_shift;
 mod weather;
 mod world_text;
 use cull::occlusion_culling_requested;
@@ -7937,6 +7938,14 @@ impl Renderer {
         }
         self.occlusion.remove_columns(&gone);
         let kept = |key: &SectionKey| !gone.contains(&(key.0, key.2));
+        self.block_entity_section_revisions
+            .retain(|key, _| kept(key));
+        self.block_entity_membership_revisions
+            .retain(|key, _| kept(key));
+        self.block_entity_marks
+            .borrow_mut()
+            .sections
+            .retain(|key, _| kept(key));
         let before = self.block_entities.len();
         self.block_entities.retain(|key, _| kept(key));
         if self.block_entities.len() != before {

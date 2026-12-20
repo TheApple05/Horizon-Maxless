@@ -355,6 +355,9 @@ impl Game<'_> {
         self.ui.registries.selector_tokens.clear();
         self.replay.connections += 1;
         self.remote = Some(Remote {
+            maxless_origin: None,
+            maxless_pending: None,
+            maxless_seat_wait: 0,
             selector_metadata_supported: true,
             professions: self.client_professions()?,
             session,
@@ -641,6 +644,9 @@ impl Game<'_> {
         // its server used; assume the game's own registry order rather than mapping every id to 0.
         let replay_biomes = super::super::remote_chunks::default_biome_map(self.res.biomes());
         self.remote = Some(Remote {
+            maxless_origin: None,
+            maxless_pending: None,
+            maxless_seat_wait: 0,
             selector_metadata_supported: true,
             professions: self.client_professions()?,
             session,

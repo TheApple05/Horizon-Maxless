@@ -1052,7 +1052,10 @@ impl Game<'_> {
         let (x, z) = (target.x.floor() as i32, target.z.floor() as i32);
         // TeleportTransition.missingRespawnBlock: PlayerSpawnFinder around
         // the world spawn.
-        if let Some(world) = self.level.world_spawn.filter(|w| w[0] == x && w[2] == z) {
+        if let Some(mut world) = self.level.world_spawn.filter(|w| w[0] == x && w[2] == z) {
+            if self.maxless_frame(self.dim).is_some() {
+                world[1] = target.y.floor() as i32;
+            }
             return Ok(match self.search_spawn(world, finder) {
                 Ok(at) => Some((at, None)),
                 Err(chunk) => {

@@ -9,9 +9,6 @@ impl Game<'_> {
         let Some(i) = host.hub.guests.iter().position(|g| g.conn == conn) else {
             return;
         };
-        // The guest's own bed, else the world spawn: never the host's bed.
-        let world = self.world_spawn_position();
-        let spawn = host.hub.guests[i].spawn.unwrap_or(world);
         if !host.hub.guests[i].dead {
             return;
         }
@@ -52,6 +49,19 @@ impl Game<'_> {
                     respawn: true,
                 });
             return;
+        }
+        // Only the server thread publishes windows. A region must hand its
+        // cross-level deaths to that thread before queuing a destination.
+        if self.maxless_respawn_needed(conn) {
+            self.levels.maxless_respawns.insert(conn);
+            return;
+        }
+        // The guest's own bed, else the world spawn: never the host's bed.
+        let world = self.world_spawn_position();
+        let projection = self.maxless_spawn_projection(conn, false);
+        let mut spawn = host.hub.guests[i].spawn.unwrap_or(world);
+        if let Some((_, delta)) = projection {
+            spawn[1] += f64::from(delta);
         }
         let (uuid, entity_id) = (host.hub.guests[i].uuid, host.hub.guests[i].entity_id);
         let original = self.capture_original_player(conn);
@@ -108,8 +118,16 @@ impl Game<'_> {
         let elsewhere = host.hub.guests[i]
             .respawn_elsewhere
             .as_ref()
-            .map(RespawnConfig::from_saved);
-        let level = elsewhere.map_or(crate::game::Dim::Overworld, |c| c.dim);
+            .map(RespawnConfig::from_saved)
+            .map(|mut c| {
+                if let Some((dim, delta)) = projection {
+                    c.dim = dim;
+                    c.pos[1] += delta;
+                }
+                c
+            });
+        let home = projection.map_or(crate::game::Dim::Overworld, |p| p.0);
+        let level = elsewhere.map_or(home, |c| c.dim);
         let spawn = elsewhere.map_or(spawn, |c| {
             [
                 f64::from(c.pos[0]) + 0.5,
@@ -208,6 +226,7 @@ impl Game<'_> {
         // sendLevelInfo reads the level's respawn data when it sends, after the
         // Clone hook, which may have moved it.
         let world_spawn = self.world_spawn_position();
+        let respawn_frame = self.maxless_frame(level).map(|w| w.origin.clone());
         let clock_rate = self.network_clock_rate();
         let defer = self.defers_command_tree();
         let ctx = TickCtx {
@@ -231,7 +250,15 @@ impl Game<'_> {
             streaming: Some(&self.streaming),
         };
         if let Some(host) = self.lan.as_mut() {
+            // A private secondary window still uses the Overworld level
+            // name. Install its origin before building the respawn packet.
+            host.hub
+                .guests
+                .update(i, |g| g.maxless_origin.clone_from(&respawn_frame));
             host.hub.respawn_with(i, spawn, rotation, &ctx, !defer);
+            if let Some(origin) = respawn_frame {
+                host.hub.maxless_origin(i, &origin.to_string());
+            }
         }
         let Some(i) = self
             .lan

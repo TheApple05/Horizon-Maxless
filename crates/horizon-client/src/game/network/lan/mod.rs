@@ -1494,7 +1494,7 @@ impl Game<'_> {
                     "chunks": self.world.chunks.len(),
                     "generated": self.streaming.generated_total,
                 },
-                "guests": h.hub.guests.iter().map(|g| json!({
+                "guests": h.hub.guests.iter().map(|g| g.maxless_status(json!({
                     "name": g.name,
                     "position": g.position,
                     "placed": g.placed,
@@ -1521,7 +1521,7 @@ impl Game<'_> {
                     ],
                     "chunks": g.sent_chunks.len(),
                     "tracked": g.tracker.len(),
-                })).collect::<Vec<_>>(),
+                }))).collect::<Vec<_>>(),
             }),
             _ => json!({ "open": false }),
         }
@@ -2046,6 +2046,8 @@ impl Game<'_> {
                 && g.vehicle.is_none()
                 && g.dimension == self.dim.id()
                 && g.sent_chunks.contains(&chunk)
+                && (g.maxless_vehicle_root.is_none()
+                    || (g.awaiting_teleport.is_none() && g.client_loaded()))
                 // A rider whose trip through a portal is still finding its exit rides on arriving.
                 && !self.on_server_trip(g.conn)
         };
@@ -2062,9 +2064,28 @@ impl Game<'_> {
                 return;
             };
             let guest = &host.hub.guests[i];
-            let raw = guest.saved.clone();
             let entity = guest.entity_id as u32;
-            let id = match self.restore_saved_vehicle_from(uuid, raw.as_ref(), Some(guest.uuid)) {
+            let preserved_order = guest.maxless_vehicle_root.map(|_| guest.vehicle_order);
+            let restored = if let Some(root) = guest.maxless_vehicle_root {
+                use crate::game::persist::SavedVehicle;
+                // A frame handoff never instantiates a second tree from the
+                // player file. Wait for the exact chunk entity and its root.
+                if guest.dead || guest.health <= 0.0 || guest.maxless_origin.is_none() {
+                    SavedVehicle::Discarded
+                } else if let Some(id) = self.vehicle_by_uuid(uuid)
+                    && let Some(found) = self.entity(id).and_then(|e| self.entity_root_vehicle(e))
+                    && self.uuid_for(found.id()) == root
+                {
+                    SavedVehicle::Restored(id)
+                } else {
+                    SavedVehicle::Retry
+                }
+            } else {
+                let owner = guest.uuid;
+                let raw = guest.saved.clone();
+                self.restore_saved_vehicle_from(uuid, raw.as_ref(), Some(owner))
+            };
+            let id = match restored {
                 crate::game::persist::SavedVehicle::Restored(id) => id,
                 // The spawned tree was discarded for want of its Attach: the
                 // guest's saved ride is gone, not pending a respawning retry.
@@ -2077,6 +2098,7 @@ impl Game<'_> {
                             p.remove(&"RootVehicle".into());
                         }
                         g.saved_vehicle = None;
+                        g.maxless_vehicle_root = None;
                         g.saved_vehicle_waited = 0;
                     });
                     continue;
@@ -2094,13 +2116,14 @@ impl Game<'_> {
                                 p.remove(&"RootVehicle".into());
                             }
                             g.saved_vehicle = None;
+                            g.maxless_vehicle_root = None;
                             g.saved_vehicle_waited = 0;
                         }
                     });
                     continue;
                 }
             };
-            let order = self.boarding_order(id, entity, true);
+            let order = preserved_order.unwrap_or_else(|| self.boarding_order(id, entity, true));
             let Some(host) = self.lan.as_mut() else {
                 return;
             };
@@ -2111,6 +2134,7 @@ impl Game<'_> {
                 g.vehicle = Some(id);
                 g.vehicle_order = order;
                 g.saved_vehicle = None;
+                g.maxless_vehicle_root = None;
                 g.saved_vehicle_waited = 0;
                 // Pair the stationary restored entities before their passenger packet.
                 g.moved = true;
@@ -3647,6 +3671,41 @@ impl Game<'_> {
         {
             return;
         }
+        // Resolve a guest's signed address before the first collision query,
+        // ticket, entity snapshot or position packet. A distant login waits for
+        // the same between-ticks handoff as a player who flew out of range.
+        if let Some(frame) = self.level.maxless.as_ref()
+            && let Some(host) = self.lan.as_mut()
+            && let Some(g) = host.hub.guest(conn)
+            && g.dimension == super::Dim::Overworld.id()
+        {
+            let origin = g
+                .maxless_origin
+                .as_ref()
+                .filter(|_| known)
+                .unwrap_or(&frame.spawn_origin)
+                .clone();
+            let feet = if known { g.position } else { spawn };
+            host.hub.update_guest(conn, |g| {
+                g.maxless_origin = Some(origin.clone());
+                g.position = feet;
+                g.previous_position = feet;
+            });
+            if origin != frame.origin || self.dim != super::Dim::Overworld {
+                // A first login has only a suggestion. Search around it in
+                // the selected window before treating it as a safe position.
+                self.pending_spawns.push((
+                    conn,
+                    None,
+                    Vec::new(),
+                    spawn,
+                    None,
+                    known.then_some(feet),
+                    known,
+                ));
+                return;
+            }
+        }
         if !known {
             // ServerPlayer.adjustSpawnLocation: a player new to the world
             // stands where PlayerSpawnFinder puts them, not all on one spot
@@ -3745,7 +3804,9 @@ impl Game<'_> {
                 g.head_yaw = g.yaw;
                 g.health = 20.0;
                 g.food = 20;
-                g.dimension = super::Dim::Overworld.id().into();
+                if g.maxless_origin.is_none() {
+                    g.dimension = super::Dim::Overworld.id().into();
+                }
             })
             .is_some()
     }
@@ -3849,7 +3910,15 @@ impl Game<'_> {
             if !waiting {
                 continue;
             }
-            if self.dim != super::Dim::Overworld {
+            let ready = match self.lan.as_ref().and_then(|h| h.hub.guest(conn)) {
+                Some(g) if self.level.maxless.is_some() && g.maxless_origin.is_some() => {
+                    self.dim.id() == g.dimension.as_str()
+                        && self.maxless_frame(self.dim).map(|w| &w.origin)
+                            == g.maxless_origin.as_ref()
+                }
+                _ => self.dim == super::Dim::Overworld,
+            };
+            if !ready {
                 self.pending_spawns
                     .push((conn, state, entities, spawn, renamed, chosen, returning));
                 continue;
@@ -3862,7 +3931,7 @@ impl Game<'_> {
                 None => match self.server_player_spawn(spawn, &mut state) {
                     Ok(feet) => feet,
                     Err(chunk) => {
-                        self.spawn_wait.push((super::Dim::Overworld, chunk));
+                        self.spawn_wait.push((self.dim, chunk));
                         self.pending_spawns
                             .push((conn, state, entities, spawn, renamed, None, false));
                         continue;
@@ -3872,9 +3941,16 @@ impl Game<'_> {
             let missing = self.spawn_area_missing(feet);
             if !missing.is_empty() {
                 self.spawn_wait
-                    .extend(missing.into_iter().map(|chunk| (super::Dim::Overworld, chunk)));
-                self.pending_spawns
-                    .push((conn, state, entities, spawn, renamed, Some(feet), returning));
+                    .extend(missing.into_iter().map(|chunk| (self.dim, chunk)));
+                self.pending_spawns.push((
+                    conn,
+                    state,
+                    entities,
+                    spawn,
+                    renamed,
+                    Some(feet),
+                    returning,
+                ));
                 continue;
             }
             if returning || self.place_new_guest_at(conn, feet) {
@@ -3930,7 +4006,8 @@ impl Game<'_> {
             }
         }
         let mut theirs = States::default();
-        let entities = if elsewhere {
+        let entities = if elsewhere || self.level.maxless.is_some() {
+            // A window change while waiting also invalidates the join snapshot.
             // A dedicated server has no host player.
             self.lan_entities(&mut theirs, false, 0, None);
             self.lan_hook_states(&mut theirs);
@@ -3963,6 +4040,13 @@ impl Game<'_> {
             return;
         };
         host.hub.place_new_player_with(conn, &mut ctx, !defer);
+        let joined = host.hub.guests.iter().position(|guest| guest.conn == conn);
+        if self.level.maxless.is_some()
+            && let Some(i) = joined
+            && let Some(origin) = &host.hub.guests[i].maxless_origin
+        {
+            host.hub.maxless_origin(i, &origin.to_string());
+        }
         self.send_or_hold_initial_tree(conn, defer);
         self.bind_player_attachments(conn, false);
         if elsewhere && let Err(e) = self.enter_level(back) {

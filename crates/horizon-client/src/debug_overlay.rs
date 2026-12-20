@@ -248,8 +248,53 @@ pub fn position(
     dimension: &str,
     forced: usize,
 ) -> Vec<String> {
+    position_with_origin(pos, yaw, pitch, dimension, forced, None)
+}
+
+/// Keep X/Z and the changing low digits readable for addresses wider
+/// than the debug pane. Copy position and control outputs retain every digit.
+fn display_height(number: String) -> String {
+    let whole = number.split('.').next().unwrap_or_default();
+    let digits = whole.trim_start_matches('-').len();
+    if digits <= 68 {
+        return number;
+    }
+    // Maxless display strings are signed decimal ASCII.
+    let omitted = whole.len() - 22;
+    format!("{}...[{omitted}]...{}", &number[..10], &number[whole.len()-12..])
+}
+
+/// The translated Y, block and section are formatted as integers before any
+/// display conversion. Section-relative offsets agree at every aligned origin.
+pub fn position_with_origin(
+    pos: [f64; 3],
+    yaw: f32,
+    pitch: f32,
+    dimension: &str,
+    forced: usize,
+    origin: Option<&crate::maxless::BigInt>,
+) -> Vec<String> {
     let block = pos.map(|v| v.floor() as i32);
     let (cx, sy, cz) = (block[0] >> 4, block[1] >> 4, block[2] >> 4);
+    let (y, block_line, chunk_line) = match origin {
+        Some(origin) => (
+            display_height(crate::maxless::global_y(origin, pos[1], 5)),
+            format!("Block: {} {} {}", block[0], display_height((origin + block[1]).to_string()), block[2]),
+            // Maxless sections are not in Anvil region files.
+            format!("Chunk: {cx} {} {cz}", display_height(((origin >> 4usize) + sy).to_string())),
+        ),
+        None => (
+            java_number::format_fixed(pos[1], 5),
+            format!("Block: {} {} {}", block[0], block[1], block[2]),
+            format!(
+                "Chunk: {cx} {sy} {cz} [{} {} in r.{}.{}.mca]",
+                cx & 31,
+                cz & 31,
+                cx >> 5,
+                cz >> 5
+            ),
+        ),
+    };
     // Direction.fromYRot: floor(yRot / 90 + 0.5) & 3 as a 2D data value.
     let (direction, towards) = match ((f64::from(yaw) / 90.0 + 0.5).floor() as i32) & 3 {
         0 => ("south", "Towards positive Z"),
@@ -261,17 +306,11 @@ pub fn position(
         format!(
             "XYZ: {} / {} / {}",
             java_number::format_fixed(pos[0], 3),
-            java_number::format_fixed(pos[1], 5),
+            y,
             java_number::format_fixed(pos[2], 3),
         ),
-        format!("Block: {} {} {}", block[0], block[1], block[2]),
-        format!(
-            "Chunk: {cx} {sy} {cz} [{} {} in r.{}.{}.mca]",
-            cx & 31,
-            cz & 31,
-            cx >> 5,
-            cz >> 5
-        ),
+        block_line,
+        chunk_line,
         format!(
             "Facing: {direction} ({towards}) ({} / {})",
             java_number::format_fixed(wrap_degrees(yaw) as f64, 1),
@@ -398,10 +437,24 @@ pub fn state_lines<'a>(
     name: &str,
     properties: impl IntoIterator<Item = (&'a str, &'a str)>,
 ) -> Vec<String> {
-    let mut out = vec![
-        format!("{UNDERLINE}{prefix}: {}, {}, {}", pos[0], pos[1], pos[2]),
-        name.to_owned(),
-    ];
+    state_lines_with_origin(prefix, pos, name, properties, None)
+}
+
+/// Block and fluid picks are made in the local collision scene. Only their
+/// coordinates in the overlay are translated.
+pub fn state_lines_with_origin<'a>(
+    prefix: &str,
+    pos: [i32; 3],
+    name: &str,
+    properties: impl IntoIterator<Item = (&'a str, &'a str)>,
+    origin: Option<&crate::maxless::BigInt>,
+) -> Vec<String> {
+    let [x, y, z] = pos;
+    let heading = match origin {
+        Some(o) => format!("{UNDERLINE}{prefix}: {x}, {}, {z}", display_height((o + y).to_string())),
+        None => format!("{UNDERLINE}{prefix}: {x}, {y}, {z}"),
+    };
+    let mut out = vec![heading, name.to_owned()];
     out.extend(properties.into_iter().map(|(key, value)| {
         let color = match value {
             "true" => GREEN,
@@ -943,6 +996,55 @@ mod tests {
         );
         assert_eq!(refresh_rate_label(165.0), "165");
         assert_eq!(refresh_rate_label(59.94), "59.94");
+    }
+
+    #[test]
+    fn maxless_debug_keeps_nearby_digits_accessible_at_the_console_limit() {
+        let origin = -crate::maxless::BigInt::from(10u32).pow(4095);
+        let lines = position_with_origin(
+            [1.5, -0.25, 7.5], 0.0, 0.0, "minecraft:overworld", 0, Some(&origin));
+        assert!(lines[0].contains("-100000000...[4075]...000000000000.25000 / 7.500"));
+        assert!(lines[1].ends_with("000000000001 7"));
+        assert!(lines.iter().all(|line| line.len() < 96));
+        let exact = crate::maxless::global_y(&origin, -0.25, 5);
+        assert_eq!(exact.len(), 1 + 4096 + 6);
+    }
+
+    #[test]
+    fn maxless_position_keeps_negative_fraction_beyond_native_integer_range() {
+        let origin = crate::maxless::BigInt::from(-1) << 128usize;
+        let info = position_with_origin(
+            [0.5, -0.25, 0.0],
+            0.0,
+            0.0,
+            "minecraft:overworld",
+            0,
+            Some(&origin),
+        );
+        assert_eq!(
+            info[0],
+            "XYZ: 0.500 / -340282366920938463463374607431768211456.25000 / 0.000"
+        );
+        assert_eq!(
+            info[1],
+            "Block: 0 -340282366920938463463374607431768211457 0"
+        );
+        assert_eq!(
+            info[2],
+            "Chunk: 0 -21267647932558653966460912964485513217 0"
+        );
+        assert_eq!(info[5], "Section-relative: 00 15 00");
+        let target = state_lines_with_origin(
+            "Targeted Block",
+            [0, -1, 0],
+            "minecraft:stone",
+            [],
+            Some(&origin),
+        );
+        assert_eq!(
+            target[0],
+            "§nTargeted Block: 0, -340282366920938463463374607431768211457, 0"
+        );
     }
 
     #[test]

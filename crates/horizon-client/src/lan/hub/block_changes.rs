@@ -65,8 +65,8 @@ impl Hub {
 
     /// `ChunkHolder.broadcastChanges`' light part: the light sections that
     /// changed in a column go to the players for whom it is on the border of
-    /// what they track (`ChunkMap.isChunkOnTrackedBorder`); the others light
-    /// the blocks they are sent themselves.
+    /// what they track (`ChunkMap.isChunkOnTrackedBorder`). For framed terrain
+    /// the server alone knows which light enters from outside the window.
     pub(in crate::lan) fn broadcast_light_changes(&mut self, world: &mut World) {
         let Some(log) = world.light_log.as_mut() else {
             return;
@@ -81,20 +81,21 @@ impl Hub {
             if let Some(far) = self.far.as_mut() {
                 far.changed(x, z);
             }
+            let Some(chunk) = world.chunks.get(&(x, z)) else {
+                continue;
+            };
             let viewers: Vec<(usize, Option<Level>)> = self
                 .chunk_holders((x, z))
                 .into_iter()
                 .filter(|(_, _, sent)| {
-                    (-1..=1).any(|dz| (-1..=1).any(|dx| !sent.contains(&(x + dx, z + dz))))
+                    chunk.sky_frame.is_some()
+                        || (-1..=1).any(|dz| (-1..=1).any(|dx| !sent.contains(&(x + dx, z + dz))))
                 })
                 .map(|(i, level, _)| (i, level))
                 .collect();
             if viewers.is_empty() {
                 continue;
             }
-            let Some(chunk) = world.chunks.get(&(x, z)) else {
-                continue;
-            };
             let body = self.encoder.light_update(chunk, sections);
             self.send_to_holders(&viewers, &body);
         }

@@ -1,0 +1,678 @@
+use super::*;
+use horizon_core::nbt::{Compound, Tag};
+use horizon_world::DATA_VERSION;
+use tempfile::TempDir;
+
+fn create() -> TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    create_test_store(dir.path()).unwrap();
+    dir
+}
+
+fn open(dir: &TempDir, origin: impl Into<BigInt>) -> Store {
+    Store::with_generator(dir.path(), origin.into(), Chunk::empty).unwrap()
+}
+
+fn root(entries: impl IntoIterator<Item = (&'static str, Tag)>) -> NamedTag {
+    NamedTag {
+        name: "".into(),
+        tag: Tag::compound(std::iter::once(("DataVersion", Tag::Int(DATA_VERSION))).chain(entries)),
+    }
+}
+
+fn named(id: &str) -> Tag {
+    Tag::String(id.into())
+}
+
+fn put(record: &mut NamedTag, key: &str, tag: Tag) {
+    let Tag::Compound(fields) = &mut record.tag else {
+        panic!()
+    };
+    fields.insert(key.into(), tag);
+}
+
+fn column(x: i32, z: i32) -> NamedTag {
+    let uniform = |id| Tag::compound([("palette", Tag::List(vec![named(id)]))]);
+    let sections = (-4..20)
+        .map(|sy| {
+            Tag::compound([
+                ("Y", Tag::Byte(sy)),
+                ("block_states", uniform("minecraft:stone")),
+                ("biomes", uniform("minecraft:plains")),
+                ("SkyLight", Tag::ByteArray(vec![255; 2048])),
+            ])
+        })
+        .collect();
+    root([
+        ("xPos", Tag::Int(x)),
+        ("zPos", Tag::Int(z)),
+        ("yPos", Tag::Int(-4)),
+        ("Status", named("minecraft:full")),
+        (
+            "structures",
+            Tag::compound([("starts", Tag::Compound(Compound::new()))]),
+        ),
+        ("sections", Tag::List(sections)),
+        ("isLightOn", Tag::Byte(1)),
+        (
+            "Heightmaps",
+            Tag::compound([("WORLD_SURFACE", Tag::LongArray(vec![123]))]),
+        ),
+    ])
+}
+
+fn read(store: &Store, folder: &str) -> NamedTag {
+    store.read_tag(folder, 0, 0).unwrap().unwrap()
+}
+
+fn items<'a>(tag: &'a Tag, field: &str) -> &'a [Tag] {
+    let Some(Tag::List(values)) = tag.get(field) else {
+        panic!("missing list {field}")
+    };
+    values
+}
+
+fn edit(y: i32) -> Tag {
+    Tag::compound([
+        ("x", Tag::Int(3)),
+        ("y", Tag::Int(y)),
+        ("z", Tag::Int(5)),
+        ("i", named("minecraft:stone")),
+        ("t", Tag::Int(41)),
+        ("p", Tag::Int(-1)),
+    ])
+}
+
+#[test]
+fn loading_requires_the_original_database_and_supported_format() {
+    let dir = tempfile::tempdir().unwrap();
+    let attempt = || Store::with_generator(dir.path(), BigInt::ZERO, Chunk::empty);
+    assert!(attempt().is_err());
+    assert!(!dir.path().join("maxless/terrain.sqlite3").exists());
+    create_test_store(dir.path()).unwrap();
+    assert!(create_test_store(dir.path()).is_err());
+    assert!(Store::with_generator(dir.path(), 1.into(), Chunk::empty).is_err());
+    let db = connect(&dir.path().join("maxless/terrain.sqlite3")).unwrap();
+    db.execute_batch("PRAGMA user_version = 1").unwrap();
+    assert!(attempt().is_err());
+}
+
+#[test]
+fn world_identity_rejects_recipe_and_seed_changes_but_allows_travel_and_new_spawns() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut frame = test_window(BigInt::ZERO);
+    frame.settings.floor = Some(-(BigInt::from(1) << 299usize));
+    frame.settings.ceiling = Some(BigInt::from(1) << 331usize);
+    Store::create(dir.path(), i64::MIN, &frame).unwrap();
+    frame.origin = BigInt::from(1) << 201usize;
+    frame.spawn_origin = (-128).into();
+    let saved = Window::from_tag(&frame.to_tag()).unwrap();
+    Store::verify_world(dir.path(), i64::MIN, &saved).unwrap();
+    assert!(Store::verify_world(dir.path(), 0, &saved).is_err());
+    let mut changed = saved.clone();
+    changed.settings.spacing = 512;
+    assert!(Store::verify_world(dir.path(), i64::MIN, &changed).is_err());
+    changed = saved.clone();
+    changed.settings.structures = false;
+    assert!(Store::verify_world(dir.path(), i64::MIN, &changed).is_err());
+    changed = saved.clone();
+    changed.settings.floor = None;
+    assert!(Store::verify_world(dir.path(), i64::MIN, &changed).is_err());
+    changed = saved.clone();
+    changed.settings.ceiling = None;
+    assert!(Store::verify_world(dir.path(), i64::MIN, &changed).is_err());
+    Store::verify_world(dir.path(), i64::MIN, &saved).unwrap();
+}
+
+#[test]
+fn substituting_another_database_with_the_same_seed_is_rejected_before_writing() {
+    let first = create();
+    let second = tempfile::tempdir().unwrap();
+    let mut other = test_window(BigInt::ZERO);
+    other.world_id[11] ^= 0x80;
+    Store::create(second.path(), 0, &other).unwrap();
+    let database = |dir: &TempDir| dir.path().join(DIRECTORY).join(FILE);
+    fs::copy(database(&second), database(&first)).unwrap();
+    assert!(Store::with_generator(first.path(), 0.into(), Chunk::empty).is_err());
+    Store::verify_world(first.path(), 0, &other).unwrap();
+}
+
+#[test]
+fn missing_or_corrupt_identity_is_never_reinitialized() {
+    let dir = create();
+    let frame = test_window(0.into());
+    let db = connect(&dir.path().join(DIRECTORY).join(FILE)).unwrap();
+    db.execute("UPDATE world SET identity=zeroblob(16)", [])
+        .unwrap();
+    assert!(Store::verify_world(dir.path(), 0, &frame).is_err());
+    db.execute("DELETE FROM world", []).unwrap();
+    assert!(Store::with_generator(dir.path(), 0.into(), Chunk::empty).is_err());
+    assert!(Store::create(dir.path(), 0, &frame).is_err());
+    let count: i64 = db
+        .query_row("SELECT count(*) FROM world", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(count, 0);
+}
+
+#[test]
+fn reopened_window_keeps_tick_order_and_postprocessing_but_invalidates_light_and_height() {
+    let dir = create();
+    let mut terrain = column(0, 0);
+    put(
+        &mut terrain,
+        "block_ticks",
+        Tag::List(vec![edit(196), edit(64), edit(63), edit(191)]),
+    );
+    put(&mut terrain, "fluid_ticks", Tag::List(vec![edit(192)]));
+    let mut marks = vec![Tag::List(Vec::new()); 24];
+    marks[8] = Tag::List(vec![Tag::Short(0x152)]);
+    put(&mut terrain, "PostProcessing", Tag::List(marks));
+    put(
+        &mut terrain,
+        "block_entities",
+        Tag::List(vec![Tag::compound([
+            ("id", named("minecraft:chest")),
+            ("x", Tag::Int(3)),
+            ("y", Tag::Int(66)),
+            ("z", Tag::Int(5)),
+            (
+                "Items",
+                Tag::List(vec![Tag::compound([
+                    ("id", named("minecraft:apple")),
+                    ("count", Tag::Int(7)),
+                ])]),
+            ),
+        ])]),
+    );
+    open(&dir, 0)
+        .write("region", &[((0, 0), BackendRecord::Tag(&terrain))])
+        .unwrap();
+    let same = read(&open(&dir, 0), "region");
+    assert_eq!(
+        items(&same.tag, "block_ticks"),
+        items(&terrain.tag, "block_ticks")
+    );
+    assert_eq!(
+        items(&same.tag, "block_entities"),
+        items(&terrain.tag, "block_entities")
+    );
+    assert_eq!(same.tag.get("isLightOn"), Some(&Tag::Byte(0)));
+    assert_eq!(same.tag.get("Heightmaps"), None);
+    assert!(
+        items(&same.tag, "sections")
+            .iter()
+            .all(|s| s.get("SkyLight").is_none())
+    );
+    let shifted = read(&open(&dir, 128), "region");
+    assert_eq!(
+        items(&shifted.tag, "block_ticks"),
+        &[edit(68), edit(-64), edit(63)]
+    );
+    assert_eq!(items(&shifted.tag, "fluid_ticks"), &[edit(64)]);
+    let chest = &items(&shifted.tag, "block_entities")[0];
+    assert_eq!(chest.get("y"), Some(&Tag::Int(-62)));
+    assert_eq!(items(chest, "Items")[0].get("count"), Some(&Tag::Int(7)));
+    assert_eq!(
+        items(&shifted.tag, "PostProcessing")[0],
+        Tag::List(vec![Tag::Short(0x152)])
+    );
+    assert_eq!(shifted.tag.get("isLightOn"), Some(&Tag::Byte(0)));
+    assert_eq!(shifted.tag.get("Heightmaps"), None);
+    assert!(
+        items(&shifted.tag, "sections")
+            .iter()
+            .all(|s| s.get("SkyLight").is_none())
+    );
+}
+
+#[test]
+fn signed_keys_do_not_alias_and_only_this_windows_rows_are_listed() {
+    let dir = create();
+    let far: BigInt = (BigInt::from(1u8) << 420usize) + 128;
+    let coords = [(-33, -32), (-32, -1), (-1, -1), (0, 0)];
+    let top = open(&dir, far.clone());
+    for &key in &coords {
+        top.write(
+            "region",
+            &[(key, BackendRecord::Tag(&column(key.0, key.1)))],
+        )
+        .unwrap();
+    }
+    assert!(
+        open(&dir, -&far)
+            .saved_chunk_positions()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(open(&dir, 128).saved_chunk_positions().unwrap().is_empty());
+    let below = open(&dir, &far - 128);
+    assert_eq!(below.saved_chunk_positions().unwrap(), coords);
+    assert_eq!(below.region_chunks(-1, -1).unwrap(), [(-32, -1), (-1, -1)]);
+    let lowest = read(&open(&dir, &far - 256), "region");
+    assert_eq!(items(&lowest.tag, "sections").len(), 8);
+    assert_eq!(
+        items(&lowest.tag, "sections")[0].get("Y"),
+        Some(&Tag::Byte(12))
+    );
+    assert!(
+        open(&dir, &far - 384)
+            .read_tag("region", 0, 0)
+            .unwrap()
+            .is_none()
+    );
+    below
+        .write("region", &[((0, 0), BackendRecord::Delete)])
+        .unwrap();
+    assert!(below.read_tag("region", 0, 0).unwrap().is_none());
+    let retained = read(&open(&dir, far), "region");
+    assert_eq!(
+        items(&retained.tag, "sections")[0].get("Y"),
+        Some(&Tag::Byte(12))
+    );
+}
+
+fn vector(y: f64) -> Tag {
+    Tag::List(
+        [0.5_f64, y, 0.75]
+            .into_iter()
+            .map(|v| Tag::Double(v.to_bits()))
+            .collect(),
+    )
+}
+
+#[test]
+fn pending_vehicle_and_nested_riders_rejoin_at_their_absolute_heights() {
+    let file = |vehicle, rider| {
+        let chest_boat = Tag::compound([
+            ("id", named("minecraft:oak_chest_boat")),
+            ("Pos", vector(vehicle)),
+            ("Motion", vector(-0.25)),
+            (
+                "Items",
+                Tag::List(vec![Tag::compound([("count", Tag::Int(17))])]),
+            ),
+            (
+                "Passengers",
+                Tag::List(vec![Tag::compound([("Pos", vector(rider))])]),
+            ),
+        ]);
+        Tag::compound([
+            ("Pos", vector(77.25)),
+            (
+                "RootVehicle",
+                Tag::compound([
+                    ("Attach", Tag::IntArray(vec![2, 4, 6, 8])),
+                    ("Entity", chest_boat),
+                ]),
+            ),
+        ])
+    };
+    let old = -(BigInt::from(1) << 317usize);
+    let new = &old + 128;
+    let mut raw = file(76.625, 77.125);
+    rebase_vehicle(&mut raw, &old, &new).unwrap();
+    assert_eq!(raw, file(-51.375, -50.875));
+    rebase_vehicle(&mut raw, &new, &old).unwrap();
+    assert_eq!(raw, file(76.625, 77.125));
+    let mut invalid = file(76.625, f64::NAN);
+    let original = invalid.clone();
+    assert!(rebase_vehicle(&mut invalid, &old, &new).is_err());
+    assert_eq!(invalid, original);
+}
+
+#[test]
+fn spawners_shift_explicit_world_positions_without_adding_one_to_default_templates() {
+    let dir = create();
+    let spawn = |pos: Option<f64>| {
+        let mut fields = vec![("id", named("minecraft:zombie"))];
+        if let Some(y) = pos {
+            fields.push(("Pos", vector(y)));
+        }
+        Tag::compound([("entity", Tag::compound(fields))])
+    };
+    let templates = |y| {
+        Tag::List(
+            [Some(y), None]
+                .map(|pos| Tag::compound([("data", spawn(pos)), ("weight", Tag::Int(1))]))
+                .into(),
+        )
+    };
+    let holders = |y| {
+        let at = f64::from(y) + 0.25;
+        let config = Tag::compound([("spawn_potentials", templates(at))]);
+        vec![
+            Tag::compound([
+                ("id", named("minecraft:mob_spawner")),
+                ("y", Tag::Int(y)),
+                ("SpawnData", spawn(Some(at))),
+                ("SpawnPotentials", templates(at)),
+            ]),
+            Tag::compound([
+                ("id", named("minecraft:trial_spawner")),
+                ("y", Tag::Int(y + 1)),
+                ("spawn_data", spawn(Some(at))),
+                ("normal_config", config.clone()),
+                ("ominous_config", config),
+            ]),
+            Tag::compound([
+                ("id", named("mod:custom")),
+                ("y", Tag::Int(y + 2)),
+                ("SpawnData", spawn(Some(72.25))),
+            ]),
+        ]
+    };
+    let mut terrain = column(0, 0);
+    put(&mut terrain, "block_entities", Tag::List(holders(72)));
+    open(&dir, 0)
+        .write("region", &[((0, 0), BackendRecord::Tag(&terrain))])
+        .unwrap();
+    let shifted = read(&open(&dir, 128), "region");
+    assert_eq!(items(&shifted.tag, "block_entities"), holders(-56));
+}
+
+#[test]
+fn trader_targets_and_brain_memories_only_move_with_their_own_dimension() {
+    let dir = create();
+    let place = |dim, y| {
+        Tag::compound([
+            ("dimension", named(dim)),
+            ("pos", Tag::IntArray(vec![1, y, 3])),
+        ])
+    };
+    let entities = |y| {
+        let home = place("minecraft:overworld", y);
+        let other = place("minecraft:the_nether", 72);
+        let memories = Tag::compound([
+            ("minecraft:home", Tag::compound([("value", home.clone())])),
+            (
+                "minecraft:sniffer_explored_positions",
+                Tag::compound([("value", Tag::List(vec![home, other]))]),
+            ),
+        ]);
+        let trader = Tag::compound([
+            ("Pos", vector(f64::from(y))),
+            ("wander_target", Tag::IntArray(vec![0, y + 1, 4])),
+        ]);
+        let sniffer = Tag::compound([
+            ("Pos", vector(f64::from(y))),
+            ("Brain", Tag::compound([("memories", memories)])),
+        ]);
+        root([
+            ("Position", Tag::IntArray(vec![0, 0])),
+            ("Entities", Tag::List(vec![trader, sniffer])),
+        ])
+    };
+    let original = entities(72);
+    open(&dir, 0)
+        .write("entities", &[((0, 0), BackendRecord::Tag(&original))])
+        .unwrap();
+    let next = open(&dir, 128);
+    let shifted = read(&next, "entities");
+    assert_eq!(shifted, entities(-56));
+    next.write("entities", &[((0, 0), BackendRecord::Tag(&shifted))])
+        .unwrap();
+    assert_eq!(read(&open(&dir, 0), "entities"), original);
+}
+
+#[test]
+fn passenger_trees_follow_the_root_and_absolute_anchors_move_without_changing_velocity() {
+    let dir = create();
+    let rider = Tag::compound([
+        ("Pos", vector(64.25)),
+        ("Motion", vector(0.5)),
+        ("home_pos", Tag::IntArray(vec![2, 83, -4])),
+        ("leash", Tag::IntArray(vec![2, 77, 1])),
+        ("UUID", Tag::IntArray(vec![1, 2, 3, 4])),
+    ]);
+    let boat = Tag::compound([
+        ("Pos", vector(63.875)),
+        ("Passengers", Tag::List(vec![rider])),
+    ]);
+    let entities = root([
+        ("Position", Tag::IntArray(vec![0, 0])),
+        ("Entities", Tag::List(vec![boat])),
+    ]);
+    open(&dir, -128)
+        .write("entities", &[((0, 0), BackendRecord::Tag(&entities))])
+        .unwrap();
+    assert!(open(&dir, 0).read_tag("entities", 0, 0).unwrap().is_none());
+    let next = open(&dir, -256);
+    let stored = read(&next, "entities");
+    let boat = &items(&stored.tag, "Entities")[0];
+    assert_eq!(boat.get("Pos"), Some(&vector(191.875)));
+    let rider = &items(boat, "Passengers")[0];
+    assert_eq!(rider.get("Pos"), Some(&vector(192.25)));
+    assert_eq!(rider.get("Motion"), Some(&vector(0.5)));
+    assert_eq!(
+        rider.get("home_pos"),
+        Some(&Tag::IntArray(vec![2, 211, -4]))
+    );
+    assert_eq!(rider.get("leash"), Some(&Tag::IntArray(vec![2, 205, 1])));
+    assert_eq!(rider.get("UUID"), Some(&Tag::IntArray(vec![1, 2, 3, 4])));
+    next.write("entities", &[((0, 0), BackendRecord::Tag(&stored))])
+        .unwrap();
+    assert_eq!(read(&open(&dir, -128), "entities"), entities);
+    next.write("entities", &[((0, 0), BackendRecord::Delete)])
+        .unwrap();
+    assert!(
+        open(&dir, -128)
+            .read_tag("entities", 0, 0)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn point_of_interest_section_and_ticket_position_stay_together() {
+    let dir = create();
+    let point = Tag::compound([
+        ("pos", Tag::IntArray(vec![3, 191, 4])),
+        ("type", named("minecraft:meeting")),
+        ("free_tickets", Tag::Int(13)),
+    ]);
+    let section = Tag::compound([("Records", Tag::List(vec![point]))]);
+    let poi = root([("Sections", Tag::compound([("11", section)]))]);
+    open(&dir, 0)
+        .write("poi", &[((0, 0), BackendRecord::Tag(&poi))])
+        .unwrap();
+    let shifted = read(&open(&dir, 128), "poi");
+    let section = shifted.tag.get("Sections").unwrap().get("3").unwrap();
+    let record = &items(section, "Records")[0];
+    assert_eq!(record.get("pos"), Some(&Tag::IntArray(vec![3, 63, 4])));
+    assert_eq!(record.get("free_tickets"), Some(&Tag::Int(13)));
+    open(&dir, 128)
+        .write("poi", &[((0, 0), BackendRecord::Delete)])
+        .unwrap();
+    assert!(open(&dir, 0).read_tag("poi", 0, 0).unwrap().is_none());
+}
+
+#[test]
+fn encoding_rejects_one_bad_column_without_overwriting_its_previous_slabs() {
+    let dir = create();
+    let store = open(&dir, 0);
+    let earlier = column(0, 0);
+    store
+        .write("region", &[((0, 0), BackendRecord::Tag(&earlier))])
+        .unwrap();
+    let mut invalid = earlier.clone();
+    put(&mut invalid, "fluid_ticks", Tag::List(vec![edit(320)]));
+    let mut rejected = Vec::new();
+    store
+        .write_batch(
+            "region",
+            &[
+                ((0, 0), BackendRecord::Tag(&invalid)),
+                ((1, 0), BackendRecord::Tag(&column(1, 0))),
+            ],
+            &mut |key, _| rejected.push(key),
+        )
+        .unwrap();
+    assert_eq!(rejected, [(0, 0)]);
+    assert_eq!(store.saved_chunk_positions().unwrap(), [(0, 0), (1, 0)]);
+    assert_eq!(items(&read(&store, "region").tag, "fluid_ticks"), &[]);
+}
+
+#[test]
+fn a_failed_sql_commit_rolls_back_the_entire_batch() {
+    let dir = create();
+    let store = open(&dir, 0);
+    store
+        .writer
+        .lock()
+        .unwrap()
+        .execute_batch(
+            "CREATE TEMP TRIGGER interrupt BEFORE INSERT ON slabs WHEN NEW.x=2
+         BEGIN SELECT RAISE(ABORT, 'fixture storage failure'); END;",
+        )
+        .unwrap();
+    let records = [
+        ((1, 0), BackendRecord::Tag(&column(1, 0))),
+        ((2, 0), BackendRecord::Tag(&column(2, 0))),
+    ];
+    assert!(store.write("region", &records).is_err());
+    assert!(store.storage_failure().is_some());
+    assert!(open(&dir, 0).saved_chunk_positions().unwrap().is_empty());
+}
+
+#[test]
+fn corrupted_slab_cannot_be_mistaken_for_missing_terrain_or_overwritten() {
+    let dir = create();
+    let store = open(&dir, 0);
+    let original = column(0, 0);
+    store
+        .write("region", &[((0, 0), BackendRecord::Tag(&original))])
+        .unwrap();
+    store
+        .writer
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE slabs SET payload=x'00FFFFFFFF00000000' WHERE bottom=?1",
+            [&store.keys[0]],
+        )
+        .unwrap();
+    assert!(store.read_tag("region", 0, 0).is_err());
+    assert!(store.storage_failure().is_some());
+    assert!(
+        store
+            .write("region", &[((0, 0), BackendRecord::Tag(&original))])
+            .is_err()
+    );
+    assert!(open(&dir, 0).read_tag("region", 0, 0).is_err());
+}
+
+#[test]
+fn moving_a_valid_blob_to_another_altitude_fails_the_checksum() {
+    let dir = create();
+    let store = open(&dir, 0);
+    store
+        .write("region", &[((0, 0), BackendRecord::Tag(&column(0, 0)))])
+        .unwrap();
+    store
+        .writer
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE slabs SET payload=(SELECT payload FROM slabs WHERE bottom=?1) WHERE bottom=?2",
+            params![&store.keys[0], &store.keys[1]],
+        )
+        .unwrap();
+    let error = store.read_tag("region", 0, 0).unwrap_err();
+    assert!(error.to_string().contains("corrupt"));
+}
+
+#[test]
+fn retiring_a_window_does_not_duplicate_records_in_an_unloaded_neighbor() {
+    let dir = create();
+    let original = open(&dir, 0);
+    let mut terrain = column(0, 0);
+    let holder = |y| {
+        Tag::compound([
+            ("id", named("minecraft:bell")),
+            ("x", Tag::Int(3)),
+            ("y", Tag::Int(y)),
+            ("z", Tag::Int(5)),
+        ])
+    };
+    put(
+        &mut terrain,
+        "block_entities",
+        Tag::List(vec![holder(63), holder(64), holder(192)]),
+    );
+    put(
+        &mut terrain,
+        "block_ticks",
+        Tag::List(vec![edit(63), edit(64), edit(192)]),
+    );
+    original
+        .write("region", &[((0, 0), BackendRecord::Tag(&terrain))])
+        .unwrap();
+    let next = open(&dir, 128);
+    let overlap = read(&next, "region");
+    assert_eq!(
+        items(&overlap.tag, "block_entities"),
+        &[holder(-64), holder(64)]
+    );
+    assert_eq!(items(&overlap.tag, "block_ticks"), &[edit(-64), edit(64)]);
+
+    // Remove the first bell, let both ticks run, and add a new bell
+    // and a new tick above the previous top.
+    let mut edited = column(0, 0);
+    put(
+        &mut edited,
+        "block_entities",
+        Tag::List(vec![holder(64), holder(192)]),
+    );
+    put(&mut edited, "block_ticks", Tag::List(vec![edit(192)]));
+    next.write("region", &[((0, 0), BackendRecord::Tag(&edited))])
+        .unwrap();
+    let back = read(&original, "region");
+    assert_eq!(
+        items(&back.tag, "block_entities"),
+        &[holder(63), holder(192)]
+    );
+    assert_eq!(items(&back.tag, "block_ticks"), &[edit(63)]);
+    let above = read(&open(&dir, 256), "region");
+    assert_eq!(
+        items(&above.tag, "block_entities"),
+        &[holder(-64), holder(64)]
+    );
+    assert_eq!(items(&above.tag, "block_ticks"), &[edit(64)]);
+}
+
+#[test]
+fn malformed_replacements_leave_the_previous_dynamic_records_readable() {
+    let dir = create();
+    let store = open(&dir, 0);
+    let tick = Tag::List(vec![edit(90)]);
+    let mut original = column(0, 0);
+    put(&mut original, "block_ticks", tick.clone());
+    store
+        .write("region", &[((0, 0), BackendRecord::Tag(&original))])
+        .unwrap();
+    let mut unsupported = column(0, 0);
+    put(
+        &mut unsupported,
+        "entities",
+        Tag::List(vec![Tag::compound([("Pos", vector(90.0))])]),
+    );
+    assert!(
+        store
+            .write("region", &[((0, 0), BackendRecord::Tag(&unsupported))])
+            .is_err()
+    );
+    let misplaced = Tag::compound([("pos", Tag::IntArray(vec![0, 191, 0]))]);
+    let broken = root([(
+        "Sections",
+        Tag::compound([(
+            "4",
+            Tag::compound([("Records", Tag::List(vec![misplaced]))]),
+        )]),
+    )]);
+    assert!(
+        store
+            .write("poi", &[((0, 0), BackendRecord::Tag(&broken))])
+            .is_err()
+    );
+    assert_eq!(read(&store, "region").tag.get("block_ticks"), Some(&tick));
+}

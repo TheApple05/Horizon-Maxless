@@ -49,6 +49,7 @@ pub struct WorldOptions {
     pub commands: Option<bool>,
     /// The world preset the world is created with.
     pub world_type: crate::save::WorldPreset,
+    pub maxless: crate::maxless::Settings,
     /// The biome the single-biome preset fixes (`CreateBuffetWorldScreen`'s
     /// choice), `minecraft:plains` until another is picked.
     pub single_biome: String,
@@ -118,6 +119,7 @@ impl Default for WorldOptions {
             difficulty: 2,
             commands: None,
             world_type: crate::save::WorldPreset::Normal,
+            maxless: Default::default(),
             single_biome: "minecraft:plains".into(),
             flat_settings: None,
             structures: true,
@@ -198,7 +200,16 @@ impl WorldOptions {
                 .position(|d| *d == level.difficulty)
                 .unwrap_or(2),
             commands: Some(commands),
-            custom_preset: preset.filter(|_| vanilla_preset.is_none()),
+            custom_preset: if level.maxless.is_some() {
+                Some(crate::maxless::PRESET.to_owned())
+            } else {
+                preset.filter(|_| vanilla_preset.is_none())
+            },
+            maxless: level
+                .maxless
+                .as_ref()
+                .map(|w| w.settings.clone())
+                .unwrap_or_default(),
             preset_dimensions,
             restored_preset,
             world_type: vanilla_preset.unwrap_or(generation.preset),
@@ -407,6 +418,37 @@ impl WorldOptions {
     pub fn bonus_chest(&self) -> bool {
         !self.hardcore && self.bonus_chest
     }
+    pub fn is_maxless(&self) -> bool {
+        self.preset_id() == crate::maxless::PRESET
+            && crate::maxless::REGISTER_PRESET.get().is_some()
+            && !self.presets.contains_key(crate::maxless::PRESET)
+    }
+
+    pub(super) fn next_spacing(&self, step: i32) -> u32 {
+        let choices = [128, 192, 256, 384, 512, 768, 1024, 2048, 4096];
+        let index = choices
+            .iter()
+            .position(|n| *n == self.maxless.spacing)
+            .unwrap_or(2);
+        choices[(index as i32 + step.signum()).rem_euclid(choices.len() as i32) as usize]
+    }
+
+    fn next_limit(&self, id: u8, step: i32) -> Option<crate::maxless::BigInt> {
+        let (value, first, sign) = if id == 32 {
+            (&self.maxless.floor, 64, -1)
+        } else {
+            (&self.maxless.ceiling, 320, 1)
+        };
+        let choices: [i32; 8] = [0, first, 512, 1024, 4096, 16384, 65536, 1048576];
+        let index = value
+            .as_ref()
+            .and_then(|y| i32::try_from(y).ok())
+            .and_then(|y| choices.iter().position(|n| n * sign == y))
+            .unwrap_or(0);
+        let next = (index as i32 + step.signum()).rem_euclid(choices.len() as i32) as usize;
+        (next != 0).then(|| (choices[next] * sign).into())
+    }
+
     pub fn world_gen(&self) -> crate::save::WorldGen {
         crate::save::WorldGen {
             preset: self.world_type,
@@ -458,6 +500,9 @@ impl WorldOptions {
                 // single-biome preset's own.
                 self.single_biome = "minecraft:plains".into();
             }
+            26 if self.is_maxless() => self.maxless.spacing = self.next_spacing(step),
+            32 if self.is_maxless() => self.maxless.floor = self.next_limit(id, step),
+            33 if self.is_maxless() => self.maxless.ceiling = self.next_limit(id, step),
             27 => self.structures = !self.structures,
             28 => self.bonus_chest = !self.bonus_chest,
             _ => {}
@@ -580,6 +625,13 @@ fn labelled(key: &str, value: String) -> String {
     )
     .plain()
 }
+fn limit_label(limit: Option<&crate::maxless::BigInt>) -> String {
+    match limit {
+        None => tr("horizon.maxless.unlimited"),
+        Some(y) => i32::try_from(y)
+            .map_or_else(|_| tr("horizon.maxless.custom"), |value| value.to_string()),
+    }
+}
 fn on_off(on: bool) -> String {
     tr(if on { "options.on" } else { "options.off" })
 }
@@ -666,8 +718,13 @@ pub(super) fn buttons(
                 gx + 160.0,
                 gy,
                 150.0,
-                tr("selectWorld.customizeType"),
-                (editors_ready && super::preset_editors::editor(o.preset_id()).is_some())
+                if o.is_maxless() {
+                    labelled("horizon.maxless.spacing", o.maxless.spacing.to_string())
+                } else {
+                    tr("selectWorld.customizeType")
+                },
+                o.is_maxless()
+                    || (editors_ready && super::preset_editors::editor(o.preset_id()).is_some())
                     || (o.custom_preset.is_none()
                         && matches!(
                             o.world_type,
@@ -704,6 +761,36 @@ pub(super) fn buttons(
         })
         .collect(),
     };
+    if o.tab == 1 && o.is_maxless() {
+        buttons.push(
+            b(
+                gx,
+                gy + 125.0,
+                150.0,
+                labelled(
+                    "horizon.maxless.floor",
+                    limit_label(o.maxless.floor.as_ref()),
+                ),
+                true,
+                32,
+            )
+            .identified("maxless-floor"),
+        );
+        buttons.push(
+            b(
+                gx + 160.0,
+                gy + 125.0,
+                150.0,
+                labelled(
+                    "horizon.maxless.ceiling",
+                    limit_label(o.maxless.ceiling.as_ref()),
+                ),
+                true,
+                33,
+            )
+            .identified("maxless-ceiling"),
+        );
+    }
     // The footer: two 150-wide buttons 8 apart, centred in its 33 pixels.
     let x = ((w - 308.0) * 0.5).trunc();
     buttons.push(
@@ -791,11 +878,18 @@ pub(super) fn button_narration(
         24 => cycle(on_off(!o.commands(creative))).hint(tr("selectWorld.allowCommands.info")),
         25 => {
             let n = cycle(super::preset_editors::preset_label(o.cycled_preset(1)));
-            if o.custom_preset.is_none() && o.world_type == crate::save::WorldPreset::Amplified {
+            if o.is_maxless() {
+                n.hint(tr("generator.maxless.terrain.info"))
+            } else if o.custom_preset.is_none()
+                && o.world_type == crate::save::WorldPreset::Amplified
+            {
                 n.hint(tr("generator.minecraft.amplified.info"))
             } else {
                 n
             }
+        }
+        26 if o.is_maxless() => {
+            cycle(o.next_spacing(1).to_string()).hint(tr("horizon.maxless.spacing.info"))
         }
         27 => switch(
             "selectWorld.mapFeatures",
@@ -803,6 +897,14 @@ pub(super) fn button_narration(
             o.structures,
         ),
         28 => switch("selectWorld.bonusItems", None, o.bonus_chest()),
+        32 | 33 if o.is_maxless() => {
+            let hint = if b.id == 32 {
+                "horizon.maxless.floor.info"
+            } else {
+                "horizon.maxless.ceiling.info"
+            };
+            cycle(limit_label(o.next_limit(b.id, 1).as_ref())).hint(tr(hint))
+        }
         _ => Narratable::button(b.label.clone(), rect, b.enabled),
     };
     // The World tab adds its type and Customize row before the seed box,
@@ -1051,6 +1153,18 @@ impl Title {
             )),
             0 if over(gx, gy + 97.0, 210.0) => {
                 Some(Text::translate("selectWorld.allowCommands.info", &[]))
+            }
+            1 if o.is_maxless() && over(gx, gy, 150.0) => {
+                Some(Text::translate("generator.maxless.terrain.info", &[]))
+            }
+            1 if o.is_maxless() && over(gx + 160., gy, 150.) => {
+                Some(Text::translate("horizon.maxless.spacing.info", &[]))
+            }
+            1 if o.is_maxless() && over(gx, gy + 125.0, 150.0) => {
+                Some(Text::translate("horizon.maxless.floor.info", &[]))
+            }
+            1 if o.is_maxless() && over(gx + 160.0, gy + 125.0, 150.0) => {
+                Some(Text::translate("horizon.maxless.ceiling.info", &[]))
             }
             // WorldTab: the Amplified preset's help text on the type button.
             1 if o.custom_preset.is_none()

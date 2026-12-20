@@ -1,0 +1,316 @@
+//! The server sends an origin marker immediately before an ordinary absolute
+//! teleport. Keep the old world usable until the teleport arrives, then move the
+//! collision scene and the player in one ordered packet turn.
+use super::{Chunk, Game, Result, Vec3, play};
+use horizon_client::{
+    chunk::{Light, Section, sky_frame::SkyFrame},
+    lan::hub::maxless::{Change, decode},
+    maxless::{BigInt, STRIDE, global_y},
+};
+use std::sync::Arc;
+
+impl Game<'_> {
+    pub(super) fn receive_maxless_origin(&mut self, data: &[u8]) -> Result<()> {
+        let (change, origin) = decode(data).ok_or("invalid Maxless origin")?;
+        let Some(remote) = self.remote.as_mut() else {
+            return Ok(());
+        };
+        if !remote.logged_in || remote.level != "minecraft:overworld" {
+            return Err("Maxless origin outside the overworld".into());
+        }
+        if remote.maxless_pending.is_some() {
+            return Err("second Maxless origin before teleport".into());
+        }
+        if change == Change::Join {
+            if remote
+                .maxless_origin
+                .as_ref()
+                .is_some_and(|old| old != &origin)
+            {
+                return Err("Maxless origin changed without a teleport".into());
+            }
+            remote.maxless_origin = Some(origin);
+            self.streaming.use_server_lighting();
+            self.sync_maxless_command_y();
+        } else {
+            remote.maxless_pending = Some((change, origin));
+        }
+        Ok(())
+    }
+
+    pub(super) fn enter_maxless_window(
+        &mut self,
+        (change, origin): (Change, BigInt),
+        teleport: &play::PlayerPosition,
+    ) -> Result<()> {
+        use play::relative::{X, Y, Z};
+        if teleport.relatives & (X | Y | Z) != 0 || !teleport.position.iter().all(|p| p.is_finite())
+        {
+            return Err("Maxless window requires an absolute finite position".into());
+        }
+        let Some(remote) = self.remote.as_ref() else {
+            return Ok(());
+        };
+        let [x, y, z] = teleport.position;
+        let center = (x.floor() as i32 >> 4, z.floor() as i32 >> 4);
+        let stride = remote
+            .maxless_origin
+            .as_ref()
+            .filter(|_| matches!(change, Change::Rebase | Change::Remount))
+            .and_then(|old| i32::try_from(&origin - old).ok())
+            .filter(|dy| dy.unsigned_abs() == STRIDE as u32);
+        let overlap = stride.map_or_else(Vec::new, |dy| self.maxless_overlap(center, dy));
+        let continuity = if change == Change::Rebase
+            && !self.replay.playing() && !overlap.is_empty() && remote.predictions.is_empty()
+            && let (Some(body), Some(dy)) = (&self.player, stride)
+        {
+            continued_step(self.previous_position, body.position, Vec3::new(x, y, z), dy)
+        } else {
+            None
+        };
+        // A speculative client block could still be present in its GPU mesh.
+        // Only transfer confirmed geometry between column addresses.
+        let reuse = stride.filter(|_| remote.predictions.is_empty() && !overlap.is_empty());
+
+        // Forgetting all columns also retires worker job sequence numbers.
+        // Late old meshes/lights cannot attach to newly reused column keys.
+        self.streaming.use_server_lighting();
+        self.clear_lod();
+        if let Some(dy) = reuse {
+            let retained = overlap.iter().map(|c| (c.x, c.z)).collect();
+            let mut gone = self.world.chunks.keys().copied().collect();
+            self.forget_remote_columns_body(&mut gone, false, Some((dy, &retained)));
+        } else {
+            self.forget_all_remote_columns();
+        }
+        self.world.dirty_sections.clear();
+        self.world.immediate_sections.clear();
+        self.world.dirty_light.clear();
+        self.world.seam_light.clear();
+        self.world.light_edits.clear();
+        self.world.light_checks.clear();
+        self.world.block_names.clear();
+        self.world.chest_openers.clear();
+        self.world.modified.clear();
+        self.streaming.free(self.pending_uploads.take_all());
+        if let Some(renderer) = self.renderer.as_mut() {
+            // The old camera matrix cannot sample the new local coordinates.
+            renderer.reset_shader_pack_history();
+        }
+        self.clear_client_particles();
+        self.debug_subscriber.drop_level();
+        self.destroying.clear();
+        self.native_camera_frame = None;
+        self.riding = None;
+        self.mining = None;
+        if self
+            .remote
+            .as_ref()
+            .is_some_and(|remote| remote.is_destroying)
+        {
+            self.reset_attack_strength();
+        }
+        if let Some(body) = self.player.as_mut() {
+            body.old_position = Vec3::new(x, y, z);
+            body.is_passenger = false;
+            body.history.clear();
+            body.ground.supporting_block = None;
+            if change == Change::Jump {
+                body.fall_distance = 0.0;
+                body.ground = Default::default();
+                body.collision = Default::default();
+            }
+        }
+        if let Some(remote) = self.remote.as_mut() {
+            remote.maxless_origin = Some(origin);
+            remote.maxless_seat_wait = if change == Change::Remount {20} else {0};
+            remote.predictions.clear();
+            remote.placing = None;
+            remote.use_target = None;
+            // Never send an ABORT in a different coordinate frame, or reuse
+            // the old item's dig clock when the new local position matches.
+            remote.destroying = None;
+            remote.destroying_item = None;
+            remote.destroy_delay = 0;
+            remote.is_destroying = false;
+            remote.ghast_dismount = None;
+            remote.viewed.clear();
+        }
+        self.sync_maxless_command_y();
+        // Normal packet ingress replaces these temporary columns with the
+        // authoritative snapshots, including all block entities and heightmaps.
+        for chunk in overlap {
+            if (chunk.x, chunk.z) == center {
+                // Remesh the floor in the same frame as the coordinate change.
+                for block_y in [y.floor() as i32, (y - 1.0).floor() as i32] {
+                    if let Some(sy) = chunk.section_index(block_y) {
+                        self.world
+                            .immediate_sections
+                            .insert((chunk.x, sy as i32, chunk.z));
+                    }
+                }
+            }
+            self.streaming.insert_remote(&mut self.world, chunk);
+        }
+        if !self.world.immediate_sections.is_empty()
+            && let Some(renderer) = self.renderer.as_mut()
+        {
+            // Even in threaded mode, remesh the one or two sections at the
+            // player's feet before this frame can show an empty collision floor.
+            let uploads = self.streaming.mesh_immediate(&mut self.world, 1, &[]);
+            for (key, mesh) in &uploads {
+                renderer.upload(*key, mesh);
+            }
+            self.streaming.free(uploads);
+        }
+        // Confirm the original absolute server coordinates. Only retain the
+        // local interpolation when that target matches one of our last two
+        // movement samples. The next move still goes through server validation.
+        self.remote_teleport(teleport)?;
+        if let Some((previous, current)) = continuity
+            && let Some(body) = self.player.as_mut()
+        {
+            body.old_position = previous;
+            body.position = current;
+            self.previous_position = previous;
+        }
+        Ok(())
+    }
+
+    /// Keep the collision scene around the player during a one-stride rebase.
+    /// Only share immutable sections; cached absolute heights and entity positions
+    /// belong to the old window. Bound the temporary view to a nearby
+    /// neighborhood even at very large render distances.
+    fn maxless_overlap(&self, (cx, cz): (i32, i32), dy: i32) -> Vec<Chunk> {
+        let radius = self.streaming.radius.clamp(2, 8);
+        let mut columns = Vec::with_capacity((2 * radius + 1).pow(2) as usize);
+        for x in cx - radius..=cx + radius {
+            for z in cz - radius..=cz + radius {
+                if let Some(chunk) = self.world.chunks.get(&(x, z)) {
+                    columns.push(translate(chunk, dy));
+                }
+            }
+        }
+        // A prediction is local until confirmed. Undo any such edits in the
+        // shared neighborhood before its old acknowledgements become irrelevant.
+        if let Some(remote) = &self.remote {
+            for (&[x, y, z], prediction) in &remote.predictions {
+                if let Some(chunk) = columns.iter_mut().find(|c| (c.x, c.z) == (x >> 4, z >> 4))
+                    && let Some(y) = y.checked_sub(dy)
+                {
+                    // Match apply_block_write for a state this client lacks.
+                    let state = prediction.state.max(0) as u32;
+                    let known = horizon_client::chunk::known_block_state(state);
+                    chunk.set(x & 15, y, z & 15, if known { state } else { 0 });
+                }
+            }
+        }
+        columns
+    }
+
+    pub(in crate::game) fn remote_y_origin(&self) -> Option<&BigInt> {
+        self.remote.as_ref()?.maxless_origin.as_ref()
+    }
+
+    /// Keep the regular position array local for controls that feed it back to
+    /// the game. A JSON number cannot represent every logical block coordinate.
+    pub(in crate::game) fn add_maxless_coordinates(&self, player: &mut serde_json::Value, y: f64) {
+        if let Some(origin) = self.remote_y_origin() {
+            player["origin_y"] = origin.to_string().into();
+            player["global_y"] = global_y(origin, y, 5).into();
+        }
+    }
+}
+
+pub(super) fn wait_for_seat(left: &mut u8, finished: bool) -> bool {
+    if finished {
+        *left = 0;
+    }
+    if *left == 0 {
+        return false;
+    }
+    *left -= 1;
+    true
+}
+
+fn continued_step(previous: Vec3, current: Vec3, target: Vec3, dy: i32) -> Option<(Vec3, Vec3)> {
+    let shifted = |v: Vec3| Vec3::new(v.x, v.y - f64::from(dy), v.z);
+    let (a, b) = (shifted(previous), shifted(current));
+    let distance = |p: Vec3, q: Vec3| Vec3::new(p.x-q.x, p.y-q.y, p.z-q.z).length_squared();
+    // Reject corrections, large jumps and non-finite samples. Four blocks
+    // covers a tick at the ordinary terminal falling speed.
+    (distance(a,b) <= 16.0 && (distance(a,target) < 1e-12 || distance(b,target) < 1e-12)
+        && (-64.0..320.0).contains(&b.y))
+        .then_some((a,b))
+}
+
+fn translate(chunk: &Chunk, dy: i32) -> Chunk {
+    let mut translated = Chunk::with_layout(chunk.x, chunk.z, chunk.layout());
+    // New air is unknown, not open sky. Keep the copied sections' solved
+    // light and pad the edges from their boundary cells until the full
+    // packet arrives. Do not reuse an incoming sky row at another height.
+    let unseen = Arc::new(Section {
+        light: Light::Uniform(0),
+        ..Section::default()
+    });
+    translated.sky_frame = Some(Arc::new(SkyFrame::new(Box::new([]), i32::MAX, [None; 256])));
+    for (i, section) in translated.sections.iter_mut().enumerate() {
+        *section = i
+            .checked_add_signed((dy >> 4) as isize)
+            .and_then(|source| chunk.sections.get(source))
+            .unwrap_or(&unseen)
+            .clone();
+    }
+    translated.light_loaded = chunk.light_loaded;
+    translated.lit = true;
+    translated
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maxless_shift_replays_only_the_last_matching_movement() {
+        let before = Vec3::new(0.5, 31.2, 0.5);
+        let after = Vec3::new(0.5, 27.5, 0.6);
+        let to = Vec3::new(0.5, 159.2, 0.5);
+        let predicted = Vec3::new(0.5, 155.5, 0.6);
+        assert_eq!(continued_step(before, after, to, -128), Some((to, predicted)));
+        assert_eq!(continued_step(before, after, predicted, -128), Some((to, predicted)));
+        assert!(continued_step(before, after, Vec3::new(0.5, 159.3, 0.5), -128).is_none());
+        assert!(continued_step(before, Vec3::ZERO, to, -128).is_none());
+    }
+
+    #[test]
+    fn maxless_rider_resumes_immediately_or_after_a_bounded_wait() {
+        let mut ticks=20;
+        assert!(wait_for_seat(&mut ticks,false));
+        assert!(!wait_for_seat(&mut ticks,true));
+        assert!(!wait_for_seat(&mut ticks,false));
+        let mut missing=20;
+        for _ in 0..20 { assert!(wait_for_seat(&mut missing,false)); }
+        assert!(!wait_for_seat(&mut missing,false));
+    }
+
+    #[test]
+    fn maxless_overlap_keeps_the_floor_in_both_directions_without_wrapping() {
+        let mut old = Chunk::empty(-3, 1);
+        for (y, block) in [(-64, 1), (63, 2), (64, 3), (191, 4), (192, 5), (319, 6)] {
+            old.set(9, y, 15, block);
+        }
+        let mut up = translate(&old, 128);
+        assert_eq!(up.get(9, -64, 15), 3);
+        assert_eq!(up.get(9, 63, 15), 4);
+        assert_eq!(up.get(9, 64, 15), 5);
+        assert_eq!(up.get(9, 191, 15), 6);
+        assert_eq!(up.get(9, 192, 15), 0);
+        let down = translate(&old, -128);
+        assert_eq!(down.get(9, 63, 15), 0);
+        assert_eq!(down.get(9, 64, 15), 1);
+        assert_eq!(down.get(9, 191, 15), 2);
+        assert_eq!(down.get(9, 319, 15), 4);
+        up.set(9, 64, 15, 7);
+        assert_eq!(old.get(9, 192, 15), 5);
+    }
+}

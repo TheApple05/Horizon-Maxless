@@ -296,6 +296,13 @@ pub fn apply(guest: &mut Guest, level: &Level, prototypes: &crate::item_data::It
         crate::item_data::clean_stack(&mut stack, prototypes);
         stack
     };
+    guest
+        .maxless_origin
+        .clone_from(&level.maxless_player_origin);
+    guest
+        .maxless_respawn_origin
+        .clone_from(&level.maxless_respawn_origin);
+    guest.maxless_nether_return.clone_from(&level.maxless_nether_return);
     if let Some(p) = level.position {
         guest.place(p);
     }
@@ -772,8 +779,20 @@ pub fn store(guest: &Guest, level: &mut Level, vehicle: Option<Tag>) {
         .motion
         .as_ref()
         .map(|p| p.spawn_extra_particles_on_fall);
+    level
+        .maxless_player_origin
+        .clone_from(&guest.maxless_origin);
+    level
+        .maxless_respawn_origin
+        .clone_from(&guest.maxless_respawn_origin);
+    level.maxless_nether_return.clone_from(&guest.maxless_nether_return);
     level.position = Some(guest.position);
-    level.dimension = guest.dimension.to_string();
+    level.dimension =
+        if guest.maxless_origin.is_some() && crate::maxless::slot_name(&guest.dimension) {
+            "minecraft:overworld".into()
+        } else {
+            guest.dimension.to_string()
+        };
     level.rotation = [guest.yaw, guest.pitch];
     level.health = guest.health;
     level.absorption = guest
@@ -801,6 +820,12 @@ pub fn store(guest: &Guest, level: &mut Level, vehicle: Option<Tag>) {
     level.selected_slot = guest.selected as i32;
     level.spawn = guest.spawn.map(|s| [s[0] - 0.5, s[1], s[2] - 0.5]);
     level.respawn_elsewhere = guest.respawn_elsewhere.clone();
+    if guest.maxless_respawn_origin.is_some()
+        && let Some(point) = &mut level.respawn_elsewhere
+        && crate::maxless::slot_name(&point.0)
+    {
+        point.0 = "minecraft:overworld".to_owned();
+    }
     level.on_ground = guest.on_ground;
     // LivingEntity.addAdditionalSaveData: FallFlying is isFallFlying().
     level.fall_flying = guest.fall_flying;

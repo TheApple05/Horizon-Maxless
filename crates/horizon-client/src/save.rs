@@ -325,7 +325,7 @@ pub fn incompatible_version(world: &Path) -> Option<String> {
     let root = read_current_level_dat(world)?;
     let version = root.get("Data")?.get("Version");
     let series = text(version.and_then(|v| v.get("Series"))).unwrap_or_else(|| "main".into());
-    if series == "main" {
+    if series == "main" || series == crate::maxless::SERIES {
         return None;
     }
     Some(saved_version_name(version))
@@ -3201,6 +3201,15 @@ impl std::error::Error for StorageFailed {}
 /// NBT data fixes. `carrier_store`, `horizon-server prune` and the world upgrader
 /// still assume region files; PR 5 will route those paths.
 pub trait Backend: Send + Sync {
+    /// A procedural store can have an entity record for an otherwise untouched,
+    /// reproducible column. It never persists intermediate generator stages.
+    fn procedural_base(&self) -> bool {
+        false
+    }
+    /// Recreate out-of-band light sources for a newer, queued column.
+    fn attach_to_pending(&self, _chunk: &mut Chunk, _context: &BackendContext<'_>) -> Result<()> {
+        Ok(())
+    }
     /// A fatal store error can outlive an acknowledged commit (e.g. failed
     /// maintenance). A barrier must see it even if no record reached `write_batch`.
     fn write_status(&self) -> Result<()> {
@@ -3904,6 +3913,29 @@ impl SaveDir {
         Self::with_optional_backend(root, shape, Some(backend))
     }
 
+    /// The Maxless backend stores one raid directory per absolute slab.
+    /// Its transaction and read-failure latch are shared with terrain.
+    pub fn window_raids(&self) -> Result<Option<Tag>> {
+        let backend = self.backend.as_ref().ok_or("Missing Maxless storage")?;
+        Ok(backend.read_tag("raids", 0, 0)?.map(|record| record.tag))
+    }
+
+    pub fn save_window_raids(&self, tag: Tag) -> Result<()> {
+        let backend = self.backend.as_ref().ok_or("Missing Maxless storage")?;
+        let root = NamedTag {
+            name: "".into(),
+            tag,
+        };
+        backend.write_batch(
+            "raids",
+            &[((0, 0), BackendRecord::Tag(&root))],
+            &mut |_, error| {
+                backend.fail_read("raids", 0, 0, error);
+            },
+        )?;
+        backend.write_status()
+    }
+
     pub fn storage_failure(&self) -> Option<&str> {
         self.backend.as_deref().and_then(Backend::storage_failure)
     }
@@ -4443,15 +4475,28 @@ impl SaveDir {
             .map_err(|_| "pending writes poisoned")?
             .get(&(Folder::Region, x, z))
             .map(|(_, record)| record.clone());
-        if let Some(record) = pending {
-            return Ok(record.tag().map(|tag| BackendChunk::Tag((*tag).clone())));
-        }
         let context = BackendContext {
             registry,
             biomes,
             tables: self.tables.get().map(|tables| &**tables),
             shape: self.shape,
         };
+        if let Some(record) = pending {
+            let Some(tag) = record.tag() else {
+                return Ok(None);
+            };
+            if backend.procedural_base() {
+                let mut chunk = self
+                    .decode_full_chunk(&tag, registry, biomes)
+                    .ok_or("Invalid pending procedural column")?;
+                backend.attach_to_pending(&mut chunk, &context)?;
+                if !far && self.trusted_fluid_load {
+                    intern_chunk_fluids(&chunk);
+                }
+                return Ok(Some(BackendChunk::Chunk(Box::new(chunk))));
+            }
+            return Ok(Some(BackendChunk::Tag((*tag).clone())));
+        }
         let mut chunk =
             crate::lan::provenance::maybe_disk_codec(!far && self.provenance_on(), || {
                 backend.load_chunk(x, z, &context)
@@ -5053,6 +5098,26 @@ pub fn try_read_dat_with_bytes(path: &Path) -> std::result::Result<(Vec<u8>, Tag
 /// `upgrade_older_world` only runs for an older level.dat (#20903).
 pub fn read_player_dat(path: &Path) -> Option<Tag> {
     let mut tag = read_dat(path)?;
+    // Treat a malformed frame marker like a broken position record. The
+    // normal reader backs it up and tries .dat_old, instead of pairing the
+    // local position with the currently loaded altitude and overwriting it.
+    for key in [crate::maxless::PLAYER_TAG, "MaxlessRespawnOrigin", crate::maxless::NETHER_RETURN] {
+        if let Some(value) = tag.get(key)
+            && text(Some(value)).is_none_or(|s| {
+                if key == crate::maxless::NETHER_RETURN {
+                    crate::maxless::read_block_y(&s).is_err()
+                } else {
+                    crate::maxless::read_origin(&s).is_err()
+                }
+            })
+            && path
+                .ancestors()
+                .nth(3)
+                .is_some_and(|world| world.join("maxless/terrain.sqlite3").is_file())
+        {
+            return None;
+        }
+    }
     upgrade_player_tag(&mut tag);
     Some(tag)
 }
@@ -5205,6 +5270,12 @@ pub fn dedicated_world_needs_creation(world: &Path) -> Result<bool> {
     require_no_conversion_journal(world)?;
     let native = is_native_world(world);
     let level_dat = world.join("level.dat");
+    if world.join("maxless").is_dir()
+        && world.join("maxless/terrain.sqlite3").try_exists()?
+        && !level_dat.is_file()
+    {
+        return Err(format!("{}: missing Maxless world metadata", world.display()).into());
+    }
     let has_store = has_native_store(&world.join("dimensions"), native)?;
     if native {
         if let Some(issue) = level_dat_issue(world, false) {
@@ -6429,6 +6500,12 @@ pub fn write_world_gen_settings(dir: &Path, seed: i64, options: WorldGen) -> Res
 include!("save/preset_generation.rs");
 #[derive(Clone, Debug, Default)]
 pub struct Level {
+    /// Maxless world recipe and current Overworld frame. Always absent on vanilla saves.
+    pub maxless: Option<crate::maxless::Window>,
+    /// The origin saved atomically alongside this player's local Pos.
+    pub maxless_player_origin: Option<crate::maxless::BigInt>,
+    pub maxless_respawn_origin: Option<crate::maxless::BigInt>,
+    pub maxless_nether_return: Option<crate::maxless::BigInt>,
     pub name: String,
     pub seed: i64,
     /// Validated generator-settings snapshot kept in memory through startup and
@@ -6705,6 +6782,11 @@ impl Level {
         let n = |t: Option<&Tag>| number(t).unwrap_or(0);
         let mut level = Self {
             rule_registry: registry,
+            maxless: data
+                .get(crate::maxless::WORLD_TAG)
+                .map(crate::maxless::Window::from_tag)
+                .transpose()
+                .ok()?,
             name: text(data.get("LevelName")).unwrap_or_else(|| "World".into()),
             creative: n(data.get("GameType")) == 1,
             game_mode: n(data.get("GameType")) as i32,
@@ -6850,6 +6932,12 @@ impl Level {
         Some(level)
     }
     pub fn read_player(&mut self, p: &Tag) {
+        self.maxless_respawn_origin =
+            text(p.get("MaxlessRespawnOrigin")).and_then(|s| crate::maxless::read_origin(&s).ok());
+        self.maxless_nether_return = text(p.get(crate::maxless::NETHER_RETURN))
+            .and_then(|s| crate::maxless::read_block_y(&s).ok());
+        self.maxless_player_origin = text(p.get(crate::maxless::PLAYER_TAG))
+            .and_then(|s| crate::maxless::read_origin(&s).ok());
         self.player_impulse = None;
         let n = |k: &str| number(p.get(k));
         let f = |k: &str| float(p.get(k));
@@ -7009,6 +7097,9 @@ impl Level {
                 "active_effects",
                 "post_effects",
                 "Pos",
+                crate::maxless::PLAYER_TAG,
+                "MaxlessRespawnOrigin",
+                crate::maxless::NETHER_RETURN,
                 "respawn",
                 "recipeBook",
                 "LastDeathLocation",
@@ -7017,6 +7108,19 @@ impl Level {
             ] {
                 map.remove(&JavaString::from(key));
             }
+        }
+        if let Some(y) = &self.maxless_nether_return {
+            put(&mut p, crate::maxless::NETHER_RETURN, string(&y.to_string()));
+        }
+        if let Some(origin) = &self.maxless_respawn_origin {
+            put(&mut p, "MaxlessRespawnOrigin", string(&origin.to_string()));
+        }
+        if let Some(origin) = &self.maxless_player_origin {
+            put(
+                &mut p,
+                crate::maxless::PLAYER_TAG,
+                string(&origin.to_string()),
+            );
         }
         let mut inventory = Vec::new();
         let mut equipment = horizon_items::equipment::Equipment::default();
@@ -7375,6 +7479,9 @@ impl Level {
         require_no_conversion_journal(dir)?;
         let native = is_native_world(dir);
         if upload {
+            if self.maxless.is_some() {
+                return Err("Maxless saves cannot be uploaded to Realms".into());
+            }
             horizon_world::world_storage::require_anvil(dir, "upload to Realms")?;
         }
         if native {
@@ -7507,7 +7614,14 @@ impl Level {
                     ("Name", string(VERSION_NAME)),
                     ("Id", Tag::Int(DATA_VERSION)),
                     ("Snapshot", Tag::Byte(0)),
-                    ("Series", string("main")),
+                    (
+                        "Series",
+                        string(if self.maxless.is_some() {
+                            crate::maxless::SERIES
+                        } else {
+                            "main"
+                        }),
+                    ),
                 ]),
             ),
             ("version_history", Tag::List(history)),
@@ -7530,6 +7644,10 @@ impl Level {
             ("ServerBrands", Tag::List(brands)),
         ] {
             put(&mut data, key, value);
+        }
+        if let Some(window) = &self.maxless {
+            put(&mut data, crate::maxless::WORLD_TAG, window.to_tag());
+            put(&mut data, "MaxlessSeed", Tag::Long(self.seed));
         }
         level_mods::write(&mut root);
         if let Some(uuid) = uuid {
@@ -8002,6 +8120,14 @@ impl<G: ChunkGenerator> ChunkGenerator for Persistent<G> {
     }
     fn proto(&self, worker: &mut G::Worker, x: i32, z: i32) -> crate::streaming::Proto {
         let mut proto = self.inner.proto(worker, x, z);
+        if self
+            .save
+            .backend
+            .as_ref()
+            .is_some_and(|b| b.procedural_base())
+        {
+            return proto;
+        }
         if let Some(saved) = self
             .save
             .load_proto(x, z, self.registry.registry, &self.biomes)
@@ -8104,7 +8230,18 @@ impl<G: ChunkGenerator> ChunkGenerator for Persistent<G> {
         self.inner.decorate(worker, region);
     }
     fn finish(&self, proto: crate::streaming::Proto) -> Chunk {
-        self.inner.finish(proto)
+        let mut chunk = self.inner.finish(proto);
+        if self
+            .save
+            .backend
+            .as_ref()
+            .is_some_and(|b| b.procedural_base())
+        {
+            chunk
+                .entities
+                .extend(self.save.load_entities(chunk.x, chunk.z));
+        }
+        chunk
     }
 }
 

@@ -60,6 +60,7 @@ pub(super) fn run(vanilla_root: &Path, options: &Options, convert: &ConvertOptio
         mods.jar_side,
     )?;
 
+    horizon_world::world_storage::require_no_maxless(&convert.world, "convert world")?;
     let level = Level::read(&convert.world);
     let enabled_features = level
         .as_ref()
