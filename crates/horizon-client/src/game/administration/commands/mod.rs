@@ -19,6 +19,7 @@ mod give;
 mod item_count;
 mod item_predicate;
 pub(in crate::game) mod items;
+mod maxless_locate;
 mod misc;
 mod modprofile;
 mod place;
@@ -4144,10 +4145,17 @@ impl Game<'_> {
                 min_y: self.world.bottom_y(),
                 max_y: self.world.top_y() - 1,
             };
-            let found = self
-                .end
-                .locator()
-                .and_then(|t| t.find_closest_biome(&search));
+            let frame = self.maxless_frame(self.dim);
+            let found = if frame.is_some() {
+                let biomes = world_biomes!(self);
+                maxless_locate::resident_biome(&self.world, &search, |id| {
+                    biomes.list.get(usize::from(id)).map(|b| b.name.as_str())
+                })
+            } else {
+                self.end
+                    .locator()
+                    .and_then(|t| t.find_closest_biome(&search))
+            };
             let Some((name, p)) = found else {
                 return Err(CommandError::new(Text::tr(
                     "commands.locate.biome.not_found",
@@ -4163,7 +4171,10 @@ impl Game<'_> {
             } else {
                 biome.clone()
             };
-            let link = Text::teleport_link(p[0], Some(p[1]), p[2]);
+            let link = match frame {
+                Some(frame) => maxless_locate::teleport_link(p[0], &(&frame.origin + p[1]), p[2]),
+                None => Text::teleport_link(p[0], Some(p[1]), p[2]),
+            };
             let distance = (d2 as f32).sqrt().floor() as i32;
             self.feedback(Text::translate(
                 "commands.locate.biome.success",
