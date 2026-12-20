@@ -131,9 +131,13 @@ fn projectile_kind(kind: &str) -> Option<ProjectileKind> {
 /// surface's particles are the server's to send (`sendBubbleColumnParticles`).
 fn remote_bullet_tick(p: &mut Projectile, w: &impl ProjectileWorld) {
     p.set_old_pos_and_rot();
+    let window = w.vertical_window();
+    if p.waits_at_window_edge(window) {
+        return;
+    }
     p.age += 1;
     let from = p.position;
-    p.position = p.position.add_vector(p.velocity);
+    p.position = from.add_vector(p.flight_path(window).movement);
     p.bubble_columns_along(w, from);
     p.bubble_surfaces.clear();
 }

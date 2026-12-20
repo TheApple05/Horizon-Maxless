@@ -15,6 +15,8 @@ use horizon_core::{
 };
 
 mod deflection;
+mod window;
+pub use window::FlightPath;
 
 /// A new projectile entity's own random: vanilla seeds every entity's random
 /// unpredictably, and a projectile's spread (and an arrow's base damage) come
@@ -515,6 +517,10 @@ pub fn stuck_speed_of(name: &str) -> Option<Vec3> {
     }
 }
 pub trait ProjectileWorld {
+    /// Only a moving vertical window can suspend an otherwise valid shot.
+    fn vertical_window(&self) -> Option<crate::entities::VerticalWindow> {
+        None
+    }
     fn clip(&self, from: Vec3, to: Vec3) -> Option<(Vec3, [i32; 3], [i32; 3])>;
     /// [`Self::clip`], and whether its hit is the world border's
     /// (`BlockHitResult.isWorldBorderHit`); a world with no border never says so.
@@ -1835,9 +1841,10 @@ impl Projectile {
             self.velocity.y -= crate::entity_rules::EntityRules::get_gravity(self);
         }
         let from = self.position;
-        let to = from.add_vector(self.velocity);
-        let block = w.clip(from, to);
-        let end = block.map_or(to, |b| b.0);
+        let path = self.flight_path(w.vertical_window());
+        let ray = from.add_vector(path.ray);
+        let block = w.clip(from, ray);
+        let end = block.map_or(ray, |b| b.0);
         let margin = self.hit_margin();
         let mut best: Option<(Who, Vec3, f64)> = None;
         for (who, b) in w.targets() {
@@ -1860,7 +1867,7 @@ impl Projectile {
             self.position = at;
             return (false, Hit::Block { pos, at, face });
         }
-        self.position = to;
+        self.position = from.add_vector(path.movement);
         // `ProjectileUtil.rotateTowardsMovement(this, 0.5F)` ends every tick,
         // after the move and after a hit (`deflect` turns a deflected bullet).
         self.rotate_towards_movement(0.5);
@@ -2074,6 +2081,11 @@ impl Projectile {
     ) -> (bool, Hit) {
         self.fire_destroyed = false;
         self.lava_destroyed = false;
+        if self.waits_at_window_edge(w.vertical_window()) {
+            self.set_old_pos_and_rot();
+            self.bubble_surfaces.clear();
+            return (true, Hit::None);
+        }
         // LlamaSpit and ShulkerBullet call Projectile.tick before moving;
         // ThrowableProjectile and AbstractHurtingProjectile call it afterwards.
         let base_first = matches!(
@@ -2261,13 +2273,13 @@ impl Projectile {
             self.turn_towards_movement();
         }
         let from = self.position;
-        let to = Vec3::new(
-            from.x + self.velocity.x,
-            from.y + self.velocity.y,
-            from.z + self.velocity.z,
-        );
-        let block = w.clip(from, to);
-        let end = block.map_or(to, |b| b.0);
+        // Gravity and inertia above can change the direction of this tick's
+        // sweep. Only an actual world or entity hit can end the projectile.
+        let path = self.flight_path(w.vertical_window());
+        let to = from.add_vector(path.movement);
+        let ray = from.add_vector(path.ray);
+        let block = w.clip(from, ray);
+        let end = block.map_or(ray, |b| b.0);
         // ProjectileUtil.getEntityHitResult: boxes inflated by `computeMargin` along the path.
         let margin = self.hit_margin();
         let mut best: Option<(Who, Vec3, f64)> = None;

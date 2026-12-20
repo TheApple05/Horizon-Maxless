@@ -89,6 +89,50 @@ fn run_in(
     rules: Rules,
     setup: impl FnOnce(&mut Projectile),
 ) -> Vec<Projectile> {
+    with_scene(cells, rules, false, |scene| {
+        let mut p = test_arrow(Vec3::new(0.5, 18.5, 0.5), Vec3::new(1.0, 0.2, 0.0));
+        p.arrow.as_mut().unwrap().synced_fire = shared_fire;
+        p.arrow.as_mut().unwrap().fire_ticks = 80;
+        setup(&mut p);
+        let mut result = Vec::new();
+        for _ in 0..ticks {
+            p.arrow.as_mut().unwrap().events.clear();
+            if rules.server {
+                let targets = if rules.skip_unread && !reads_targets(&p) {
+                    &[]
+                } else {
+                    rules.targets
+                };
+                tick(&mut p, scene, targets);
+            } else {
+                tick_client(&mut p, scene);
+            }
+            result.push(p.clone());
+        }
+        result
+    })
+}
+
+fn test_arrow(position: Vec3, velocity: Vec3) -> Projectile {
+    let mut p = Projectile::new(
+        ProjectileKind::Arrow {
+            base_damage: 2.0,
+            critical: false,
+            effect: None,
+        },
+        position,
+        None,
+    );
+    p.velocity = velocity;
+    p
+}
+
+fn with_scene<R>(
+    cells: &[([i32; 3], u32)],
+    rules: Rules,
+    maxless: bool,
+    run: impl FnOnce(&ArrowScene<'_, '_>) -> R,
+) -> R {
     let mut definitions = vec![("air", None), ("stone", None)];
     for level in 0..16 {
         definitions.push(("water", Some(("level", level.to_string()))));
@@ -160,11 +204,17 @@ fn run_in(
     .unwrap();
     let fluids = FluidResources::from_registry(&registry, &facts, &BTreeSet::new()).unwrap();
     let mut world = World::new(BlockStateId(0), 0);
+    if maxless {
+        world.shape = crate::maxless::SHAPE;
+        world.vertical_window = true;
+    }
+    let layout = world.layout();
     for x in -1..=1 {
         for z in -1..=1 {
-            world
-                .chunks
-                .insert((x, z), Arc::new(crate::chunk::Chunk::empty(x, z)));
+            world.chunks.insert(
+                (x, z),
+                Arc::new(crate::chunk::Chunk::with_layout(x, z, layout)),
+            );
         }
     }
     for &(p, state) in cells {
@@ -185,35 +235,137 @@ fn run_in(
         can_harm_player: &(),
         border: rules.border,
     };
-    let mut p = Projectile::new(
-        ProjectileKind::Arrow {
-            base_damage: 2.0,
-            critical: false,
-            effect: None,
-        },
-        Vec3::new(0.5, 18.5, 0.5),
-        None,
-    );
-    p.velocity = Vec3::new(1.0, 0.2, 0.0);
-    p.arrow.as_mut().unwrap().synced_fire = shared_fire;
-    p.arrow.as_mut().unwrap().fire_ticks = 80;
-    setup(&mut p);
-    let mut result = Vec::new();
-    for _ in 0..ticks {
-        p.arrow.as_mut().unwrap().events.clear();
-        if rules.server {
-            let targets = if rules.skip_unread && !reads_targets(&p) {
-                &[]
-            } else {
-                rules.targets
-            };
-            tick(&mut p, &scene, targets);
-        } else {
-            tick_client(&mut p, &scene);
+    run(&scene)
+}
+
+#[test]
+fn maxless_arrow_survives_a_save_and_hits_the_first_new_block() {
+    // Global Y 715 in the window centered at origin 896. The floor at 703
+    // is the first block below the currently loaded bottom of 704.
+    let mut saved = with_scene(&[], CLIENT, true, |scene| {
+        let mut arrow = test_arrow(Vec3::new(0.5, -181.0, 0.5), Vec3::new(0.0, -1.0, 0.0));
+        let mut client = arrow.clone();
+        for _ in 0..32 {
+            assert_eq!(tick(&mut arrow, scene, &[]), (true, Hit::None));
+            assert_eq!(tick_client(&mut client, scene), (true, Hit::None));
+            assert_eq!(client.position, arrow.position);
+            assert_eq!(client.velocity, arrow.velocity);
         }
-        result.push(p.clone());
-    }
-    result
+        assert!(arrow.position.y > -192.0 && arrow.position.y < -191.95);
+        assert!(arrow.velocity.y < 0.0 && !arrow.stuck);
+        let held = (arrow.position, arrow.velocity, arrow.age);
+        for _ in 0..1201 {
+            assert_eq!(tick(&mut arrow, scene, &[]), (true, Hit::None));
+        }
+        assert_eq!((arrow.position, arrow.velocity, arrow.age), held);
+        let tag = crate::entity_nbt::arrow_to_nbt(&arrow, [1; 4], None, None, None).unwrap();
+        let (mut loaded, _) = crate::entity_nbt::arrow_from_nbt(&tag, None, |_| None).unwrap();
+        assert_eq!(tick(&mut loaded, scene, &[]), (true, Hit::None));
+        assert_eq!(loaded.position, arrow.position);
+        assert_eq!(loaded.velocity, arrow.velocity);
+        loaded
+    });
+    // The same global position in the next 128-block window.
+    saved.position.y += 128.0;
+    with_scene(&[([0, -65, 0], 1)], CLIENT, true, |scene| {
+        let mut client = saved.clone();
+        let result = tick(&mut saved, scene, &[]);
+        assert_eq!(tick_client(&mut client, scene), result);
+        assert!(matches!(
+            result,
+            (
+                true,
+                Hit::Block {
+                    pos: [0, -65, 0],
+                    face: [0, 1, 0],
+                    ..
+                }
+            )
+        ));
+        assert!((saved.position.y - (-64.0 + f64::from(0.05_f32))).abs() < 1.0e-9);
+        assert_eq!(client.position, saved.position);
+        assert!(saved.stuck && client.stuck);
+    });
+}
+
+#[test]
+fn maxless_arrow_preserves_diagonal_flight_and_can_reverse_at_either_edge() {
+    with_scene(&[([3, -192, 0], 1)], CLIENT, true, |scene| {
+        for (y, vy) in [(-190.5, -3.0), (446.5, 3.0)] {
+            let initial = Vec3::new(0.5, y, 0.5);
+            let velocity = Vec3::new(3.0, vy, 0.0);
+            let mut arrow = test_arrow(initial, velocity);
+            assert_eq!(tick(&mut arrow, scene, &[]), (true, Hit::None));
+            let edge = arrow.position;
+            assert_eq!(edge.x - initial.x, (edge.y - y).abs());
+            assert_eq!(arrow.velocity, velocity);
+            assert_eq!(tick(&mut arrow, scene, &[]), (true, Hit::None));
+            assert_eq!(arrow.position, edge);
+            arrow.velocity = velocity.scale(-1.0);
+            assert_eq!(tick(&mut arrow, scene, &[]), (true, Hit::None));
+            assert_eq!(arrow.position, edge.subtract(velocity));
+        }
+    });
+}
+
+#[test]
+fn maxless_arrow_still_hits_the_resident_part_of_a_crossing_ray() {
+    // The impact is less than 1/64 above the seam. Cutting off the
+    // collision test at the guard would miss the side of the stone.
+    with_scene(
+        &[([1, -192, 0], 1), ([0, 447, 0], 1)],
+        CLIENT,
+        true,
+        |scene| {
+            let mut arrow = test_arrow(Vec3::new(0.25, -191.25, 0.5), Vec3::new(1.01, -1.0, 0.0));
+            assert!(matches!(
+                tick(&mut arrow, scene, &[]),
+                (
+                    true,
+                    Hit::Block {
+                        pos: [1, -192, 0],
+                        face: [-1, 0, 0],
+                        ..
+                    }
+                )
+            ));
+            let mut arrow = test_arrow(Vec3::new(0.5, 446.0, 0.5), Vec3::new(0.0, 3.0, 0.0));
+            assert!(matches!(
+                tick(&mut arrow, scene, &[]),
+                (
+                    true,
+                    Hit::Block {
+                        pos: [0, 447, 0],
+                        face: [0, -1, 0],
+                        ..
+                    }
+                )
+            ));
+
+            let mut arrow = test_arrow(Vec3::new(0.5, -190.5, 0.5), Vec3::new(0.0, -3.0, 0.0));
+            let target = Aabb::new(Vec3::new(0.25, -191.8, 0.25), Vec3::new(0.75, -191.5, 0.75));
+            assert!(matches!(
+                tick(&mut arrow, scene, &[(Who::Mob(7), target)]),
+                (
+                    false,
+                    Hit::Entity {
+                        who: Who::Mob(7),
+                        ..
+                    }
+                )
+            ));
+        },
+    );
+}
+
+#[test]
+fn ordinary_arrows_still_fly_past_the_build_limit() {
+    with_scene(&[], CLIENT, false, |scene| {
+        let y = f64::from(scene.world.shape.min_y);
+        let mut arrow = test_arrow(Vec3::new(0.5, y + 0.5, 0.5), Vec3::new(0.0, -2.0, 0.0));
+        assert_eq!(tick(&mut arrow, scene, &[]), (true, Hit::None));
+        assert_eq!(arrow.position.y, y - 1.5);
+    });
 }
 #[test]
 fn first_water_tick_moves_before_water_inertia_and_keeps_synced_flames() {

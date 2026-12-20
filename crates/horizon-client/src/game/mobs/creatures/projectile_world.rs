@@ -11,6 +11,9 @@ pub(crate) struct ProjWorld<'a, 'w> {
 }
 
 impl ProjectileWorld for ProjWorld<'_, '_> {
+    fn vertical_window(&self) -> Option<horizon_client::entities::VerticalWindow> {
+        horizon_client::entities::VerticalWindow::of(self.w.world)
+    }
     fn below_world_y(&self) -> f64 {
         self.w.world.below_world_y()
     }
