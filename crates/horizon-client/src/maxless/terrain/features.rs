@@ -1,5 +1,5 @@
 use super::{
-    Buffer, GEODE_GRID, MAX, MIN, SECTION_GRID, Terrain,
+    Buffer, GEODE_GRID, SECTION_GRID, Terrain,
     land::{Land, SkyLayer},
     materials::{Biome, Block, Tree},
     noise::{at, mix},
@@ -23,7 +23,12 @@ impl Terrain {
                 let Some(land) = self.land_at(layer, x, z) else {
                     continue;
                 };
-                if !self.fertile(land, layer, x, z) {
+                // A spruce reaches eleven blocks above the ground. Trees
+                // start one block above it, including when clipped to a slab.
+                if land.top + 11 < buf.layout.min_y()
+                    || land.top + 1 >= buf.layout.max_y()
+                    || !self.fertile(land, layer, x, z)
+                {
                     continue;
                 }
                 let threshold = match land.biome {
@@ -67,7 +72,12 @@ impl Terrain {
                 let Some(land) = self.land_at(layer, x, z) else {
                     continue;
                 };
-                if !self.fertile(land, layer, x, z) {
+                // Clip by the gate's full vertical footprint. Its anchor
+                // and the four supports can all be outside this slice.
+                if land.top + 4 < buf.layout.min_y()
+                    || land.top - 2 >= buf.layout.max_y()
+                    || !self.fertile(land, layer, x, z)
+                {
                     continue;
                 }
                 let stable = [(-3, -3), (-3, 3), (3, -3), (3, 3)]
@@ -86,7 +96,6 @@ impl Terrain {
 
     fn fertile(&self, land: Land, layer: Option<SkyLayer>, x: i64, z: i64) -> bool {
         if !matches!(land.skin, Block::Grass | Block::Podzol)
-            || !(MIN - 13..=MAX).contains(&land.top)
             || land.top <= self.floor
             || land.top + 1 >= self.ceiling
         {
@@ -95,8 +104,9 @@ impl Terrain {
         if layer.is_some() || !self.entrances(land, x, z) {
             return true;
         }
-        // Features may start below the window and extend into it. At the
-        // bottom halo, sample the same globally keyed cave field directly.
+        // Even the highest ruin corner is within four blocks of the
+        // slice. The cave halo includes both it and the lowest tree root.
+        debug_assert!((super::caves::FIRST..=super::caves::LAST).contains(&land.top));
         !self.caves.open_at_surface(x, z, land.top)
     }
 

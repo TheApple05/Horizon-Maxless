@@ -144,6 +144,53 @@ fn adjacent_handoff_matches_cold_geometry_when_entering_and_leaving_void() {
 }
 
 #[test]
+fn ruin_supports_survive_a_cut_through_the_foundation() {
+    // The stone gate is rooted at Y65, with one of its supporting corners
+    // on Y66. The lower window ends at Y63, exactly on its bottom course.
+    let config = crate::maxless::Settings {
+        spacing: 512,
+        ..settings()
+    };
+    let upper = terrain(671233, &(-256).into(), &config);
+    let lower = terrain(671233, &(-384).into(), &config);
+    let bricks = upper.mat.id(Block::Bricks);
+    let a = upper.column(272, -254);
+    let b = lower.column(272, -254);
+    assert_eq!(a.block(4364, 319, -4063).0, bricks);
+    assert_eq!(b.block(4364, MAX, -4063).0, bricks);
+    assert!(a.sections[31].same_as(&b.sections[39]));
+    let slab = ColumnLayout::new(MAX + 1 - STRIDE, STRIDE).unwrap();
+    let entering = lower.generate_band::<true>(272, -254, slab);
+    assert!(entering.sections[SLAB_SECTIONS - 1].same_as(&a.sections[31]));
+}
+
+#[test]
+fn distant_caves_do_not_fill_with_stone_when_the_surface_enters_view() {
+    let lower = terrain(671233, &(-384).into(), &settings());
+    let upper = terrain(671233, &(-256).into(), &settings());
+    let at = |column: &Column, y: i32| {
+        column.spans.iter().find_map(|s| {
+            (i32::from(s.min)..i32::from(s.max))
+                .contains(&y)
+                .then_some((s.state, s.biome, s.light))
+        })
+    };
+    for (x, z) in [(0, 0), (-32, 127), (142, -53), (4364, -4063)] {
+        let a = lower.far_column(x, z);
+        let b = upper.far_column(x, z);
+        assert_eq!(a.surface, lower.lod_surface(&mut (), x, z));
+        assert_eq!(b.surface, upper.lod_surface(&mut (), x, z));
+        if (x, z) == (0, 0) {
+            assert_eq!(at(&a, -200 + 384), None);
+            assert_eq!(at(&b, -200 + 256), None);
+        }
+        for y in MIN..=MAX - STRIDE {
+            assert_eq!(at(&a, y + STRIDE), at(&b, y), "at {x} {} {z}", y - 256);
+        }
+    }
+}
+
+#[test]
 fn disabling_structures_removes_masonry_but_keeps_the_hillside() {
     let enabled = settings();
     let disabled = crate::maxless::Settings {

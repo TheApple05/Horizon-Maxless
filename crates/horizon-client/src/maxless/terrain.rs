@@ -860,7 +860,7 @@ impl ChunkGenerator for Terrain {
         proto.downcast_ref::<Chunk>().cloned()
     }
     fn lod_surface(&self, _: &mut (), x: i32, z: i32) -> Option<Surface> {
-        self.far_column(x, z).surface
+        self.distant::<false>(x, z).surface
     }
     fn lod_sampler(self: Arc<Self>) -> Box<dyn LodSampler> {
         Box::new(FarTerrain(self))
@@ -873,7 +873,7 @@ impl LodSampler for FarTerrain {
         Some(Box::new(Self(self.0.clone())))
     }
     fn sample(&mut self, x: i32, z: i32) -> Option<Surface> {
-        self.0.far_column(x, z).surface
+        self.0.distant::<false>(x, z).surface
     }
     fn column(&mut self, x: i32, z: i32) -> Column {
         self.0.far_column(x, z)
@@ -882,6 +882,10 @@ impl LodSampler for FarTerrain {
 
 impl Terrain {
     fn far_column(&self, x: i32, z: i32) -> Column {
+        self.distant::<true>(x, z)
+    }
+
+    fn distant<const VOLUME: bool>(&self, x: i32, z: i32) -> Column {
         let (x, z) = (i64::from(x), i64::from(z));
         let mut out = Column {
             spans: Spans::new(),
@@ -902,7 +906,7 @@ impl Terrain {
                 max: (high + 1) as i16,
                 state,
                 biome,
-                light: if high < ground.top - 4 { 0 } else { 0xf0 },
+                light: if high < ground.top - 2 { 0 } else { 0xf0 },
             });
             if block == Block::Water {
                 if let Some(surface) = &mut out.surface {
@@ -918,13 +922,15 @@ impl Terrain {
             }
         };
         span(self.floor, self.floor, Block::Bedrock, ground.biome);
-        if ground.top > MAX {
-            // From inside a deep cavern, distant passages should stay open.
-            // Eight-block slices resolve their major walls and chambers.
+        // Sample the same eight-block groups whether or not this slice
+        // contains the surface. A pure surface lookup can skip the caves
+        // when the overlying skin already supplies the highest solid.
+        let rock_end = MAX.min(ground.top - 3);
+        if rock_end >= MIN && (VOLUME || ground.top - 2 > MAX) {
             let line = self.caves.line(x, z);
             let mut start = MIN;
             let mut previous = Block::Air;
-            for low in (MIN..=MAX).step_by(8) {
+            for low in (MIN..=rock_end).step_by(8) {
                 let y = low + 4;
                 let sample = self.caves.sample(&line, y, ground.top - y, false);
                 let block = if sample.open() {
@@ -943,12 +949,10 @@ impl Terrain {
                 }
             }
             if previous != Block::Air {
-                span(start, MAX, previous, ground.biome);
+                span(start, rock_end, previous, ground.biome);
             }
-        } else if ground.top >= MIN {
-            span(MIN, ground.top - 3, Block::Stone, ground.biome);
-            span(ground.top - 2, ground.top, ground.skin, ground.biome);
         }
+        span(ground.top - 2, ground.top, ground.skin, ground.biome);
         span(ground.top + 1, self.zero + SEA, Block::Water, ground.biome);
         for layer in &self.layers {
             if let Some(land) = layer.land(x, z) {
