@@ -318,7 +318,7 @@ def launch(report, run, port=None):
             game.game,
             "--resources",
             args.resources,
-            "--offscreen",
+            "--headless" if args.scenario == "lighting" and args.no_screenshots else "--offscreen",
             "--no-pause",
             "--width",
             "960",
@@ -335,6 +335,8 @@ def launch(report, run, port=None):
             cmd += ["--world", "MaxlessLAN", "--seed", str(args.seed), "--creative"]
             if run == "first":
                 cmd += ["--maxless"]
+                if args.scenario == "lighting":
+                    cmd += ["--maxless-spacing", "4096"]
         else:
             cmd += ["--server", f"127.0.0.1:{port}"]
         log = args.out / (game.label + ".log")
@@ -763,8 +765,78 @@ def portal_travel(report):
         report.data["stages"]["end-credits"] = "passed"
 
 
+def lighting(report):
+    """An edit hundreds of blocks overhead must change the lower client's sky."""
+    # Both probes are above the first island envelope, below the same sky
+    # plane, and cannot be resident in the same 384-block frame.
+    targets = ("408", "896")
+
+    def sample(pair, label, expected):
+        low = pair[0]
+        state = positions(pair, label + "-positions", targets)
+        y = 408 - int(state[0]["origin_y"])
+        check(-64 <= y < 320, "sky probe outside the lower frame")
+        check(896 - int(state[0]["origin_y"]) >= 320, "roof is local")
+
+        def read():
+            return {
+                str(height): low.call("light", 0, height, 0, 0, height, 0)["sky"]
+                for height in (y, 319)
+            }
+
+        start = time.monotonic()
+        result = wait_for(label, read, lambda r: set(r.values()) == {expected}, report.args.timeout)
+        low.call("wait", 12)
+        stable = read()
+        check(set(stable.values()) == {expected}, f"{label}: reverted to {stable}")
+        check(low.snapshot()["origin_y"] == state[0]["origin_y"], "sky probe changed frame")
+        report.record(
+            label, light=result, stable=stable, elapsed=round(time.monotonic() - start, 3)
+        )
+
+    def roof(pair, block):
+        # Every path from the edge to the center is longer than light range.
+        high = pair[1]
+        high.command(f"fill -16 896 -16 16 896 16 minecraft:{block}")
+        markers((high,), [(896, block)])
+
+    with connected(report, "first") as pair:
+        for game in pair:
+            game.command("gamemode spectator")
+            wait_for(
+                game.name + " spectator",
+                lambda game=game: game.call("state").get("gamemode"),
+                lambda mode: mode == "spectator",
+                game.args.timeout,
+            )
+        travel(pair, targets, "under-same-sky")
+        sample(pair, "clear", "f")
+        roof(pair, "stone")
+        report.stage("live-shadow", pair, lambda: sample(pair, "shadow", "0"))
+        pair[0].call("save", timeout=120)
+    with connected(report, "restart") as pair:
+        positions(pair, "recover-roof", targets)
+        markers((pair[1],), [(896, "stone")])
+        report.stage("saved-shadow", pair, lambda: sample(pair, "persisted", "0"))
+        roof(pair, "air")
+        report.stage("live-sun", pair, lambda: sample(pair, "daylight", "f"))
+        roof(pair, "tinted_glass")
+        report.stage("tinted-shadow", pair, lambda: sample(pair, "tinted", "0"))
+        pair[1].command("setblock 0 896 0 glass")
+        report.stage("skylight", pair, lambda: sample(pair, "one-lane", "f"))
+        pair[1].command("setblock 0 896 0 oak_slab[type=bottom,waterlogged=true]")
+        report.stage("closed-skylight", pair, lambda: sample(pair, "waterlogged-slab", "0"))
+        roof(pair, "glass")
+        report.stage("glass-sun", pair, lambda: sample(pair, "through-glass", "f"))
+        travel(pair, ("-760", targets[1]), "retire-lower")
+        travel(pair, targets, "reload-lower")
+        report.stage("returned-sun", pair, lambda: sample(pair, "reloaded", "f"))
+
+
 def exercise(report):
     chosen = report.args.scenario
+    if chosen == "lighting":
+        return lighting(report)
     if chosen == "portals":
         return portal_travel(report)
     with connected(report, "first") as pair:
@@ -824,10 +896,11 @@ def main():
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument(
         "--scenario",
-        choices=("all", "nearby", "split", "portals"),
+        choices=("all", "nearby", "split", "portals", "lighting"),
         default="all",
         help="nearby checks joint flight, split checks distant edits and reunion. "
-        "Portals pins one player at spawn during a second player's Nether and End trips.",
+        "Portals pins one player at spawn during a second player's Nether and End trips. "
+        "Lighting tests a roof in a separate vertical frame.",
     )
     parser.add_argument("--seed", type=int, default=671233)
     parser.add_argument("--distance", type=int, default=3)

@@ -268,8 +268,9 @@ def check_permissions(peer):
 
 def extreme_trip(host, peer, digits):
     """Drive the privileged console beyond both binary64 and native packet precision."""
-    # Adding 128 puts each distinct decimal block safely inside its local column.
-    height = 10 ** (digits - 1) + 128
+    # Carry into an extra digit through movement and a relative command.
+    # The absolute command parser's size budget must never become a wall.
+    height = 10**digits - 1
     for index, (y, block) in enumerate(
         ((height, "lapis_block"), (-height, "diamond_block"), (height, "lapis_block"))
     ):
@@ -280,6 +281,20 @@ def extreme_trip(host, peer, digits):
         if index < 2:
             host.console(f"setblock {MARKER[0]} {y} {MARKER[1]} minecraft:{block}")
         markers((peer,), [(y, block)])
+        if index == 0:
+            peer.capture("extreme")
+        if index < 2:
+            peer.move("space" if index == 0 else "shift")
+            moved = peer.snapshot()
+            carried = Decimal(moved["global_y"]).copy_abs() >= Decimal(height + 1)
+            check(carried, "Flight stopped at the absolute command's digit limit")
+            host.report.record("decimal-carry", position=moved)
+    context = f"execute as {peer.name} at @s run"
+    host.console(f"{context} tp @s ~ ~129 ~")
+    beyond = height + 129
+    positions((peer,), "beyond-absolute-input", (f"{beyond}.125",))
+    host.console(f"{context} setblock ~-2 ~ ~ gold_block")
+    markers((peer,), [(beyond, "gold_block")])
     host.report.record("extreme-positions", digits=digits, signs=["+", "-"], marker_recovered=True)
 
 
@@ -303,11 +318,15 @@ def visit(report, run):
                         lambda mode: mode == "spectator",
                         timeout,
                     )
-                    if report.args.address_digits:
-                        extreme_trip(host, peer, report.args.address_digits)
+                    host.console(f"tp {peer.name} {peer.x} {TARGET} 0.5")
+                elif report.args.address_digits:
+                    # Check the larger position and edit before the console is
+                    # allowed to move the player back to the ordinary marker.
+                    beyond = 10**report.args.address_digits + 128
+                    positions((peer,), "beyond-input-recovered", (f"{beyond}.125",))
+                    markers((peer,), [(beyond, "gold_block")])
                     host.console(f"tp {peer.name} {peer.x} {TARGET} 0.5")
 
-                # On restart, no teleport or mutation can mask lost player data.
                 row = positions((peer,), run + "-position", (TARGET,))[0]
                 check(Decimal(row["global_y"]) == Decimal(TARGET), "Teleport lost its fractional Y")
                 if run == "first":
@@ -323,6 +342,8 @@ def visit(report, run):
                 markers((peer,), [(HEIGHT, BLOCK)])
                 peer.capture("marker")
                 if run == "first":
+                    if report.args.address_digits:
+                        extreme_trip(host, peer, report.args.address_digits)
                     lines = host.console("save-all flush", timeout=120)
                     check(any("Saved the game" in line for line in lines), "Save was not confirmed")
                     report.record("save-confirmed")
@@ -354,8 +375,12 @@ def run(args):
                 visit(report, phase)
                 report.data["stages"][phase] = "passed"
                 if not args.no_screenshots:
-                    image = report.args.out / f"{phase}-{PEER}-marker.png"
-                    shutil.copyfile(image, args.out / image.name)
+                    names = ["marker"]
+                    if phase == "first" and args.address_digits:
+                        names.append("extreme")
+                    for name in names:
+                        image = report.args.out / f"{phase}-{PEER}-{name}.png"
+                        shutil.copyfile(image, args.out / image.name)
                 report.record(phase, result="passed")
             phase = "cleanup"
     except (
