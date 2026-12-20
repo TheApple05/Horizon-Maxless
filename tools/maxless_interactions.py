@@ -738,7 +738,7 @@ def far_flight(launch, settle, record, capture):
         assert 0 < call("lan", "open", 0, "commands")["port"] < 65536
         call("wait", 12)
         shared = call("status")["lod"]
-        assert not shared.get("carried_quads") and "vertical" not in shared
+        assert not shared.get("carried_quads") and "vertical" in shared
         record("published", stats=shared)
         call("lod-distance", 0)
         call("wait", 20)
@@ -837,7 +837,7 @@ def vertical_view(launch, settle, record, capture):
         call("save")
         photo("removed", base + 390, 90)
         # Restore it, then publish only to loopback. The same integrated
-        # world should retain its own surfaces and retire the solo view.
+        # world can still show the saved deck outside the simulation.
         cmd(f"tp @s 0.5 {base + 48} 0.5 0 90", 35)
         settle(call)
         cmd(f"fill -32 {base} -32 31 {base + 2} 31 red_concrete")
@@ -846,7 +846,7 @@ def vertical_view(launch, settle, record, capture):
         photo("repaired", base + 390, 90, visible=True)
         assert 0 < call("lan", "open", 0, "commands")["port"] < 65536
         call("wait", 30)
-        photo("published", base + 390, 90, outer=False)
+        photo("published", base + 390, 90, visible=True)
         call("lod-distance", 0)
         call("wait", 15)
         assert "vertical" not in call("status")["lod"]

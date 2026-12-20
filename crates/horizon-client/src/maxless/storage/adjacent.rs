@@ -1,7 +1,6 @@
-//! Read-only coarse terrain beside a solo player's active window. The caller
-//! retires these samplers before changing the owner or admitting another
-//! player. The owner's pending edits cannot intersect these sections, even
-//! when the first or last physical page is shared.
+//! Read-only coarse terrain outside live simulation windows. The caller
+//! revokes views before admitting an intersecting writer. Pending edits
+//! cannot cover these sections, even where writers share a physical page.
 use super::*;
 use crate::{
     assets::Assets,
@@ -36,7 +35,7 @@ struct Sampler {
 }
 
 impl save::SaveDir {
-    /// A solo integrated viewer's first or second 640-block band on either
+    /// An integrated viewer's first or second 640-block band on either
     /// side. Only aligned 16×16 grids at stride 4, 8 or 16 are supported.
     /// Heights remain local to the adjacent band. An empty vector means no
     /// usable tile, whereas 256 empty columns are a valid view of air.

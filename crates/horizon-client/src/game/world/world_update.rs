@@ -227,7 +227,19 @@ impl Game<'_> {
         {
             self.clear_lod_for_world_entry();
         }
-        if self.lod_source_attempted || self.export_server_calls_blocked() {
+        if self.export_server_calls_blocked() {
+            return;
+        }
+        if self
+            .lod
+            .as_ref()
+            .is_some_and(|lod| lod.needs_vertical_source())
+            && let Some((_, Some(source))) = self.poll_maxless_view()
+            && let (Some(lod), Some(renderer)) = (&mut self.lod, &mut self.renderer)
+        {
+            lod.replace_vertical_source(renderer, source);
+        }
+        if self.lod_source_attempted {
             return;
         }
         // Keep only the latest frame. A rapid second shift does not
@@ -252,9 +264,8 @@ impl Game<'_> {
             (Some(server), ..) => {
                 let frame = self.remote_y_origin().cloned();
                 let waiting_for_frame = frame.is_some();
-                let solo = server.published().is_none() && !server.has_split_players();
                 let found = server
-                    .call(move |game| game.viewer_lod_source(dim, frame.as_ref(), solo))
+                    .call(move |game| game.viewer_lod_source(dim, frame.as_ref()))
                     .flatten()
                     .map(|(source, more)| {
                         adjacent = more;
@@ -993,7 +1004,7 @@ impl Game<'_> {
                     now,
                 );
                 renderer.queue_lods(meshes, removed, lod.take_cutout());
-                lod.update_vertical(renderer, camera, lod_distance, solo);
+                lod.update_vertical(renderer, camera, lod_distance);
                 // A finished job can hold hundreds of tiles: spread them
                 // over frames rather than stall one.
                 horizon_client::spans::time("lod_upload", || {

@@ -20,13 +20,12 @@ pub(super) type ViewerLod = (
 pub(super) struct ViewRequest {
     level: Dim,
     origin: BigInt,
-    solo: bool,
     result: std::sync::OnceLock<Option<ViewerLod>>,
 }
 
 impl ViewRequest {
-    fn matches(&self, level: Dim, origin: &BigInt, solo: bool) -> bool {
-        self.level == level && self.solo == solo && &self.origin == origin
+    fn matches(&self, level: Dim, origin: &BigInt) -> bool {
+        self.level == level && &self.origin == origin
     }
 }
 
@@ -36,11 +35,10 @@ impl Game<'_> {
     pub(super) fn poll_maxless_view(&mut self) -> Option<ViewerLod> {
         let server = self.integrated.as_ref()?;
         let level = self.dim;
-        let solo = server.published().is_none() && !server.has_split_players();
         let pending = self.lod_view.take();
         let origin = self.remote_y_origin()?;
         if let Some(request) = pending
-            && request.matches(level, origin, solo)
+            && request.matches(level, origin)
         {
             match request.result.get() {
                 Some(Some(source)) => return Some(source.clone()),
@@ -56,13 +54,12 @@ impl Game<'_> {
         let request = Arc::new(ViewRequest {
             level,
             origin: origin.clone(),
-            solo,
             result: std::sync::OnceLock::new(),
         });
         let reply = Arc::downgrade(&request);
         if server.post(move |game| {
             if let Some(request) = reply.upgrade() {
-                let source = game.viewer_lod_source(level, Some(&request.origin), solo);
+                let source = game.viewer_lod_source(level, Some(&request.origin));
                 let _ = request.result.set(source);
             }
         }) {
@@ -354,7 +351,6 @@ impl Game<'_> {
         &self,
         level: Dim,
         origin: Option<&BigInt>,
-        solo: bool,
     ) -> Option<ViewerLod> {
         let owner = viewer_level(level, origin, self.maxless_origins())?;
         let mut adjacent = None;
@@ -368,38 +364,35 @@ impl Game<'_> {
             {
                 return None;
             }
-            // Only a solo, unpublished view may sample saved bands without
-            // consulting another simulation. Retire it as soon as we share.
-            if solo
-                && self.levels.maxless_windows.is_empty()
-                && host.hub.online_players().count() == 1
-            {
-                adjacent = self.adjacent_lod_source(owner);
-            }
+            adjacent = self.adjacent_lod_source(owner);
         }
         Some((self.lod_source_in(owner)?, adjacent))
     }
 
     fn adjacent_lod_source(&self, owner: Dim) -> Option<horizon_client::lod::VerticalSource> {
         let save = Arc::downgrade(&self.save_in(owner)?);
-        let frame = self.maxless_frame(owner)?.clone();
+        let view = self.maxless_frame(owner)?;
+        let frame = view.clone();
         let seed = self.level.seed;
         let assets = self.pack.assets.clone();
         let biomes = Arc::clone(self.world_biomes.as_ref().unwrap_or(self.res.biomes()));
-        Some(Arc::new(move |dy| {
-            if maxless::check_frame(&(&frame.origin + dy)).is_err() {
-                // No other band at the very edge of the storage format.
-                return None;
-            }
-            let save = save.upgrade()?;
-            match save.adjacent_lod(&frame, seed, dy, assets.clone(), biomes.clone()) {
-                Ok(source) => Some(source),
-                Err(e) => {
-                    log::warn!("Maxless: could not open the adjacent terrain at offset {dy}: {e}");
-                    None
+        Some(horizon_client::lod::VerticalSource::new(
+            &self.levels.maxless_view_scope,
+            maxless::SHAPE,
+            |dy| view.adjacent_readable(dy, self.maxless_origins().map(|(_, origin)| origin)),
+            move |dy| {
+                let save = save.upgrade()?;
+                match save.adjacent_lod(&frame, seed, dy, assets.clone(), biomes.clone()) {
+                    Ok(source) => Some(source),
+                    Err(e) => {
+                        log::warn!(
+                            "Maxless: could not open the adjacent terrain at offset {dy}: {e}"
+                        );
+                        None
+                    }
                 }
-            }
-        }))
+            },
+        ))
     }
 
     /// Resolve server play, command and streaming against the same signed
@@ -989,6 +982,15 @@ impl Game<'_> {
             } else {
                 close.push(dim);
             }
+        }
+        // Revoke the old layout before a new owner can modify its bands.
+        // A single moving writer already hands off the whole view with
+        // its position packet, so it can keep the previous GPU snapshot.
+        if !close.is_empty()
+            || origins.iter().any(|o| !assigned.contains_key(o))
+            || (promote.is_some() && !self.levels.maxless_windows.is_empty())
+        {
+            self.levels.maxless_view_scope = Arc::new(());
         }
         self.enter_level(Dim::Overworld)?;
         for dim in close {

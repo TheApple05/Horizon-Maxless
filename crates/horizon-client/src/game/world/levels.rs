@@ -577,6 +577,9 @@ pub(super) struct Levels {
     pub(super) parked: HashMap<Dim, Parked>,
     /// Active secondary Overworld windows. Each owns disjoint slabs.
     pub(super) maxless_windows: HashMap<Dim, horizon_client::maxless::Window>,
+    /// Only the server holds a strong reference. Change it before opening
+    /// or retiring any writer that may intersect the host's distant view.
+    pub(super) maxless_view_scope: Arc<()>,
     frame_sky: frame_sky::Projection,
     pub(super) maxless_events: horizon_client::maxless::storage::BlockEvents,
     /// One final destination per connection. Concurrent commands and deaths
@@ -629,6 +632,7 @@ impl Levels {
     }
 
     fn clear_maxless_slots(&mut self) {
+        self.maxless_view_scope = Arc::new(());
         for (dim, _) in self.maxless_windows.drain() {
             super::maxless_game::unregister_slot(dim);
         }

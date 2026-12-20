@@ -1,6 +1,29 @@
 use super::*;
 
 #[test]
+fn maxless_adjacent_views_exclude_only_intersecting_writers_on_either_side() {
+    let mut view = Window::new(Default::default()).unwrap();
+    for sign in [-1, 1] {
+        view.origin = ((BigInt::from(1) << 207usize) + 16i32) * sign;
+        let opposite = -&view.origin;
+        for dy in [-1280, -640, 640, 1280] {
+            let band = &view.origin + dy;
+            for offset in [-656i32, -640, -624, -16, 0, 16, 624, 640, 656] {
+                let writer = &band + offset;
+                let writers = [&view.origin, &opposite, &writer];
+                assert_eq!(
+                    view.adjacent_readable(dy, writers.into_iter()),
+                    offset.abs() >= 640
+                );
+            }
+        }
+    }
+    view.origin = (BigInt::from(1u8) << (8 * ADDRESS_BYTES - 1)) - 448;
+    assert!(!view.adjacent_readable(640, std::iter::empty()));
+    assert!(view.adjacent_readable(-640, std::iter::once(&view.origin)));
+}
+
+#[test]
 fn crossing_the_decimal_boundary_produces_a_reopenable_world_on_both_sides() {
     let limit = BigInt::from(10u8).pow(MAX_WIRE_DIGITS as u32);
     for (sign, feet, expected) in [(1, 224.125, 96.125), (-1, 31.75, 159.75)] {

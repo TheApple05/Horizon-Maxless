@@ -13,7 +13,7 @@ use crate::{chunk::LevelShape, gfx::Renderer};
 use std::{
     collections::VecDeque,
     sync::{
-        Arc,
+        Arc, Weak,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -21,10 +21,44 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Invoked on the worker, never on the simulation or render thread. Offsets
-/// are relative to one immutable signed origin. No global height enters a GPU
-/// coordinate or a cache key shared with another slice.
-pub type VerticalSource = Arc<dyn Fn(i32) -> Option<Arc<dyn LodSource>> + Send + Sync>;
+/// The simulation grants a view of specific offsets until a change of writers.
+/// Readers and queued replies never keep that grant alive. Only the worker
+/// opens a band. Global heights stay out of the renderer and its cache keys.
+#[derive(Clone)]
+pub struct VerticalSource {
+    scope: Weak<()>,
+    offsets: Vec<i32>,
+    open: Arc<dyn Fn(i32) -> Option<Arc<dyn LodSource>> + Send + Sync>,
+}
+
+const BANDS: [i32; 4] = [-2, -1, 1, 2];
+
+impl VerticalSource {
+    pub fn new(
+        scope: &Arc<()>,
+        shape: LevelShape,
+        readable: impl Fn(i32) -> bool,
+        open: impl Fn(i32) -> Option<Arc<dyn LodSource>> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            scope: Arc::downgrade(scope),
+            offsets: BANDS
+                .map(|band| band * shape.height)
+                .into_iter()
+                .filter(|&dy| readable(dy))
+                .collect(),
+            open: Arc::new(open),
+        }
+    }
+
+    fn current(&self) -> bool {
+        self.scope.strong_count() != 0
+    }
+
+    fn allows(&self, dy: i32) -> bool {
+        self.current() && self.offsets.contains(&dy)
+    }
+}
 
 const AHEAD: usize = 4;
 const MAX_CHUNKS: u32 = 64;
@@ -70,7 +104,7 @@ impl View {
     fn plan(&self, shape: LevelShape) -> Vec<Piece> {
         let mut targets = Vec::new();
         let rr = i64::from(self.radius).pow(2);
-        for band in [-2_i32, -1, 1, 2] {
+        for band in BANDS {
             let dy = band * shape.height;
             let yy = self.gap(1, shape.min_y + dy, shape.height).pow(2);
             if yy >= rr {
@@ -190,8 +224,11 @@ impl Worker {
                         }
                     };
                     let piece = request.piece;
+                    if !source.allows(piece.dy) {
+                        break;
+                    }
                     let sampler = samplers.get(request.plan, piece.dy, || {
-                        source(piece.dy).map(|owner| owner.sampler())
+                        (source.open)(piece.dy).map(|owner| owner.sampler())
                     });
                     mesher.looks = request.looks;
                     mesher.shader_pack = request.shader_pack;
@@ -223,7 +260,7 @@ impl Worker {
                         plan: request.plan,
                         mesh,
                     };
-                    if done.send(result).is_err() {
+                    if !source.current() || done.send(result).is_err() {
                         break;
                     }
                     horizon_threads::release_if_asked();
@@ -314,7 +351,8 @@ impl Vertical {
         }
         self.view = Some(view);
         self.plan = self.plan.wrapping_add(1);
-        let plan = view.plan(self.shape);
+        let mut plan = view.plan(self.shape);
+        plan.retain(|piece| self.source.allows(piece.dy));
         self.wanted = plan.iter().copied().collect();
         self.loaded.retain(|piece| {
             if self.wanted.contains(piece) {
@@ -358,7 +396,7 @@ impl Vertical {
                 Err(mpsc::TryRecvError::Disconnected) => return false,
             };
             self.pending.remove(&piece);
-            if !self.wanted.contains(&piece) {
+            if !self.wanted.contains(&piece) || !self.source.current() {
                 continue;
             }
             if let Some(mesh) = mesh {
@@ -395,34 +433,61 @@ impl Vertical {
         }
         true
     }
+
+    fn revoke(&mut self, renderer: &mut Renderer) {
+        if self.view.take().is_some() {
+            self.stop();
+            self.wanted.clear();
+            self.loaded.clear();
+            self.failed.clear();
+            self.pending.clear();
+            self.queue.clear();
+            renderer.clear_vertical_lods();
+        }
+    }
 }
 
 impl Lod {
-    /// Called on the render thread with the same camera as the horizontal
-    /// plan. Sharing an integrated world immediately retires solo snapshots.
-    pub fn update_vertical(
-        &mut self,
-        renderer: &mut Renderer,
-        camera: [f64; 3],
-        distance: u32,
-        solo: bool,
-    ) {
+    /// Refresh only the adjacent readers. A guest changing altitude does
+    /// not invalidate the host's horizontal quadtree or near meshes.
+    pub fn needs_vertical_source(&self) -> bool {
+        self.vertical.as_ref().is_some_and(|v| {
+            !v.source.current()
+                && v.worker
+                    .as_ref()
+                    .and_then(|w| w.handle.as_ref())
+                    .is_none_or(thread::JoinHandle::is_finished)
+        })
+    }
+
+    pub fn replace_vertical_source(&mut self, renderer: &mut Renderer, source: VerticalSource) {
+        if let Some(v) = self.vertical.as_mut() {
+            v.revoke(renderer);
+            **v = Vertical::new(v.shape, source, v.context.clone());
+        }
+    }
+
+    pub fn update_vertical(&mut self, renderer: &mut Renderer, camera: [f64; 3], distance: u32) {
         let Some(outer) = self.vertical.as_mut() else {
             return;
         };
-        if solo {
+        if outer.source.current() {
             outer.replan(View::new(camera, distance, self.reduced_detail), renderer);
-            if outer.advance(
+            let ok = outer.advance(
                 renderer,
                 self.shared.looks.load(Ordering::Relaxed),
                 self.shared.shader_pack.load(Ordering::Relaxed),
                 self.near_loading,
-            ) {
+            );
+            if outer.source.current() {
+                if !ok {
+                    renderer.clear_vertical_lods();
+                    self.vertical = None;
+                }
                 return;
             }
         }
-        renderer.clear_vertical_lods();
-        self.vertical = None;
+        outer.revoke(renderer);
     }
 
     /// Target tiles, finished (including empty), pending and failed.
@@ -450,6 +515,21 @@ mod tests {
         logical_height: 640,
         ..LevelShape::OVERWORLD
     };
+
+    #[test]
+    fn maxless_vertical_readers_cannot_pin_or_reuse_a_revoked_view() {
+        let mut scope = Arc::new(());
+        let source = VerticalSource::new(&scope, SHAPE, |dy| dy != -640, |_| None);
+        let worker = source.clone();
+        assert!(!source.allows(-640));
+        assert!(worker.allows(-1280));
+        assert!(!worker.allows(0));
+        scope = Arc::new(());
+        let fresh = VerticalSource::new(&scope, SHAPE, |_| true, |_| None);
+        assert!(!source.current());
+        assert!(!worker.allows(-1280));
+        assert!(fresh.allows(-640));
+    }
 
     #[test]
     fn failed_band_reopens_on_the_next_plan_and_keeps_its_reader() {

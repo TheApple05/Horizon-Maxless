@@ -215,6 +215,20 @@ pub(crate) fn compass_spawn_y(from: &BigInt, y: i32, to: &BigInt) -> i32 {
 }
 
 impl Window {
+    /// A read-only view may share a physical page with a live writer but
+    /// may not overlap any of its sections. All ranges are half-open.
+    pub fn adjacent_readable<'a>(
+        &self,
+        dy: i32,
+        mut writers: impl Iterator<Item = &'a BigInt>,
+    ) -> bool {
+        let start = &self.origin + dy;
+        check_frame(&start).is_ok()
+            && writers.all(|origin| {
+                local_bound(origin, &start).is_none_or(|d| d.unsigned_abs() >= SHAPE.height as u32)
+            })
+    }
+
     pub fn new(settings: Settings) -> Result<Self> {
         settings.validate()?;
         let mut world_id = [0u8; 16];
