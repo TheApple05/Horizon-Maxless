@@ -507,8 +507,8 @@ fn handoff_retention_is_bounded_and_releases_old_sections() {
         .collect();
     let original = Arc::strong_count(&rock);
     let h = Handoff::capture(&w(-1024), &w(-896), &columns).unwrap();
-    assert!(h.columns() <= Handoff::MAX_COLUMNS);
-    assert!(h.columns() * (HEIGHT / 16 - SLAB_SECTIONS) * rock.heap_bytes() <= 16 * 1024 * 1024);
+    assert!(h.columns() < Handoff::MAX_COLUMNS);
+    assert!(h.columns() * (HEIGHT / 16 - SLAB_SECTIONS) * rock.heap_bytes() <= 64 * 1024 * 1024);
     assert_eq!(
         Arc::strong_count(&rock) - original,
         h.columns() * (HEIGHT / 16 - SLAB_SECTIONS)

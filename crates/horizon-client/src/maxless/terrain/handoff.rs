@@ -13,7 +13,10 @@ use std::mem::size_of;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-const MAX_BYTES: usize = 16 * 1024 * 1024;
+// A full 29-by-29 square of dense cave columns can retain about 61 MiB.
+// This is a limit on existing snapshot references, not a new allocation
+// per transition or player. A worker consumes each column at most once.
+const MAX_BYTES: usize = 64 * 1024 * 1024;
 const OVERLAP: usize = HEIGHT / 16 - SLAB_SECTIONS;
 type Sections = [Arc<Section>; OVERLAP];
 

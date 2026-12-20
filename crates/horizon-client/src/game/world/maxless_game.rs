@@ -844,6 +844,9 @@ impl Game<'_> {
         let opened = elapsed_ms();
         let chunks: Vec<_> = self.world.chunks.values().cloned().collect();
         self.native_chunks_unloaded(&chunks);
+        // Release the temporary observer list before the old level retires.
+        // The handoff can then own unshared sections when workers restart.
+        drop(chunks);
         for id in self.persist.uuids.keys() {
             self.entity_attachments.remove(id);
         }
