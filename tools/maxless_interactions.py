@@ -1,5 +1,6 @@
 """Native Maxless interaction scenarios run by maxless_e2e.py."""
 
+import itertools
 import math
 import time
 from decimal import Decimal
@@ -1458,7 +1459,222 @@ def nested(launch, settle, record, capture):
     assert not failed, failed
 
 
+def currents(launch, settle, record, capture):
+    """Lift a Survival player on a real column, then reverse and drain the shafts."""
+    base = 2**207 + 1024
+    up = "minecraft:bubble_column[drag=false]"
+    down = "minecraft:bubble_column[drag=true]"
+    water = "minecraft:water[level=0]"
+
+    def command(line, ticks=6):
+        call("command", line)
+        call("wait", ticks)
+
+    def travel(dy):
+        command(f"tp @s 3.5 {base + dy + 96} -4.5 0 10", 20)
+        assert int(settle(call)["player"]["origin_y"]) == base + dy
+
+    def tube(low, high):
+        command(f"fill -1 {base + low - 1} -1 5 {base + high} 1 glass")
+        for x in [0, 4]:
+            command(f"fill {x} {base + low} 0 {x} {base + high} 0 water")
+
+    def check(label, expected, heights):
+        offset = int(settle(call)["player"]["origin_y"]) - base
+        states = {}
+        for y in heights:
+            assert -192 <= y - offset < 448
+            states[y] = [call("block", x, y - offset, 0)["state"] for x in (0, 4)]
+        record(label, offset=offset, states=states)
+        assert all(pair == expected for pair in states.values()), (label, states)
+
+    def ride(label, x, start, end):
+        # Commands put the player inside the water. No movement inputs,
+        # potion boosts or teleports during the trip itself.
+        command(f"tp @s {x}.5 {base + start}.25 0.5 -180 -40", 20)
+        settle(call)
+        command("gamemode survival", 3)
+        deadline = time.monotonic() + 400
+        started = time.monotonic()
+        direction = 1 if end > start else -1
+        origins = []
+        best = start
+        changed = started
+        samples = 0
+        first = None
+        low_health = 20
+        while True:
+            state = call("status")
+            player = state["player"]
+            y = float(Decimal(player["global_y"]) - base)
+            current = int(player["origin_y"]) - base
+            if first is None:
+                first = y
+            if not origins or current != origins[-1]:
+                origins.append(current)
+            samples += 1
+            low_health = min(player["health"], low_health)
+            assert player["health"] > 0, player
+            now = time.monotonic()
+            if direction * (y - best) > 0.1:
+                best, changed = y, now
+            if direction * (y - end) >= 0:
+                break
+            assert now < deadline and now - changed < 15, (label, player, origins)
+            call("wait", 10)
+        record(
+            label,
+            first=first,
+            last=y,
+            origins=origins,
+            seconds=now - started,
+            observations=samples,
+            minimum_health=low_health,
+        )
+        assert direction * (y - first) > 800 and len(origins) >= 7
+        assert all(b - a == direction * 128 for a, b in itertools.pairwise(origins))
+        assert low_health == 20
+        capture(call, label)
+        command("gamemode spectator", 5)
+
+    with launch("fill", "--maxless", "--maxless-spacing", "4096") as (call, _, _):
+        for line in (
+            "gamemode spectator",
+            "gamerule random_tick_speed 0",
+            "time set noon",
+            "weather clear",
+            "difficulty peaceful",
+        ):
+            command(line)
+        travel(512)
+        tube(400, 873)
+        check("water-before", [water, water], [400, 448, 873])
+        travel(0)
+        tube(1, 399)
+        check("water-below", [water, water], [1, 399, 400, 447])
+        command(f"setblock 0 {base} 0 soul_sand")
+        command(f"setblock 4 {base} 0 magma_block", 55)
+        check("powered", [up, down], [1, 400, 447])
+        call("save", timeout=100)
+    with launch("ride") as (call, _, _):
+        check("reloaded", [up, down], [1, 447])
+        # Start low enough for the current itself to load all four new seams.
+        ride("rise", 0, 4, 857)
+        check("top", [up, down], [703, 704, 831, 832, 873])
+        ride("descend", 4, 863, 20)
+        travel(0)
+        command(f"setblock 0 {base} 0 magma_block")
+        command(f"setblock 4 {base} 0 stone", 60)
+        check("reversed", [down, water], [1, 32, 447])
+        for dy in [128, 256, 384, 512]:
+            travel(dy)
+            call("wait", 32)
+            check(f"reconnect-{dy}", [down, water], [dy + 319, dy + 320, min(873, dy + 447)])
+        call("save", timeout=100)
+    with launch("recheck") as (call, _, _):
+        check("saved-top", [down, water], [447, 448, 703, 704, 873])
+
+
+def circuits(launch, settle, record, capture):
+    """Freeze a powered but idle piston and a delayed repeater across real transfers."""
+    base = -(2**207)
+    y = base + 225
+
+    def command(text, ticks=5):
+        call("command", text)
+        call("wait", ticks)
+
+    def travel(origin, height=96):
+        target = origin + height
+        command(f"tp @s 4.5 {target} -5.5 110 12", 20)
+        player = settle(call)["player"]
+        record("teleport", origin=player["origin_y"], target=str(target), actual=player["global_y"])
+        assert int(player["origin_y"]) == origin and Decimal(player["global_y"]) == target
+
+    def inspect(label):
+        origin = int(settle(call)["player"]["origin_y"])
+
+        def at(x, z):
+            return call("block", x, y - origin, z)["state"].removeprefix("minecraft:")
+
+        row = [at(x, 1) for x in [-1, 0, 1, 2]] + [at(x, 5) for x in [-1, 0, 1]]
+        record(label, origin=str(origin), states=row)
+        return row
+
+    def power(on):
+        for z in [1, 5]:
+            command(f"setblock -1 {y} {z} " + ("redstone_block" if on else "air"))
+
+    def test(label, initial, leave):
+        travel(base)
+        command(f"fill -3 {y - 1} -1 4 {y + 3} 7 air")
+        command(f"fill -3 {y - 1} -1 4 {y - 1} 7 stone")
+        for x, z, name in [
+            (0, 1, "sticky_piston[facing=east]"),
+            (1, 1, "iron_block"),
+            (0, 5, "repeater[facing=west,delay=4]"),
+            (1, 5, "redstone_lamp"),
+        ]:
+            command(f"setblock {x} {y} {z} {name}")
+        call("wait", 20)
+        command("tick freeze", 14)
+        power(True)
+        if initial:
+            command("tick step 1", 18)
+        before = inspect(label + "-before")
+        assert before[0] == before[4] == "redstone_block" and "lit=false" in before[-1]
+        if leave:
+            if not initial:
+                # Skip the machine entirely while it waits. A decoy has identical
+                # local coordinates in a completely different height interval.
+                travel(-base)
+                assert call("block", 0, 225, 1)["block"] == "minecraft:gold_block"
+            travel(base + 128)
+            after = inspect(label + "-frozen")
+            if not initial:
+                assert before == after
+        command("tick step 12", 34)
+        extended = inspect(label + "-on")
+        assert "extended=true" in extended[1] and extended[2].startswith("piston_head")
+        assert (
+            extended[3] == "iron_block"
+            and "powered=true" in extended[5]
+            and "lit=true" in extended[6]
+        )
+        power(False)
+        if initial:
+            command("tick step 1", 19)
+        waiting = inspect(label + "-waiting")
+        if leave:
+            travel(base)
+            after = inspect(label + "-returned")
+            if not initial:
+                assert waiting == after
+        command("tick unfreeze", 40)
+        retracted = inspect(label + "-off")
+        assert "extended=false" in retracted[1] and retracted[2:4] == ["iron_block", "air"]
+        assert "powered=false" in retracted[5] and "lit=false" in retracted[6]
+        return extended, retracted
+
+    with launch("circuit", "--maxless", "--maxless-spacing", "4096") as (call, _, _):
+        for line in ["gamemode spectator", "gamerule random_tick_speed 0", "difficulty peaceful"]:
+            command(line)
+        travel(-base)
+        command(f"setblock 0 {-base + 225} 1 gold_block")
+        for n in [0, 1]:
+            baseline = test(f"control-{n}", n, False)
+            transfer = test(f"shift-{n}", n, True)
+            assert transfer == baseline
+        call("save", timeout=120)
+    with launch("restart") as (call, _, _):
+        assert inspect("reloaded") == baseline[1]
+        travel(-base)
+        assert call("block", 0, 225, 1)["block"] == "minecraft:gold_block"
+
+
 CHECKS = {
+    "circuits": circuits,
+    "currents": currents,
     "map": map_markers,
     "nested": nested,
     "crosshair": crosshair,
