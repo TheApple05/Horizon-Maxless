@@ -2184,10 +2184,16 @@ impl ChunkEncoder {
     pub fn light_update(&self, chunk: &Chunk, changed: SectionMask) -> Vec<u8> {
         let first = self.sections.start;
         // Light section b holds the column's section first + b - 1.
-        let lights: Vec<(usize, SectionLight)> = (1..=self.sections.len())
+        let mut lights: Vec<(usize, SectionLight)> = (1..=self.sections.len())
             .filter(|&b| changed.contains(first + b - 1))
             .map(|b| (b, SectionLight::of(&chunk.sections[first + b - 1])))
             .collect();
+        if let Some(frame) = &chunk.sky_frame
+            && self.sections.end == chunk.sections.len()
+            && changed.contains(self.sections.end - 1)
+        {
+            lights.push((self.sections.len() + 1, SectionLight::above(frame)));
+        }
         horizon_protocol::packets::play::Clientbound::LightUpdate(
             horizon_protocol::packets::play::LightUpdate {
                 x: chunk.x,

@@ -87,6 +87,14 @@ fn touch_fields(touched: &mut VecDeque<Key>, touched_base: &mut u64, key: Key) {
     touched.push_back(key);
 }
 
+#[derive(Default)]
+pub struct FrameSkyChanges {
+    /// (column X, absolute-in-frame section Y, column Z).
+    pub sections: FxHashSet<(i32, i32, i32)>,
+    /// Resident or lighting-only columns inserted, replaced, or unloaded.
+    pub columns: FxHashSet<(i32, i32)>,
+}
+
 /// Read access behaves like a map. Structural writes are explicit so edits to
 /// blocks or light don't invalidate consumers of the loaded chunk key set.
 /// Tokens are process-wide: replacing the entire map also invalidates caches.
@@ -127,6 +135,8 @@ pub struct ChunkMap {
     /// `RECORDER_WRITES_KEPT`; kept only while it runs: their blocks changed without a write in
     /// `World::recorder_writes`.
     pub recorder_loads: Option<Vec<(Key, u64)>>,
+    /// Only authoritative Maxless frames sharing a daylight band collect these changes.
+    pub frame_sky_changes: Option<FrameSkyChanges>,
     attachment_observer: Option<Arc<dyn AttachmentObserver>>,
     /// For each column, how many of the 3×3 columns around it (itself
     /// included) are resident; absent when none is. `surrounded` asks one
@@ -163,6 +173,7 @@ impl Default for ChunkMap {
             fresh: FxHashSet::default(),
             transferred: FxHashSet::default(),
             recorder_loads: None,
+            frame_sky_changes: None,
             attachment_observer: None,
             near: FxHashMap::default(),
             identity: next_revision(),
@@ -530,6 +541,15 @@ impl ChunkMap {
         let changed = previous
             .as_ref()
             .is_none_or(|old| !Arc::ptr_eq(old, &cached));
+        if changed && let Some(sky) = &mut self.frame_sky_changes {
+            sky.columns.insert(key);
+            if previous.is_some() {
+                // Whole-column replacement bypassed individual World::set calls.
+                for sy in cached.min_y() / 16..cached.max_y() / 16 {
+                    sky.sections.insert((key.0, sy, key.1));
+                }
+            }
+        }
         if was_fresh {
             self.fresh.insert(key);
         } else if previous.is_some() && !self.fresh.is_empty() {
@@ -641,6 +661,9 @@ impl ChunkMap {
         };
         let previous = self.columns.remove(key);
         if previous.is_some() {
+            if let Some(sky) = &mut self.frame_sky_changes {
+                sky.columns.insert(*key);
+            }
             self.touch(*key);
             self.fresh.remove(key);
             if !self.transferred.is_empty() {
@@ -678,6 +701,9 @@ impl ChunkMap {
     pub fn clear(&mut self) {
         self.touch_all();
         if !self.columns.is_empty() {
+            if let Some(sky) = &mut self.frame_sky_changes {
+                sky.columns.extend(self.columns.keys().copied());
+            }
             self.unload_attachments();
             self.columns.clear();
             self.fresh.clear();

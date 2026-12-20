@@ -402,3 +402,119 @@ fn a_pending_snapshot_keeps_its_own_edits_but_loads_the_roof_from_disk() {
     assert!(!snapshot.lit);
     assert_eq!(snapshot.sections[8].light(0), 0xf0);
 }
+
+/// This exercises the same receiver twice: first while the upper owns newer
+/// geometry than SQLite, then after a durable upper save, close and reopen.
+#[test]
+#[ignore = "requires HORIZON_MAXLESS_TEST_RESOURCES pointing at prepared game assets"]
+fn live_upper_roof_overrides_saved_sky_until_removal_is_durable() {
+    let assets =
+        std::path::PathBuf::from(std::env::var_os("HORIZON_MAXLESS_TEST_RESOURCES").unwrap());
+    let registry = horizon_world::level::data::load_registry(&assets).unwrap();
+    let facts = crate::blocks::BlockFacts::load(&assets, &registry).unwrap();
+    let tables = Arc::new(LightTables::load(&assets, &registry, &facts).unwrap());
+    let (_, biomes) = resources();
+    let seed = 147;
+    let mut lower = test_window(256.into());
+    lower.settings.spacing = 4096;
+    let upper = Window {
+        origin: 768.into(),
+        ..lower.clone()
+    };
+    let root = tempfile::tempdir().unwrap();
+    Store::create(root.path(), seed, &lower).unwrap();
+    let open = |window: &Window| {
+        let t = Terrain::new(
+            seed,
+            window.origin.clone(),
+            &registry,
+            &biomes,
+            &window.settings,
+        )
+        .unwrap();
+        Store::open(root.path(), seed, window, Arc::new(t), tables.clone()).unwrap()
+    };
+    let context = || BackendContext {
+        registry: &registry,
+        biomes: &biomes,
+        tables: None,
+        shape: LevelShape::OVERWORLD,
+    };
+    let receiver = open(&lower);
+    let owner = open(&upper);
+    let section = (896 - 256) / 16;
+    let mut column = Chunk::empty(0, 0);
+    let stone = registry.default_state("minecraft:stone").unwrap().0;
+    for x in 0..16 {
+        for z in 0..16 {
+            column.set(x, 128, z, stone);
+        }
+    }
+    let write = |store: &Store, column: &Chunk| {
+        store
+            .write(
+                "region",
+                &[((0, 0), BackendRecord::Chunk(column, context(), None))],
+            )
+            .unwrap();
+    };
+    // The lower disk had an open sky before the upper change.
+    assert_eq!(
+        receiver
+            .project_sky((0, 0), &registry, vec![])
+            .unwrap()
+            .above(0, 0),
+        Some(0)
+    );
+    let index = column.section_index(128).unwrap();
+    let mut live = |state: u32, open: bool| {
+        column.set(0, 128, 0, state);
+        let boundary = receiver
+            .project_sky(
+                (0, 0),
+                &registry,
+                vec![(section, column.sections[index].clone())],
+            )
+            .unwrap();
+        assert_eq!(boundary.above(0, 0).is_some(), open);
+        assert_eq!(boundary.above(1, 0), None);
+    };
+    live(stone, false);
+    live(registry.default_state("minecraft:glass").unwrap().0, true);
+    live(
+        registry.default_state("minecraft:tinted_glass").unwrap().0,
+        false,
+    );
+    let slab = registry
+        .id_by_properties(
+            "minecraft:oak_slab",
+            &[("type", "bottom"), ("waterlogged", "true")],
+        )
+        .unwrap()
+        .0;
+    live(slab, false);
+    live(stone, false);
+    write(&owner, &column);
+    drop(owner);
+    let stored = receiver.project_sky((0, 0), &registry, vec![]).unwrap();
+    assert_eq!(stored.above(0, 0), None);
+
+    // Mining the saved upper section down to air immediately opens the lane.
+    let cleared = Chunk::empty(0, 0);
+    let live_clear = receiver
+        .project_sky(
+            (0, 0),
+            &registry,
+            vec![(section, cleared.sections[index].clone())],
+        )
+        .unwrap();
+    assert_eq!(live_clear.above(0, 0), Some(0));
+    assert_eq!(stored.above(0, 0), None); // an in-flight snapshot remains immutable
+    write(&open(&upper), &cleared);
+    drop(receiver);
+    let fresh = open(&lower);
+    let BackendChunk::Chunk(chunk) = fresh.load_chunk(0, 0, &context()).unwrap().unwrap() else {
+        panic!("expected native terrain")
+    };
+    assert_eq!(chunk.sky_frame.unwrap().above(0, 0), Some(0));
+}

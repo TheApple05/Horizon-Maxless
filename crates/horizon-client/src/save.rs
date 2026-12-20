@@ -3201,6 +3201,11 @@ impl std::error::Error for StorageFailed {}
 /// NBT data fixes. `carrier_store`, `horizon-server prune` and the world upgrader
 /// still assume region files; PR 5 will route those paths.
 pub trait Backend: Send + Sync {
+    /// Exposes the out-of-frame daylight reader of a Maxless world.
+    fn maxless_store(&self) -> Option<&crate::maxless::storage::Store> {
+        None
+    }
+
     /// A procedural store can have an entity record for an otherwise untouched,
     /// reproducible column. It never persists intermediate generator stages.
     fn procedural_base(&self) -> bool {
@@ -3911,6 +3916,30 @@ impl SaveDir {
     /// Production registration should use [`set_backend_factory`].
     pub fn with_backend(root: PathBuf, shape: LevelShape, backend: Arc<dyn Backend>) -> Self {
         Self::with_optional_backend(root, shape, Some(backend))
+    }
+
+    pub fn maxless_store(&self) -> Option<&crate::maxless::storage::Store> {
+        self.backend.as_ref()?.maxless_store()
+    }
+
+    /// Seed cross-frame observation when a second simulation window opens
+    /// while the first already has edited, nonresident columns in its writer.
+    pub fn pending_maxless_columns(&self) -> Result<Vec<(i32, i32)>> {
+        let pending = self.pending.lock().map_err(|_| "pending writes poisoned")?;
+        Ok(pending
+            .keys()
+            .filter_map(|&(folder, x, z)| (folder == Folder::Region).then_some((x, z)))
+            .collect())
+    }
+
+    /// An unloaded Maxless column may still be newer than its SQLite rows.
+    /// A native snapshot (including a rejected encoding) wins over disk.
+    pub fn pending_maxless_column(&self, (x, z): (i32, i32)) -> Result<Option<Arc<Chunk>>> {
+        let pending = self.pending.lock().map_err(|_| "pending writes poisoned")?;
+        match pending.get(&(Folder::Region, x, z)) {
+            Some((_, Record::Chunk(chunk, ..))) => Ok(Some(chunk.clone())),
+            _ => Ok(None),
+        }
     }
 
     /// The Maxless backend stores one raid directory per absolute slab.

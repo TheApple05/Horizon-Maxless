@@ -248,6 +248,24 @@ fn remote_sky_frame(light: &LightData, sections: usize) -> SkyFrame {
     SkyFrame::new(Box::new([]), i32::MAX, lanes)
 }
 
+/// Update packets omit unchanged layers. Only an explicit top layer may
+/// change the fringe the mesher reads above a server-lit Maxless column.
+fn update_sky_padding(chunk: &mut Chunk, light: &LightData, sections: usize) -> bool {
+    let top = sections + 1;
+    let Some(frame) = &chunk.sky_frame else {
+        return false;
+    };
+    if !bit(&light.sky_mask, top) && !bit(&light.empty_sky_mask, top) {
+        return false;
+    }
+    let next = remote_sky_frame(light, sections);
+    if **frame == next {
+        return false;
+    }
+    chunk.sky_frame = Some(Arc::new(next));
+    true
+}
+
 /// Map wire ids to local biome ids when a recording lacks registry data.
 pub(super) fn default_biome_map(biomes: &horizon_client::biome::Biomes) -> Vec<u16> {
     biomes
@@ -1296,11 +1314,13 @@ impl Game<'_> {
         }
         let layers = format.light_slices(&p.light);
         let Some(changed) = self.world.chunks.mutate_chunk((p.x, p.z), |chunk| {
-            horizon_client::light::update_light_layers(
-                Arc::make_mut(chunk),
-                &layers,
-                format.has_skylight,
-            )
+            let chunk = Arc::make_mut(chunk);
+            let mut changed =
+                horizon_client::light::update_light_layers(chunk, &layers, format.has_skylight);
+            if update_sky_padding(chunk, &p.light, format.sections) {
+                changed.push(chunk.sections.len() - 1);
+            }
+            changed
         }) else {
             return;
         };
@@ -1382,6 +1402,55 @@ mod tests {
                         "{x} {y} {z}"
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn a_padding_only_change_reaches_a_resident_remote_column() {
+        use horizon_client::{lan::chunks::ChunkEncoder, section_mask::SectionMask};
+        use horizon_protocol::registry::Builtin;
+        let encoder = ChunkEncoder::new(
+            [(Arc::from("minecraft:air"), false)],
+            &Builtin::default(),
+            &[],
+            &[],
+        );
+        let mut source = Chunk::empty(0, 0);
+        let n = source.sections.len();
+        Arc::make_mut(source.sections.last_mut().unwrap()).light = Light::Uniform(0);
+        let mut receiver = source.clone();
+        receiver.sky_frame = Some(Arc::new(SkyFrame::new(
+            Box::new([]),
+            i32::MAX,
+            [Some(0); 256],
+        )));
+        let mut lanes = [None; 256];
+        lanes[42] = Some(0);
+        let packet = |source: &Chunk, sy| {
+            let mut mask = SectionMask::EMPTY;
+            mask.insert(sy);
+            let bytes = encoder.light_update(source, mask);
+            let mut reader = Reader::new(&bytes);
+            let id = reader.varint().unwrap();
+            let C::LightUpdate(packet) = C::decode(id, reader.rest()).unwrap() else {
+                panic!("expected a light update")
+            };
+            packet.light
+        };
+        for incoming in [lanes, [None; 256], [Some(0); 256]] {
+            source.sky_frame = Some(Arc::new(SkyFrame::new(Box::new([]), i32::MAX, incoming)));
+            assert!(!update_sky_padding(&mut receiver, &packet(&source, 0), n));
+            assert!(update_sky_padding(
+                &mut receiver,
+                &packet(&source, n - 1),
+                n
+            ));
+            for (i, v) in incoming.iter().enumerate() {
+                assert_eq!(
+                    receiver.light((i % 16) as i32, 320, (i / 16) as i32) >> 4,
+                    if v.is_some() { 15 } else { 0 }
+                );
             }
         }
     }

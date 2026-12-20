@@ -1021,6 +1021,9 @@ impl World {
         };
         let (min_y, sections, lit, previous) = write?;
         if previous != state.0 {
+            if let Some(changes) = &mut self.chunks.frame_sky_changes {
+                changes.sections.insert((x >> 4, y >> 4, z >> 4));
+            }
             // The composed walk type reads neighbours even for non-notifying writes.
             self.invalidate_static_path_types(horizon_core::position::BlockPos::new(x, y, z));
             self.block_entities
