@@ -52,16 +52,12 @@ pub const SERVERBOUND_LIMIT: usize = 32_767;
 /// ClientboundCustomPayloadPacket.MAX_PAYLOAD_SIZE in vanilla 26.3.
 pub const CLIENTBOUND_LIMIT: usize = 1_048_576;
 
-/// Bound each play payload before copying. V4 can also carry a signed big-endian
-/// origin when a decimal carry no longer fits the original text representation.
+/// Maxless v6 frames and v4 private death markers are clientbound only.
+/// This bounds a single part before copying. Logical records have a
+/// separate receive credit and never share a part.
 pub const MAXLESS_ORIGIN_CHANNEL: &str = "horizon:maxless_origin";
-pub const MAXLESS_WIRE_DIGITS: usize = 8192;
-/// Optional owner-only supplement to a Maxless Join. Two independent signed
-/// origins, one length and three local coordinates must fit the same envelope.
 pub const MAXLESS_DEATH_CHANNEL: &str = "horizon:maxless_death";
-pub const MAXLESS_SIGNED_BYTES: usize = (2 + MAXLESS_WIRE_DIGITS - (2 + 3 * 4)) / 2;
-pub const MAXLESS_DEATH_LIMIT: usize = 2 + 3 * 4 + 2 * MAXLESS_SIGNED_BYTES;
-const _: () = assert!(MAXLESS_DEATH_LIMIT <= 2 + MAXLESS_WIRE_DIGITS);
+pub const MAXLESS_PART_LIMIT: usize = 8194;
 
 /// Refused item starts are matched to their positive play prediction sequence.
 pub const MAXLESS_REJECT_USE_CHANNEL: &str = "horizon:maxless_reject_use";
@@ -134,12 +130,7 @@ impl<const CLIENTBOUND: bool, const PLAY: bool> PayloadCodec<CLIENTBOUND, PLAY> 
             return Err(Error::new("expected one clientbound Maxless use sequence"));
         }
         if matches!(channel, MAXLESS_ORIGIN_CHANNEL | MAXLESS_DEATH_CHANNEL) {
-            let limit = if channel == MAXLESS_ORIGIN_CHANNEL {
-                // One operation byte, an optional minus, and the decimal digits.
-                2 + MAXLESS_WIRE_DIGITS
-            } else {
-                MAXLESS_DEATH_LIMIT
-            };
+            let limit = MAXLESS_PART_LIMIT;
             if !PLAY || !CLIENTBOUND {
                 return Err(Error::new("Maxless origins are clientbound play data"));
             }
@@ -470,7 +461,7 @@ mod tests {
         let mut body = Writer::new();
         body.string(MAXLESS_ORIGIN_CHANNEL);
         body.bytes(b"\x00-1");
-        body.bytes(&vec![b'0'; MAXLESS_WIRE_DIGITS - 1]);
+        body.bytes(&vec![b'0'; MAXLESS_PART_LIMIT - 3]);
         assert!(ClientboundPlayPayload::read(&mut Reader::new(&body.data)).is_ok());
         body.data.push(b'0');
         assert!(ClientboundPlayPayload::read(&mut Reader::new(&body.data)).is_err());
@@ -508,7 +499,7 @@ mod tests {
         assert!(is_reserved_channel(MAXLESS_DEATH_CHANNEL));
         let mut body = Writer::new();
         body.string(MAXLESS_DEATH_CHANNEL);
-        body.bytes(&vec![0; MAXLESS_DEATH_LIMIT]);
+        body.bytes(&vec![0; MAXLESS_PART_LIMIT]);
         assert!(ServerboundPayload::read(&mut Reader::new(&body.data)).is_err());
         assert!(ServerboundPlayPayload::read(&mut Reader::new(&body.data)).is_err());
         assert!(ClientboundPayload::read(&mut Reader::new(&body.data)).is_err());
@@ -516,7 +507,7 @@ mod tests {
         body.data.push(0);
         let mut reader = Reader::new(&body.data);
         assert!(ClientboundPlayPayload::read(&mut reader).is_err());
-        assert_eq!(reader.remaining(), MAXLESS_DEATH_LIMIT + 1);
+        assert_eq!(reader.remaining(), MAXLESS_PART_LIMIT + 1);
         packet.data.push(0);
         assert!(
             play::Clientbound::CustomPayload(packet)

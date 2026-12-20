@@ -871,6 +871,32 @@ pub(super) fn parse_vertical(
     }
 }
 
+/// The vertical provider accepted the token following X. Keep its
+/// original range for the executor. A missing executor must see an
+/// out-of-world position, never an arbitrary fallback height.
+pub(super) fn parse_return(reader: &mut Reader, center: bool, address: &str) -> CmdResult<Arg> {
+    let x = parse_coord_double(reader, center)?;
+    reader.expect(' ')?;
+    if !reader.remaining().starts_with(address) {
+        return Err(CommandError::tr_at(
+            "argument.pos3d.incomplete",
+            &[],
+            reader,
+        ));
+    }
+    reader.cursor += address.len();
+    reader.expect(' ')?;
+    let z = parse_coord_double(reader, center)?;
+    Ok(Arg::Coords(Coordinates::World([
+        x,
+        Coord {
+            relative: false,
+            value: f64::INFINITY,
+        },
+        z,
+    ])))
+}
+
 fn parse_world(
     reader: &mut Reader,
     block: bool,

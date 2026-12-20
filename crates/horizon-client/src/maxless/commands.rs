@@ -53,6 +53,10 @@ impl VerticalCoordinates for MaxlessY {
         Ok(f64::from(local) + fraction)
     }
 
+    fn is_return_address(&self, token: &str) -> bool {
+        super::compact::Prefix::parse(token).is_some()
+    }
+
     fn global_y(&self, local: f64, decimals: usize) -> String {
         global_y(&self.origin, local, decimals)
     }
@@ -100,6 +104,28 @@ mod tests {
             panic!("missing {name} in {command}");
         };
         coords.position([4.0, 12.0, 8.0], [0.0; 2])
+    }
+
+    #[test]
+    fn a_compact_destination_is_only_syntax_until_the_local_store_resolves_it() {
+        let raw = format!("#{}:65535.125", "27".repeat(32));
+        let mut reg = registry(HIGH);
+        for prefix in ["tp @s", "execute in minecraft:overworld run tp @s"] {
+            let cmd = format!("{prefix} 0.5 {raw} 2.5 90 -30");
+            assert_eq!(position(&reg, &cmd, "location"), [0.5, f64::INFINITY, 2.5]);
+        }
+        for bad in [
+            format!("tp @s {raw} 0 0"),
+            format!("tp @s 0 ~{raw} 0"),
+            format!("setblock 0 {raw} 0 stone"),
+            format!("summon pig 0 {raw} 0"),
+            format!("execute in minecraft:the_nether run tp @s 0 {raw} 0"),
+        ] {
+            assert!(!dispatcher().parse(&bad, &reg).is_valid(), "{bad}");
+        }
+        let cmd = format!("tp @s 0 {raw} 0");
+        reg.vertical_coordinates = None;
+        assert!(!dispatcher().parse(&cmd, &reg).is_valid());
     }
 
     #[test]

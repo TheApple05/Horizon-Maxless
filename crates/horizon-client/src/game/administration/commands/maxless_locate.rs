@@ -65,7 +65,7 @@ pub(super) fn resident_biome<'a>(
 
 /// The native coordinate component, using the exact absolute block height.
 pub(super) fn teleport_link(x: i32, y: &BigInt, z: i32) -> Text {
-    let exact = y.to_string();
+    let exact = horizon_client::maxless::compact::block(y);
     let label = abbreviated_y(&exact);
     Text::teleport_link_with_height(x, &exact, z, label.as_deref())
 }

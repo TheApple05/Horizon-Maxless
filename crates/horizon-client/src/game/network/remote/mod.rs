@@ -639,10 +639,8 @@ pub(super) struct Remote {
     maxless_steps: std::collections::VecDeque<Vec3>,
     /// The origin marker and following absolute teleport can arrive in different frames.
     /// Commit them together, before applying the new position.
-    maxless_pending: Option<(
-        horizon_client::lan::hub::maxless::Change,
-        horizon_client::maxless::BigInt,
-    )>,
+    maxless_pending: Option<horizon_client::lan::hub::maxless::Marker>,
+    maxless_parts: horizon_client::lan::hub::maxless::Assembly,
     /// `level`'s key, as mods' handles name the level.
     pub(super) level_key: mod_api::DimensionKey,
     /// The level's facts from the dimension type this connection's server sent (`None` when it

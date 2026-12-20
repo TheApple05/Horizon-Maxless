@@ -51,6 +51,8 @@ def run(args):
         ("no-header", "Missing Maxless world metadata", []),
         ("recipe", "Unsupported Maxless generator version", []),
         ("payload", "corrupt Maxless slab", []),
+        ("player", "Cannot load Maxless player file", []),
+        ("player-backup", "Cannot load Maxless player file", []),
         ("identity", "Maxless world ID", []),
         ("version", "unsupported or damaged Maxless store", []),
         ("v2", "Maxless storage v2 cannot open", []),
@@ -74,6 +76,22 @@ def run(args):
         if name == "no-header":
             omitted.update({"level.dat", "level.dat_old"})
         shutil.copytree(source, save, ignore=shutil.ignore_patterns(*omitted))
+        if name in ("player", "player-backup"):
+            # Work on the freshly copied fixture only. A damaged address is
+            # syntactically valid NBT. No healthy fallback means no first join.
+            (main,) = (save / "players" / "data").glob("*.dat")
+            raw = gzip.decompress(main.read_bytes())
+            field = b"\x08\x00\rMaxlessOrigin"
+            if raw.count(field) != 1:
+                raise ValueError("Expected an ordinary decimal player fixture")
+            start = raw.index(field) + len(field)
+            length = int.from_bytes(raw[start : start + 2], "big")
+            bad = gzip.compress(raw[:start] + b"\x00\x011" + raw[start + 2 + length :])
+            main.with_suffix(".dat_old").write_bytes(bad)
+            if name == "player":
+                main.write_bytes(bad)
+            else:
+                main.unlink()
         if name == "recipe":
             for path in (save / "level.dat", save / "level.dat_old"):
                 if not path.is_file():

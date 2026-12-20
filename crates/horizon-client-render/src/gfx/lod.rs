@@ -950,6 +950,42 @@ mod tests {
         }
     }
 
+    #[test]
+    fn maxless_vertical_meshes_at_shared_xz_keep_independent_visibility_and_retirement() {
+        let now = Instant::now();
+        let shown = now.checked_sub(FADE).unwrap_or(now);
+        let mut lods = Tiles::default();
+        let tile = TileKey {
+            x: 0,
+            z: 0,
+            level: 0,
+        };
+        lods.insert(tile, whole_tile(1, Some(shown)));
+        for (dy, slot) in [(-640, 2), (640, 3)] {
+            lods.vertical
+                .insert(DrawKey { tile, dy }, whole_tile(slot, Some(shown)));
+        }
+        assert_eq!(lods.draw_tiles().count(), 3);
+        assert_eq!(lods.iter().count(), 1);
+        let view = Frustum::boxed(Vec3::splat(-1.0), Vec3::splat(17.0));
+        for (dy, slot) in [(0, 1), (-640, 2), (640, 3)] {
+            let mut visible = Vec::new();
+            lods.visible(
+                DVec3::new(0.0, f64::from(dy), 0.0),
+                &view,
+                now,
+                &mut visible,
+            );
+            assert_eq!(visible.len(), 1);
+            assert_eq!(visible[0].key, DrawKey { tile, dy });
+            assert_eq!(visible[0].origin, [0.0; 3]);
+            assert_eq!(lods[&visible[0].key].cull_slot, slot);
+        }
+        lods.vertical.clear();
+        assert_eq!(lods.draw_tiles().count(), 1);
+        assert_eq!(lods.get(&tile).unwrap().cull_slot, 1);
+    }
+
     /// The settled release (`Renderer::release_settled_memory`, #19332): tiles
     /// that left give their maps' room back, tiles that stay stay findable.
     #[test]
@@ -1361,8 +1397,8 @@ mod tests {
         assert!(!tracker.waiting_for_batch(&fast));
         // Empty removal shows new tiles whole immediately and arms stand-ins.
         let whole_t0 = t0.checked_sub(FADE).unwrap_or(t0);
-        assert_eq!(fast[&parent].shown, Some(whole_t0));
-        let previous = fast[&parent].previous.as_ref().unwrap();
+        assert_eq!(fast[&parent.into()].shown, Some(whole_t0));
+        let previous = fast[&parent.into()].previous.as_ref().unwrap();
         assert_eq!((previous.mesh, previous.since), (10, Some(t0)));
 
         // Batch 2: non-empty removed covering:
@@ -1393,19 +1429,22 @@ mod tests {
         assert_eq!(snapshot(&fast), ref_lods);
         assert_tracker_matches(&tracker, &fast);
         assert_eq!(
-            fast[&child0].shown,
+            fast[&child0.into()].shown,
             Some(t1),
             "fades in over replaced parent"
         );
-        assert_eq!(fast[&parent].dying, Some(t1));
-        assert!(!fast[&parent].alone, "replaced by child0/child1");
-        assert_eq!(fast[&distant].dying, Some(t1));
-        assert!(fast[&distant].alone, "out of range with no replacement");
-        assert_eq!(fast[&cutout_tile].dying, Some(t1));
-        assert!(!fast[&cutout_tile].alone, "covered by cutout column");
-        assert_eq!(fast[&both_unshown_and_removed].shown, Some(t1));
-        assert_eq!(fast[&both_unshown_and_removed].dying, Some(t1));
-        assert!(!fast[&both_unshown_and_removed].alone);
+        assert_eq!(fast[&parent.into()].dying, Some(t1));
+        assert!(!fast[&parent.into()].alone, "replaced by child0/child1");
+        assert_eq!(fast[&distant.into()].dying, Some(t1));
+        assert!(
+            fast[&distant.into()].alone,
+            "out of range with no replacement"
+        );
+        assert_eq!(fast[&cutout_tile.into()].dying, Some(t1));
+        assert!(!fast[&cutout_tile.into()].alone, "covered by cutout column");
+        assert_eq!(fast[&both_unshown_and_removed.into()].shown, Some(t1));
+        assert_eq!(fast[&both_unshown_and_removed.into()].dying, Some(t1));
+        assert!(!fast[&both_unshown_and_removed.into()].alone);
 
         // Batch 3: re-removing already-dying keys must not overwrite dying timestamps.
         let mut ref_lods = snapshot(&fast);
@@ -1413,7 +1452,7 @@ mod tests {
         reference_finish_batch(&mut ref_lods, &removed, None, &cutout_a, t2);
         assert_eq!(snapshot(&fast), ref_lods);
         assert_tracker_matches(&tracker, &fast);
-        assert_eq!(fast[&distant].dying, Some(t1));
+        assert_eq!(fast[&distant.into()].dying, Some(t1));
     }
 
     #[test]

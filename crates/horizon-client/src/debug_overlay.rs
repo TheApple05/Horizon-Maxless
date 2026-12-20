@@ -275,13 +275,13 @@ pub fn position_with_origin(
             format!(
                 "Block: {} {} {}",
                 block[0],
-                display_height((origin + block[1]).to_string()),
+                display_height(crate::maxless::compact::block(&(origin + block[1]))),
                 block[2]
             ),
             // Maxless sections are not in Anvil region files.
             format!(
                 "Chunk: {cx} {} {cz}",
-                display_height(((origin >> 4usize) + sy).to_string())
+                display_height(crate::maxless::compact::block(&((origin >> 4usize) + sy)))
             ),
         ),
         None => (
@@ -454,7 +454,7 @@ pub fn state_lines_with_origin<'a>(
     let heading = match origin {
         Some(o) => format!(
             "{UNDERLINE}{prefix}: {x}, {}, {z}",
-            display_height((o + y).to_string())
+            display_height(crate::maxless::compact::block(&(o + y)))
         ),
         None => format!("{UNDERLINE}{prefix}: {x}, {y}, {z}"),
     };

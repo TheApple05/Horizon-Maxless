@@ -226,7 +226,7 @@ class Client:
             and re.fullmatch(r"-?[0-9]+(?:\.[0-9]+)?", y),
             f"{self.label}: Maxless coordinates missing or malformed",
         )
-        check(int(origin) % 16 == 0, f"{self.label}: unaligned origin {origin}")
+        check(int(Decimal(origin)) % 16 == 0, f"{self.label}: unaligned origin")
         check(
             isinstance(self.last["position"], list)
             and len(self.last["position"]) == 3
@@ -1441,8 +1441,123 @@ def far_terrain(report):
         report.data["stages"]["far-terrain"] = "passed"
 
 
+def wide_anchors(report):
+    """Real remote joins, private recovery and independent writers past one packet."""
+    import random
+    from decimal import localcontext
+
+    # Decimal construction and subtraction of nearby origins remain exact.
+    # Each dense prefix needs more than one custom payload.
+    rng = random.Random(671233)
+    high = "6" + "".join(str(rng.randrange(10)) for _ in range(20000))
+    low = "-7" + "".join(str(rng.randrange(10)) for _ in range(20000))
+    expected = (high, low)
+    marks = ("emerald_block", "iron_block")
+
+    def command(game, cmd, ticks=9):
+        game.call("command", cmd, timeout=120)
+        game.call("wait", ticks)
+
+    def reached(players, goals, label):
+        def arrived(rows):
+            return all(
+                ready(row) and Decimal(row["global_y"]) == Decimal(target)
+                for row, target in zip(rows, goals)
+            )
+
+        states = wait_for(
+            label, lambda: [g.snapshot() for g in players], arrived, report.args.timeout
+        )
+        report.record(
+            label,
+            origin_digits=[len(s["origin_y"].lstrip("-")) for s in states],
+            position=[s["position"] for s in states],
+        )
+        return states
+
+    def jump(game, target):
+        command(game, f"tp @s {game.x} {target} 0.5", 23)
+        reached([game], [target], "arrived")
+
+    def probe(game, block):
+        here = game.snapshot()["position"]
+        check(float(here[1]).is_integer(), "Expected a stationary player on a whole block")
+        pos = [1, int(here[1]) - 1, 0]
+        got = game.call("block", *pos)
+        check(
+            got.get("block") == "minecraft:" + block, f"{game.name} missing {block} at {pos}: {got}"
+        )
+
+    def support(game, block):
+        for cmd in [
+            "fill ~-6 ~ ~-2 ~6 ~5 ~2 air",
+            "fill ~-6 ~-1 ~-2 ~6 ~-1 ~2 smooth_stone",
+            f"setblock 1 ~-1 0 {block}",
+        ]:
+            command(game, cmd)
+        probe(game, block)
+
+    with localcontext() as ctx:
+        ctx.prec = 20100
+        with connected(report, "first") as (host, peer):
+            pair = (host, peer)
+            prepare(pair)
+            for game, target, mark in zip(pair, expected, marks):
+                jump(game, target)
+                support(game, mark)
+            reached(pair, expected, "opposite")
+            tracking(pair, False)
+            for game, mark in zip(pair, marks):
+                probe(game, mark)
+            command(peer, "spawnpoint @s ~ ~ ~")
+            # Join the host, then die on that other long prefix.
+            jump(peer, high)
+            command(peer, "gamemode survival", 19)
+            probe(peer, marks[0])
+            command(peer, "kill @s", 34)
+            check(peer.call("status")["screen"] == "dead", "Peer did not die")
+            peer.call("click", "respawn")
+            peer.call("wait", 46)
+            reached(pair, expected, "private-respawn")
+            for game, mark in zip(pair, marks):
+                probe(game, mark)
+                check(
+                    game.call("status")["player"]["recovery_target"] is None,
+                    "Exposed the wrong recovery target",
+                )
+            host.call("save", timeout=120)
+        with connected(report, "restart") as (host, peer):
+            pair = (host, peer)
+            reached(pair, expected, "opposite-restart")
+            for game, mark in zip(pair, marks):
+                probe(game, mark)
+            check(
+                peer.call("status")["player"]["recovery_target"] is None,
+                "Distant death became local",
+            )
+            command(peer, "gamemode spectator")
+            jump(peer, high)
+            tracking(pair, True)
+            owner = peer.call("status")["player"]
+            actual = owner["recovery_target"]
+            wanted = [math.floor(peer.x), int(Decimal(high) - Decimal(owner["origin_y"])), 0]
+            check(actual == wanted, f"Expected owner marker {wanted}, received {actual}")
+            check(
+                host.call("status")["player"]["recovery_target"] is None,
+                "Observer received private marker",
+            )
+            report.record("private-recovery", target=actual, observer=None)
+            jump(host, low)
+            reached(pair, (low, high), "opposite-swapped")
+            for game, mark in zip(pair, reversed(marks)):
+                probe(game, mark)
+            report.data["stages"]["wide-anchors"] = "passed"
+
+
 def exercise(report):
     chosen = report.args.scenario
+    if chosen == "wide-anchors":
+        return wide_anchors(report)
     if chosen == "far-terrain":
         return far_terrain(report)
     if chosen == "visibility":
@@ -1527,6 +1642,7 @@ def main():
             "stability",
             "redirects",
             "far-terrain",
+            "wide-anchors",
             "visibility",
         ),
         default="all",

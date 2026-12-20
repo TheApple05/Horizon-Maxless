@@ -210,7 +210,10 @@ fn maxless_waypoint_link(
     [x, y, z]: [i32; 3],
     color: u32,
 ) -> Text {
-    let y = origin.map_or_else(|| y.to_string(), |origin| (origin + y).to_string());
+    let y = origin.map_or_else(
+        || y.to_string(),
+        |origin| horizon_client::maxless::compact::block(&(origin + y)),
+    );
     let style = Style::teleport_command(
         format!("/execute in {dimension} run tp @s {x} {y} {z}"),
         color,

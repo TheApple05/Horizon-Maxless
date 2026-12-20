@@ -401,7 +401,7 @@ impl Game<'_> {
             host.hub.begin_credits_respawn(i, point.position);
         } else {
             host.hub
-                .maxless_shift(i, point.position, &point.origin, shift.is_some());
+                .maxless_shift(i, point.position, &point.origin, shift);
         }
         if !resumed {
             self.hold_for_placement(conn, target, shift.is_some() && !credits);

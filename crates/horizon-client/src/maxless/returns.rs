@@ -2,13 +2,13 @@
 //! Recognize just a literal, absolute, self-only return. This is also
 //! the client's allow-list for staging a long paste before pressing Enter.
 //! The server still checks the command, permissions, target and world.
-use super::{ADDRESS_BYTES, BigInt, abbreviated_y, split_digits};
+use super::{BigInt, abbreviated_y, split_digits};
 
 const OVERWORLD: &str = "execute in minecraft:overworld run tp @s ";
 const CURRENT: &str = "tp @s ";
-// log10(2) < 30103/100000. The signed-byte check, not the decimal width,
-// decides whether the possibly negative block is representable.
-const DIGITS: usize = (ADDRESS_BYTES * 8 - 1) * 30103 / 100000 + 1;
+// ChatCommand uses Str (32,767 UTF-16 units). Reserve 256 for the slash,
+// dimension, signs, fraction and pose. This is an ASCII-only grammar.
+pub(super) const DIGITS: usize = 32_767 - 256;
 
 struct Return<'a> {
     before: &'a str,
@@ -53,18 +53,14 @@ fn parse(input: &str) -> Option<Return<'_>> {
             return None;
         }
     }
-    if let Some(yaw) = parts.next() {
-        if !(number(yaw)? as f32).is_finite()
+    if let Some(yaw) = parts.next()
+        && (!(number(yaw)? as f32).is_finite()
             || !(-90.0..=90.0).contains(&number(parts.next()?)?)
-            || parts.next().is_some()
-        {
-            return None;
-        }
-    }
-    let (block, fraction) = split_digits(raw, DIGITS).ok()?;
-    if block.to_signed_bytes_be().len() > ADDRESS_BYTES {
+            || parts.next().is_some())
+    {
         return None;
     }
+    let (block, fraction) = split_digits(raw, DIGITS).ok()?;
     let start = input.len() - args.len() + x.len() + 1;
     Some(Return {
         before: &input[..start],
@@ -132,10 +128,10 @@ mod tests {
     #[test]
     fn maxless_exact_return_survives_carry_and_both_signed_extremes() {
         let world = Window::new(Default::default()).unwrap();
-        let h = BigInt::from(1) << (8 * ADDRESS_BYTES - 1);
+        let h = BigInt::from(10u8).pow((DIGITS - 1) as u32);
         let carry = BigInt::from(10u8).pow(INPUT_DIGITS as u32);
         assert_eq!(h.to_string().len(), DIGITS);
-        for block in [&h - 1, -&h, carry.clone(), -carry - 1] {
+        for block in [&h + 1, -&h, carry.clone(), -carry - 1] {
             let raw = position_y(&block, 0.125);
             let command = format!("{OVERWORLD}0.50 {raw} 2.50 0.00 0.00");
             let (base, feet) = world
@@ -147,8 +143,8 @@ mod tests {
             assert!(return_preview(&format!("/{CURRENT}1.5 {raw} 1.5")).is_some());
         }
         for raw in [
-            h.to_string(),
-            format!("-{h}.000001"),
+            format!("{h}0"),
+            format!("-{h}0.000001"),
             "1".repeat(DIGITS + 1),
         ] {
             let command = format!("{CURRENT}1 {raw} 1");

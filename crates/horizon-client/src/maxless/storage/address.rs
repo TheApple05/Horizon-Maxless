@@ -2,7 +2,10 @@
 //! prefix across every column and storage kind in a 65,536-block interval.
 //! Only the database index uses the short key. The checksum is always
 //! computed against the real absolute address.
-use crate::Result;
+use crate::{
+    Result,
+    maxless::{ADDRESS_BYTES, BigInt, compact::Prefix, signed_value},
+};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 const INLINE: usize = 32;
@@ -32,16 +35,38 @@ fn checksum(id: i64, prefix: &[u8]) -> u32 {
 
 fn find(db: &Connection, prefix: &[u8]) -> Result<Option<i64>> {
     let row = db
-        .prepare_cached("SELECT id, crc FROM prefixes WHERE prefix=?1")?
-        .query_row([prefix], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, u32>(1)?)))
+        .prepare_cached("SELECT id, crc, digest FROM prefixes WHERE prefix=?1")?
+        .query_row([prefix], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, u32>(1)?,
+                r.get::<_, Option<[u8; 32]>>(2)?,
+            ))
+        })
         .optional()?;
-    let Some((id, crc)) = row else {
+    let Some((id, crc, digest)) = row else {
         return Ok(None);
     };
-    if id <= 0 || crc != checksum(id, prefix) {
+    if id <= 0 || crc != checksum(id, prefix) || digest != Prefix::digest(prefix) {
         return Err("Invalid Maxless altitude prefix".into());
     }
     Ok(Some(id))
+}
+
+/// Resolve a return only against a prefix registered by this world.
+/// The unique index prevents admitting two distinct matching prefixes.
+/// Check the binding and canonical signed encoding again on every read.
+pub(super) fn resolve(db: &Connection, prefix: &Prefix) -> Result<BigInt> {
+    let (id, mut high, crc): (i64, Vec<u8>, u32) = db.query_row(
+        "SELECT id,prefix,crc FROM prefixes WHERE digest=?1 AND length(prefix)<=?2",
+        params![prefix.digest, (ADDRESS_BYTES - SUFFIX) as i64],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    if id <= 0 || crc != checksum(id, &high) || Prefix::digest(&high) != Some(prefix.digest) {
+        return Err("Invalid Maxless return address".into());
+    }
+    high.extend(prefix.low.to_be_bytes());
+    signed_value(&high)
 }
 
 fn pack(id: i64, suffix: &[u8]) -> [u8; PACKED] {
@@ -84,8 +109,8 @@ fn intern(db: &mut Connection, prefix: &[u8]) -> Result<i64> {
             .filter(|&i| i > 0)
             .ok_or("Invalid Maxless altitude prefix index")?;
         tx.execute(
-            "INSERT INTO prefixes(id,prefix,crc) VALUES (?1,?2,?3)",
-            params![id, prefix, checksum(id, prefix)],
+            "INSERT INTO prefixes(id,prefix,crc,digest) VALUES (?1,?2,?3,?4)",
+            params![id, prefix, checksum(id, prefix), Prefix::digest(prefix)],
         )?;
         id
     };

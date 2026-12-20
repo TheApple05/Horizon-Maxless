@@ -1,0 +1,185 @@
+//! A coordinate that will not fit in a command can name a 65,536-block
+//! interval already present in this world's prefix dictionary. No unbounded
+//! data travels in chat, a block label, or a stack of compasses. Only
+//! the authoritative database can turn the reference back into a jump.
+use super::{BigInt, returns};
+use sha2::{Digest, Sha256};
+
+/// Before storage v7 no durable address was longer than this.
+pub const INLINE_BYTES: usize = 4090;
+/// Round downward so every ordinary decimal fits even with a negative
+/// sign, fraction, destination wrapper and rotation.
+const COPY_BITS: u64 = returns::DIGITS as u64 * 100_000 / 30_103;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Prefix {
+    pub digest: [u8; 32],
+    pub low: u16,
+}
+
+impl Prefix {
+    pub(crate) fn digest(high: &[u8]) -> Option<[u8; 32]> {
+        (high.len() > INLINE_BYTES - 2).then(|| Sha256::digest(high).into())
+    }
+
+    pub fn for_block(y: &BigInt) -> Option<Self> {
+        if y.bits() < INLINE_BYTES as u64 * 8 - 1 {
+            return None;
+        }
+        let bytes = y.to_signed_bytes_be();
+        let (high, &low) = bytes.split_last_chunk::<2>()?;
+        Some(Self {
+            digest: Self::digest(high)?,
+            low: u16::from_be_bytes(low),
+        })
+    }
+
+    /// All active windows are shorter than a half interval. There is at
+    /// most one local signed difference with this residue. Verify its high
+    /// bytes as well before treating the target as reachable.
+    pub fn project(self, origin: &BigInt) -> Option<i32> {
+        let here = origin.iter_u32_digits().next().unwrap_or_default() as u16;
+        let here = if origin.sign() == num_bigint::Sign::Minus {
+            here.wrapping_neg()
+        } else {
+            here
+        };
+        let dy = i32::from(self.low.wrapping_sub(here) as i16);
+        (Self::for_block(&(origin + dy))? == self).then_some(dy)
+    }
+
+    /// The offset is unsigned, including in a negative interval. The
+    /// fraction counts upwards from that block's lower face.
+    pub fn parse(token: &str) -> Option<(Self, f64)> {
+        let (key, offset) = token.strip_prefix('#')?.split_once(':')?;
+        if key.len() != 64
+            || !key
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return None;
+        }
+        let (whole, tail) = match offset.split_once('.') {
+            Some((whole, frac))
+                if (1..=12).contains(&frac.len()) && frac.bytes().all(|b| b.is_ascii_digit()) =>
+            {
+                (
+                    whole,
+                    frac.parse::<u64>().ok()? as f64 / 10u64.pow(frac.len() as u32) as f64,
+                )
+            }
+            Some(_) => return None,
+            None => (offset, 0.0),
+        };
+        if !(1..=5).contains(&whole.len())
+            || !whole.bytes().all(|b| b.is_ascii_digit())
+            || whole.starts_with('0') && whole.len() > 1
+        {
+            return None;
+        }
+        let mut digest = [0; 32];
+        for (i, byte) in digest.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(&key[2 * i..2 * i + 2], 16).ok()?;
+        }
+        Some((
+            Self {
+                digest,
+                low: whole.parse().ok()?,
+            },
+            tail,
+        ))
+    }
+}
+
+impl std::fmt::Display for Prefix {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("#")?;
+        for byte in self.digest {
+            write!(f, "{byte:02x}")?;
+        }
+        write!(f, ":{}", self.low)
+    }
+}
+
+pub fn block(y: &BigInt) -> String {
+    if y.bits() > COPY_BITS
+        && let Some(prefix) = Prefix::for_block(y)
+    {
+        return prefix.to_string();
+    }
+    y.to_string()
+}
+
+/// Keep decimal commands through the return grammar's useful range.
+/// Even at the exact decimal carry, rounding is done in the local frame.
+pub(super) fn position(origin: &BigInt, local: f64, decimals: usize) -> Option<String> {
+    if origin.bits() < COPY_BITS.saturating_sub(1) {
+        return None;
+    }
+    let digits = decimals.min(12);
+    let scale = 10_i128.pow(digits as u32);
+    let scaled = (local * scale as f64).round() as i128;
+    let y = origin + scaled.div_euclid(scale);
+    if y.bits() <= COPY_BITS {
+        return None;
+    }
+    let prefix = Prefix::for_block(&y)?;
+    let fraction = scaled.rem_euclid(scale);
+    Some(format!("{prefix}.{fraction:0digits$}"))
+}
+
+/// Keep the full signed integer recoverable for control programs without
+/// requesting a multi-million digit base-10 conversion from the game loop.
+pub fn status(row: &mut serde_json::Value, origin: &BigInt) {
+    if origin.bits() > COPY_BITS {
+        row["origin_hex"] = origin.to_str_radix(16).into();
+    }
+    row["origin_y"] = block(origin).into();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::maxless::{SHAPE, position_y};
+
+    #[test]
+    fn compact_projection_round_trips_signs_carries_and_local_fractions() {
+        let h = BigInt::from(1u8) << (COPY_BITS as usize + 1);
+        for origin in [h.clone(), -h] {
+            for dy in [SHAPE.min_y, -1, 0, 1, SHAPE.max_y() - 1] {
+                let block = &origin + dy;
+                let want = Prefix::for_block(&block).unwrap();
+                assert_eq!(want.project(&origin), Some(dy));
+                for gap in [-65536, 65536] {
+                    assert!(want.project(&(&origin + gap)).is_none());
+                }
+                let raw = position_y(&origin, dy as f64 + 0.125);
+                assert!(raw.starts_with('#') && raw.len() < 90);
+                assert_eq!(Prefix::parse(&raw), Some((want, 0.125)));
+                assert_eq!(Prefix::parse(&want.to_string()), Some((want, 0.0)));
+            }
+        }
+    }
+
+    #[test]
+    fn reject_invalid_compact_offsets_and_ambiguous_spelling() {
+        let hash = "ab".repeat(32);
+        for offset in [
+            "",
+            "-1",
+            "+1",
+            "4.",
+            "4..1",
+            "5.0000000000001",
+            "65536",
+            "00",
+            "3e2",
+            " 3",
+        ] {
+            assert!(Prefix::parse(&format!("#{hash}:{offset}")).is_none());
+        }
+        assert!(Prefix::parse(&format!("{}:0", hash)).is_none());
+        assert!(Prefix::parse(&format!("#{}:0", &hash[1..])).is_none());
+        assert!(Prefix::parse(&format!("#{}:0", hash.to_uppercase())).is_none());
+    }
+}

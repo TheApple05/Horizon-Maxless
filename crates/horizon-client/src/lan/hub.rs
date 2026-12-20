@@ -7909,7 +7909,7 @@ impl Hub {
         g.awaiting_teleport = None;
         g.maxless_shift_pending = false;
         g.maxless_placement = None;
-        g.teleport_counter = g.teleport_counter.wrapping_add(1) & 0x7FFF_FFFF;
+        g.teleport_counter = g.next_teleport_id();
     }
 
     /// Stage the credits return while the spawn chunks load. Move the tickets

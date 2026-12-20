@@ -34,6 +34,11 @@ pub trait VerticalCoordinates: std::fmt::Debug + Send + Sync {
     fn applies(&self, dimension: Option<&str>) -> bool;
     fn local_y(&self, text: &str, block: bool) -> Result<f64, VerticalCoordinateError>;
     fn global_y(&self, local: f64, decimals: usize) -> String;
+    /// Optional non-numeric absolute Y for a teleport destination. Only
+    /// execution in the target world can resolve this text to a location.
+    fn is_return_address(&self, _token: &str) -> bool {
+        false
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

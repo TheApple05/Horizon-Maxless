@@ -1286,7 +1286,17 @@ impl Dispatcher {
                 } else {
                     self.position_y(context, name, reg, projection)
                 };
-                let value = ty.parse_projected(reader, reg, axis)?;
+                let value = if name == "location"
+                    && self.unbounded_position(context, name)
+                    && let (Some(vertical), ArgType::Vec3 { center }) = (projection, ty)
+                    && let Some((_, tail)) = reader.remaining().split_once(' ')
+                    && let Some((token, _)) = tail.split_once(' ')
+                    && vertical.is_return_address(token)
+                {
+                    args::parse_return(reader, *center, token)?
+                } else {
+                    ty.parse_projected(reader, reg, axis)?
+                };
                 let range = (start, reader.cursor);
                 context.args.push(ParsedArg {
                     name: name.clone(),

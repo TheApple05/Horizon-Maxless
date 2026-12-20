@@ -1403,6 +1403,8 @@ def run(args):
     game.mkdir()
     ordinary = args.mode in ("baseline", "vanilla")
     fps = "" if ordinary or args.mode == "maxless" else "maxFps:30\n"
+    if args.mode == "vertical-view":
+        fps += 'renderClouds:"false"\n'
     (game / "options.txt").write_text(f"version:5023\ntutorialStep:none\n{fps}", encoding="utf8")
     report = {
         "mode": args.mode,
@@ -1464,8 +1466,15 @@ def run(args):
 
             def call(*words, timeout=120):
                 command = [ctl, "--socket", endpoint, *map(str, words)]
+                script = None
+                if len(words) == 2 and words[0] == "type" and len(words[1]) >= 32000:
+                    # A direct 32K command plus paths can exceed Windows'
+                    # process command line. Pass this ASCII test via stdin.
+                    command = [ctl, "--socket", endpoint, "script"]
+                    script = ("type " + json.dumps(words[1]) + "\n").encode("ascii")
                 result = subprocess.run(
                     command,
+                    input=script,
                     cwd=game,
                     env=env,
                     capture_output=True,
@@ -1576,6 +1585,7 @@ def run(args):
         call("screenshot", out / (name + ".png"))
         if not (out / (name + ".png")).is_file():
             raise RuntimeError("Missing capture " + name)
+        return out / (name + ".png")
 
     def measure(call, process, name):
         status = settle(call)

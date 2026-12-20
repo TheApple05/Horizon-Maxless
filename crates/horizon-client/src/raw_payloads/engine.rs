@@ -54,15 +54,14 @@ pub(super) const DECLARATIONS: &[Declaration] = &[
         phase: Phase::Play,
         id: horizon_protocol::packets::custom_payload::MAXLESS_ORIGIN_CHANNEL,
         flow: Flow::ToClient,
-        // Fine placement allows any native section boundary, including
-        // origins that older clients reject as misaligned.
-        version: "5",
+        // Absolute snapshots and teleport-bound deltas on an ordered stream.
+        version: "6",
     },
     Declaration {
         phase: Phase::Play,
         id: horizon_protocol::packets::custom_payload::MAXLESS_DEATH_CHANNEL,
         flow: Flow::ToClient,
-        version: "3",
+        version: "4",
     },
     Declaration {
         phase: Phase::Play,

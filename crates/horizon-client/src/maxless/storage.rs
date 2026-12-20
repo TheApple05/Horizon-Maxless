@@ -34,9 +34,13 @@ pub use slabs::{rebase_vehicle, shift_entity};
 #[cfg(test)]
 mod tests;
 
-// This revision separates the short index key from the signed address
-// covered by the checksum. Earlier keys must never be reinterpreted.
-const FORMAT: i32 = 6;
+// Page checksums belong to their codec. Updating the database's reader
+// requirements must never reinterpret an existing page.
+const PAGE_FORMAT: i32 = 6;
+const FORMAT: i32 = 7;
+const ADD_LOOKUP: &str =
+    "ALTER TABLE prefixes ADD COLUMN digest BLOB CHECK(digest IS NULL OR length(digest)=32);
+     CREATE UNIQUE INDEX returns_by_digest ON prefixes(digest) WHERE digest IS NOT NULL;";
 const APPLICATION: i32 = i32::from_be_bytes(*b"HMX1");
 const DIRECTORY: &str = "maxless";
 const FILE: &str = "terrain.sqlite3";
@@ -157,13 +161,46 @@ fn verified_connection(path: &Path, seed: i64, window: &Window) -> Result<Connec
         return Err("Maxless storage v3 uses eight-section records. Use the matching build or create a new world.".into());
     }
     let mode: String = db.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
-    if (application, version) != (APPLICATION, FORMAT) || mode != "wal" {
+    if application != APPLICATION || !matches!(version, 6 | FORMAT) || mode != "wal" {
         return Err(format!("unsupported or damaged Maxless store at {}", path.display()).into());
     }
     verify_identity(&db, seed, window)?;
     db.prepare("SELECT kind, bottom, x, z, payload FROM slabs LIMIT 0")?;
     db.prepare("SELECT id, prefix, crc FROM prefixes LIMIT 0")?;
+    if version == FORMAT {
+        verify_lookup(&db)?;
+    }
     Ok(db)
+}
+
+fn verify_lookup(db: &Connection) -> Result<()> {
+    db.prepare(
+        "SELECT id, prefix, crc FROM prefixes INDEXED BY returns_by_digest WHERE digest=?1",
+    )?;
+    Ok(())
+}
+
+/// Only opening the first live writer may upgrade a compatible v6 world.
+/// Probes, world lists, failed identity matches and damaged files stay read-only.
+/// v6 never stored a prefix long enough to require a compact return.
+fn prepare_writer(db: &mut Connection, seed: i64, window: &Window) -> Result<()> {
+    let version = |db: &Connection| db.query_row("PRAGMA user_version", [], |r| r.get::<_, i32>(0));
+    if version(db)? == FORMAT {
+        return Ok(());
+    }
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    verify_identity(&tx, seed, window)?;
+    match version(&tx)? {
+        6 => {
+            tx.execute_batch(ADD_LOOKUP)?;
+            verify_lookup(&tx)?;
+            tx.pragma_update(None, "user_version", FORMAT)?;
+        }
+        FORMAT => verify_lookup(&tx)?,
+        _ => return Err("Maxless store changed during open".into()),
+    }
+    tx.commit()?;
+    Ok(())
 }
 
 fn verify_identity(db: &Connection, seed: i64, window: &Window) -> Result<()> {
@@ -229,6 +266,7 @@ impl Store {
                 identity BLOB NOT NULL
              ) STRICT;",
         )?;
+        tx.execute_batch(ADD_LOOKUP)?;
         tx.execute("INSERT INTO world VALUES (1,?1)", [identity])?;
         tx.pragma_update(None, "application_id", APPLICATION)?;
         tx.pragma_update(None, "user_version", FORMAT)?;
@@ -287,6 +325,7 @@ impl Store {
         super::check_frame(origin)?;
         let path = world_root.join(DIRECTORY).join(FILE);
         let mut writer = verified_connection(&path, seed, window)?;
+        prepare_writer(&mut writer, seed, window)?;
         // Bind these BigInts once per window. The reader needs only the
         // active slots and the short interval to the next daylight plane.
         // This temporary table has no rows for old windows or distant worlds.
@@ -299,6 +338,11 @@ impl Store {
         let base = BOTTOM - phase as i32 * HEIGHT;
         let heights = (base..=sky_end.max(TOP - 1)).step_by(page::SPAN).map(key);
         let keys = address::index(&mut writer, heights)?;
+        // A page bottom can be 64 blocks below a prefix boundary. The
+        // last half-page may therefore need a return prefix of its own.
+        if origin.bits() >= (super::compact::INLINE_BYTES * 8 - 1) as u64 {
+            let _ = address::index(&mut writer, [key(BOTTOM), key(TOP - 1)].into_iter())?;
+        }
         let reader = verified_connection(&path, seed, window)?;
         reader.execute_batch(
             "CREATE TEMP TABLE frame (slot INTEGER PRIMARY KEY, bottom BLOB NOT NULL, live INTEGER NOT NULL)",
@@ -320,6 +364,12 @@ impl Store {
             failure: OnceLock::new(),
             restore: Box::new(restore),
         })
+    }
+
+    pub fn return_block(&self, address: &super::compact::Prefix) -> Result<BigInt> {
+        self.check()?;
+        let db = self.reader.lock().map_err(|_| "Maxless reader poisoned")?;
+        address::resolve(&db, address)
     }
 
     fn page_count(&self) -> usize {

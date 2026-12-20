@@ -118,6 +118,13 @@ impl Game<'_> {
         // waits between polls; that wait is not batch time (see
         // ChunkBatchSizeCalculator), so the polls bracket the work here.
         if let Some(r) = self.remote.as_mut() {
+            if r.maxless_parts.expired() {
+                if r.maxless_parts.channel() == Some(false) {
+                    return self.packet_error("Maxless origin transfer timed out");
+                }
+                r.maxless_parts = Default::default();
+                r.maxless_recovery = Default::default();
+            }
             r.chunk_batch.note_poll_start();
         }
         let result = self.poll_remote_events_body(phase);

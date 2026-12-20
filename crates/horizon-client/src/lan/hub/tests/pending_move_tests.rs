@@ -275,7 +275,7 @@ fn maxless_shift_drops_stale_digs_only_until_its_ack() {
         0,
         [0.0, 64.0, 0.0],
         &crate::maxless::BigInt::from(1u64 << 32),
-        false,
+        None,
     );
     assert!(!drain(&mut hub).iter().any(|event| matches!(event,
         HostEvent::Packet(_, p) if matches!(&**p, S::PlayerAction(_)))));
@@ -316,7 +316,7 @@ fn maxless_item_shift(keep: bool) -> Hub {
         });
     });
     let y = if keep { 96.0 } else { 224.0 };
-    hub.maxless_shift(0, [0.0, y, 0.0], &origin, keep);
+    hub.maxless_shift(0, [0.0, y, 0.0], &origin, keep.then_some(-128));
     hub
 }
 
@@ -468,7 +468,7 @@ fn maxless_denied_uses_reconcile_owner_predictions_before_ack_and_restore_equipm
             g.equipment_told();
             g.heard_use = Some(true);
         });
-        hub.maxless_shift(0, [0.5, 96.0, 0.5], &origin, true);
+        hub.maxless_shift(0, [0.5, 96.0, 0.5], &origin, Some(-128));
         let accept = accept_current(&hub);
         hub.guests.update(0, |g| {
             if confirmed {
@@ -556,7 +556,7 @@ fn maxless_refused_drops_correct_the_authoritative_hotbar_once_per_tick() {
         g.inventory[3] = Some(ItemStack::new("minecraft:stone", 17));
         g.told_selected();
     });
-    hub.maxless_shift(0, [0.5, 96.0, 0.5], &origin, true);
+    hub.maxless_shift(0, [0.5, 96.0, 0.5], &origin, Some(-128));
     for (action, count) in [(5, 17), (4, 23)] {
         hub.guests.update(0, |g| {
             for _ in 0..2 {

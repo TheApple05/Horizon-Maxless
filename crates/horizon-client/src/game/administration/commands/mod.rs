@@ -2471,14 +2471,28 @@ impl Game<'_> {
         let destination = if let Some(frame) = frame {
             let raw = self.absolute_y_token(ctx, "location");
             let relative_y = !matches!(ctx.get("location"), Some(Arg::Coords(Coordinates::World(c))) if !c[1].relative);
-            let (origin, local) = frame
-                .destination(
-                    raw,
-                    pos[1],
-                    relative_y,
-                    self.exec.native_command_input.as_deref(),
-                )
-                .map_err(|_| err("commands.teleport.invalidPosition", &[]))?;
+            let invalid = || err("commands.teleport.invalidPosition", &[]);
+            let (origin, local) = if let Some((prefix, part)) =
+                raw.and_then(horizon_client::maxless::compact::Prefix::parse)
+            {
+                let save = self.save_in(self.source_level()).ok_or_else(invalid)?;
+                let block = save
+                    .maxless_store()
+                    .ok_or_else(invalid)?
+                    .return_block(&prefix)
+                    .map_err(|_| invalid())?;
+                let (base, y) = frame.locate(&block).map_err(|_| invalid())?;
+                (base, f64::from(y) + part)
+            } else {
+                frame
+                    .destination(
+                        raw,
+                        pos[1],
+                        relative_y,
+                        self.exec.native_command_input.as_deref(),
+                    )
+                    .map_err(|_| invalid())?
+            };
             pos[1] = local;
             Some((origin.clone(), origin != frame.origin))
         } else {

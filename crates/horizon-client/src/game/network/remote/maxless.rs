@@ -4,8 +4,8 @@
 use super::{Chunk, Game, Result, Vec3, play};
 use horizon_client::{
     chunk::{Light, Section, sky_frame::SkyFrame},
-    lan::hub::maxless::{Change, decode, decode_death},
-    maxless::{BigInt, SLAB_HEIGHT, position_y},
+    lan::hub::maxless::{Change, Marker, decode, decode_death},
+    maxless::{ADDRESS_BYTES, BigInt, SLAB_HEIGHT, position_y},
 };
 use std::sync::Arc;
 
@@ -40,13 +40,13 @@ impl UsePrediction {
 
 /// Vanilla SpawnInfo always wins. When its marker was absent, only the
 /// first Join can introduce the optional owner-only supplement. Close that
-/// opportunity on the next play packet, including an unrelated packet.
+/// opportunity at the end of that message or on an unrelated packet.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(super) enum Recovery {
     #[default]
     Closed,
     Spawned,
-    Joined,
+    Joined(i32),
 }
 
 impl Recovery {
@@ -58,25 +58,56 @@ impl Recovery {
         }
     }
 
-    fn origin(&mut self, change: Change) {
+    fn origin(&mut self, change: Change, id: i32) {
         *self = if *self == Self::Spawned && change == Change::Join {
-            Self::Joined
+            Self::Joined(id)
         } else {
             Self::Closed
         };
     }
-
-    pub(super) fn take_join(&mut self) -> bool {
-        if *self != Self::Joined {
-            return false;
-        }
-        *self = Self::Closed;
-        true
-    }
 }
 
 impl super::Remote {
+    /// Authoritative snapshots must be contiguous. A death hint may be
+    /// dropped independently, but cannot be resumed after another packet.
+    pub(super) fn before_maxless_packet(&mut self, packet: &play::Clientbound) -> Result<()> {
+        use horizon_protocol::packets::custom_payload::{
+            MAXLESS_DEATH_CHANNEL, MAXLESS_ORIGIN_CHANNEL,
+        };
+        if let Some(marker) = &self.maxless_pending
+            && !matches!(packet, play::Clientbound::PlayerPosition(p) if p.teleport == marker.id)
+        {
+            return Err("Expected matching Maxless teleport".into());
+        }
+        if self.maxless_parts.channel().is_none()
+            && !matches!(self.maxless_recovery, Recovery::Joined(_))
+        {
+            return Ok(());
+        }
+        let payload = match packet {
+            play::Clientbound::CustomPayload(p) => p.channel.as_str(),
+            _ => "",
+        };
+        if payload != MAXLESS_DEATH_CHANNEL && matches!(self.maxless_recovery, Recovery::Joined(_))
+        {
+            self.maxless_recovery = Recovery::Closed;
+        }
+        match self.maxless_parts.channel() {
+            Some(false) if payload != MAXLESS_ORIGIN_CHANNEL => {
+                return Err("Interrupted Maxless origin".into());
+            }
+            Some(true) if payload != MAXLESS_DEATH_CHANNEL => {
+                self.maxless_parts = Default::default();
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     pub(super) fn set_maxless_origin(&mut self, origin: Option<BigInt>) {
+        // The first frame arrives as a Join, even if its origin is zero.
+        // Remember it through dimension travel until the next backend login.
+        self.maxless_seen |= origin.is_some();
         if self.maxless_origin != origin {
             self.debug_query.forget_target();
             self.maxless_origin = origin;
@@ -105,13 +136,26 @@ impl Game<'_> {
     /// An invalid or stale supplement cannot replace a spawn marker, change
     /// the origin or affect teleport handling. It is safe to lose this hint.
     pub(super) fn receive_maxless_death(&mut self, data: &[u8]) {
-        let Some(remote) = &self.remote else { return };
+        let Some(remote) = self.remote.as_mut() else {
+            return;
+        };
+        let Recovery::Joined(join) = remote.maxless_recovery else {
+            return;
+        };
+        let data = match remote.maxless_parts.push(true, data, ADDRESS_BYTES + 21) {
+            Ok(None) => return,
+            result => {
+                remote.maxless_recovery = Recovery::Closed;
+                let Ok(Some(data)) = result else { return };
+                data
+            }
+        };
         if remote.logged_in
             && remote.level == "minecraft:overworld"
             && remote.maxless_pending.is_none()
             && self.level.last_death.is_none()
             && let Some(frame) = remote.maxless_origin.as_ref()
-            && let Some((origin, pos)) = decode_death(data, frame)
+            && let Some((origin, pos)) = decode_death(&data, join, frame)
         {
             self.level.last_death = Some(("minecraft:overworld".into(), pos));
             self.level.maxless_death_origin = Some(origin);
@@ -119,7 +163,6 @@ impl Game<'_> {
     }
 
     pub(super) fn receive_maxless_origin(&mut self, data: &[u8]) -> Result<()> {
-        let (change, origin) = decode(data).ok_or("invalid Maxless origin")?;
         let Some(remote) = self.remote.as_mut() else {
             return Ok(());
         };
@@ -129,11 +172,13 @@ impl Game<'_> {
         if remote.maxless_pending.is_some() {
             return Err("second Maxless origin before teleport".into());
         }
-        remote.maxless_recovery.origin(change);
+        let Some(data) = remote.maxless_parts.push(false, data, ADDRESS_BYTES + 5)? else {
+            return Ok(());
+        };
+        let Marker { change, id, origin } =
+            decode(&data, remote.maxless_origin.as_ref()).ok_or("invalid Maxless origin")?;
+        remote.maxless_recovery.origin(change, id);
         if change == Change::Hold {
-            if remote.maxless_origin.as_ref() != Some(&origin) {
-                return Err("Maxless hold outside its active window".into());
-            }
             remote.maxless_hold = 80;
             return Ok(());
         }
@@ -167,14 +212,14 @@ impl Game<'_> {
             self.streaming.use_server_lighting();
             self.sync_maxless_command_y();
         } else {
-            remote.maxless_pending = Some((change, origin));
+            remote.maxless_pending = Some(Marker { change, id, origin });
         }
         Ok(())
     }
 
     pub(super) fn enter_maxless_window(
         &mut self,
-        (change, origin): (Change, BigInt),
+        Marker { change, origin, .. }: Marker,
         teleport: &play::PlayerPosition,
     ) -> Result<()> {
         use play::relative::{X, Y, Z};
@@ -271,7 +316,6 @@ impl Game<'_> {
         }
         if let Some(remote) = self.remote.as_mut() {
             remote.set_maxless_origin(Some(origin));
-            remote.maxless_seen = true;
             self.world.vertical_window = true;
             remote.maxless_hold = 0;
             remote.maxless_seat_wait = if change == Change::Remount { 20 } else { 0 };
@@ -369,7 +413,7 @@ impl Game<'_> {
     /// the game. A JSON number cannot represent every logical block coordinate.
     pub(in crate::game) fn add_maxless_coordinates(&self, player: &mut serde_json::Value, y: f64) {
         if let Some(origin) = self.remote_y_origin() {
-            player["origin_y"] = origin.to_string().into();
+            horizon_client::maxless::compact::status(player, origin);
             player["window_min_y"] = self.world.shape.min_y.into();
             player["window_height"] = self.world.shape.height.into();
             player["global_y"] = position_y(origin, y).into();

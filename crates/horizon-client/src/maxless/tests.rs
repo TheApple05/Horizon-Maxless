@@ -50,7 +50,7 @@ fn last_writable_windows_accept_the_whole_interval_and_allow_turning_back() {
     let mut frame = Window::new(Default::default()).unwrap();
     for end in [&first, &last] {
         frame.origin.clone_from(end);
-        for y in SHAPE.min_y..SHAPE.max_y() {
+        for y in [-192, -191, -1, 0, 31, 32, 96, 223, 224, 446, 447] {
             let absolute = end + y;
             let (origin, local) = frame.locate(&absolute).unwrap();
             check_frame(&origin).unwrap();

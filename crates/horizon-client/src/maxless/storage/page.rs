@@ -1,7 +1,7 @@
 //! A page contains eight native sections. Aligned solo movement always owns
 //! whole pages. An offset writer replaces exactly its bits, reading both
 //! partial edges inside the same IMMEDIATE transaction as the write.
-use super::{COUNT, Coord, FORMAT, Fragment, HEIGHT, Parts};
+use super::{COUNT, Coord, Fragment, HEIGHT, PAGE_FORMAT, Parts};
 use crate::Result;
 use horizon_core::nbt::{self, Limits};
 use lz4_flex::block;
@@ -31,7 +31,7 @@ pub(super) fn mask(first: i32) -> u8 {
 
 fn checksum(folder: &str, (x, z): Coord, bottom: &[u8], mask: u8, bytes: &[u8]) -> u32 {
     let mut crc = crc32fast::Hasher::new();
-    crc.update(&FORMAT.to_le_bytes());
+    crc.update(&PAGE_FORMAT.to_le_bytes());
     crc.update(folder.as_bytes());
     crc.update(&x.to_le_bytes());
     crc.update(&z.to_le_bytes());

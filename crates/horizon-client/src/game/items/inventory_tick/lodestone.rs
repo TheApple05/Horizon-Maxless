@@ -2,7 +2,14 @@
 //! Overworld Y on the item so a later owner can check it from any window.
 use crate::game::{Dim, levels::Levels};
 use horizon_assets::item_model::GlobalPos;
-use horizon_client::{items::ItemStack, maxless::BigInt, save::Level};
+use horizon_client::{
+    items::ItemStack,
+    maxless::{
+        ADDRESS_BYTES, BigInt,
+        compact::{INLINE_BYTES as MAX_BYTES, Prefix},
+    },
+    save::Level,
+};
 use horizon_core::nbt::Tag;
 use serde_json::Value;
 
@@ -11,9 +18,6 @@ const TRACKER: &str = "minecraft:lodestone_tracker";
 const CUSTOM: &str = "minecraft:custom_data";
 const REMOVED_CUSTOM: &str = "!minecraft:custom_data";
 const ADDRESS: &str = "horizon:maxless_lodestone";
-// A bound block always fits the same signed address budget as the frame.
-// Do not expand arbitrarily large modded byte arrays in item model rendering.
-const MAX_BYTES: usize = horizon_client::maxless::ADDRESS_BYTES;
 
 /// Borrow just the level metadata while a player's or mob's stacks are mutable.
 pub(in crate::game) fn origin<'a>(
@@ -44,13 +48,16 @@ impl Binding {
         let mut address = None;
         if let Some(origin) = origin {
             let y = origin + pos[1];
-            if y.bits() > (MAX_BYTES * 8) as u64 {
+            if y.bits() > (ADDRESS_BYTES * 8) as u64 {
                 return None;
             }
-            let bytes = y.to_signed_bytes_be();
-            if bytes.len() > MAX_BYTES {
-                return None;
-            }
+            let value = if let Some(prefix) = Prefix::for_block(&y) {
+                // Carry the same compact reference as F3+C, independent
+                // of the binder's slot and of the eventual receiver.
+                ("ref", Tag::String(prefix.to_string().into()))
+            } else {
+                ("y", Tag::ByteArray(y.to_signed_bytes_be()))
+            };
             // The ordinary GlobalPos crosses the wire with 12 signed Y bits.
             // Its representation depends only on the target, never the binder.
             pos[1] = i32::try_from(&y).ok().map_or_else(
@@ -58,10 +65,7 @@ impl Binding {
                 |local| local.clamp(-2048, 2047),
             );
             dimension = OVERWORLD;
-            address = Some(Tag::compound([
-                ("pos", Tag::IntArray(pos.to_vec())),
-                ("y", Tag::ByteArray(bytes)),
-            ]));
+            address = Some(Tag::compound([("pos", Tag::IntArray(pos.to_vec())), value]));
         }
         Some(Self {
             tracker: Tag::compound([
@@ -133,7 +137,6 @@ fn set_address(stack: &mut ItemStack, value: Option<Tag>) -> bool {
         _ => return false,
     };
     let old = fields.remove(&ADDRESS.into());
-    let other_fields = !fields.is_empty();
     // Removing our last field restores an absent component or its explicit
     // removal patch. An originally present empty compound stays present.
     let previous = match old.as_ref().and_then(|tag| tag.get("created_component")) {
@@ -148,7 +151,6 @@ fn set_address(stack: &mut ItemStack, value: Option<Tag>) -> bool {
     }
     let custom = (!fields.is_empty() || previous == 0).then_some(Tag::Compound(fields));
     if adding
-        && other_fields
         && custom
             .as_ref()
             .is_some_and(|tag| horizon_protocol::buf::check_network_nbt(tag).is_err())
@@ -175,10 +177,18 @@ pub(super) fn local_y(stack: &ItemStack, pos: [i32; 3], origin: &BigInt) -> Opti
     if !matches!(address.get("pos"), Some(Tag::IntArray(p)) if p.as_slice() == pos) {
         return None;
     }
-    let Tag::ByteArray(bytes) = address.get("y")? else {
+    match (address.get("y"), address.get("ref")) {
+        (Some(Tag::ByteArray(bytes)), None) => i32::try_from(projected(bytes, origin)?).ok(),
+        (None, Some(Tag::String(token))) => reference(&token.to_string_lossy())?.project(origin),
+        _ => None,
+    }
+}
+
+fn reference(token: &str) -> Option<Prefix> {
+    if token.contains('.') {
         return None;
-    };
-    i32::try_from(projected(bytes, origin)?).ok()
+    }
+    Some(Prefix::parse(token)?.0)
 }
 
 pub(in crate::game) fn render_target(
@@ -205,6 +215,17 @@ pub(in crate::game) fn render_target(
             .all(|(v, p)| v.as_i64() == Some(i64::from(p)))
     {
         return None;
+    }
+    if let Some(token) = marker.get("ref") {
+        if marker.get("y").is_some() {
+            return None;
+        }
+        let prefix = reference(token.as_str()?)?;
+        // A far compass still supplies the true bearing. Only a target
+        // in the same interval can coincide with the user's block.
+        target.pos[1] = prefix.project(origin).unwrap_or(i32::MAX);
+        target.dimension = dimension.to_owned();
+        return Some(target);
     }
     let bytes = marker.get("y")?.as_array()?;
     if bytes.is_empty() || bytes.len() > MAX_BYTES {
@@ -262,7 +283,14 @@ mod tests {
     #[test]
     fn signed_lodestone_survives_slot_transfer_and_disk_reload() {
         let far = BigInt::from(1) << 207usize;
-        for (source, wire_y) in [(BigInt::ZERO, 80), (far.clone(), 2047), (-far, -2048)] {
+        let beyond = BigInt::from(1) << 87000usize;
+        for (source, wire_y) in [
+            (BigInt::ZERO, 80),
+            (far.clone(), 2047),
+            (-far, -2048),
+            (beyond.clone(), 2047),
+            (-beyond, -2048),
+        ] {
             let receiver = &source + 128;
             let mut stack = ItemStack::new("minecraft:compass", 1);
             let other = horizon_core::nbt::parse_snbt("{kept:[B;1b,-2b]}")
@@ -364,11 +392,20 @@ mod tests {
         assert!(
             Binding::new(
                 OVERWORLD,
-                Some(&(BigInt::from(1) << (8 * MAX_BYTES))),
+                Some(&(BigInt::from(1) << (8 * ADDRESS_BYTES))),
                 [0; 3]
             )
             .is_none()
         );
+        let here = BigInt::from(1u8) << (8 * MAX_BYTES);
+        Binding::new(OVERWORLD, Some(&here), [5, 128, 7])
+            .unwrap()
+            .apply(&mut stack);
+        assert_eq!(local_y(&stack, [5, 2047, 7], &here), Some(128));
+        assert!(local_y(&stack, [5, 2047, 7], &(&here + 65536)).is_none());
+        let tag = address(&stack).unwrap();
+        assert!(tag.get("y").is_none());
+        assert!(matches!(tag.get("ref"),Some(Tag::String(s)) if s.to_string_lossy().len() < 80));
     }
 
     #[test]

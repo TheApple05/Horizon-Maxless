@@ -84,6 +84,71 @@ fn edit(y: i32) -> Tag {
 }
 
 #[test]
+fn a_v6_writer_upgrades_once_and_keeps_its_original_page_checksums() {
+    let dir = create();
+    open(&dir, 0)
+        .write("region", &[((0, 0), BackendRecord::Tag(&column(0, 0)))])
+        .unwrap();
+    let db = connect(&dir.path().join(DIRECTORY).join(FILE)).unwrap();
+    db.execute_batch("DROP INDEX returns_by_digest; ALTER TABLE prefixes DROP COLUMN digest; PRAGMA user_version=6;").unwrap();
+    let pages = || {
+        db.prepare("SELECT payload FROM slabs ORDER BY bottom")
+            .unwrap()
+            .query_map([], |r| r.get::<_, Vec<u8>>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+    };
+    let data = pages();
+    assert!(!data.is_empty());
+    let version = || {
+        db.query_row("PRAGMA user_version", [], |r| r.get::<_, i32>(0))
+            .unwrap()
+    };
+    Store::verify_world(dir.path(), 0, &test_window(BigInt::ZERO)).unwrap();
+    assert!(Store::verify_world(dir.path(), 1, &test_window(BigInt::ZERO)).is_err());
+    assert_eq!(version(), 6);
+    for _ in 0..2 {
+        assert!(open(&dir, 0).read_tag("region", 0, 0).unwrap().is_some());
+        assert_eq!(version(), FORMAT);
+        assert_eq!(pages(), data);
+    }
+}
+
+#[test]
+fn compact_returns_cover_both_sides_of_a_page_and_fail_closed_on_corruption() {
+    use crate::maxless::compact::Prefix;
+    let h = BigInt::from(1u8) << 110000usize;
+    let dir = create();
+    for origin in [&h - 416_i32, -&h - 416_i32, h.clone(), -h] {
+        let store = open(&dir, origin.clone());
+        for dy in [BOTTOM, -1, 0, 400, TOP - 1] {
+            let y = &origin + dy;
+            let token = Prefix::for_block(&y).unwrap();
+            let (address, part) = Prefix::parse(&format!("{token}.125")).unwrap();
+            assert_eq!(part, 0.125);
+            assert_eq!(store.return_block(&address).unwrap(), y);
+            let mut wrong = address;
+            wrong.digest[7] ^= 1;
+            assert!(store.return_block(&wrong).is_err());
+        }
+    }
+    let y = BigInt::from(1u8) << 110000usize;
+    let token = Prefix::for_block(&y).unwrap();
+    let store = open(&dir, 0);
+    assert_eq!(store.return_block(&token).unwrap(), y);
+    let other = create();
+    assert!(open(&other, 0).return_block(&token).is_err());
+    let db = connect(&dir.path().join(DIRECTORY).join(FILE)).unwrap();
+    db.execute(
+        "UPDATE prefixes SET crc=(crc+1)%4294967296 WHERE digest=?1",
+        [token.digest],
+    )
+    .unwrap();
+    assert!(store.return_block(&token).is_err());
+}
+
+#[test]
 fn loading_requires_the_original_database_and_supported_format() {
     let dir = tempfile::tempdir().unwrap();
     let attempt = || Store::with_generator(dir.path(), BigInt::ZERO, empty_column);
@@ -851,12 +916,12 @@ fn partial_deletion_rejects_corrupt_neighbor_without_rolling_forward() {
 }
 
 #[test]
-fn signed_prefixes_are_injective_at_the_inline_boundary_and_storage_edges() {
+fn signed_prefixes_are_injective_at_the_inline_and_former_storage_boundaries() {
     use std::collections::BTreeMap;
     let dir = create();
     let mut by_key = BTreeMap::new();
     let mut by_height = BTreeMap::new();
-    let edge = BigInt::from(1u8) << (crate::maxless::ADDRESS_BYTES * 8 - 1);
+    let edge = BigInt::from(1u8) << (4090 * 8 - 1_usize);
     let inline = BigInt::from(1u8) << 255usize;
     for base in [
         BigInt::ZERO,

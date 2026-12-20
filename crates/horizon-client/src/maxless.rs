@@ -7,6 +7,7 @@ pub use num_bigint::BigInt;
 use num_traits::ToPrimitive;
 
 pub mod commands;
+pub mod compact;
 pub mod placement;
 mod returns;
 pub use returns::return_preview;
@@ -49,10 +50,13 @@ pub fn covers(y: f64) -> bool {
     (f64::from(SHAPE.min_y)..f64::from(SHAPE.max_y())).contains(&y)
 }
 
-/// Decimal decoder budget. A carry out of the text range moves to signed bytes.
-pub const MAX_WIRE_DIGITS: usize = horizon_protocol::packets::custom_payload::MAXLESS_WIRE_DIGITS;
+/// Ordinary NBT decimal decoder budget. Signed addresses can carry past it.
+pub const MAX_WIRE_DIGITS: usize = 8192;
 pub(crate) const INPUT_DIGITS: usize = MAX_WIRE_DIGITS / 2;
-pub use horizon_protocol::packets::custom_payload::MAXLESS_SIGNED_BYTES as ADDRESS_BYTES;
+/// Charge two independently addressed locations (player and last death)
+/// to one native NBT heap allowance. This limits work on untrusted data
+/// independent of the number and size of the transport parts.
+pub const ADDRESS_BYTES: usize = horizon_core::nbt::NETWORK_NBT_QUOTA as usize / 2;
 
 /// Keep common addresses in the existing human-readable format. At the text
 /// boundary, switch to the same minimal signed bytes used by slab keys. The
@@ -72,27 +76,35 @@ pub fn encode_y(y: &BigInt) -> Tag {
     }
 }
 
-fn read_binary(bytes: &[u8]) -> Result<BigInt> {
+pub(crate) fn signed_value(bytes: &[u8]) -> Result<BigInt> {
     if bytes.is_empty() || bytes.len() > ADDRESS_BYTES {
         return Err("Invalid Maxless address length".into());
     }
-    let y = BigInt::from_signed_bytes_be(bytes);
-    if !binary_address(&y) || y.to_signed_bytes_be() != bytes {
+    // Reject sign extension before allocating the magnitude.
+    if let [first, next, ..] = bytes
+        && ((*first == 0 && *next < 128) || (*first == 255 && *next >= 128))
+    {
         return Err("Noncanonical Maxless address".into());
     }
-    Ok(y)
+    Ok(BigInt::from_signed_bytes_be(bytes))
 }
 
 pub fn decode_y(tag: &Tag) -> Result<BigInt> {
     match tag {
-        Tag::ByteArray(bytes) => read_binary(bytes),
+        Tag::ByteArray(bytes) => {
+            let y = signed_value(bytes)?;
+            if !binary_address(&y) {
+                return Err("Expected a decimal Maxless address".into());
+            }
+            Ok(y)
+        }
         Tag::String(s) => read_block_y(&s.to_string_lossy()),
         _ => Err("Missing Maxless address".into()),
     }
 }
 
 /// The first and last aligned origins whose *whole* window fits the
-/// signed storage and transport format. Ordinary positions are far enough
+/// address allocation budget. Ordinary positions are far enough
 /// from either end to skip constructing or comparing these integers.
 fn storage_edges(near: &BigInt) -> Option<&'static (BigInt, BigInt)> {
     use std::sync::LazyLock;
@@ -114,7 +126,7 @@ pub fn check_frame(origin: &BigInt) -> Result<()> {
     if let Some((low, high)) = storage_edges(origin)
         && (origin < low || origin > high)
     {
-        return Err("Maxless position exceeds the signed address payload budget".into());
+        return Err("Maxless position exceeds the address allocation budget".into());
     }
     if origin % SLAB_HEIGHT != BigInt::ZERO {
         return Err("Misaligned Maxless origin".into());
@@ -124,12 +136,6 @@ pub fn check_frame(origin: &BigInt) -> Result<()> {
 
 pub fn decode_origin(tag: &Tag) -> Result<BigInt> {
     let y = decode_y(tag)?;
-    check_frame(&y)?;
-    Ok(y)
-}
-
-pub(crate) fn read_binary_origin(bytes: &[u8]) -> Result<BigInt> {
-    let y = read_binary(bytes)?;
     check_frame(&y)?;
     Ok(y)
 }
@@ -294,7 +300,7 @@ impl Window {
         let local = (y - &origin)
             .to_i32()
             .filter(|&v| SHAPE.contains_y(v))
-            .ok_or("Maxless position exceeds the signed address payload budget")?;
+            .ok_or("Maxless position exceeds the address allocation budget")?;
         Ok((origin, local))
     }
 
@@ -378,7 +384,7 @@ impl Window {
         {
             return Some(f64::from(edge) - 2.0);
         }
-        // A custom starting save can be at the signed transport limit.
+        // A custom starting save can exhaust the address allocation budget.
         // Reject outward motion there like any other position correction,
         // before a writer transfer. The player can always turn back.
         if !covers(local)
@@ -505,7 +511,10 @@ pub fn global_y(origin: &BigInt, local: f64, decimals: usize) -> String {
         return local.to_string();
     }
     if decimals == 0 {
-        return (origin + local.floor() as i64).to_string();
+        return compact::block(&(origin + local.floor() as i64));
+    }
+    if let Some(short) = compact::position(origin, local, decimals) {
+        return short;
     }
     let digits = decimals.min(12);
     let scale = 10_i64.pow(digits as u32);

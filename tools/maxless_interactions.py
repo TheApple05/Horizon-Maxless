@@ -563,6 +563,112 @@ def far_terrain(launch, settle, record, capture):
         call("save")
 
 
+def vertical_view(launch, settle, record, capture):
+    """Find and remove a saved platform visible only across an inactive window."""
+    from PIL import Image
+
+    base = (1 << 207) + 2048
+
+    def cmd(line, ticks=7):
+        call("command", line)
+        call("wait", ticks)
+
+    def photo(name, y, pitch, *, visible=False, outer=True):
+        cmd(f"tp @s 0.5 {y} 0.5 0 {pitch}", 20)
+        p = settle(call)["player"]
+        assert Decimal(p["global_y"]) == y
+        origin = int(p["origin_y"])
+        t = time.monotonic()
+        while True:
+            call("wait", 10)
+            lod = call("status")["lod"]
+            v = lod.get("vertical")
+            if not lod["distance"] or (
+                lod["target_tiles"] > 0
+                and lod["sampled_target_tiles"] >= lod["target_tiles"]
+                and (not outer or (v and v["target"] and v["ready"] == v["target"]))
+            ):
+                break
+            if time.monotonic() - t > 110:
+                raise RuntimeError(lod)
+        call("wait", 26)
+        lod = call("status")["lod"]
+        v = lod.get("vertical")
+        with Image.open(capture(call, name)) as im:
+            colors = im.convert("RGB").getcolors(maxcolors=im.width * im.height)
+            red = sum(n for n, (r, g, b) in colors if r > g + 17 and r > b + 3)
+            green = sum(n for n, (r, g, b) in colors if g > r + 44 and g > b + 15)
+        record(
+            name,
+            origin=p["origin_y"],
+            local_min=origin - base - 192,
+            local_top=origin - base + 448,
+            y=p["global_y"],
+            red=red,
+            green=green,
+            elapsed=round(time.monotonic() - t, 3),
+            stats=lod,
+        )
+        if outer:
+            assert v and v["ready"] == v["target"] and 0 < v["target"] <= 502
+            assert not v["pending"] and not v["failed"]
+        else:
+            assert v is None or v["resident_quads"] == 0
+        if name in ("above", "below", "returned", "published", "removed"):
+            assert origin - base - 192 > 2 or origin - base + 448 <= 0
+        if name == "mainland":
+            assert v["resident_quads"] > 0
+        elif visible:
+            assert red > 90 and green > 20, (name, red, green)
+        else:
+            assert red < 10 and green < 10, (name, red, green)
+
+    with launch("vertical", "--maxless", "--maxless-spacing", "4096") as (call, _, _):
+        for line in [
+            "gamemode spectator",
+            "time set 4700",
+            "gamerule advance_time false",
+            "weather clear",
+            "effect give @s night_vision 1000 0 true",
+        ]:
+            cmd(line)
+        call("key", "f1", "tap")
+        call("lod-distance", 0)
+        cmd(f"tp @s 0.5 {base + 48} 0.5 0 90", 35)
+        local = base - int(settle(call)["player"]["origin_y"])
+        cmd(f"fill -32 {base} -32 31 {base + 2} 31 red_concrete")
+        cmd(f"fill -16 {base} -16 15 {base + 2} 15 emerald_block")
+        for x, material in [(21, "red_concrete"), (2, "emerald_block")]:
+            assert call("block", x, local, 0)["block"] == "minecraft:" + material
+        call("save")
+        photo("deck", base + 161, 90, outer=False)
+        call("lod-distance", 40)
+        photo("above", base + 390, 90, visible=True)
+        photo("swapped", base + 4486, 90)
+        photo("below", base - 390, -90, visible=True)
+        photo("returned", base + 390, 90, visible=True)
+        photo("mainland", 560, 75)
+        photo("close", base + 161, 90, visible=True)
+        cmd(f"fill -32 {base} -32 31 {base + 2} 31 air", 16)
+        call("save")
+        photo("removed", base + 390, 90)
+        # Restore it, then publish only to loopback. The same integrated
+        # world should retain its own surfaces and retire the solo view.
+        cmd(f"tp @s 0.5 {base + 48} 0.5 0 90", 35)
+        settle(call)
+        cmd(f"fill -32 {base} -32 31 {base + 2} 31 red_concrete")
+        cmd(f"fill -16 {base} -16 15 {base + 2} 15 emerald_block")
+        call("save")
+        photo("repaired", base + 390, 90, visible=True)
+        assert 0 < call("lan", "open", 0, "commands")["port"] < 65536
+        call("wait", 30)
+        photo("published", base + 390, 90, outer=False)
+        call("lod-distance", 0)
+        call("wait", 15)
+        assert "vertical" not in call("status")["lod"]
+        call("save")
+
+
 def exact_return(launch, settle, record, capture):
     """Use the in-game chat path without reading or writing the desktop clipboard."""
 
@@ -584,7 +690,7 @@ def exact_return(launch, settle, record, capture):
         state = call("status")
         return (state["dimension"], state["player"]["position"], state["player"].get("global_y"))
 
-    def stage(value, label):
+    def stage(value, label, compact=False):
         before = pose()
         key("t")
         call("wait", 3)
@@ -595,17 +701,26 @@ def exact_return(launch, settle, record, capture):
             chord("ctrl", "v")
         call("wait", 6)
         assert pose() == before, "Pasting must never dispatch a command"
+        screen = call("screen")
+        if compact:
+            assert " #" in screen["chat_input"] and not screen.get("chat_paste_preview")
+        else:
+            assert screen["chat_input"] == "" and screen.get("chat_paste_preview")
+            assert not screen.get("chat_suggestions")
         if label:
             capture(call, label)
         return before
 
-    def copy_here(y):
+    def copy_here(y, compact=False):
         assert call("status")["debug"].get("private_clipboard") is True
         chord("f3", "c")
         call("wait", 5)
         text = call("status")["debug"]["clipboard"]
         assert text.startswith("/execute in minecraft:overworld run tp @s ")
-        assert Decimal(text.split()[7]) == Decimal(y)
+        if compact:
+            assert text.split()[7].startswith("#") and len(text) < 256
+        else:
+            assert Decimal(text.split()[7]) == Decimal(y)
         return text
 
     def arrived(label, y, z, yaw=90.0, pitch=-30.0):
@@ -639,6 +754,7 @@ def exact_return(launch, settle, record, capture):
         (str(Decimal(10**4096)) + ".12500", "carry", "emerald_block"),
         (str(Decimal(edge - 1)) + ".12500", "upper", "gold_block"),
         (str(Decimal(-edge + 1)) + ".87500", "lower", "iron_block"),
+        ("197381" * 3400 + ".12500", "multipart", "diamond_block"),
     ]
     with launch("waypoints", "--maxless") as (call, _, _):
         assert call("status")["debug"].get("private_clipboard") is True
@@ -670,16 +786,56 @@ def exact_return(launch, settle, record, capture):
             stage(visit(goal), "upper-preview" if label == "upper" else None)
             key("enter")
             arrived(label, goal, 0.5)
-            # Keep both markers inside the very first/last addressable section.
+            # The two markers beside the former endpoints occupy independent sections.
             command(f"setblock ~2 ~ ~ {material}")
             copy_here(goal)
             command("tp @s 0.5 100 0.5", 25)
             stage(None, None)
             key("enter")
             arrived(label + "-copied", goal, 0.5)
+
+        # This exact 32,511-digit input fits the command transport and
+        # resolves to the compact region of the F3+C address space.
+        extreme = 10**32511
+        addresses = {}
+
+        def confirm(sign, label):
+            call("wait", 30)
+            p = settle(call)["player"]
+            origin = int(p["origin_hex"], 16)
+            expected = extreme - 1 if sign > 0 else -extreme
+            assert origin + math.floor(p["position"][1]) == expected
+            assert p["position"][1] % 1 == 0.125
+            assert p["global_y"].startswith("#")
+            record(
+                label,
+                sign=sign,
+                bits=origin.bit_length(),
+                position=p["position"],
+                address=p["global_y"],
+            )
+
+        for sign in (1, -1):
+            text = "9" * 32511 + ".12500" if sign > 0 else "-" + "9" * 32511 + ".87500"
+            stage(visit(text), None)
+            key("enter")
+            confirm(sign, "compact-arrival")
+            command(f"setblock ~2 ~ ~ {'gold_block' if sign > 0 else 'iron_block'}")
+            addresses[sign] = copy_here(text, compact=True)
+            command("tp @s 0.5 100 0.5", 25)
+            stage(None, "short-address" if sign > 0 else None, compact=True)
+            key("enter")
+            confirm(sign, "compact-copied")
         call("save", timeout=120)
     with launch("verify") as (call, _, _):
-        arrived("resume", wide[-1][0], 0.5)
+        confirm(-1, "compact-resume")
+        for sign in (1, -1):
+            stage(addresses[sign], None, compact=True)
+            key("enter")
+            confirm(sign, "compact-revisit")
+            here = math.floor(call("status")["player"]["position"][1])
+            expected = "gold_block" if sign > 0 else "iron_block"
+            assert call("block", 2, here, 0)["block"] == "minecraft:" + expected
         for goal, label, material in reversed(wide):
             stage(visit(goal), None)
             key("enter")
@@ -690,6 +846,7 @@ def exact_return(launch, settle, record, capture):
 
 CHECKS = {
     "exact-return": exact_return,
+    "vertical-view": vertical_view,
     "far-terrain": far_terrain,
     "boosts": boosts,
     "waterfall": waterfall,

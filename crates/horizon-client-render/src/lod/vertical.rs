@@ -487,7 +487,8 @@ mod tests {
         let columns = std::array::from_fn(|i| {
             let mut column = Column::default();
             if i % CELLS >= 8 {
-                column.spans.extend([span(-183), span(433)]);
+                column.spans.push(span(-183));
+                column.spans.push(span(433));
             }
             column
         });

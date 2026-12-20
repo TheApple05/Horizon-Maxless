@@ -3007,12 +3007,18 @@ fn maxless_recovery_compass_follows_rebases_and_loses_distant_targets() {
         };
         game.enter_remote_dimension(&spawn, false, Reason::Other);
         game.remote.as_mut().unwrap().logged_in = true;
-        game.receive_maxless_origin(b"\x000").unwrap();
+        assert!(!game.remote.as_ref().unwrap().maxless_seen);
+        game.receive_maxless_origin(&[0, 0, 0, 0, 0, 0]).unwrap();
+        assert!(game.remote.as_ref().unwrap().maxless_seen);
         for (teleport, marker, expected) in [
-            (1, b"\x01128".as_slice(), Some([1, -28, -3])),
-            (2, b"\x02256".as_slice(), Some([1, -156, -3])),
-            (3, b"\x02384".as_slice(), None),
-            (4, b"\x020".as_slice(), Some([1, 100, -3])),
+            (
+                1,
+                &[1, 0, 0, 0, 1, 255, 255, 255, 128, 172, 97, 145, 223][..],
+                Some([1, -28, -3]),
+            ),
+            (2, &[2, 0, 0, 0, 2, 1, 0][..], Some([1, -156, -3])),
+            (3, &[2, 0, 0, 0, 3, 1, 128][..], None),
+            (4, &[2, 0, 0, 0, 4, 0][..], Some([1, 100, -3])),
         ] {
             game.receive_maxless_origin(marker).unwrap();
             game.apply_packet(C::PlayerPosition(play::PlayerPosition {
@@ -3027,8 +3033,29 @@ fn maxless_recovery_compass_follows_rebases_and_loses_distant_targets() {
             let target = game.player_owner(None).last_death_location;
             assert_eq!(target.map(|d| d.pos), expected);
         }
+        // A missed or interleaved movement cannot silently apply its
+        // address to an unrelated teleport, even if that position is valid.
+        game.receive_maxless_origin(&[2, 0, 0, 0, 5, 1, 128])
+            .unwrap();
+        assert!(
+            game.apply_packet(C::PlayerPosition(play::PlayerPosition {
+                teleport: 6,
+                position: [0.5, 80.0, 0.5],
+                delta: [0.0; 3],
+                yaw: 0.0,
+                pitch: 0.0,
+                relatives: 0,
+            }))
+            .is_err()
+        );
+        assert_eq!(
+            game.remote.as_ref().unwrap().maxless_origin.as_ref(),
+            Some(&horizon_client::maxless::BigInt::ZERO)
+        );
+        assert!(game.remote.as_ref().unwrap().maxless_pending.is_some());
         spawn.last_death = None;
         game.enter_remote_dimension(&spawn, true, Reason::Other);
+        assert!(game.remote.as_ref().unwrap().maxless_pending.is_none());
         assert!(game.player_owner(None).last_death_location.is_none());
     });
 }
@@ -3056,11 +3083,12 @@ fn maxless_recovery_compass_finds_an_unreachable_login_marker_after_travel() {
         packet(
             MAXLESS_DEATH_CHANNEL,
             &[
-                0, 1, 0, 0, 0, 1, 0, 0, 0, 100, 255, 255, 255, 253, 0, 252, 0,
+                0, 0, 0, 0, 8, 210, 2, 239, 141, 0, 0, 0, 1, 0, 0, 0, 100, 255, 255, 255, 253, 252,
+                0,
             ],
         )
     };
-    let join = || packet(MAXLESS_ORIGIN_CHANNEL, b"\x000");
+    let join = || packet(MAXLESS_ORIGIN_CHANNEL, &[0, 0, 0, 0, 8, 0]);
     with_client_game(|game| {
         let (client, _server) = Pipe::pair();
         game.connect_local(client, "CompassLogin").unwrap();
@@ -3076,13 +3104,13 @@ fn maxless_recovery_compass_finds_an_unreachable_login_marker_after_travel() {
             Some(&serde_json::Value::Null)
         );
         for (teleport, origin, expected) in [
-            (1, "-1024", Some([1, 100, -3])),
-            (2, "-896", Some([1, -28, -3])),
-            (3, "0", None),
+            (1_i32, &[252, 0][..], Some([1, 100, -3])),
+            (2, &[252, 128][..], Some([1, -28, -3])),
+            (3, &[0][..], None),
         ] {
             game.apply_packet(packet(
                 MAXLESS_ORIGIN_CHANNEL,
-                format!("\x02{origin}").as_bytes(),
+                &[&[2][..], &teleport.to_be_bytes(), origin].concat(),
             ))
             .unwrap();
             game.apply_packet(C::PlayerPosition(PlayerPosition {
