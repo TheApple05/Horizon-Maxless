@@ -240,6 +240,94 @@ def check_cruise(call, sample, settle, capture, record, measure, process):
     record("cruise-finished", recovered_marker=True)
 
 
+def check_survival(call, sample, settle, capture, record):
+    """Mine, climb and take fall damage with ordinary survival movement."""
+
+    def command(text, ticks=4):
+        call("command", text)
+        call("wait", ticks)
+
+    def at(y):
+        player = call("status")["player"]
+        assert abs(Decimal(player["global_y"]) - y) < Decimal("0.001"), player
+        return int(player["origin_y"])
+
+    command("effect give @s night_vision 900 0 true")
+    bottom = -(2**64)
+    command("gamemode spectator")
+    command(f"tp @s 0.5 {bottom + 100} 0.5", 22)
+    settle(call)
+    assert at(bottom + 100) == bottom
+    command(f"fill -2 {bottom + 25} -2 2 {bottom + 41} 2 air")
+    command(f"fill -2 {bottom + 25} -2 2 {bottom + 25} 2 smooth_stone")
+    command(f"fill 0 {bottom + 26} 0 0 {bottom + 34} 0 stone")
+    command(f"tp @s 0.5 {bottom + 35} 0.5 0 90")
+    command("gamemode survival", 12)
+    command("give @s diamond_pickaxe", 8)
+    call("select", "diamond_pickaxe")
+    blocks = []
+    for y in range(bottom + 34, bottom + 27, -1):
+        origin = at(y + 1)
+        local = y - origin
+        assert call("block", 0, local, 0)["block"] == "minecraft:stone"
+        outcome = call("break", 0, local, 0, "--timeout", 8)
+        call("wait", 14)
+        after = at(y)
+        assert call("block", 0, y - after, 0)["block"] == "minecraft:air"
+        blocks.append({"broken_at": y, "origin": after, "drops": outcome["drops"]})
+    assert blocks[0]["origin"] == bottom and blocks[-1]["origin"] == bottom - 128
+    assert call("status")["player"]["on_ground"]
+    record("survival-shaft", blocks=blocks)
+    capture(call, "shaft")
+
+    # Compare the same unprotected drop inside one window and across its edge.
+    falls = []
+    for top in (115, 35):
+        command("gamemode spectator")
+        command("tp @s 0.5 100 0.5", 20)
+        command(f"fill -2 {top - 10} -2 2 {top + 4} 2 air")
+        command(f"fill -2 {top - 10} -2 2 {top - 10} 2 stone")
+        command(f"tp @s 0.5 {top} 0.5")
+        command("effect give @s instant_health 1 6 true", 8)
+        assert at(top) == 0
+        command("gamemode survival")
+        trace = sample(f"drop-{top}", 18)
+        landed = trace[-1]
+        assert abs(landed["y"] - (top - 9)) < 0.001 and landed["ground"], landed
+        # Damage can arrive a tick after the feet hit the ground. Measure
+        # the minimum before natural regeneration, which uses saturation.
+        assert trace[0]["hp"] == 20
+        hurt = min(row["hp"] for row in trace if row["ground"])
+        falls.append({"top": top, "hp": hurt, "origin": landed["origin"]})
+    record("fall-damage", drops=falls)
+    assert falls[0]["origin"] == 0 and falls[1]["origin"] == -128
+    assert falls[0]["hp"] == falls[1]["hp"] == 14, falls
+
+    # The attached ladder is above Y=2^64. Measure only
+    # the delta in floating point and keep the origin as an integer.
+    base = 2**64
+    command("gamemode spectator")
+    command(f"tp @s 0.5 {base + 100} 0.5", 28)
+    settle(call)
+    assert at(base + 100) == base
+    command(f"fill -2 {base + 219} -2 2 {base + 247} 2 air")
+    command(f"fill -2 {base + 219} -2 2 {base + 219} 2 smooth_stone")
+    command(f"fill 0 {base + 220} 1 0 {base + 245} 1 oak_planks")
+    command(f"fill 0 {base + 220} 0 0 {base + 245} 0 ladder[facing=north]")
+    command(f"tp @s 0.5 {base + 220} 0.38 0 -25", 10)
+    command("gamemode survival", 8)
+    assert call("block", 0, 225, 0)["block"] == "minecraft:ladder"
+    call("key", "w", "down")
+    try:
+        climb = sample("climb", 38, base)
+    finally:
+        call("key", "w", "up")
+    record("ladder", base_y=str(base), start=climb[0], finish=climb[-1])
+    capture(call, "ladder")
+    assert climb[0]["origin"] == base and climb[-1]["origin"] == base + 128
+    assert climb[-1]["y"] > 228 and climb[-1]["hp"] >= climb[0]["hp"]
+
+
 def check_stall(call, sample, settle, record, game):
     """Delay only this world's outgoing SQLite transaction during flight."""
     for command in (
@@ -367,7 +455,9 @@ def run(args):
     game = out / "game"
     game.mkdir()
     fps = (
-        "maxFps:30\n" if args.mode in ("motion", "bounded", "cruise", "checkpoint", "stall") else ""
+        "maxFps:30\n"
+        if args.mode in ("motion", "bounded", "cruise", "checkpoint", "stall", "survival")
+        else ""
     )
     (game / "options.txt").write_text(f"version:5023\ntutorialStep:none\n{fps}", encoding="utf8")
     report = {"mode": args.mode, "seed": args.seed, "distance": args.distance, "observations": []}
@@ -434,7 +524,7 @@ def run(args):
                     raise RuntimeError(f"{words}: {answer}")
                 return answer
 
-            def sample(label, count):
+            def sample(label, count, base=0):
                 lines = ["status"] + ["wait 1", "status"] * count
                 response = subprocess.run(
                     [ctl, "--socket", endpoint, "script"],
@@ -456,7 +546,7 @@ def run(args):
                         trace.append(
                             {
                                 "tick": state["ticks"],
-                                "y": float(player["global_y"]),
+                                "y": float(Decimal(player["global_y"]) - base),
                                 "origin": int(player["origin_y"]),
                                 "vy": round(player["velocity"][1], 5),
                                 "ground": player["on_ground"],
@@ -492,6 +582,7 @@ def run(args):
                     "cruise",
                     "checkpoint",
                     "stall",
+                    "survival",
                 ):
                     assert "global_y" not in status["player"]
                 else:
@@ -607,7 +698,8 @@ def run(args):
         return check_checkpoint(launch, settle, interrupt, record)
     options = (
         ["--maxless"]
-        if args.mode in ("maxless", "motion", "bounded", "cruise", "checkpoint", "stall")
+        if args.mode
+        in ("maxless", "motion", "bounded", "cruise", "checkpoint", "stall", "survival")
         else []
     )
     if args.mode == "motion":
@@ -623,6 +715,9 @@ def run(args):
         call("wait", 25)
         if args.mode == "bounded":
             check_limits(call, settle, capture, record)
+            return
+        if args.mode == "survival":
+            check_survival(call, sample, settle, capture, record)
             return
         if args.mode == "stall":
             check_stall(call, sample, settle, record, game)
@@ -840,6 +935,7 @@ def main():
             "cruise",
             "checkpoint",
             "stall",
+            "survival",
         ],
         help="checkpoint abruptly stops its own isolated child after two vertical handoffs",
         required=True,
