@@ -8134,7 +8134,7 @@ fn decode_lod_surfaces(
     let Tag::List(sections) = root.tag.get("sections")? else {
         return None;
     };
-    decode_lod_sections(sections, assets, biomes, layout, sky_light)
+    decode_lod_sections(sections, assets, biomes, layout, sky_light, None)
 }
 
 pub(crate) fn decode_lod_sections(
@@ -8143,6 +8143,7 @@ pub(crate) fn decode_lod_sections(
     biomes: &Biomes,
     layout: ColumnLayout,
     sky_light: bool,
+    maxless: Option<(crate::maxless::terrain::FarSky, &crate::light::LightTables)>,
 ) -> Option<LodSurfaces> {
     let water_state = assets.registry.default_state("minecraft:water");
     let mut sections: Vec<_> = sections
@@ -8262,6 +8263,13 @@ pub(crate) fn decode_lod_sections(
                         let light = light.as_deref().map_or(uniform, |light| {
                             lod_face_light(light, x, (height - 1 - layout.min_y()) as usize, z)
                         });
+                        let light = if let Some((sky, tables)) = maxless {
+                            let block =
+                                (light & 0xff00).max(u16::from(tables.emission(state.0)) << 12);
+                            block | (light & 0xff).min(sky.light(height - 1))
+                        } else {
+                            light
+                        };
                         let min = (height - 1) as i16;
                         let max = height as i16;
                         if let Some(previous) = column.spans.last_mut()

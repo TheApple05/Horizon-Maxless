@@ -4,6 +4,7 @@
 mod canopy;
 mod caves;
 mod daylight;
+pub(crate) use daylight::FarSky;
 pub(super) use daylight::sky_grid;
 mod features;
 mod handoff;
@@ -128,6 +129,7 @@ pub struct Terrain {
     mat: Materials,
     biomes: BiomeIds,
     daylight: daylight::Daylight,
+    pub(super) far_sky: FarSky,
 }
 
 struct Deposits {
@@ -375,6 +377,7 @@ impl Terrain {
             mat,
             biomes,
             daylight: daylight::Daylight::default(),
+            far_sky: FarSky::new(origin, zero, settings.spacing as i32, ceiling),
         }
     }
 
@@ -1054,13 +1057,13 @@ impl Terrain {
             };
             let lit = ground.top - 2;
             if block == Block::Lava {
-                emit(low, high, 0xff);
+                emit(low, high, 0xf000 | self.far_sky.light(low));
             } else {
                 if low < lit {
                     emit(low, high.min(lit - 1), 0);
                 }
                 if high >= lit {
-                    emit(low.max(lit), high, 0xf0);
+                    self.far_sky.surface(low.max(lit), high, emit);
                 }
             }
             if block == Block::Water {

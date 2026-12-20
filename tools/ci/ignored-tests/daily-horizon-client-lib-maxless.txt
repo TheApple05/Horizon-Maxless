@@ -1,3 +1,4 @@
+horizon-client-lib maxless::storage::native_tests::deep_saved_tiles_use_their_own_sky_and_keep_luminous_blocks lib daily resources
 horizon-client-lib maxless::storage::native_tests::live_upper_roof_overrides_saved_sky_until_removal_is_durable lib daily resources
 horizon-client-lib maxless::terrain::materials::registry_tests::generated_palette_transmits_exactly_the_native_skylight_edges lib daily resources
 horizon-client-lib mobs::spawn_rules::underwater_sky_tests::maxless_spawns_follow_the_sea_and_slime_cutoffs_across_shifts lib daily resources

@@ -513,6 +513,7 @@ impl SaveDir {
                     biomes,
                     self.shape.column(),
                     self.shape.sky_light,
+                    self.maxless_store().and_then(|store| store.far_light()),
                 )
                 .map(Some)
                 .ok_or(Unread);

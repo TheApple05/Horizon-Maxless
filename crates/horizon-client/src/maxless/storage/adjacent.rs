@@ -323,6 +323,9 @@ impl Source {
                     &self.biomes,
                     SHAPE.column(),
                     SHAPE.sky_light,
+                    store
+                        .far_light()
+                        .map(|(_, tables)| (self.terrain.far_sky, tables)),
                 )
                 .ok_or("invalid adjacent Maxless section palette")?;
                 for row in 0..cells {

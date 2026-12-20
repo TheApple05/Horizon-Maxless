@@ -200,6 +200,92 @@ fn a_mined_out_section_stays_air_and_missing_sections_get_their_new_terrain() {
 }
 
 #[test]
+#[ignore = "daily"]
+fn deep_saved_tiles_use_their_own_sky_and_keep_luminous_blocks() {
+    let path = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
+    let assets = Arc::new(crate::assets::Assets::load(&path).unwrap());
+    let registry = assets.registry;
+    let facts = crate::blocks::BlockFacts::load(&path, registry).unwrap();
+    let tables = Arc::new(LightTables::load(&path, registry, &facts).unwrap());
+    let (_, biomes) = resources();
+    let root = tempfile::tempdir().unwrap();
+    let low = test_window((-640).into());
+    let high = Window {
+        origin: 0.into(),
+        ..low.clone()
+    };
+    Store::create(root.path(), 147, &low).unwrap();
+    let open = |window: &Window| {
+        let terrain = Terrain::new(
+            147,
+            window.origin.clone(),
+            registry,
+            &biomes,
+            &window.settings,
+        )
+        .unwrap();
+        let store = Store::open(
+            root.path(),
+            147,
+            window,
+            Arc::new(terrain),
+            tables.clone(),
+            assets.properties.clone(),
+        )
+        .unwrap();
+        Arc::new(save::SaveDir::with_backend(
+            window.auxiliary_dir(root.path()),
+            SHAPE,
+            Arc::new(store),
+        ))
+    };
+    let mut column = empty_column(0, 0);
+    let stone = registry.default_state("minecraft:stone").unwrap().0;
+    let glow = registry.default_state("minecraft:glowstone").unwrap().0;
+    for x in 0..16 {
+        for z in 0..16 {
+            column.set(x, 16, z, if x < 8 { stone } else { glow });
+        }
+    }
+    let context = BackendContext {
+        registry,
+        biomes: &biomes,
+        tables: None,
+        shape: SHAPE,
+    };
+    let below = open(&low);
+    below
+        .maxless_store()
+        .unwrap()
+        .write(
+            "region",
+            &[((0, 0), BackendRecord::Chunk(&column, context, None))],
+        )
+        .unwrap();
+    // No saved transient light. The platform is at Y -624, well below
+    // the lowest natural sky. The owner above has a sky at its local 16.
+    let sample = |column: &crate::lod::Column| {
+        let span = column
+            .spans
+            .iter()
+            .find(|s| s.min <= 16 && 16 < s.max)
+            .unwrap();
+        (span.state.0, span.light)
+    };
+    let own = below.lod_surfaces(0, 0, &assets, &biomes).unwrap();
+    assert_eq!(sample(&own[0]), (stone, 0));
+    assert_eq!(sample(&own[8]), (glow, 0xf000));
+    drop(below);
+    let above = open(&high);
+    let source = above
+        .adjacent_lod(&high, 147, -640, -192..448, assets.clone(), biomes.clone())
+        .unwrap();
+    let grid = source.sampler().grid(0, 0, 4, 16);
+    assert_eq!(sample(&grid[0]), (stone, 0));
+    assert_eq!(sample(&grid[2]), (glow, 0xf000));
+}
+
+#[test]
 fn maxless_far_tiles_keep_pending_edits_and_mined_air_across_a_shift() {
     use crate::streaming::{ChunkGenerator, Proto};
     use horizon_world::registry::BlockStateId;

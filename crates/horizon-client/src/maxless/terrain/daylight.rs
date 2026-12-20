@@ -30,6 +30,58 @@ pub(crate) fn sky_grid(origin: &BigInt, spacing: i32) -> (i32, i32) {
     (zero + LOWEST_SUN, plane)
 }
 
+/// Limits the sky component of the coarse mesh. A configured bedrock sheet
+/// seals every column up to the next source. Even empty air loses one level
+/// per block beyond the last direct source. A face can use an adjacent cell.
+#[derive(Clone, Copy)]
+pub(crate) struct FarSky {
+    floor: i32,
+    top: i32,
+}
+
+impl FarSky {
+    pub(super) fn new(origin: &BigInt, zero: i32, spacing: i32, ceiling: i32) -> Self {
+        let top = if ceiling <= zero + FIRST_ISLAND + spacing / 2 {
+            // The mainland shares the first sky. Even that sky is sealed.
+            MIN - 16
+        } else if ceiling > MAX + spacing {
+            // Common case, including unlimited worlds. No large remainder.
+            MAX
+        } else {
+            // A cap on a source plane blocks that source too. Work from
+            // the local grid even when the origin is wider than a machine word.
+            let (_, plane) = sky_grid(origin, spacing);
+            ceiling - 1 - (ceiling - 1 - plane).rem_euclid(spacing)
+        };
+        Self {
+            floor: zero + LOWEST_SUN,
+            top,
+        }
+    }
+
+    pub(crate) fn light(self, y: i32) -> u16 {
+        let distance = (self.floor - y).max(y - self.top);
+        ((16 - distance).clamp(0, 15) as u16) << 4
+    }
+
+    /// The natural surface and crowns are above the lowest direct sky.
+    /// Only the 14 rows of indirect light can require single-row runs.
+    pub(super) fn surface(self, low: i32, high: i32, mut emit: impl FnMut(i32, i32, u16)) {
+        debug_assert!(low >= self.floor);
+        let lit = high.min(self.top + 1);
+        if low <= lit {
+            emit(low, lit, 0xf0);
+        }
+        for y in low.max(self.top + 2)..=high.min(self.top + 15) {
+            emit(y, y, self.light(y));
+        }
+        let dark = low.max(self.top + 16);
+        if dark <= high {
+            emit(dark, high, 0);
+        }
+    }
+}
+
 impl Daylight {
     pub(super) fn new(
         seed: i64,

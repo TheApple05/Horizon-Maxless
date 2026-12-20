@@ -218,6 +218,73 @@ fn progression_landmarks_match_cold_windows_and_individual_sections() {
 }
 
 #[test]
+fn a_bedrock_roof_shades_distant_land_water_and_crowns_until_the_next_sky_opens() {
+    let seed = 671233;
+    // At spacing 4095, the mainland's source is Y = 230 + 2047.
+    // A cap at that inclusive height blocks the source everywhere.
+    let sample = |ceiling| {
+        let t = Terrain::test_lod(
+            seed,
+            &0.into(),
+            &crate::maxless::Settings {
+                spacing: 4095,
+                ceiling: Some(BigInt::from(ceiling)),
+                ..settings()
+            },
+        );
+        let mut columns = t.canopy_grid(-128, -128, 16, 16);
+        columns.push(t.far_column(0, 0));
+        columns
+    };
+    let low = sample(128);
+    let sealed = sample(2277);
+    let day = sample(2278);
+    for view in [&low, &sealed] {
+        assert!(
+            view.iter()
+                .all(|c| c.spans.iter().all(|s| s.light & 0xff == 0))
+        );
+    }
+    assert!(day.last().unwrap().spans.iter().any(|s| s.light == 0xf0));
+    for (sealed, day) in sealed.iter().zip(&day) {
+        assert_eq!(sealed.surface, day.surface);
+        assert_eq!(sealed.spans.len(), day.spans.len());
+        for (a, b) in sealed.spans.iter().zip(&day.spans) {
+            assert_eq!(
+                *a,
+                Span {
+                    light: a.light,
+                    ..*b
+                }
+            );
+        }
+    }
+}
+
+#[test]
+fn an_odd_spaced_ceiling_only_blocks_the_last_sky_even_after_wide_rebases() {
+    // The lower sky is 2277 above this anchor, independent of the
+    // window. Its stone roof is one whole spacing farther up.
+    let anchor: BigInt = (BigInt::from(4095) << 207usize) + 2277;
+    let settings = crate::maxless::Settings {
+        spacing: 4095,
+        ceiling: Some(&anchor + 4095),
+        ..settings()
+    };
+    for shift in [-192_i32, -64, 64] {
+        let origin = &anchor - 5 + shift;
+        let far = Terrain::test_lod(671233, &origin, &settings);
+        let at = |offset| far.far_sky.light(5 - shift + offset) >> 4;
+        // A face can use light in the air just below it. Upward
+        // propagation through air loses a level on each further step.
+        assert_eq!(
+            [at(-64), at(0), at(1), at(2), at(15), at(16), at(80)],
+            [15, 15, 15, 14, 1, 0, 0]
+        );
+    }
+}
+
+#[test]
 fn distant_mesh_shows_the_exposed_surface_spring() {
     let seed = 671233;
     let [x, y, z] = lava_spring(seed);
@@ -242,7 +309,7 @@ fn distant_mesh_shows_the_exposed_surface_spring() {
         column
             .spans
             .iter()
-            .any(|s| i32::from(s.min) == y && s.state == top.state && s.light & 15 == 15)
+            .any(|s| i32::from(s.min) == y && s.state == top.state && s.light >> 12 == 15)
     );
 }
 

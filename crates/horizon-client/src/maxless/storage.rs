@@ -86,6 +86,9 @@ pub struct Store {
     item_prefixes: OnceLock<super::compact::FramePrefixes>,
     phase: usize,
     sky_end: i32,
+    // Maxless pages omit transient light. A coarse view still needs the
+    // owning sky and the registry's emission for each saved material.
+    far_light: Option<(super::terrain::FarSky, Arc<LightTables>)>,
     reader: Mutex<Connection>,
     writer: Mutex<Connection>,
     observer: observer::Observer,
@@ -315,7 +318,8 @@ impl Store {
         tables: Arc<LightTables>,
         properties: crate::assets::Properties,
     ) -> Result<Self> {
-        Self::with_loader(
+        let far_light = (terrain.far_sky, Arc::clone(&tables));
+        let mut store = Self::with_loader(
             world_root,
             seed,
             window,
@@ -332,7 +336,15 @@ impl Store {
                 });
                 Ok(())
             },
-        )
+        )?;
+        store.far_light = Some(far_light);
+        Ok(store)
+    }
+
+    pub(crate) fn far_light(&self) -> Option<(super::terrain::FarSky, &LightTables)> {
+        self.far_light
+            .as_ref()
+            .map(|(sky, blocks)| (*sky, blocks.as_ref()))
     }
 
     #[cfg(test)]
@@ -402,6 +414,7 @@ impl Store {
             item_prefixes: OnceLock::new(),
             phase,
             sky_end,
+            far_light: None,
             reader: Mutex::new(reader),
             writer: Mutex::new(writer),
             observer: observer::Observer::new(path, expected),

@@ -454,7 +454,7 @@ impl Terrain {
                 max: y + 1,
                 state,
                 biome: row.biome,
-                light: 0xf0,
+                light: self.far_sky.light(row.y),
             });
             if column.surface.is_none_or(|s| s.height <= row.y) {
                 let water = column
