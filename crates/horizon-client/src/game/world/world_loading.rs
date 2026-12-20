@@ -1393,9 +1393,9 @@ pub(super) fn make_streaming(
 )> {
     let (seed, feature_seed_salt) = (seeds.world_seed, seeds.feature_seed_salt);
     let mut maxless = None;
-    let mut save = if let Some(window) =
-        window.filter(|_| dim == Dim::Overworld || horizon_client::maxless::slot_name(dim.id()))
-    {
+    let window =
+        window.filter(|_| dim == Dim::Overworld || horizon_client::maxless::slot_name(dim.id()));
+    let mut save = if let Some(window) = window {
         use horizon_client::maxless::{storage::Store, terrain::Terrain};
         if shape != horizon_client::maxless::SHAPE {
             return Err("Maxless frame does not match its registered Overworld shape".into());
@@ -1833,7 +1833,9 @@ pub(super) fn make_streaming(
     streaming.leaf_culling = settings
         .horizon
         .leaf_culling_effective(pack.packs_override_leaves);
-    streaming.biome_zoom = BiomeZoom::new(obfuscate_seed(seed));
+    streaming.biome_zoom = BiomeZoom::new(obfuscate_seed(seed)).with_quart_origin_y(
+        window.map_or(0, |w| horizon_client::maxless::biome_quart_y(&w.origin)),
+    );
     (streaming.sky_light, streaming.nether_shading) = level_light(dim.id(), shape);
     // A server draws nothing: neither the integrated server nor the
     // dedicated one meshes sections.

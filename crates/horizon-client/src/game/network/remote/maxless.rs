@@ -218,6 +218,10 @@ impl Game<'_> {
             let first = remote.maxless_origin.is_none();
             self.world.vertical_climate =
                 Some(horizon_client::maxless::climate(&origin, spacing.into()));
+            self.streaming.biome_zoom = self
+                .streaming
+                .biome_zoom
+                .with_quart_origin_y(horizon_client::maxless::biome_quart_y(&origin));
             remote.set_maxless_origin(Some(origin));
             // The login body can appear a frame before its height message.
             // Discard a request made without a frame and try the exact slot.
@@ -339,6 +343,10 @@ impl Game<'_> {
         if let Some(remote) = self.remote.as_mut() {
             self.world.vertical_climate =
                 Some(horizon_client::maxless::climate(&origin, spacing.into()));
+            self.streaming.biome_zoom = self
+                .streaming
+                .biome_zoom
+                .with_quart_origin_y(horizon_client::maxless::biome_quart_y(&origin));
             remote.set_maxless_origin(Some(origin));
             self.world.vertical_window = true;
             remote.maxless_hold = 0;

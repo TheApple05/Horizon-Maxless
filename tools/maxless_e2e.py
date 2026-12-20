@@ -1538,7 +1538,9 @@ def run(args):
             game,
             "--resources",
             resources,
-            "--headless" if args.mode in ("circuits", "supports") else "--offscreen",
+            "--headless"
+            if args.mode in ("circuits", "supports", "biome-boundary")
+            else "--offscreen",
             "--control-socket",
             endpoint,
             "--width",
@@ -1752,8 +1754,8 @@ def run(args):
         )
 
     if args.mode in maxless_interactions.CHECKS:
-        if args.mode in ("eyes", "progression") and args.seed != 671233:
-            raise ValueError("The landmark coordinates in this scenario require seed 671233")
+        if args.mode in ("eyes", "progression", "biome-boundary") and args.seed != 671233:
+            raise ValueError("The coordinates in this scenario require seed 671233")
         return maxless_interactions.CHECKS[args.mode](launch, settle, record, capture)
     if args.mode == "pillars":
         return check_pillars(launch, settle, record, game)

@@ -12,14 +12,29 @@ pub fn obfuscate_seed(world_seed: i64) -> i64 {
 #[derive(Clone, Copy, Debug)]
 pub struct BiomeZoom {
     seed: i64,
+    quart_origin_y: i64,
 }
 impl BiomeZoom {
     /// Accepts the obfuscated biome seed, not the original world seed.
     pub const fn new(obfuscated_seed: i64) -> Self {
         Self {
             seed: obfuscated_seed,
+            quart_origin_y: 0,
         }
     }
+    /// Place the local quart grid at an absolute vertical offset for jitter.
+    /// This replaces the previous offset. Lookups still return local indices.
+    pub const fn with_quart_origin_y(mut self, y: i64) -> Self {
+        self.quart_origin_y = y;
+        self
+    }
+
+    #[inline]
+    fn mix_base(self, base: [i32; 3]) -> [i64; 3] {
+        let [x, y, z] = base.map(i64::from);
+        [x, y.wrapping_add(self.quart_origin_y), z]
+    }
+
     /// Choose the closest of eight jittered quart corners, preserving vanilla's
     /// corner order, strict tie comparison and signed coordinate wrapping.
     ///
@@ -43,7 +58,7 @@ impl BiomeZoom {
         let shifted = [block.x, block.y, block.z].map(|v| v.wrapping_sub(2));
         let base = shifted.map(|v| v >> 2);
         let fractions = shifted.map(|v| f64::from(v & 3) / 4.);
-        let coordinate = base.map(i64::from);
+        let coordinate = self.mix_base(base);
         let seed = self.seed;
         const A: i64 = 6364136223846793005;
         const B: i64 = 1442695040888963407;
@@ -161,7 +176,7 @@ impl BiomeZoom {
     /// With `select_corner` this gives `quart_at_block`'s choice for every
     /// block of the cell from one mix.
     pub fn corner_jitter(self, base: [i32; 3]) -> [[f64; 3]; 8] {
-        let coordinate = base.map(i64::from);
+        let coordinate = self.mix_base(base);
         let seed = self.seed;
         const A: i64 = 6364136223846793005;
         const B: i64 = 1442695040888963407;
@@ -320,6 +335,30 @@ mod tests {
                             reference(seed, block),
                             "seed {seed} at {x} {y} {z}"
                         );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn maxless_biome_corners_agree_across_shifted_windows() {
+        let seed = obfuscate_seed(671233);
+        let initial = BiomeZoom::new(seed);
+        for dy in [-256, -128, -16, 0, 16, 128, 256] {
+            let zoom = initial
+                .with_quart_origin_y(1)
+                .with_quart_origin_y(i64::from(dy / 4));
+            for y in 72..88 {
+                for x in -4..4 {
+                    for z in -4..4 {
+                        let global = BlockPos::new(x, y, z);
+                        let local = BlockPos::new(x, y - dy, z);
+                        let [qx, qy, qz] = zoom.quart_at_block(local);
+                        assert_eq!([qx, qy + dy / 4, qz], reference(seed, global));
+                        let cell = [x, y, z].map(|v| (v - 2) >> 2);
+                        let shifted = [cell[0], cell[1] - dy / 4, cell[2]];
+                        assert_eq!(zoom.corner_jitter(shifted), initial.corner_jitter(cell));
                     }
                 }
             }

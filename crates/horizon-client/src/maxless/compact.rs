@@ -19,13 +19,17 @@ pub struct Prefix {
 
 /// Low two's-complement bits in constant time, even for a negative
 /// power of two with millions of trailing zero bits.
-pub(crate) fn low16(y: &BigInt) -> u16 {
-    let lo = y.iter_u32_digits().next().unwrap_or_default() as u16;
+pub(super) fn low64(y: &BigInt) -> u64 {
+    let lo = y.iter_u64_digits().next().unwrap_or_default();
     if y.sign() == num_bigint::Sign::Minus {
         lo.wrapping_neg()
     } else {
         lo
     }
+}
+
+pub(crate) fn low16(y: &BigInt) -> u16 {
+    low64(y) as u16
 }
 
 impl Prefix {

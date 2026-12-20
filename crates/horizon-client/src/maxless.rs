@@ -610,6 +610,13 @@ pub fn sky_visibility(origin: &BigInt, local: f64) -> f32 {
     ((atmosphere_y(origin, local) + 128.0) / 128.0).clamp(0.0, 1.0) as f32
 }
 
+/// Biome jitter reads bits 24..34 of a polynomial in the absolute quart
+/// coordinates. The low 34 quart bits suffice, even for a negative origin.
+/// Local zero is aligned to a section, so division by four is exact.
+pub fn biome_quart_y(origin: &BigInt) -> i64 {
+    (compact::low64(origin) as i64) >> 2
+}
+
 /// Cached once per active frame. All weather lookups are then independent
 /// of the byte length of the absolute address.
 pub fn climate(origin: &BigInt, spacing: u32) -> crate::world::VerticalClimate {

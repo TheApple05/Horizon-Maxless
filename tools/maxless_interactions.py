@@ -155,6 +155,41 @@ def biomes(launch, settle, record, capture):
         assert not failures, failures
 
 
+def biome_boundary(launch, settle, record, capture):
+    """A sharp biome border must stay attached to the same blocks when the window moves."""
+
+    def cmd(text, ticks=7):
+        call("command", text)
+        call("wait", ticks)
+
+    def sample(base, foot):
+        cmd(f"tp @s 0.5 {base + foot} 0.5", 20)
+        player = settle(call)["player"]
+        assert Decimal(player["global_y"]) == base + foot
+        origin = int(player["origin_y"])
+        for name in ("plains", "mushroom_fields"):
+            cmd(f"execute if biome 0 {base + 80} 2 minecraft:{name} run say result-{name}")
+        msg = call("chat-log", 2)["chat"]
+        return (origin - base, msg)
+
+    # At seed 671233, (0, 80, 2) picks quart (0, 20, 0). If the jitter
+    # mixes the shifted local Y it picks (-1, 20, 0) after a 128-block move.
+    with launch("border", "--maxless") as (call, _, _sample):
+        cmd("gamemode spectator")
+        problems = []
+        for base in (0, 1 << 207, -(1 << 207)):
+            cmd(f"tp @s 0.5 {base + 80} 0.5", 24)
+            cmd(f"fillbiome -8 {base + 72} -8 -1 {base + 87} 7 minecraft:plains", 17)
+            cmd(f"fillbiome 0 {base + 72} -8 7 {base + 87} 7 minecraft:mushroom_fields", 17)
+            records = [sample(base, y) for y in (80, 224, 80)]
+            record("border", y=str(base + 80), visits=records)
+            if [pair[0] for pair in records] != [0, 128, 0] or not all(
+                "result-mushroom_fields" in msg[0] for _, msg in records
+            ):
+                problems.append((str(base), records))
+        assert not problems, problems
+
+
 def frame(launch, settle, record, capture):
     def cmd(line, ticks=8):
         call("command", line)
@@ -1817,6 +1852,7 @@ CHECKS = {
     "waterfall": waterfall,
     "eyes": eyes,
     "biomes": biomes,
+    "biome-boundary": biome_boundary,
     "frame": frame,
     "progression": progression,
     "return-command": return_command,
