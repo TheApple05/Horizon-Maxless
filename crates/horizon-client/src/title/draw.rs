@@ -617,6 +617,9 @@ impl Title {
             Mode::CreateBuffet { buffet, .. } => {
                 buffet::draw(self, atlas, batch, cursor, buffet, phases)
             }
+            Mode::CreateMaxless { draft, .. } => {
+                self.draw_maxless_editor(atlas, batch, cursor, draft, phases)
+            }
             Mode::CreatePreset { .. } => {
                 crate::ui::menu_background(batch, atlas, 0.0, 0.0, w, h, false);
                 phases(crate::screen_draw::RenderPhase::Background, batch);

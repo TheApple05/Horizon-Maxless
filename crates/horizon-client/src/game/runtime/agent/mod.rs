@@ -669,7 +669,8 @@ impl Game<'_> {
                 creative,
                 focus,
                 options,
-            } => json!({
+            } => {
+                let mut status = json!({
                 "mode": "create-world",
                 "tab": (["game", "world", "more"][options.tab.min(2)]),
                 "fields": { "name": name, "seed": seed },
@@ -681,7 +682,25 @@ impl Game<'_> {
                 "world_type": options.preset_id(),
                 "generate_structures": options.structures,
                 "bonus_chest": options.bonus_chest(),
-            }),
+                });
+                if options.is_maxless() {
+                    status["maxless"] = json!({
+                        "floor": options.maxless.floor.as_ref().map(ToString::to_string),
+                        "ceiling": options.maxless.ceiling.as_ref().map(ToString::to_string),
+                        "spacing": options.maxless.spacing,
+                    });
+                }
+                status
+            }
+            Mode::CreateMaxless { draft, .. } => {
+                let [floor, ceiling, spacing] = draft.values();
+                json!({
+                    "mode": "customize-maxless",
+                    "fields": { "floor": floor, "ceiling": ceiling, "spacing": spacing },
+                    "focus": draft.focused_id(),
+                    "invalid_field": draft.invalid_id()
+                })
+            }
             Mode::CreateFlat {
                 name,
                 seed,

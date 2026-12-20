@@ -240,6 +240,7 @@ impl Title {
             } => create_world::buttons(w, h, *creative, options, self.preset_data.is_some()),
             Mode::CreateFlat { flat, .. } => flat::buttons(w, h, flat),
             Mode::CreateBuffet { buffet, .. } => buffet::buttons(w, h, buffet),
+            Mode::CreateMaxless { draft, .. } => draft.buttons(w, h),
             Mode::CreatePreset { .. } => vec![
                 b(
                     w / 2.0 - 155.0,
