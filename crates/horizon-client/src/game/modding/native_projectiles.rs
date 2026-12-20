@@ -171,30 +171,32 @@ impl Game<'_> {
         }
     }
 
-    /// `native_projectile_impact` for a player's thrown trident, which
-    /// `tick_tridents` flies rather than `tick_projectiles`: it hit the mob
-    /// `mob`, or with `mob` None the block at `block` on its `face`, at `at`.
-    /// Whether a mod canceled it.
+    /// A trident is normally outside its list during physics. Publish the
+    /// actual owner for an impact listener, then resume only the same join.
     pub(super) fn native_trident_impact(
         &mut self,
-        trident: u32,
-        guest: Option<u32>,
-        mob: Option<u32>,
-        block: [i32; 3],
-        face: [i32; 3],
-        at: Vec3,
-    ) -> bool {
+        index: usize,
+        t: super::trident::ThrownTrident,
+        hit: Hit,
+    ) -> Option<(super::trident::ThrownTrident, bool)> {
         if !self.native_hears_impacts() {
-            return false;
+            return Some((t, false));
         }
-        let owner = self.native_thrower(guest);
-        let (entity, entity_kind) = match mob {
-            Some(id) => {
+        let (trident, join, position, velocity) = (t.id, t.join, t.position, t.velocity);
+        let owner = self.native_thrower(t.guest);
+        let target = self.native_impact_target(hit);
+        let (entity, entity_kind, block, face, at) = match hit {
+            Hit::Entity {
+                who: Who::Mob(id),
+                at,
+            } => {
                 let (entity, kind) = self.native_impact_entity(id);
-                (Some(entity), kind)
+                (Some(entity), kind, [0; 3], [0; 3], at)
             }
-            None => (None, String::new()),
+            Hit::Block { pos, at, face } => (None, String::new(), pos, face, at),
+            _ => return Some((t, false)),
         };
+        self.tridents.put_back(index, t);
         let dimension = self.dim.id();
         let mut canceled = false;
         self.native_projectile_impact(mod_api::__private::ProjectileImpactCall {
@@ -209,7 +211,24 @@ impl Game<'_> {
             at: [at.x, at.y, at.z],
             canceled: &mut canceled,
         });
-        canceled
+        let t = self.tridents.extract(join)?;
+        if self
+            .persist
+            .removals
+            .contains(&super::commands::Target::Trident(trident))
+        {
+            self.tridents.retire_extracted(trident, join);
+            return None;
+        }
+        if t.position != position
+            || t.velocity != velocity
+            || self.native_impact_target(hit) != target
+        {
+            // Never apply a stale hit or overwrite the listener's changes.
+            self.tridents.put_back(index, t);
+            return None;
+        }
+        Some((t, canceled))
     }
 
     /// The entity id a projectile's hit on the reserved or ordinary `id` stands for: a dragon

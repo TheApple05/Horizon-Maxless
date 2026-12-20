@@ -14,7 +14,7 @@ use horizon_client::{
     lan::guest::Guest,
     mesher::Vertex,
     mobs::{Damage, DamageKind, Species, Who, anim::Poses},
-    projectiles::border_stop,
+    projectiles::{Hit, border_stop},
 };
 use horizon_core::{
     geometry::{Aabb, Vec3, traverse_blocks},
@@ -693,7 +693,10 @@ impl Game<'_> {
             {
                 continue;
             }
-            let mut t = self.tridents.remove(i);
+            // Keep the entity identity live through temporary extraction, including
+            // when a suspended flight resumes and reaches its first real hit.
+            let join = self.tridents[i].join;
+            let mut t = self.tridents.extract(join).unwrap();
             t.previous = t.position;
             if t.in_ground_time > 4 {
                 t.dealt_damage = true;
@@ -743,6 +746,7 @@ impl Game<'_> {
                 if t.pickup == Pickup::Allowed {
                     self.spawn_at_location(t.position, f64::from(0.1f32), t.stack.clone());
                 }
+                self.tridents.retire_extracted(id, join);
                 continue;
             }
             // `ThrownTrident.tick`: a returning trident whose owner is not
@@ -753,6 +757,7 @@ impl Game<'_> {
                 && let Some((eye, width)) = mob_owner
                 && t.position.distance(eye) < width + 1.0
             {
+                self.tridents.retire_extracted(id, join);
                 continue;
             }
             let owner_eye = owner_eye.or_else(|| mob_owner.map(|(eye, _)| eye));
@@ -781,7 +786,7 @@ impl Game<'_> {
                 t.returning += 1;
             }
             if t.waits_at_window_edge(window) {
-                self.tridents.insert(i, t);
+                self.tridents.put_back(i, t);
                 self.native_tick_post_one(&round, id, "minecraft:trident");
                 continue;
             }
@@ -834,6 +839,7 @@ impl Game<'_> {
                 } else if t.tick_despawn() {
                     // `discard()`: gone for everything after, so no block
                     // effects (`isAlive`) and no pickup this tick.
+                    self.tridents.retire_extracted(id, join);
                     continue;
                 }
                 t.in_ground_time += 1;
@@ -913,11 +919,21 @@ impl Game<'_> {
                 // block effects (`AbstractArrow.stepMoveAndHit` keeps the hit
                 // result while honey changes the motion).
                 let hit_at = hit_mob.map(|(id, d)| (id, t.position.add_vector(path.ray.scale(d))));
-                let canceled_mob = hit_at.is_some_and(|(id, at)| {
+                let canceled_mob = if let Some((mob, at)) = hit_at {
                     let from = t.position;
                     self.trident_block_effects(&mut t, from, at);
-                    self.native_trident_impact(t.id, t.guest, Some(id), [0; 3], [0; 3], at)
-                });
+                    let hit = Hit::Entity {
+                        who: Who::Mob(mob),
+                        at,
+                    };
+                    let Some((resumed, canceled)) = self.native_trident_impact(i, t, hit) else {
+                        continue;
+                    };
+                    t = resumed;
+                    canceled
+                } else {
+                    false
+                };
                 if canceled_mob {
                     // No damage, sound or deflection: it flies on.
                 } else if let Some((id, at)) = hit_at {
@@ -1231,16 +1247,21 @@ impl Game<'_> {
                     // doesn't stick the trident, which stays where it would
                     // have hit, still flying.
                     // The hook's `at` is the clip's hit location, before the back-off.
-                    let canceled_block = clip.is_some_and(|(at, block, face)| {
-                        self.native_trident_impact(
-                            t.id,
-                            t.guest,
-                            None,
-                            [block.x, block.y, block.z],
-                            face,
+                    let canceled_block = if let Some((at, block, face)) = clip {
+                        let hit = Hit::Block {
+                            pos: [block.x, block.y, block.z],
                             at,
-                        )
-                    });
+                            face,
+                        };
+                        let Some((resumed, canceled)) = self.native_trident_impact(i, t, hit)
+                        else {
+                            continue;
+                        };
+                        t = resumed;
+                        canceled
+                    } else {
+                        false
+                    };
                     let clip = clip.map(|(at, block, face)| (back_off(at, flight), block, face));
                     if canceled_block && let Some((stop, _, _)) = clip {
                         t.position = stop;
@@ -1331,12 +1352,13 @@ impl Game<'_> {
                 if let Some(by) = catchers.iter().find(near)
                     && self.trident_taken(&t, by)
                 {
+                    self.tridents.retire_extracted(id, join);
                     continue;
                 }
             }
             let (id, from, to) = (t.id, t.previous, t.position);
             let insert_at = i.min(self.tridents.len());
-            self.tridents.insert(insert_at, t);
+            self.tridents.put_back(insert_at, t);
             hint = insert_at + 1;
             self.entity_section_step(id, [from.x, from.y, from.z], [to.x, to.y, to.z]);
             self.native_tick_post_one(&round, id, "minecraft:trident");
@@ -1501,41 +1523,53 @@ mod tests {
         use horizon_client::chunk::Chunk;
         use horizon_core::geometry::Vec3;
         use std::sync::Arc;
-        with_probe(Action::Allow, true, |game, observed| {
-            game.world.shape = horizon_client::maxless::SHAPE;
-            game.world.vertical_window = true;
-            let layout = game.world.layout();
-            game.world
-                .chunks
-                .insert((0, 0), Arc::new(Chunk::with_layout(0, 0, layout)));
-            let mut t = super::ThrownTrident::remote(71, Vec3::new(0.5, -191.0, 0.5), 0.0, 0.0);
-            t.velocity.y = -2.0;
-            game.tridents.push(t);
-            game.tickets.update(None);
-            for _ in 0..10 {
-                game.tick_tridents();
-            }
-            assert!(observed.hits.lock().unwrap().is_empty());
-            let t = &game.tridents[0];
-            assert!(t.position.y > -192.0 && t.position.y < -191.95);
-            assert_eq!((t.velocity.y, t.age, t.in_ground), (-2.0, 1, false));
+        for action in [
+            Action::Allow,
+            Action::Cancel,
+            Action::Discard,
+            Action::Remove,
+        ] {
+            with_probe(action, true, |game, observed| {
+                game.world.shape = horizon_client::maxless::SHAPE;
+                game.world.vertical_window = true;
+                let layout = game.world.layout();
+                game.world
+                    .chunks
+                    .insert((0, 0), Arc::new(Chunk::with_layout(0, 0, layout)));
+                let mut t = super::ThrownTrident::remote(71, Vec3::new(0.5, -191.0, 0.5), 0.0, 0.0);
+                t.velocity.y = -2.0;
+                game.tridents.push(t);
+                game.tickets.update(None);
+                for _ in 0..10 {
+                    game.tick_tridents();
+                }
+                assert!(observed.hits.lock().unwrap().is_empty());
+                let t = &game.tridents[0];
+                assert!(t.position.y > -192.0 && t.position.y < -191.95);
+                assert_eq!((t.velocity.y, t.age, t.in_ground), (-2.0, 1, false));
 
-            game.tridents[0].position.y += 128.0;
-            let stone = game
-                .pack
-                .assets
-                .registry
-                .default_state("minecraft:stone")
-                .unwrap();
-            game.world.set(0, -65, 0, stone).unwrap();
-            game.tick_tridents();
-            assert!(game.tridents[0].in_ground);
-            let hits = observed.hits.lock().unwrap();
-            assert_eq!(hits.len(), 1);
-            assert_eq!(hits[0].block, [0, -65, 0]);
-            assert_eq!(hits[0].face, [0, 1, 0]);
-            point(hits[0].at, [0.5, -64.0, 0.5]);
-        });
+                game.tridents[0].position.y += 128.0;
+                let stone = game
+                    .pack
+                    .assets
+                    .registry
+                    .default_state("minecraft:stone")
+                    .unwrap();
+                game.world.set(0, -65, 0, stone).unwrap();
+                game.tick_tridents();
+                match action {
+                    Action::Allow => assert!(game.tridents[0].in_ground),
+                    Action::Cancel => assert!(!game.tridents[0].in_ground),
+                    Action::Discard | Action::Remove => assert!(game.tridents.is_empty()),
+                }
+                let hits = observed.hits.lock().unwrap();
+                assert_eq!(hits.len(), 1);
+                assert_eq!(hits[0].projectile, 71);
+                assert_eq!(hits[0].block, [0, -65, 0]);
+                assert_eq!(hits[0].face, [0, 1, 0]);
+                point(hits[0].at, [0.5, -64.0, 0.5]);
+            });
+        }
     }
 
     /// `AbstractArrow.tick`'s `clipIncludingBorder`, then the border branch of
