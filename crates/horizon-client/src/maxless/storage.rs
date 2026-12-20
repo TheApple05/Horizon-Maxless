@@ -24,6 +24,7 @@ use std::{
 };
 
 mod address;
+mod adjacent;
 #[cfg(test)]
 mod native_tests;
 mod page;
@@ -159,6 +160,13 @@ fn verified_connection(path: &Path, seed: i64, window: &Window) -> Result<Connec
     if (application, version) != (APPLICATION, FORMAT) || mode != "wal" {
         return Err(format!("unsupported or damaged Maxless store at {}", path.display()).into());
     }
+    verify_identity(&db, seed, window)?;
+    db.prepare("SELECT kind, bottom, x, z, payload FROM slabs LIMIT 0")?;
+    db.prepare("SELECT id, prefix, crc FROM prefixes LIMIT 0")?;
+    Ok(db)
+}
+
+fn verify_identity(db: &Connection, seed: i64, window: &Window) -> Result<()> {
     let matches: bool = db.query_row(
         "SELECT EXISTS (SELECT 1 FROM world WHERE id=1 AND identity=?1)",
         [identity(seed, window)?],
@@ -167,9 +175,7 @@ fn verified_connection(path: &Path, seed: i64, window: &Window) -> Result<Connec
     if !matches {
         return Err("Maxless world ID, seed, version or generator mismatch. Restore the complete world from backup.".into());
     }
-    db.prepare("SELECT kind, bottom, x, z, payload FROM slabs LIMIT 0")?;
-    db.prepare("SELECT id, prefix, crc FROM prefixes LIMIT 0")?;
-    Ok(db)
+    Ok(())
 }
 
 #[cfg(test)]
