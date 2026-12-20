@@ -425,6 +425,22 @@ pub fn split_y(s: &str) -> Result<(BigInt, f64)> {
     })
 }
 
+/// Shorten very long decimal coordinates for the HUD and chat. Retain the
+/// sign, the most significant digits, the changing end and the fraction.
+/// Commands, click targets, control responses and saves keep every digit.
+pub fn abbreviated_y(value: &str) -> Option<String> {
+    let whole = value.split('.').next()?;
+    if whole.trim_start_matches('-').len() <= 68 || !whole.is_ascii() {
+        return None;
+    }
+    let omitted = whole.len() - 22;
+    Some(format!(
+        "{}...[{omitted}]...{}",
+        &value[..10],
+        &value[whole.len() - 12..]
+    ))
+}
+
 /// Render the integer and fraction together without ever narrowing the origin.
 /// Zero decimals returns a block coordinate (floor, including below zero).
 pub fn global_y(origin: &BigInt, local: f64, decimals: usize) -> String {

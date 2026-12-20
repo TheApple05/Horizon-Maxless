@@ -329,6 +329,10 @@ def check_carry(launch, settle, capture, record, game, capacity):
             call("command", f"setblock ~ ~-1 ~ minecraft:{marker}")
             call("wait", 10)
             assert call("block", 0, int(y) - 1, 0)["block"] == "minecraft:" + marker
+            lines = call("chat-log", 6)["chat"]
+            feedback = [line for line in lines if "...[" in line and "]..." in line]
+            assert feedback and max(map(len, feedback)) < 140
+            record("block-label", direction=label, feedback=feedback[0])
             call("key", button, "down")
             try:
                 call("wait", 27)

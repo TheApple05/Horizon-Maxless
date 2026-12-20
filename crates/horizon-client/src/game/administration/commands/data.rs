@@ -1762,7 +1762,7 @@ impl Game<'_> {
                 "commands.data.block.modified",
                 &[
                     Text::literal(p[0].to_string()),
-                    Text::literal(self.command_block_y(p[1])),
+                    self.command_block_height(p[1]),
                     Text::literal(p[2].to_string()),
                 ],
             ),
@@ -1802,7 +1802,7 @@ impl Game<'_> {
                 "commands.data.block.query",
                 &[
                     Text::literal(p[0].to_string()),
-                    Text::literal(self.command_block_y(p[1])),
+                    self.command_block_height(p[1]),
                     Text::literal(p[2].to_string()),
                     pretty,
                 ],
@@ -1828,7 +1828,7 @@ impl Game<'_> {
                 &[
                     p,
                     Text::literal(b[0].to_string()),
-                    Text::literal(self.command_block_y(b[1])),
+                    self.command_block_height(b[1]),
                     Text::literal(b[2].to_string()),
                     s,
                     v,

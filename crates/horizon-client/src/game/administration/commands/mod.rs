@@ -220,6 +220,22 @@ pub(in crate::game) struct OtherEntity {
 horizon_client::impl_joined!(OtherEntity);
 horizon_mod_runtime::impl_attachment_lifetime!(OtherEntity);
 
+/// A single large coordinate must not push every other chat line offscreen.
+/// Only the displayed text is shortened. Clicking copies the exact decimal.
+fn feedback_height(value: String) -> Text {
+    let Some(short) = horizon_client::maxless::abbreviated_y(&value) else {
+        return Text::literal(value);
+    };
+    Text::styled(
+        short,
+        Style {
+            click: Some(text::ClickEvent::CopyToClipboard(value)),
+            hover: Some(std::sync::Arc::new(Text::translate("chat.copy.click", &[]))),
+            ..Style::color(text::GREEN)
+        },
+    )
+}
+
 pub(super) fn err(key: &str, args: &[&dyn std::fmt::Display]) -> CommandError {
     CommandError::tr(key, args)
 }
@@ -2596,7 +2612,7 @@ impl Game<'_> {
         let [x, y, z] = pos.map(|v| Text::literal(format_double(v)));
         let y = match destination {
             Some((origin, _)) => {
-                Text::literal(horizon_client::maxless::global_y(&origin, pos[1], 6))
+                feedback_height(horizon_client::maxless::global_y(&origin, pos[1], 6))
             }
             None => y,
         };
@@ -3254,23 +3270,32 @@ impl Game<'_> {
             self.process_level_events()
                 .map_err(|e| CommandError::new(Text::literal(e.to_string())))?;
         }
-        self.feedback(Text::tr(
+        self.feedback(Text::translate(
             "commands.setblock.success",
-            &[&pos[0], &self.command_block_y(pos[1]), &pos[2]],
+            &[
+                Text::literal(pos[0].to_string()),
+                self.command_block_height(pos[1]),
+                Text::literal(pos[2].to_string()),
+            ],
         ));
         Ok(1)
     }
 
-    /// The player sees the same block coordinate they can pass to another
-    /// command. Block entity data itself stays in its native simulation frame.
-    fn command_block_y(&self, local: i32) -> String {
+    /// Block entity data stays in its native simulation frame. Only the
+    /// position in a message is projected to the public Overworld.
+    fn command_block_height(&self, local: i32) -> Text {
         self.ui
             .registries
             .y_projection(Some(self.levels.command_dimension_id(self.dim)))
             .map_or_else(
-                || local.to_string(),
-                |axis| axis.global_y(f64::from(local), 0),
+                || Text::literal(local.to_string()),
+                |axis| feedback_height(axis.global_y(f64::from(local), 0)),
             )
+    }
+
+    /// Errors and names built with format strings take the plain label.
+    fn command_block_y(&self, local: i32) -> String {
+        self.command_block_height(local).plain()
     }
 
     /// `ServerLevel.updateNeighboursOnBlockSet` (`Behaviours::update_neighbours_on_block_set`) for the
@@ -3764,7 +3789,7 @@ impl Game<'_> {
         let dim = Text::literal(self.levels.command_dimension_id(level));
         let mut args = vec![
             Text::literal(pos[0].to_string()),
-            Text::literal(self.command_block_y(pos[1])),
+            self.command_block_height(pos[1]),
             Text::literal(pos[2].to_string()),
             Text::literal(float_to_string(yaw)),
             Text::literal(float_to_string(pitch)),
@@ -3854,7 +3879,7 @@ impl Game<'_> {
         let [yaw, pitch] = self.set_world_spawn_in(level, pos, rot);
         let args = [
             Text::literal(pos[0].to_string()),
-            Text::literal(self.command_block_y(pos[1])),
+            self.command_block_height(pos[1]),
             Text::literal(pos[2].to_string()),
             Text::literal(float_to_string(yaw)),
             Text::literal(float_to_string(pitch)),
@@ -4578,6 +4603,20 @@ fn difficulty_names(from: u8, to: u8) -> (&'static str, &'static str) {
         DIFFICULTIES[usize::from(from) & 3],
         DIFFICULTIES[usize::from(to) & 3],
     )
+}
+
+#[test]
+fn maxless_feedback_keeps_exact_copy_targets_and_short_coordinates() {
+    for number in ["-77.123456".to_owned(), "9".repeat(68)] {
+        assert_eq!(feedback_height(number.clone()), Text::literal(number));
+    }
+    let exact = format!("-1{}567890123456.250000", "0".repeat(9837));
+    let label = feedback_height(exact.clone());
+    assert_eq!(label.plain(), "-100000000...[9829]...567890123456.250000");
+    assert_eq!(label.spans.len(), 1);
+    let style = &label.spans[0].style;
+    assert_eq!(style.click, Some(text::ClickEvent::CopyToClipboard(exact)));
+    assert!(style.hover.is_some() && style.insertion.is_none());
 }
 
 #[cfg(test)]

@@ -1661,7 +1661,7 @@ impl Game<'_> {
                         &[
                             n,
                             Text::literal(p[0].to_string()),
-                            Text::literal(self.command_block_y(p[1])),
+                            self.command_block_height(p[1]),
                             Text::literal(p[2].to_string()),
                         ],
                     ),
@@ -1845,7 +1845,7 @@ impl Game<'_> {
                         &[
                             n,
                             Text::literal(pos[0].to_string()),
-                            Text::literal(self.command_block_y(pos[1])),
+                            self.command_block_height(pos[1]),
                             Text::literal(pos[2].to_string()),
                             item.clone(),
                         ],
@@ -1855,7 +1855,7 @@ impl Game<'_> {
                         &[
                             n,
                             Text::literal(pos[0].to_string()),
-                            Text::literal(self.command_block_y(pos[1])),
+                            self.command_block_height(pos[1]),
                             Text::literal(pos[2].to_string()),
                         ],
                     ),

@@ -254,18 +254,7 @@ pub fn position(
 /// Keep X/Z and the changing low digits readable for addresses wider
 /// than the debug pane. Copy position and control outputs retain every digit.
 fn display_height(number: String) -> String {
-    let whole = number.split('.').next().unwrap_or_default();
-    let digits = whole.trim_start_matches('-').len();
-    if digits <= 68 {
-        return number;
-    }
-    // Maxless display strings are signed decimal ASCII.
-    let omitted = whole.len() - 22;
-    format!(
-        "{}...[{omitted}]...{}",
-        &number[..10],
-        &number[whole.len() - 12..]
-    )
+    crate::maxless::abbreviated_y(&number).unwrap_or(number)
 }
 
 /// The translated Y, block and section are formatted as integers before any
