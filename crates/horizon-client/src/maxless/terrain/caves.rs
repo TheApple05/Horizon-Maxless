@@ -3,10 +3,13 @@ use num_bigint::BigInt;
 
 /// Extra samples serve the floor immediately below the resident window. The
 /// same cave floor must produce the same decoration after a window shift.
-pub const FIRST: i32 = -80;
-pub const LAST: i32 = 336;
+const BELOW: i32 = 16;
+const ABOVE: i32 = 17;
+pub const FIRST: i32 = super::MIN - BELOW;
+pub const LAST: i32 = super::MAX + ABOVE;
 pub(super) const HEIGHT: usize = (LAST - FIRST + 1) as usize;
-const MAX_ROWS: usize = 15;
+// Two interpolation endpoints and the possible initial offset on the densest grid.
+const MAX_ROWS: usize = (HEIGHT - 1).div_ceil(32) + 2;
 
 struct Axis {
     seeds: Vec<u64>,
@@ -62,6 +65,8 @@ impl Axis {
         z: i64,
         lines: &mut [CaveLine; 16],
         field: impl Fn(&mut CaveLine) -> &mut [f32; MAX_ROWS],
+        low: usize,
+        high: usize,
     ) {
         let period = self.horizontal;
         let gx = x.div_euclid(period);
@@ -76,7 +81,9 @@ impl Axis {
                 smooth((offset - cell * period) as f32 / period as f32),
             )
         });
-        for (iy, &seed) in self.seeds.iter().enumerate() {
+        let first = usize::from(self.row_at[low]);
+        let last = usize::from(self.row_at[high]) + 1;
+        for (iy, &seed) in (first..=last).zip(&self.seeds[first..=last]) {
             let corners: [[f32; 3]; 2] = std::array::from_fn(|dz| {
                 std::array::from_fn(|dx| unit(at(seed, gx + dx as i64, gz + dz as i64)))
             });
@@ -200,11 +207,17 @@ impl Caves {
         }
     }
 
-    pub fn row(&self, x: i64, z: i64) -> [CaveLine; 16] {
+    pub fn row(&self, x: i64, z: i64, low: i32, high: i32) -> [CaveLine; 16] {
+        // Include the same attachment halo as full generation at both band edges.
+        let low = (low - BELOW - FIRST) as usize;
+        let high = (high + ABOVE - FIRST) as usize;
         let mut lines = [CaveLine::default(); 16];
-        self.tunnel.fill_row(x, z, &mut lines, |l| &mut l.tunnel);
-        self.cross.fill_row(x, z, &mut lines, |l| &mut l.cross);
-        self.chamber.fill_row(x, z, &mut lines, |l| &mut l.chamber);
+        self.tunnel
+            .fill_row(x, z, &mut lines, |l| &mut l.tunnel, low, high);
+        self.cross
+            .fill_row(x, z, &mut lines, |l| &mut l.cross, low, high);
+        self.chamber
+            .fill_row(x, z, &mut lines, |l| &mut l.chamber, low, high);
         lines
     }
 
@@ -259,7 +272,7 @@ mod tests {
         let caves = Caves::new(113, &-(BigInt::from(1) << 207usize));
         for x in [-85, -64, -38, -1, 30, 67, i64::from(i32::MAX) * 16] {
             for z in [-79, 0, 56] {
-                let row = caves.row(x, z);
+                let row = caves.row(x, z, super::super::MIN, super::super::MAX);
                 for (dx, lane) in row.iter().enumerate() {
                     let scalar = caves.line(x + dx as i64, z);
                     assert_eq!(lane.tunnel, scalar.tunnel);

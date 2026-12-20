@@ -1,5 +1,5 @@
 use super::{
-    Buffer, Terrain,
+    Buffer, GEODE_GRID, MAX, MIN, SECTION_GRID, Terrain,
     land::{Land, SkyLayer},
     materials::{Biome, Block, Tree},
     noise::{at, mix},
@@ -86,7 +86,7 @@ impl Terrain {
 
     fn fertile(&self, land: Land, layer: Option<SkyLayer>, x: i64, z: i64) -> bool {
         if !matches!(land.skin, Block::Grass | Block::Podzol)
-            || !(-77..320).contains(&land.top)
+            || !(MIN - 13..=MAX).contains(&land.top)
             || land.top <= self.floor
             || land.top + 1 >= self.ceiling
         {
@@ -230,7 +230,7 @@ impl Terrain {
                     }
                     let x = gx * 64 + ((h >> 6) & 63) as i64;
                     let z = gz * 64 + ((h >> 16) & 63) as i64;
-                    let y = -128 + i as i32 * 64 + ((h >> 26) & 63) as i32;
+                    let y = GEODE_GRID + i as i32 * 64 + ((h >> 26) & 63) as i32;
                     let radius: i32 = 5 + ((h >> 36) % 4) as i32;
                     if !buf.near(x, z, i64::from(radius))
                         || y + radius + super::CAVE_GROWTH < low
@@ -295,7 +295,7 @@ impl Terrain {
     /// when the vein crosses a face, edge or corner of the requested volume.
     pub(super) fn ores(&self, buf: &mut Buffer, cx: i32, cz: i32, low: i32, high: i32) {
         for (section, seed) in self.section_seeds.iter().copied().enumerate() {
-            let y0 = -80 + section as i32 * 16;
+            let y0 = SECTION_GRID + section as i32 * 16;
             if y0 + 19 < low || y0 - 3 > high {
                 continue;
             }

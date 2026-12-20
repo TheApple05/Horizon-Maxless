@@ -2,7 +2,10 @@
 //! belongs to the same belt. A receiver needs one ray per X/Z lane, through
 //! the sections between its top and its own next daylight plane.
 use super::{Dim, Game, SaveDir, Streaming, World};
-use horizon_client::{Result, maxless::Window};
+use horizon_client::{
+    Result,
+    maxless::{SHAPE, Window},
+};
 #[path = "frame_sky/worker.rs"]
 mod worker;
 use std::{
@@ -13,7 +16,7 @@ use worker::{Request, Worker};
 
 type Column = (i32, i32);
 type Target = (Dim, Column);
-const FIRST: i32 = 20;
+const FIRST: i32 = (SHAPE.min_y + SHAPE.height) / 16;
 const IN_FLIGHT: usize = 4;
 
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -30,9 +33,9 @@ impl Source {
             return None;
         }
         let offset: i32 = (&upper.origin - &lower.origin).try_into().ok()?;
-        // Owners are disjoint 384-block windows. Bound the difference before
+        // Owners are disjoint active windows. Bound the difference before
         // any narrow arithmetic; unrelated arbitrary-precision Ys never alias.
-        if !(384..=end + 64).contains(&offset) {
+        if !(SHAPE.height..=end - SHAPE.min_y).contains(&offset) {
             return None;
         }
         Some(Self {
@@ -499,15 +502,16 @@ mod tests {
             settings: Default::default(),
         };
         let mut upper = Window {
-            origin: &lower.origin + 384,
+            origin: &lower.origin + SHAPE.height,
             ..lower.clone()
         };
-        let source = Source::new(Dim::Nether, &upper, &lower, 331).unwrap();
-        assert!(source.receives(-4)); // 320 ..= 331 (the solver clips the section)
-        assert!(!source.receives(-3)); // 336 ..= 351
-        assert!(Source::new(Dim::Nether, &upper, &lower, 319).is_none());
+        let end = FIRST * 16 + 11;
+        let source = Source::new(Dim::Nether, &upper, &lower, end).unwrap();
+        assert!(source.receives(SHAPE.min_y / 16)); // intersects the plane
+        assert!(!source.receives(SHAPE.min_y / 16 + 1)); // entirely above the plane
+        assert!(Source::new(Dim::Nether, &upper, &lower, FIRST * 16 - 1).is_none());
         upper.world_id = [2; 16];
-        assert!(Source::new(Dim::Nether, &upper, &lower, 331).is_none());
+        assert!(Source::new(Dim::Nether, &upper, &lower, end).is_none());
         upper.world_id = lower.world_id;
         upper.origin += BigInt::from(1) << 64usize;
         assert!(Source::new(Dim::Nether, &upper, &lower, 4415).is_none());

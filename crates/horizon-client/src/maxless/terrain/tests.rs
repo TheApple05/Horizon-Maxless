@@ -30,9 +30,9 @@ fn overlapping_windows_agree_on_every_block_and_biome() {
         let direct: Vec<_> = coords.iter().map(|&(x, z)| lower.column(x, z)).collect();
         for ((x, z), a) in coords.into_iter().zip(direct).rev() {
             let b = upper.column(x, z);
-            for section in 8..24 {
+            for section in SLAB_SECTIONS..HEIGHT / 16 {
                 assert!(
-                    a.sections[section].same_as(&b.sections[section - 8]),
+                    a.sections[section].same_as(&b.sections[section - SLAB_SECTIONS]),
                     "column {x} {z}, local section {section}, origin {origin}"
                 );
             }
@@ -52,11 +52,72 @@ fn bounds_clip_terrain_and_features_at_exact_global_altitudes() {
     let chunk = terrain.column(0, 0);
     for z in 0..16 {
         for x in 0..16 {
-            for y in [-64, -2, 68, 191, 319] {
+            for y in [MIN, -64, -2, 68, 191, 319, MAX] {
                 assert_eq!(chunk.block(x, y, z).0, 0);
             }
             for y in [-1, 67] {
                 assert_eq!(chunk.block(x, y, z).0, terrain.mat.id(Block::Bedrock));
+            }
+        }
+    }
+}
+
+#[test]
+fn bound_cutting_a_quart_keeps_its_biome_and_canonicalizes_the_void() {
+    let origin = 0.into();
+    let natural = terrain(671233, &origin, &settings()).base_column(-5, 1);
+    for (floor, ceiling) in [(MIN + 2, MIN + 11), (49, 49), (MAX - 11, MAX - 2)] {
+        let config = crate::maxless::Settings {
+            floor: Some(floor.into()),
+            ceiling: Some(ceiling.into()),
+            ..settings()
+        };
+        let t = terrain(671233, &origin, &config);
+        let c = t.base_column(-5, 1);
+        for y in (MIN..=MAX).step_by(4) {
+            for z in (0..16).step_by(4) {
+                for x in (0..16).step_by(4) {
+                    let expected = if y + 3 < floor || y > ceiling {
+                        t.biomes.id(Biome::Plains)
+                    } else {
+                        natural.biome(x, y, z)
+                    };
+                    assert_eq!(
+                        c.biome(x, y, z),
+                        expected,
+                        "quart {x},{y},{z}, bounds {floor}..={ceiling}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn adjacent_handoff_matches_cold_geometry_when_entering_and_leaving_void() {
+    for (cap, shift) in [(MAX + 5, STRIDE), (MIN - 5, -STRIDE)] {
+        let config = crate::maxless::Settings {
+            floor: (shift > 0).then(|| cap.into()),
+            ceiling: (shift < 0).then(|| cap.into()),
+            ..settings()
+        };
+        let window = |origin: i32| crate::maxless::Window {
+            origin: origin.into(),
+            spawn_origin: 0.into(),
+            world_id: [17; 16],
+            settings: config.clone(),
+        };
+        for (from, to) in [(0, shift), (shift, 0)] {
+            let (old, new) = (window(from), window(to));
+            let source = terrain(671233, &old.origin, &config);
+            let mut dest = terrain(671233, &new.origin, &config);
+            let resident = Arc::new(source.column(-5, 1));
+            let expected = dest.column(-5, 1);
+            let snapshot = Handoff::capture(&old, &new, [&resident]).expect("adjacent transfer");
+            dest.install_handoff(&new, Some(snapshot));
+            let got = dest.finish(dest.proto(&mut (), -5, 1));
+            for (a, b) in got.sections.iter().zip(&expected.sections) {
+                assert!(a.same_as(b));
             }
         }
     }
@@ -244,7 +305,7 @@ fn cave_growth_keeps_its_support_and_matches_shifted_windows() {
 #[test]
 fn geode_cutting_an_offscreen_anchor_removes_only_the_severed_growth() {
     let t = terrain(103, &0.into(), &settings());
-    let mut buf = Buffer::new(0, 0, 0);
+    let mut buf = Buffer::new(0, 0, 0, SHAPE.column());
     for lane in [0, 15] {
         t.grow(
             &mut buf,
@@ -279,9 +340,9 @@ fn missing_slabs_match_full_generation_and_leave_authoritative_sections_alone() 
             let t = terrain(671233, &origin, &config);
             for (cx, cz) in [(0, 0), (-6, 4), (-17, -10)] {
                 let full = t.base_column(cx, cz);
-                for bits in 0..8 {
+                for bits in 0..1 << SLABS {
                     let missing = std::array::from_fn(|i| bits & (1 << i) != 0);
-                    let mut stitched = Chunk::empty(cx, cz);
+                    let mut stitched = Chunk::with_layout(cx, cz, SHAPE.column());
                     // Distinct Arc with an edited block in every saved slice.
                     for s in &mut stitched.sections {
                         Arc::make_mut(s).set(14, t.mat.id(Block::Bricks));
@@ -289,7 +350,7 @@ fn missing_slabs_match_full_generation_and_leave_authoritative_sections_alone() 
                     let edits = stitched.sections.clone();
                     t.fill_missing_slabs(&mut stitched, missing);
                     for (i, section) in stitched.sections.iter().enumerate() {
-                        if missing[i / 8] {
+                        if missing[i / SLAB_SECTIONS] {
                             assert!(
                                 section.same_as(&full.sections[i]),
                                 "origin {origin}, {cx},{cz}, mask {bits}, section {i}"
@@ -326,12 +387,12 @@ fn adjacent_handoff_discards_old_light_and_keeps_authoritative_slabs() {
         let snapshot = Handoff::capture(&old, &new, [&resident]);
         next.install_handoff(&new, snapshot);
         let reference = next.base_column(-2, 3);
-        let mut restored = Chunk::empty(-2, 3);
+        let mut restored = Chunk::with_layout(-2, 3, SHAPE.column());
         for section in &mut restored.sections[8..16] {
             Arc::make_mut(section).set(1, next.mat.id(Block::Bricks));
         }
         let saved = restored.sections.clone();
-        next.fill_missing_slabs(&mut restored, [true, false, true]);
+        next.fill_missing_slabs(&mut restored, std::array::from_fn(|i| i != 1));
         for (i, (a, b)) in restored
             .sections
             .iter()
@@ -350,7 +411,7 @@ fn adjacent_handoff_discards_old_light_and_keeps_authoritative_slabs() {
             assert!(a.same_as(b));
         }
     }
-    let resident = Arc::new(Chunk::empty(0, 0));
+    let resident = Arc::new(Chunk::with_layout(0, 0, SHAPE.column()));
     for (dy, id) in [(0, 27), (256, 27), (-128, 42)] {
         let mut new = window(&old.origin + dy);
         new.world_id = [id; 16];
@@ -372,7 +433,7 @@ fn handoff_retention_is_bounded_and_releases_old_sections() {
     });
     let columns: Vec<_> = (0..Handoff::MAX_COLUMNS + 40)
         .map(|x| {
-            let mut chunk = Chunk::empty(x as i32, 0);
+            let mut chunk = Chunk::with_layout(x as i32, 0, SHAPE.column());
             chunk.sections.fill(rock.clone());
             Arc::new(chunk)
         })
@@ -380,8 +441,11 @@ fn handoff_retention_is_bounded_and_releases_old_sections() {
     let original = Arc::strong_count(&rock);
     let h = Handoff::capture(&w(-1024), &w(-896), &columns).unwrap();
     assert!(h.columns() <= Handoff::MAX_COLUMNS);
-    assert!(h.columns() * 16 * rock.heap_bytes() <= 16 * 1024 * 1024);
-    assert_eq!(Arc::strong_count(&rock) - original, h.columns() * 16);
+    assert!(h.columns() * (HEIGHT / 16 - SLAB_SECTIONS) * rock.heap_bytes() <= 16 * 1024 * 1024);
+    assert_eq!(
+        Arc::strong_count(&rock) - original,
+        h.columns() * (HEIGHT / 16 - SLAB_SECTIONS)
+    );
     drop(h);
     assert_eq!(Arc::strong_count(&rock), original);
     assert!(Handoff::capture(&w(1), &w(129), &columns).is_none());
