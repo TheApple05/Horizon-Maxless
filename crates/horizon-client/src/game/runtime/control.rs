@@ -2297,6 +2297,14 @@ impl Game<'_> {
         let (target, sampled) = self.lod.as_ref().map_or((0, 0), |lod| lod.progress());
         status["lod"]["target_tiles"] = target.into();
         status["lod"]["sampled_target_tiles"] = sampled.into();
+        if let Some((quads, bytes)) = self
+            .renderer
+            .as_ref()
+            .and_then(|renderer| renderer.lod_handoff())
+        {
+            status["lod"]["carried_quads"] = quads.into();
+            status["lod"]["carried_vertex_bytes"] = bytes.into();
+        }
         if let Some((target, ready, pending, failed)) =
             self.lod.as_ref().and_then(|lod| lod.vertical_progress())
             && let Some(renderer) = &self.renderer

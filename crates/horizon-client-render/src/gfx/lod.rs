@@ -13,6 +13,7 @@ use std::{
 };
 
 mod cells;
+mod handoff;
 mod vertical;
 pub(super) use cells::Tiles;
 
@@ -650,13 +651,17 @@ impl Renderer {
         if let Some(copies) = &mut self.capture_copies {
             copies.clear_tiles();
         }
-        self.lod_pending = None;
-        self.lod_tracker.clear();
         for tile in std::mem::take(&mut self.lods).into_tiles() {
             self.release_tile(tile);
         }
         self.lod_cull_free.clear();
         self.lod_cull_next = 0;
+        self.reset_lod_batches();
+    }
+
+    fn reset_lod_batches(&mut self) {
+        self.lod_pending = None;
+        self.lod_tracker.clear();
         self.set_lod_cutout(Default::default());
         // No far terrain left to fade out over. Drained after `set_lod_cutout`, which
         // moves the sections far terrain still held (`lod_retiring`) onto this list:

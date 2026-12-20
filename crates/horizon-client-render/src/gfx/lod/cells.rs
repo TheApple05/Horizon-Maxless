@@ -44,6 +44,9 @@ pub(in crate::gfx) struct Tiles<M = SectionGpu> {
     /// The bounded set of donor tiles has no overlap with the active
     /// height range. It shares neither cells nor the column fade tracker.
     pub(super) vertical: FxHashMap<DrawKey, Tile<M>>,
+    /// One immutable preceding scene can stand in while this frame is
+    /// populating. Its own map never has another retained scene.
+    pub(super) retained: Option<Box<super::handoff::Retained<M>>>,
     len: usize,
 }
 
@@ -53,6 +56,7 @@ impl<M> Default for Tiles<M> {
             coarse: Default::default(),
             fine: Default::default(),
             vertical: Default::default(),
+            retained: None,
             len: 0,
         }
     }
@@ -93,7 +97,7 @@ impl<M> Tiles<M> {
     }
 
     pub(in crate::gfx) fn is_empty(&self) -> bool {
-        self.base_is_empty() && self.vertical.is_empty()
+        self.base_is_empty() && self.vertical.is_empty() && self.retained.is_none()
     }
 
     pub(in crate::gfx) fn base_is_empty(&self) -> bool {
@@ -115,6 +119,9 @@ impl<M> Tiles<M> {
     }
 
     pub(in crate::gfx) fn get_drawn(&self, key: &DrawKey) -> Option<&Tile<M>> {
+        if let Some(ref previous) = self.retained {
+            return previous.scene.get_drawn(key);
+        }
         if key.dy == 0 {
             self.get(&key.tile)
         } else {
@@ -123,6 +130,9 @@ impl<M> Tiles<M> {
     }
 
     pub(in crate::gfx) fn get_drawn_mut(&mut self, key: &DrawKey) -> Option<&mut Tile<M>> {
+        if let Some(ref mut previous) = self.retained {
+            return previous.scene.get_drawn_mut(key);
+        }
         if key.dy == 0 {
             self.get_mut(&key.tile)
         } else {
@@ -136,10 +146,20 @@ impl<M> Tiles<M> {
             .chain(self.fine.values().flat_map(|c| &c.tiles))
     }
 
-    pub(in crate::gfx) fn draw_tiles(&self) -> impl Iterator<Item = (DrawKey, &Tile<M>)> {
+    pub(super) fn active_tiles(&self) -> impl Iterator<Item = (DrawKey, &Tile<M>)> {
         self.iter()
             .map(|(&key, tile)| (key.into(), tile))
             .chain(self.vertical.iter().map(|(&key, tile)| (key, tile)))
+    }
+
+    // Memory censuses and compaction must include both scenes even
+    // though at most one is selected by the view and shadow passes.
+    pub(in crate::gfx) fn draw_tiles(&self) -> impl Iterator<Item = (DrawKey, &Tile<M>)> {
+        self.active_tiles().chain(
+            self.retained
+                .iter()
+                .flat_map(|old| old.scene.active_tiles()),
+        )
     }
 
     pub(in crate::gfx) fn values(&self) -> impl Iterator<Item = &Tile<M>> {
@@ -151,9 +171,23 @@ impl<M> Tiles<M> {
             .values_mut()
             .chain(self.fine.values_mut().flat_map(|c| c.tiles.values_mut()))
             .chain(self.vertical.values_mut())
+            .chain(self.retained.iter_mut().flat_map(|old| {
+                let tiles = &mut old.scene;
+                tiles
+                    .coarse
+                    .values_mut()
+                    .chain(tiles.fine.values_mut().flat_map(|c| c.tiles.values_mut()))
+                    .chain(tiles.vertical.values_mut())
+            }))
     }
 
-    pub(super) fn into_tiles(self) -> impl Iterator<Item = Tile<M>> {
+    pub(super) fn into_tiles(mut self) -> impl Iterator<Item = Tile<M>> {
+        let retained = self.retained.take();
+        self.into_active()
+            .chain(retained.into_iter().flat_map(|old| old.scene.into_active()))
+    }
+
+    fn into_active(self) -> impl Iterator<Item = Tile<M>> {
         self.coarse
             .into_values()
             .chain(self.fine.into_values().flat_map(|c| c.tiles.into_values()))
@@ -182,6 +216,10 @@ impl<M> Tiles<M> {
         capacity * (size_of::<TileKey>() + size_of::<Tile<M>>() + 1)
             + self.fine.capacity() * (size_of::<Coord>() + size_of::<Cell<M>>() + 1)
             + self.vertical.capacity() * (size_of::<DrawKey>() + size_of::<Tile<M>>() + 1)
+            + self
+                .retained
+                .as_ref()
+                .map_or(0, |old| size_of_val(&**old) + old.scene.heap_bytes())
     }
 
     pub(in crate::gfx) fn visible(
@@ -191,6 +229,11 @@ impl<M> Tiles<M> {
         now: Instant,
         out: &mut Vec<Visible>,
     ) {
+        if self.retained.is_some() {
+            let (scene, eye) = self.presentation(camera);
+            scene.visible(eye, view, now, out);
+            return;
+        }
         let whole = now.checked_sub(super::FADE);
         let fine = self.fine.iter().filter_map(|(&coord, group)| {
             group
@@ -218,7 +261,10 @@ impl super::LodTracker {
     /// During the first upload job there may be many residents but none
     /// eligible for a leaf test. A tile leaving alone can draw while unshown.
     pub(in crate::gfx) fn waiting_for_batch<M>(&self, tiles: &Tiles<M>) -> bool {
-        self.unshown.len() == tiles.len && self.dying.is_empty() && tiles.vertical.is_empty()
+        self.unshown.len() == tiles.len
+            && self.dying.is_empty()
+            && tiles.vertical.is_empty()
+            && tiles.retained.is_none()
     }
 }
 

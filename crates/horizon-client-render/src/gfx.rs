@@ -10945,10 +10945,11 @@ impl Renderer {
                 self.sort_unseen(&mut encoder, v.slot, v.key, camera);
             }
             // Far tiles cast within the shadow camera's box (the pack's map distance).
+            let (scene, eye) = self.lods.presentation(camera);
             shadow_lods.extend(
-                self.lods
+                scene
                     .draw_tiles()
-                    .filter_map(|(key, tile)| tile.shadow_caster(key, camera, &light, now)),
+                    .filter_map(|(key, tile)| tile.shadow_caster(key, eye, &light, now)),
             );
             shadow_lods.sort_unstable_by_key(|v| v.key);
         }
@@ -11576,6 +11577,7 @@ impl Renderer {
         // Sections went back to front (`visible` is sorted by distance, then
         // key): tiles' water only needs sorting in when there is some.
         let section_translucent = self.translucent_draws.len();
+        let (_, lod_eye) = self.lods.presentation(camera);
         for (i, v) in visible_lods.iter().enumerate() {
             let instance = visible.len() + i;
             let tile = self
@@ -11607,7 +11609,7 @@ impl Renderer {
                 let scheduled = (instance + count - self.translucency_cursor) % count < budget;
                 if (!s.sort.is_sorted() || scheduled)
                     && let Some(indices) = s.sort.update_lod(
-                        camera.to_array(),
+                        lod_eye.to_array(),
                         v.key.origin(),
                         &mut self.translucent_sorter,
                     )

@@ -83,6 +83,7 @@ impl Renderer {
 
     /// Release all translated donors, preserving the active window's tiles.
     pub fn clear_vertical_lods(&mut self) {
+        self.release_lod_handoff();
         if self.lods.vertical.is_empty() {
             return;
         }

@@ -268,7 +268,8 @@ impl Game<'_> {
         // Forgetting all columns also retires worker job sequence numbers.
         // Late old meshes/lights cannot attach to newly reused column keys.
         self.streaming.use_server_lighting();
-        self.clear_lod();
+        let shift = reuse.filter(|_| change == Change::Rebase && !self.replay.playing());
+        self.reset_lod(shift.map(|dy| (dy, center)));
         if let Some(dy) = reuse {
             let retained = overlap.iter().map(|c| (c.x, c.z)).collect();
             let mut gone = self.world.chunks.keys().copied().collect();

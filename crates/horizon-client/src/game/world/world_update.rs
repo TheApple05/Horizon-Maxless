@@ -109,7 +109,20 @@ impl Game<'_> {
         }
     }
     pub(super) fn clear_lod(&mut self) {
+        self.reset_lod(None);
+    }
+
+    pub(super) fn reset_lod(&mut self, shift: Option<(i32, (i32, i32))>) {
         let had_lod = self.lod.is_some();
+        let keep = shift.filter(|_| {
+            self.lod
+                .as_ref()
+                .is_some_and(|lod| lod.vertical_progress().is_some())
+                && self
+                    .integrated
+                    .as_ref()
+                    .is_some_and(|s| s.published().is_none() && !s.has_split_players())
+        });
         // The samplers waiting on the server stop first: dropping the far
         // terrain joins them.
         if let Some(remote) = &self.remote {
@@ -121,7 +134,11 @@ impl Game<'_> {
         self.far_beacons.clear();
         self.lod_covered_at = None;
         if let Some(renderer) = &mut self.renderer {
-            renderer.clear_lods();
+            if let Some((dy, center)) = keep {
+                renderer.shift_far_scene(dy, center);
+            } else {
+                renderer.clear_lods();
+            }
         }
         if had_lod && let Some(server) = &self.integrated {
             server.post(|g| {
@@ -146,7 +163,13 @@ impl Game<'_> {
                 || self.server_far_terrain().is_some())
             && self.far_terrain_choice().0 > 0;
         if !enabled {
-            if self.lod.is_some() || self.lod_source_attempted {
+            if self.lod.is_some()
+                || self.lod_source_attempted
+                || self
+                    .renderer
+                    .as_ref()
+                    .is_some_and(|r| r.lod_handoff().is_some())
+            {
                 // Turning far terrain off drops its tiles here, not through
                 // `Lod::removed`: that drop is the unload the pending
                 // release waits to go quiet after (#19332).
@@ -933,6 +956,20 @@ impl Game<'_> {
                 horizon_client::spans::time("lod_upload", || {
                     renderer.upload_lods(std::time::Duration::from_millis(2))
                 });
+                if renderer.lod_handoff().is_some() {
+                    if solo && lod.vertical_progress().is_some() {
+                        let (total, sampled) = lod.progress();
+                        let complete = total == sampled
+                            && lod
+                                .vertical_progress()
+                                .is_some_and(|(wanted, done, _, _)| wanted == done);
+                        renderer.present_lods(camera, complete);
+                    } else {
+                        renderer.release_lod_handoff();
+                    }
+                }
+            } else if renderer.lod_handoff().is_some() {
+                renderer.release_lod_handoff();
             }
         }
         // A headless server has no renderer block above: its own view settled

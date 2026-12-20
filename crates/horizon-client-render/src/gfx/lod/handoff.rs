@@ -1,0 +1,276 @@
+//! Continue displaying exactly one confirmed far scene through a short
+//! vertical handoff. The new quadtree and the new donor map upload in
+//! the background, with their own cull slots. No CPU resampling or GPU
+//! vertex copies are needed to keep the previous scene on screen.
+use super::{DVec3, Duration, Instant, Renderer, Tiles};
+use crate::gfx::TerrainVertex;
+
+// Include both the main mesh and any stand-in, packed or unpacked, in
+// the extra vertex allowance. Page slack and external indices are extra.
+const ARENA_BYTES: u64 = 128 * 1024 * 1024;
+const TILES: usize = 8192;
+const TIMEOUT: Duration = Duration::from_secs(6);
+
+pub(super) struct Retained<M> {
+    pub(super) scene: Tiles<M>,
+    center: (i32, i32),
+    shift: i32,
+    since: Instant,
+    ready_since: Option<Instant>,
+    quads: u64,
+    bytes: u64,
+}
+
+impl<M> Retained<M> {
+    fn valid(&self, center: (i32, i32), now: Instant) -> bool {
+        self.center.0.abs_diff(center.0) <= 1
+            && self.center.1.abs_diff(center.1) <= 1
+            && now.saturating_duration_since(self.since) < TIMEOUT
+    }
+
+    // Replacement tiles fade in for FADE even after the last job lands.
+    // Wait for that fade out of sight, always subject to the total deadline.
+    fn replaceable(&mut self, ready: bool, now: Instant) -> bool {
+        if !ready {
+            self.ready_since = None;
+            return false;
+        }
+        now.saturating_duration_since(*self.ready_since.get_or_insert(now)) >= super::FADE
+    }
+
+    fn follow(&mut self, delta: i32, center: (i32, i32), now: Instant) -> bool {
+        if !self.valid(center, now) {
+            return false;
+        }
+        let shift = self.shift + delta;
+        if shift.unsigned_abs() > 256 {
+            return false;
+        }
+        // Never renew the lifetime or attach a second old scene.
+        self.ready_since = None;
+        self.shift = shift;
+        true
+    }
+}
+
+impl<M> Tiles<M> {
+    /// The eye in the previous frame is local_y + (new_origin - old_origin).
+    /// This changes neither the visible mesh coordinates nor the global eye.
+    pub(in crate::gfx) fn presentation(&self, mut camera: DVec3) -> (&Self, DVec3) {
+        if let Some(old) = self.retained.as_ref() {
+            camera.y += f64::from(old.shift);
+            (&old.scene, camera)
+        } else {
+            (self, camera)
+        }
+    }
+
+    fn retain_scene(
+        &mut self,
+        shift: i32,
+        center: (i32, i32),
+        now: Instant,
+        quads: u64,
+        bytes: u64,
+    ) {
+        debug_assert!(self.retained.is_none());
+        let scene = std::mem::take(self);
+        self.retained = Some(Box::new(Retained {
+            scene,
+            center,
+            shift,
+            since: now,
+            ready_since: None,
+            quads,
+            bytes,
+        }));
+    }
+}
+
+impl Renderer {
+    fn free_far_scene(&mut self, scene: Tiles) {
+        for tile in scene.into_tiles() {
+            self.lod_cull_free.push(tile.cull_slot);
+            self.release_tile(tile);
+        }
+    }
+
+    pub fn release_lod_handoff(&mut self) {
+        if let Some(old) = self.lods.retained.take() {
+            self.free_far_scene(old.scene);
+        }
+    }
+
+    pub fn lod_handoff(&self) -> Option<(u64, u64)> {
+        self.lods
+            .retained
+            .as_ref()
+            .map(|scene| (scene.quads, scene.bytes))
+    }
+
+    fn far_scene_cost(&self) -> Option<(u64, u64)> {
+        let mut bytes = 0u64;
+        let mut quads = 0u64;
+        for (index, (_, tile)) in self.lods.active_tiles().enumerate() {
+            if index >= TILES {
+                return None;
+            }
+            let mesh = tile.drawn();
+            if tile.shown.is_some() {
+                quads += u64::from(mesh.solid) + u64::from(mesh.translucent);
+            }
+            for gpu in std::iter::once(&*tile.mesh).chain(tile.previous.iter().map(|t| &t.mesh)) {
+                let slots = gpu.solid_slots + u64::from(gpu.translucent) * 4;
+                bytes =
+                    bytes.saturating_add(slots.saturating_mul(size_of::<TerrainVertex>() as u64));
+                if bytes > ARENA_BYTES {
+                    return None;
+                }
+            }
+        }
+        (quads > 0).then_some((quads, bytes))
+    }
+
+    /// Only a confirmed continuous solo shift has this authority. Jumps,
+    /// uncertain edits, sharing the world and captures use the normal clear.
+    pub fn shift_far_scene(&mut self, delta: i32, center: (i32, i32)) {
+        let now = Instant::now();
+        if delta == 0
+            || delta.unsigned_abs() > 128
+            || delta % 16 != 0
+            || self.capture_copies.is_some()
+        {
+            self.clear_lods();
+            return;
+        }
+        if let Some(mut previous) = self.lods.retained.take() {
+            if previous.follow(delta, center, now) {
+                let partial = std::mem::take(&mut self.lods);
+                self.free_far_scene(partial);
+                self.lods.retained = Some(previous);
+                self.reset_lod_batches();
+                return;
+            }
+            self.free_far_scene(previous.scene);
+        }
+        let Some((quads, bytes)) = self.far_scene_cost() else {
+            self.clear_lods();
+            return;
+        };
+        self.lods.retain_scene(delta, center, now, quads, bytes);
+        self.reset_lod_batches();
+    }
+
+    /// Switch both terrain groups together. Expiry is independent of
+    /// successful sampling, so a permanently missing tile cannot pin memory.
+    pub fn present_lods(&mut self, camera: [f64; 3], ready: bool) {
+        let Some(old) = &mut self.lods.retained else {
+            return;
+        };
+        let now = Instant::now();
+        let center = (
+            (camera[0].floor() as i32) >> 4,
+            (camera[2].floor() as i32) >> 4,
+        );
+        if !old.valid(center, now)
+            || old.replaceable(ready && self.lod_pending.is_none(), now)
+            || self.capture_copies.is_some()
+        {
+            self.release_lod_handoff();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{Bounds, DrawKey, FADE, Frustum, Tile, TileKey, Vec3};
+    use super::*;
+
+    fn tile(id: u32, now: Instant) -> Tile<u32> {
+        Tile {
+            mesh: Box::new(id),
+            bounds: Bounds {
+                min: Vec3::ZERO,
+                max: Vec3::splat(16.),
+            },
+            shown: Some(now.checked_sub(FADE).unwrap_or(now)),
+            dying: None,
+            alone: false,
+            previous: None,
+            cull_slot: id,
+        }
+    }
+
+    const KEY: TileKey = TileKey {
+        x: 0,
+        z: 0,
+        level: 0,
+    };
+
+    #[test]
+    fn maxless_scene_handoff_preserves_camera_space_and_slot_identity() {
+        let now = Instant::now();
+        let upper = DrawKey { tile: KEY, dy: 640 };
+        let view = Frustum::boxed(Vec3::splat(-1200.), Vec3::splat(1200.));
+        let observe = |lods: &Tiles<u32>, eye: f64| {
+            let mut visible = Vec::new();
+            lods.visible(DVec3::new(0.5, eye, 0.5), &view, now, &mut visible);
+            visible.sort_unstable_by_key(|v| v.key);
+            visible
+                .into_iter()
+                .map(|v| (lods[&v.key].cull_slot, v.origin, v.distance))
+                .collect::<Vec<_>>()
+        };
+        for dy in [-128, 16, 128] {
+            let mut lods = Tiles::default();
+            lods.insert(KEY, tile(1, now));
+            lods.vertical.insert(upper, tile(2, now));
+            let before = observe(&lods, 224.125);
+            assert_eq!(before.len(), 2);
+            lods.retain_scene(dy, (0, 0), now, 2, 48);
+            // New and old may use every one of the same numeric keys.
+            lods.insert(KEY, tile(3, now));
+            lods.vertical.insert(upper, tile(4, now));
+            assert_eq!(observe(&lods, 224.125 - f64::from(dy)), before);
+            let (shadow, eye) = lods.presentation(DVec3::new(0.5, 224.125 - f64::from(dy), 0.5));
+            assert_eq!(eye.y, 224.125);
+            assert_eq!(shadow.get(&KEY).unwrap().cull_slot, 1);
+            assert_eq!(lods.get(&KEY).unwrap().cull_slot, 3);
+            assert_eq!(lods.get_drawn_mut(&upper).unwrap().cull_slot, 2);
+            assert_eq!(lods.values().count(), 4);
+            for t in lods.values_mut() {
+                *t.mesh += 100;
+            }
+            assert_eq!(*lods[&upper].mesh, 102);
+            let old = lods.retained.take().unwrap();
+            assert_eq!(old.scene.into_tiles().count(), 2);
+            assert_eq!(lods.values().count(), 2);
+            assert_eq!(*lods[&upper].mesh, 104);
+        }
+    }
+
+    #[test]
+    fn maxless_rapid_shifts_never_nest_or_renew_the_retained_scene() {
+        let now = Instant::now();
+        let mut lods = Tiles::default();
+        lods.insert(KEY, tile(1, now));
+        lods.retain_scene(128, (2, 3), now, 1, 24);
+        let old = lods.retained.as_mut().unwrap();
+        assert!(!old.replaceable(true, now));
+        assert!(!old.replaceable(false, now + FADE));
+        assert!(!old.replaceable(true, now + FADE));
+        assert!(old.replaceable(true, now + 2 * FADE));
+        assert!(old.follow(128, (3, 3), now + Duration::from_secs(2)));
+        assert!(!old.replaceable(true, now + Duration::from_secs(2)));
+        assert!(!old.follow(128, (3, 3), now + Duration::from_secs(2)));
+        assert!(!old.follow(-128, (4, 3), now + Duration::from_secs(2)));
+        assert_eq!(old.shift, 256);
+        assert!(old.follow(-128, (2, 3), now + Duration::from_secs(3)));
+        assert!(!old.follow(-128, (2, 3), now + TIMEOUT));
+        assert!(old.scene.retained.is_none());
+        lods.insert(KEY, tile(2, now));
+        let mut slots: Vec<_> = lods.into_tiles().map(|tile| tile.cull_slot).collect();
+        slots.sort_unstable();
+        assert_eq!(slots, [1, 2]);
+    }
+}
