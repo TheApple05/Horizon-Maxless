@@ -635,7 +635,7 @@ fn corrupted_slab_cannot_be_mistaken_for_missing_terrain_or_overwritten() {
         .unwrap()
         .execute(
             "UPDATE slabs SET payload=x'00FFFFFFFF00000000' WHERE bottom=?1",
-            [&store.keys[0]],
+            [store.keys[0].stored()],
         )
         .unwrap();
     assert!(store.read_tag("region", 0, 0).is_err());
@@ -661,7 +661,7 @@ fn moving_a_valid_blob_to_another_altitude_fails_the_checksum() {
         .unwrap()
         .execute(
             "UPDATE slabs SET payload=(SELECT payload FROM slabs WHERE bottom=?1) WHERE bottom=?2",
-            params![&store.keys[0], &store.keys[4]],
+            params![store.keys[0].stored(), store.keys[4].stored()],
         )
         .unwrap();
     let error = store.read_tag("region", 0, 0).unwrap_err();
@@ -837,7 +837,7 @@ fn partial_deletion_rejects_corrupt_neighbor_without_rolling_forward() {
         .unwrap()
         .execute(
             "UPDATE slabs SET payload=x'07' WHERE bottom=?1",
-            [&high.keys[0]],
+            [high.keys[0].stored()],
         )
         .unwrap();
     assert!(
@@ -848,4 +848,112 @@ fn partial_deletion_rejects_corrupt_neighbor_without_rolling_forward() {
     // The five whole pages that precede the shared last page survive.
     assert_eq!(count(&high), 11);
     assert!(high.read_tag("region", 0, 0).is_err());
+}
+
+#[test]
+fn signed_prefixes_are_injective_at_the_inline_boundary_and_storage_edges() {
+    use std::collections::BTreeMap;
+    let dir = create();
+    let mut by_key = BTreeMap::new();
+    let mut by_height = BTreeMap::new();
+    let edge = BigInt::from(1u8) << (crate::maxless::ADDRESS_BYTES * 8 - 1);
+    let inline = BigInt::from(1u8) << 255usize;
+    for base in [
+        BigInt::ZERO,
+        inline.clone(),
+        -inline,
+        -&edge + 192_i32,
+        edge - 448_i32,
+    ] {
+        for offset in [-65536_i32, -640, -128, -16, 0, 16, 128, 640, 65536] {
+            let at = &base + offset;
+            if crate::maxless::check_frame(&at).is_err() {
+                continue;
+            }
+            let store = open(&dir, at);
+            for key in &store.keys {
+                if key.absolute.len() > 32 {
+                    assert_eq!(key.stored().len(), 12);
+                    assert!(key.stored().starts_with(&[0, 0]));
+                } else {
+                    assert_eq!(key.stored(), key.absolute.as_slice());
+                    assert!(!key.stored().starts_with(&[0, 0]));
+                }
+                if let Some(previous) = by_key.insert(key.stored().to_owned(), key.absolute.clone())
+                {
+                    assert_eq!(previous, key.absolute, "different addresses share a key");
+                }
+                if let Some(previous) =
+                    by_height.insert(key.absolute.clone(), key.stored().to_owned())
+                {
+                    assert_eq!(
+                        previous,
+                        key.stored(),
+                        "inconsistent keys for the same page"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn concurrent_windows_intern_one_prefix_and_detect_a_corrupt_id() {
+    let dir = create();
+    let base = (BigInt::from(1u8) << 4096usize) + 2048_i32;
+    let barrier = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        for offset in [0_i32, 640] {
+            let open_and_write = |offset| {
+                barrier.wait();
+                let store = open(&dir, &base + offset);
+                store
+                    .write("region", &[((0, 0), BackendRecord::Tag(&column(0, 0)))])
+                    .unwrap();
+            };
+            scope.spawn(move || open_and_write(offset));
+        }
+    });
+    let db = connect(&dir.path().join(DIRECTORY).join(FILE)).unwrap();
+    let (pages, prefixes, widest): (i64, i64, i64) = db
+        .query_row(
+            "SELECT count(*),(SELECT count(*) FROM prefixes),max(length(bottom)) FROM slabs",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!((pages, prefixes, widest), (10, 1, 12));
+    db.execute_batch("VACUUM").unwrap();
+    for offset in [0_i32, 640] {
+        let store = open(&dir, &base + offset);
+        assert_eq!(items(&read(&store, "region").tag, "sections").len(), 40);
+    }
+    db.execute("UPDATE prefixes SET id=id+1", []).unwrap();
+    assert!(Store::with_generator(dir.path(), base, empty_column).is_err());
+}
+
+#[test]
+fn a_compact_key_never_replaces_the_real_address_in_the_page_checksum() {
+    let dir = create();
+    let base = -(BigInt::from(1u8) << 2048usize) + 1024_i32;
+    let first = open(&dir, base.clone());
+    let second = open(&dir, &base + 65536_i32);
+    for store in [&first, &second] {
+        store
+            .write("region", &[((0, 0), BackendRecord::Tag(&column(0, 0)))])
+            .unwrap();
+    }
+    // Equal X, Z, data and low bytes. Moving one blob by a whole
+    // dictionary interval must still violate its address-bound CRC.
+    first
+        .writer
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE slabs SET payload=(SELECT payload FROM slabs WHERE bottom=?1) WHERE bottom=?2",
+            params![first.keys[0].stored(), second.keys[0].stored()],
+        )
+        .unwrap();
+    assert!(second.read_tag("region", 0, 0).is_err());
+    assert!(first.read_tag("region", 0, 0).unwrap().is_some());
 }

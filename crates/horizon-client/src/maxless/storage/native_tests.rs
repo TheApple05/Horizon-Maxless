@@ -315,7 +315,7 @@ fn native_fallback_after_a_bad_read_cannot_replace_the_corrupt_column() {
         .unwrap()
         .execute(
             "UPDATE slabs SET payload=x'01' WHERE bottom=?1",
-            [&store.keys[1]],
+            [store.keys[1].stored()],
         )
         .unwrap();
     assert!(save.load(0, 0, registry, &biomes).is_none());
@@ -331,7 +331,7 @@ fn native_fallback_after_a_bad_read_cannot_replace_the_corrupt_column() {
         .unwrap()
         .query_row(
             "SELECT payload FROM slabs WHERE bottom=?1",
-            [&store.keys[1]],
+            [store.keys[1].stored()],
             |row| row.get(0),
         )
         .unwrap();
@@ -456,7 +456,7 @@ fn sparsely_edited_sky_uses_the_exact_upper_slab_and_rejects_corrupt_geometry() 
         .unwrap()
         .execute(
             "UPDATE slabs SET payload=x'00' WHERE bottom=?1",
-            [&above.keys[4]],
+            [above.keys[4].stored()],
         )
         .unwrap();
     assert!(below.load_chunk(-7, 23, &context()).is_err());

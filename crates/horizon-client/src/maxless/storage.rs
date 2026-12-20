@@ -23,6 +23,7 @@ use std::{
     time::Duration,
 };
 
+mod address;
 #[cfg(test)]
 mod native_tests;
 mod page;
@@ -32,9 +33,9 @@ pub use slabs::rebase_vehicle;
 #[cfg(test)]
 mod tests;
 
-// Source slots are relative to the layout that wrote each record. Earlier
-// builds used eight sections per slot and cannot be reinterpreted.
-const FORMAT: i32 = 5;
+// This revision separates the short index key from the signed address
+// covered by the checksum. Earlier keys must never be reinterpreted.
+const FORMAT: i32 = 6;
 const APPLICATION: i32 = i32::from_be_bytes(*b"HMX1");
 const DIRECTORY: &str = "maxless";
 const FILE: &str = "terrain.sqlite3";
@@ -68,7 +69,7 @@ struct Fragment {
 
 pub struct Store {
     /// Physical page addresses covering the window and its overhead light probes.
-    keys: Vec<Vec<u8>>,
+    keys: Vec<address::Key>,
     phase: usize,
     sky_end: i32,
     reader: Mutex<Connection>,
@@ -167,6 +168,7 @@ fn verified_connection(path: &Path, seed: i64, window: &Window) -> Result<Connec
         return Err("Maxless world ID, seed, version or generator mismatch. Restore the complete world from backup.".into());
     }
     db.prepare("SELECT kind, bottom, x, z, payload FROM slabs LIMIT 0")?;
+    db.prepare("SELECT id, prefix, crc FROM prefixes LIMIT 0")?;
     Ok(db)
 }
 
@@ -200,15 +202,22 @@ impl Store {
             return Err("Maxless requires SQLite WAL support".into());
         }
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Keep the composite index separate. Multi-kilobyte terrain payloads
+        // easily overflow index pages in a WITHOUT ROWID table.
         tx.execute_batch(
             "CREATE TABLE slabs (
                 kind TEXT NOT NULL CHECK(kind IN ('region','entities','poi','raids')),
-                bottom BLOB NOT NULL,
+                bottom BLOB NOT NULL CHECK(length(bottom) BETWEEN 1 AND 32),
                 x INTEGER NOT NULL,
                 z INTEGER NOT NULL,
                 payload BLOB NOT NULL,
                 PRIMARY KEY(kind, bottom, x, z)
-             ) WITHOUT ROWID, STRICT;
+             ) STRICT;
+             CREATE TABLE prefixes (
+                id INTEGER PRIMARY KEY CHECK(id>0),
+                prefix BLOB NOT NULL UNIQUE,
+                crc INTEGER NOT NULL
+             ) STRICT;
              CREATE TABLE world (
                 id INTEGER PRIMARY KEY CHECK(id=1),
                 identity BLOB NOT NULL
@@ -271,7 +280,7 @@ impl Store {
         let origin = &window.origin;
         super::check_frame(origin)?;
         let path = world_root.join(DIRECTORY).join(FILE);
-        let writer = verified_connection(&path, seed, window)?;
+        let mut writer = verified_connection(&path, seed, window)?;
         // Bind these BigInts once per window. The reader needs only the
         // active slots and the short interval to the next daylight plane.
         // This temporary table has no rows for old windows or distant worlds.
@@ -282,10 +291,8 @@ impl Store {
             p | (usize::from(origin.bit(bit)) << (bit - 4))
         });
         let base = BOTTOM - phase as i32 * HEIGHT;
-        let keys: Vec<_> = (base..=sky_end.max(TOP - 1))
-            .step_by(page::SPAN)
-            .map(key)
-            .collect();
+        let heights = (base..=sky_end.max(TOP - 1)).step_by(page::SPAN).map(key);
+        let keys = address::index(&mut writer, heights)?;
         let reader = verified_connection(&path, seed, window)?;
         reader.execute_batch(
             "CREATE TEMP TABLE frame (slot INTEGER PRIMARY KEY, bottom BLOB NOT NULL, live INTEGER NOT NULL)",
@@ -294,7 +301,7 @@ impl Store {
             let mut add = reader.prepare("INSERT INTO frame VALUES (?1,?2,?3)")?;
             for (i, bottom) in keys.iter().enumerate() {
                 let live = page::mask((i * page::WIDTH) as i32 - phase as i32);
-                add.execute(params![i as i64, bottom, live])?;
+                add.execute(params![i as i64, bottom.stored(), live])?;
             }
         }
         reader.execute_batch("PRAGMA query_only = ON")?;
@@ -397,7 +404,7 @@ impl Store {
         }
         let mut decode = |slot: usize, data: &[u8]| -> Result<()> {
             let bottom = self.keys.get(slot).ok_or("invalid Maxless page index")?;
-            page::visit(folder, key, bottom, data, |n, source, raw| {
+            page::visit(folder, key, &bottom.absolute, data, |n, source, raw| {
                 let index = self.first(slot) + n as i32;
                 if include_live && (0..COUNT as i32).contains(&index) {
                     parts[index as usize] = Some(page::decode_record(source, raw)?);
@@ -627,9 +634,9 @@ impl Backend for Store {
                         if let Some(data) =
                             page::merge(&mut get, folder, key, bottom, self.first(index), &parts)?
                         {
-                            put.execute(params![folder, bottom, key.0, key.1, data])?;
+                            put.execute(params![folder, bottom.stored(), key.0, key.1, data])?;
                         } else {
-                            delete.execute(params![folder, bottom, key.0, key.1])?;
+                            delete.execute(params![folder, bottom.stored(), key.0, key.1])?;
                         }
                     }
                 }

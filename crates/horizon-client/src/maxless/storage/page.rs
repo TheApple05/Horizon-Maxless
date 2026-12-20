@@ -106,7 +106,7 @@ pub(super) fn merge(
     get: &mut Statement<'_>,
     folder: &str,
     key: Coord,
-    bottom: &[u8],
+    bottom: &super::address::Key,
     first: i32,
     parts: &Parts<Vec<u8>>,
 ) -> Result<Option<Vec<u8>>> {
@@ -116,12 +116,13 @@ pub(super) fn merge(
     let mut kept: [Option<(usize, Vec<u8>)>; WIDTH] = Default::default();
     if live != u8::MAX {
         let old: Option<Vec<u8>> = get
-            .query_row(params![folder, bottom, key.0, key.1, maximum()], |row| {
-                row.get(0)
-            })
+            .query_row(
+                params![folder, bottom.stored(), key.0, key.1, maximum()],
+                |row| row.get(0),
+            )
             .optional()?;
         if let Some(data) = old {
-            visit(folder, key, bottom, &data, |n, source, raw| {
+            visit(folder, key, &bottom.absolute, &data, |n, source, raw| {
                 if live & (1 << n) == 0 {
                     kept[n] = Some((source, raw.to_vec()));
                 }
@@ -151,7 +152,7 @@ pub(super) fn merge(
     let mut out = vec![0; HEADER + block::get_maximum_output_size(bytes.len())];
     out[0] = mask;
     out[1..5].copy_from_slice(&u32::try_from(bytes.len())?.to_le_bytes());
-    out[5..9].copy_from_slice(&checksum(folder, key, bottom, mask, &bytes).to_le_bytes());
+    out[5..9].copy_from_slice(&checksum(folder, key, &bottom.absolute, mask, &bytes).to_le_bytes());
     let len = block::compress_into(&bytes, &mut out[HEADER..])?;
     out.truncate(HEADER + len);
     Ok(Some(out))

@@ -8,7 +8,7 @@ use horizon_client_lib::{
     blocks::BlockFacts,
     light::LightTables,
     maxless::{BigInt, Settings, Window, storage::Store, terrain::Terrain},
-    save::SaveDir,
+    save::{SaveDir, SaveTables},
 };
 use serde_json::json;
 use std::{hint::black_box, path::PathBuf, sync::Arc, time::Instant};
@@ -43,15 +43,18 @@ fn main() -> Result<()> {
     let root = tempfile::tempdir()?;
     let window = Window::new(settings.clone())?;
     Store::create(root.path(), 671233, &window)?;
+    let tables = Arc::new(SaveTables::new(&assets));
     let open = |origin: BigInt| -> Result<SaveDir> {
         let mut frame = window.clone();
         frame.origin.clone_from(&origin);
         let store = Store::open(root.path(), 671233, &frame, terrain(origin)?, light.clone())?;
-        Ok(SaveDir::with_backend(
+        let save = SaveDir::with_backend(
             root.path().to_path_buf(),
             horizon_client_lib::maxless::SHAPE,
             Arc::new(store),
-        ))
+        );
+        save.tables.get_or_init(|| Arc::clone(&tables));
+        Ok(save)
     };
     let mut stats = Vec::new();
     // Include the first natural carry past command input and addresses near
@@ -59,6 +62,7 @@ fn main() -> Result<()> {
     let carry = BigInt::from(10u8).pow(4096);
     let extreme =
         BigInt::from(10u8).pow(horizon_client_lib::maxless::MAX_WIRE_DIGITS as u32) - 512i32;
+    let edge = BigInt::from(1u8) << (horizon_client_lib::maxless::ADDRESS_BYTES * 8 - 1);
     let origins = [
         BigInt::default(),
         (-4096).into(),
@@ -73,6 +77,10 @@ fn main() -> Result<()> {
         carry,
         -&extreme,
         extreme,
+        // The first complete window and the last one that can move
+        // upward by a whole stride. Both start on partial pages.
+        -&edge + 192i32,
+        edge - 576i32,
     ];
     for (i, origin) in origins.iter().enumerate() {
         let start = Instant::now();
