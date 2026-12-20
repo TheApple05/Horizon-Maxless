@@ -1,4 +1,5 @@
 use super::*;
+use horizon_client::lan::guest::Guest;
 
 impl Game<'_> {
     /// `LivingEntity.stopSleeping` and `ServerPlayer.stopSleepInBed` for a
@@ -92,6 +93,12 @@ impl Game<'_> {
     /// `Player.tick`'s sleep counter, and `LivingEntity.tick`'s wake-up of a
     /// sleeper who died or whose bed is gone.
     pub(crate) fn guest_sleep_tick(&mut self, gi: usize) {
+        // Keep the sleep timer but wait to inspect a moving bed. A column
+        // that has not reached the destination still answers air.
+        let moving = self
+            .lan
+            .as_ref()
+            .is_some_and(|h| self.bed_in_transit(&h.hub.guests[gi]));
         let Some(host) = self.lan.as_mut() else {
             return;
         };
@@ -102,7 +109,9 @@ impl Game<'_> {
             let identity = deep_sleep.then(|| (g.uuid, g.name.clone()));
             (identity, g.bed, g.dead || g.health <= 0.0, g.uuid)
         });
-        if let Some(head) = bed {
+        if let Some(head) = bed
+            && !moving
+        {
             // A sleeper restored from its save (`playerdata::apply`) never
             // passed through `lie_in_bed`, so register its bed here, before
             // any wake below: `free_left_beds` then frees it (and breaks a
@@ -171,7 +180,72 @@ impl Game<'_> {
         }
     }
 
-    /// `SleepStatus.update`'s counts over the level in place's players (the
+    fn bed_in_transit(&self, guest: &Guest) -> bool {
+        guest.bed.is_some()
+            && guest.maxless_origin.is_some()
+            && self.maxless_frame(self.dim).is_some()
+            && !guest.dead
+            && guest.health > 0.0
+            && self.on_server_trip(guest.conn)
+    }
+
+    pub(in crate::game) fn shared_maxless_sleep(&self) -> bool {
+        !self.levels.maxless_windows.is_empty() && self.maxless_frame(self.dim).is_some()
+    }
+
+    /// Maxless keeps the Overworld's players in one hub. Include only
+    /// active simulation owners, never a similarly named custom level.
+    fn sleep_guests<'a>(&'a self, host: &'a LanHost) -> impl Iterator<Item = &'a Guest> {
+        let shared = self.shared_maxless_sleep();
+        host.hub.guests.simulation_iter().filter(move |g| {
+            if shared {
+                g.placed
+                    && (g.dimension == Dim::Overworld.id()
+                        || self
+                            .levels
+                            .maxless_windows
+                            .keys()
+                            .any(|d| g.dimension == d.id()))
+            } else {
+                host.hub.here(g)
+            }
+        })
+    }
+
+    /// One clock, weather reset and announcement for the whole Overworld.
+    /// Bed leave hooks, collision checks and block updates still belong to
+    /// the exact window containing the sleeper.
+    pub(in crate::game) fn tick_maxless_sleep(&mut self) -> horizon_client::Result<()> {
+        let back = self.dim;
+        if back != Dim::Overworld {
+            self.enter_level(Dim::Overworld)?;
+        }
+        if self.tick_sleep() {
+            self.free_left_beds();
+            for dim in Dim::all() {
+                if self.levels.maxless_windows.contains_key(&dim)
+                    && self.lan.as_ref().is_some_and(|host| {
+                        host.hub
+                            .guests
+                            .simulation_iter()
+                            .any(|g| g.placed_in(dim.id()) && (g.sleeping || g.bed.is_some()))
+                    })
+                {
+                    self.enter_level(dim)?;
+                    self.wake_guests();
+                    self.free_left_beds();
+                }
+            }
+            self.enter_level(Dim::Overworld)?;
+        }
+        self.announce_sleep_status();
+        if back != Dim::Overworld {
+            self.enter_level(back)?;
+        }
+        Ok(())
+    }
+
+    /// `SleepStatus.update`'s counts over the logical level's players (the
     /// host's player and the guests placed in it, `ServerLevel.players`): the
     /// players not in spectator mode, how many are in bed, and how many of
     /// those have slept 100 ticks. A player in another level counts there only.
@@ -195,11 +269,9 @@ impl Game<'_> {
         }
         if let Some(host) = self.lan.as_ref() {
             // A native mod's ignored players count only once in bed.
-            for g in host
-                .hub
-                .guests
-                .iter()
-                .filter(|g| host.hub.here(g) && self.guest_counts_for_sleep(g))
+            for g in self
+                .sleep_guests(host)
+                .filter(|g| self.guest_counts_for_sleep(g))
             {
                 count(g.bed.is_some(), g.sleep_timer);
             }
@@ -216,10 +288,7 @@ impl Game<'_> {
     /// Whether `SleepStatus.update` counts the guest in their own level: placed
     /// and playing, not a spectator, and, when a native mod ignored them, only
     /// once in bed. `sleep_counts` asks it of the level in place's guests only.
-    pub(in crate::game) fn guest_counts_for_sleep(
-        &self,
-        g: &horizon_client::lan::guest::Guest,
-    ) -> bool {
+    pub(in crate::game) fn guest_counts_for_sleep(&self, g: &Guest) -> bool {
         g.placed
             && g.participates_in_player_simulation()
             && !g.spectator()
@@ -252,7 +321,16 @@ impl Game<'_> {
     pub(in crate::game) fn enough_slept(&self) -> bool {
         let (active, sleeping, deep) = self.sleep_counts();
         let needed = self.sleepers_needed(active);
-        sleeping >= needed && deep >= needed
+        if sleeping < needed || deep < needed {
+            return false;
+        }
+        // Morning wakes even shallow sleepers. Wait for the columns
+        // needed to find a safe stand beside every moving bed.
+        self.server_trips.is_empty()
+            || !self
+                .lan
+                .as_ref()
+                .is_some_and(|host| self.sleep_guests(host).any(|g| self.bed_in_transit(g)))
     }
 
     /// `ServerLevel.updateSleepingPlayerList` and `announceSleepStatus`: when
@@ -266,7 +344,7 @@ impl Game<'_> {
         let guests_here = self
             .lan
             .as_ref()
-            .is_some_and(|host| host.hub.guests.simulation_iter().any(|g| host.hub.here(g)));
+            .is_some_and(|host| self.sleep_guests(host).next().is_some());
         let away_here = self
             .lan
             .as_ref()
@@ -331,8 +409,18 @@ impl Game<'_> {
             }
         }
         if let Some(host) = self.lan.as_ref() {
-            host.hub
-                .overlay_message_here(horizon_client::lan::data::component_nbt(&text.component()));
+            let content = horizon_client::lan::data::component_nbt(&text.component());
+            if self.shared_maxless_sleep() {
+                let packet = C::SystemChat(play::SystemChat {
+                    content,
+                    overlay: true,
+                });
+                for guest in self.sleep_guests(host) {
+                    guest.send(&packet);
+                }
+            } else {
+                host.hub.overlay_message_here(content);
+            }
         }
         if self.options.dedicated.is_none() {
             self.titles.set_overlay(text, false);

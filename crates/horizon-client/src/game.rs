@@ -5473,8 +5473,11 @@ impl Game<'_> {
             log.extend(held);
         }
         span("tick_friends", || self.tick_friends());
-        horizon_client::spans::time("tick_sleep", || self.tick_sleep());
-        span("sleep_status", || self.announce_sleep_status());
+        // Split Overworld windows share a vote after every player has ticked.
+        if !self.shared_maxless_sleep() {
+            horizon_client::spans::time("tick_sleep", || self.tick_sleep());
+            span("sleep_status", || self.announce_sleep_status());
+        }
         span("sleep_status", || self.free_left_beds());
         if running {
             horizon_client::spans::time("tick_end", || self.tick_end())?;
@@ -8000,7 +8003,8 @@ impl Game<'_> {
             }
         }
     }
-    fn tick_sleep(&mut self) {
+    /// Whether the night ended for the sleepers, even with a frozen clock.
+    fn tick_sleep(&mut self) -> bool {
         self.sleep_timer = tick_sleep_timer(self.sleep_timer, self.sleeping.is_some());
         if let Some(head) = self.sleeping {
             // LivingEntity.tick's checkBedExists: a sleeper whose bed is
@@ -8024,7 +8028,7 @@ impl Game<'_> {
                 || (self.screen != Screen::Chat && self.keys.held(Mapping::Sneak))
             {
                 self.wake_up(wake_immediately, true);
-                return;
+                return false;
             }
             // setPosToBed: the bed's top (`getSleepHeight`) and 0.125 above
             // it. A sleeper whose bed no longer gives a shape to lie on stays
@@ -8075,14 +8079,19 @@ impl Game<'_> {
             }
             self.wake_guests();
             // The resident regions wake their players on their next tick.
-            if let Some(h) = self.lan.as_mut() {
+            // Maxless keeps all Overworld guests on this thread.
+            if self.maxless_frame(self.dim).is_none()
+                && let Some(h) = self.lan.as_mut()
+            {
                 let dim = self.dim.id();
                 h.hub.request_wake(dim);
                 h.hub.set_away_sleep(dim, (0, 0, 0));
             }
             // SleepStatus.removeAllSleepers: waking everyone is not announced.
             self.sleep_seen.1 = 0;
+            return true;
         }
+        false
     }
     /// Copy the live player and world state into the `Level` that gets saved.
     pub(super) fn sync_level(&mut self) {

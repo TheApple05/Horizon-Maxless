@@ -1869,6 +1869,11 @@ impl Game<'_> {
             self.native_lifecycle.cancel_server_tick();
         }
         result?;
+        // Each Maxless window ticked its own guests. Resolve the shared
+        // Overworld vote before changing any of their bed coordinates.
+        if server && running.is_some() && !self.levels.maxless_windows.is_empty() {
+            self.tick_maxless_sleep()?;
+        }
         // The levels mods asked to open or close: now that no level is in the middle of a tick.
         self.apply_runtime_levels();
         if server && running == Some(true) && self.level.maxless.is_some() {
