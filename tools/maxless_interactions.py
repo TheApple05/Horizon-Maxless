@@ -1751,6 +1751,175 @@ def supports(launch, settle, record, capture):
         assert not failures, failures
 
 
+def split_leads(launch, settle, record, _capture):
+    """Keep UUID leads attached when only the holder leaves the vertical window."""
+    failures = []
+    flags = "NoGravity:1b,Invulnerable:1b,NoAI:1b,PersistenceRequired:1b"
+    no_entity = "No entity was found"
+    lead_drop = '@e[type=item,nbt={Item:{id:"minecraft:lead"}},limit=1]'
+
+    def command(text, ticks=4):
+        call("command", text)
+        call("wait", ticks)
+
+    def query(text):
+        command(text)
+        return call("chat-log", 1)["chat"][0]
+
+    def selector(name):
+        return f"@e[tag={name},limit=1]"
+
+    def data(name, path):
+        return query(f"data get entity {selector(name)} {path}")
+
+    def value(reply):
+        return reply.rsplit(": ", 1)[-1].replace(" ", "")
+
+    def teleport(origin, local):
+        target = origin + local
+        command(f"tp @s 0.5 {target} 0.5", 22)
+        player = settle(call)["player"]
+        assert int(player["origin_y"]) == origin, player
+
+    def cross(label, origin, step):
+        # Approach the threshold within the current frame. Only the movement
+        # key can trigger the actual change of origin.
+        teleport(origin, 222 if step > 0 else 34)
+        button = "space" if step > 0 else "shift"
+        call("key", button, "down")
+        try:
+            for _ in range(40):
+                call("wait", 2)
+                player = call("status")["player"]
+                if int(player["origin_y"]) != origin:
+                    break
+            else:
+                raise AssertionError((label, "no vertical shift", player))
+        finally:
+            call("key", button, "up")
+        player = settle(call)["player"]
+        record(label, player=player, expected_origin=str(origin + step))
+        assert int(player["origin_y"]) == origin + step, player
+
+    def wait_through_timeout(label):
+        def clock():
+            return int(query("time query gametime").rsplit(maxsplit=1)[-1].rstrip("."))
+
+        before = clock()
+        call("wait", 144)
+        elapsed = clock() - before
+        record(label, server_ticks=elapsed)
+        assert elapsed > 100, (label, elapsed)
+
+    def summon(kind, name, uuid, x, y, z, *, leash=None, passengers=None):
+        payload = f'Tags:["{name}"],UUID:{uuid},{flags}'
+        if leash is not None:
+            payload += f",leash:{{UUID:{leash}}}"
+        if passengers is not None:
+            payload += f",Passengers:[{passengers}]"
+        command(f"summon minecraft:{kind} {x} {y} {z} {{{payload}}}")
+
+    def observe(label, links, holders, *, visible):
+        replies = {name: data(name, "leash.UUID") for name in links}
+        bodies = {name: data(name, "UUID") for name in holders}
+        drop = query(f"data get entity {lead_drop} Item.id")
+        record(label, links=replies, holders=bodies, dropped_lead=drop)
+        for name, uuid in links.items():
+            if value(replies[name]) != uuid:
+                failures.append((label, name, replies[name]))
+        for name, uuid in holders.items():
+            expected = uuid if visible else no_entity
+            actual = value(bodies[name]) if visible else bodies[name]
+            if actual != expected:
+                failures.append((label, name, bodies[name]))
+        if drop != no_entity:
+            failures.append((label, "lead dropped", drop))
+
+    def live_links(label, links):
+        replies = {}
+        for name, uuid in links.items():
+            # Change the last chat line so a relation with no target cannot
+            # reuse a previous successful UUID response.
+            query("time query gametime")
+            reply = query(f"execute as {selector(name)} on leasher run data get entity @s UUID")
+            replies[name] = reply
+            if value(reply) != uuid:
+                failures.append((label, name, reply))
+        record(label, leashers=replies)
+
+    for sign, label in [(1, "up"), (-1, "down")]:
+        origin = sign * (1 << 207)
+        next_origin = origin + sign * 128
+        edge = origin + (-64 if sign > 0 else 320)
+        stem = f"lead_{label}"
+        holder, pig, boat = (f"{stem}_{name}" for name in ("cow", "pig", "boat"))
+        cow_uuid = f"[I;19,24,27,{825 if sign > 0 else 823}]"
+        links = {pig: cow_uuid, boat: cow_uuid}
+        holders = {holder: cow_uuid}
+        mounted = sign > 0
+
+        with launch(label, "--maxless", "--maxless-spacing", "4096") as (call, _, _):
+            for line in [
+                "gamemode spectator",
+                "gamerule spawn_mobs false",
+                "gamerule random_tick_speed 0",
+            ]:
+                command(line)
+            teleport(origin, 128)
+            command(f"fill 2 {edge - 5} 2 13 {edge + 5} 12 air")
+            summon("cow", holder, cow_uuid, 6.5, edge - 2 * sign, 4.5)
+            summon("pig", pig, f"[I;19,24,{sign},1]", 4.5, edge + sign, 4.5, leash=cow_uuid)
+            summon("oak_boat", boat, f"[I;19,24,{sign},2]", 8.5, edge + sign, 4.5, leash=cow_uuid)
+            if mounted:
+                mount, rider, sheep = (f"{stem}_{name}" for name in ("mount", "rider", "sheep"))
+                mount_uuid, rider_uuid = "[I;19,24,1,3]", "[I;19,24,1,4]"
+                passenger = f'{{id:"minecraft:cow",Tags:["{rider}"],UUID:{rider_uuid},{flags}}}'
+                summon("camel", mount, mount_uuid, 4.5, edge - 1, 9.5, passengers=passenger)
+                summon("sheep", sheep, "[I;19,24,1,5]", 8.5, edge + 2, 9.5, leash=rider_uuid)
+                links[sheep] = rider_uuid
+                holders.update({mount: mount_uuid, rider: rider_uuid})
+                assert value(data(mount, "Passengers[0].UUID")) == rider_uuid
+                mount_y = float(value(data(mount, "Pos[1]")).removesuffix("d"))
+                rider_y = float(value(data(rider, "Pos[1]")).removesuffix("d"))
+                record("mounted-holder", mount_y=mount_y, rider_y=rider_y, cut=-64)
+                assert mount_y < -64 <= rider_y, (mount_y, rider_y)
+            prior_failures = len(failures)
+            observe(label + "-connected", links, holders, visible=True)
+            live_links(label + "-live-before", links)
+            assert len(failures) == prior_failures, failures[prior_failures:]
+            cross(label + "-leave", origin, sign * 128)
+            observe(label + "-parked", links, holders, visible=False)
+            wait_through_timeout(label + "-away-time")
+            observe(label + "-after-timeout", links, holders, visible=False)
+            call("save")
+
+        with launch(label + "-restart") as (call, _, _):
+            command("gamemode spectator")
+            assert int(settle(call)["player"]["origin_y"]) == next_origin
+            observe(label + "-reopened", links, holders, visible=False)
+            cross(label + "-return", next_origin, -sign * 128)
+            observe(label + "-reunited", links, holders, visible=True)
+            live_links(label + "-live-after", links)
+            if mounted:
+                assert value(data(mount, "Passengers[0].UUID")) == rider_uuid
+
+                # This UUID was never present. An ordinary unresolved lead
+                # in the active frame must still expire and drop its item.
+                control, missing = "lead_missing", "[I;19,24,1,7]"
+                y = origin + 127
+                command(f"fill 8 {y - 2} 8 10 {y + 3} 10 air")
+                command(f"setblock 9 {y - 1} 9 stone")
+                summon("pig", control, "[I;19,24,1,6]", 9.5, y, 9.5, leash=missing)
+                assert value(data(control, "leash.UUID")) == missing
+                wait_through_timeout("missing-holder-time")
+                reply = data(control, "leash.UUID")
+                drop = query(f"data get entity {lead_drop} Item.id")
+                record("missing-holder", leash=reply, dropped_lead=drop)
+                assert "Found no elements matching leash" in reply, reply
+                assert "minecraft:lead" in drop, drop
+    assert not failures, failures
+
+
 def circuits(launch, settle, record, capture):
     """Freeze a powered but idle piston and a delayed repeater across real transfers."""
     base = -(2**207)
@@ -1889,6 +2058,7 @@ def circuits(launch, settle, record, capture):
 CHECKS = {
     "circuits": circuits,
     "supports": supports,
+    "split-leads": split_leads,
     "currents": currents,
     "map": map_markers,
     "nested": nested,
