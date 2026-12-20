@@ -336,20 +336,29 @@ pub fn global_y(origin: &BigInt, local: f64, decimals: usize) -> String {
     format!("{sign}{whole}.{part:0digits$}")
 }
 
-/// Absolute environment sampling, also for remote clients. At great depths
-/// the sky must not show through the fog or through spectator camera clipping.
+/// Command and control coordinates. Keep at least the control API's five
+/// decimal places, plus any extra precision that can round-trip through a
+/// Maxless teleport. The overlay is free to use less precision.
+pub fn position_y(origin: &BigInt, local: f64) -> String {
+    let mut result = global_y(origin, local, 12);
+    let keep = result.trim_end_matches('0').len().max(result.len().saturating_sub(7));
+    result.truncate(keep);
+    result
+}
+
+/// Relative to sea level, for comparison with small fixed rendering thresholds
+/// only. Saturate distant origins without narrowing the player's real address.
+pub fn atmosphere_y(origin: &BigInt, local: f64) -> f64 {
+    match origin.to_i32() {
+        Some(whole) => f64::from(whole) + local,
+        None if origin.sign() == num_bigint::Sign::Minus => f64::NEG_INFINITY,
+        None => f64::INFINITY,
+    }
+}
+
+/// At great depths the sky must not show through fog or a clipped camera.
 pub fn sky_visibility(origin: &BigInt, local: f64) -> f32 {
-    let y = origin.to_i32().map_or_else(
-        || {
-            if origin.sign() == num_bigint::Sign::Minus {
-                -256.0
-            } else {
-                256.0
-            }
-        },
-        |whole| f64::from(whole) + local,
-    );
-    ((y + 128.0) / 128.0).clamp(0.0, 1.0) as f32
+    ((atmosphere_y(origin, local) + 128.0) / 128.0).clamp(0.0, 1.0) as f32
 }
 
 /// Keep clouds in world space while the native column moves. The renderer

@@ -429,6 +429,12 @@ impl Game<'_> {
         self.pad_close_output();
         if let Err(e) = self.save_for_exit() {
             log::warn!("Horizon: failed to save the world on exit: {e}");
+            // A streaming read can fail after the world has opened, even on
+            // the last requested frame. A tool must not report a successful
+            // capture or export if the integrated server refused the save.
+            if self.options.offscreen && self.error.is_none() {
+                self.error = Some(e.into());
+            }
         }
         self.finish_profile();
         // The client's last moment: its world is left and saved, its options and

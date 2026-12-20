@@ -5,7 +5,7 @@ use super::{Chunk, Game, Result, Vec3, play};
 use horizon_client::{
     chunk::{Light, Section, sky_frame::SkyFrame},
     lan::hub::maxless::{Change, decode},
-    maxless::{BigInt, STRIDE, global_y},
+    maxless::{BigInt, STRIDE, position_y},
 };
 use std::sync::Arc;
 
@@ -20,6 +20,13 @@ impl Game<'_> {
         }
         if remote.maxless_pending.is_some() {
             return Err("second Maxless origin before teleport".into());
+        }
+        if change == Change::Hold {
+            if remote.maxless_origin.as_ref() != Some(&origin) {
+                return Err("Maxless hold outside its active window".into());
+            }
+            remote.maxless_hold = 80;
+            return Ok(());
         }
         if change == Change::Join {
             if remote
@@ -131,6 +138,7 @@ impl Game<'_> {
         }
         if let Some(remote) = self.remote.as_mut() {
             remote.maxless_origin = Some(origin);
+            remote.maxless_hold = 0;
             remote.maxless_seat_wait = if change == Change::Remount { 20 } else { 0 };
             remote.maxless_steps.clear();
             remote.predictions.clear();
@@ -191,7 +199,8 @@ impl Game<'_> {
     /// belong to the old window. Bound the temporary view to a nearby
     /// neighborhood even at very large render distances.
     fn maxless_overlap(&self, (cx, cz): (i32, i32), dy: i32) -> Vec<Chunk> {
-        let radius = self.streaming.radius.clamp(2, 8);
+        // Include one mesh-neighbor ring through the default 12-chunk view.
+        let radius = self.streaming.radius.saturating_add(1).clamp(2, 13);
         let mut columns = Vec::with_capacity((2 * radius + 1).pow(2) as usize);
         for x in cx - radius..=cx + radius {
             for z in cz - radius..=cz + radius {
@@ -226,12 +235,12 @@ impl Game<'_> {
     pub(in crate::game) fn add_maxless_coordinates(&self, player: &mut serde_json::Value, y: f64) {
         if let Some(origin) = self.remote_y_origin() {
             player["origin_y"] = origin.to_string().into();
-            player["global_y"] = global_y(origin, y, 5).into();
+            player["global_y"] = position_y(origin, y).into();
         }
     }
 }
 
-pub(super) fn wait_for_seat(left: &mut u8, finished: bool) -> bool {
+pub(super) fn wait_for_window(left: &mut u8, finished: bool) -> bool {
     if finished {
         *left = 0;
     }
@@ -331,14 +340,14 @@ mod tests {
     #[test]
     fn maxless_rider_resumes_immediately_or_after_a_bounded_wait() {
         let mut ticks = 20;
-        assert!(wait_for_seat(&mut ticks, false));
-        assert!(!wait_for_seat(&mut ticks, true));
-        assert!(!wait_for_seat(&mut ticks, false));
+        assert!(wait_for_window(&mut ticks, false));
+        assert!(!wait_for_window(&mut ticks, true));
+        assert!(!wait_for_window(&mut ticks, false));
         let mut missing = 20;
         for _ in 0..20 {
-            assert!(wait_for_seat(&mut missing, false));
+            assert!(wait_for_window(&mut missing, false));
         }
-        assert!(!wait_for_seat(&mut missing, false));
+        assert!(!wait_for_window(&mut missing, false));
     }
 
     #[test]

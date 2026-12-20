@@ -6,6 +6,7 @@ import itertools
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
 import tempfile
 import time
@@ -239,6 +240,124 @@ def check_cruise(call, sample, settle, capture, record, measure, process):
     record("cruise-finished", recovered_marker=True)
 
 
+def check_stall(call, sample, settle, record, game):
+    """Delay only this world's outgoing SQLite transaction during flight."""
+    for command in (
+        "gamemode spectator",
+        "tp @s 0.5 222.5 0.5",
+        "setblock 1 210 0 amethyst_block",
+    ):
+        call("command", command)
+        call("wait", 6)
+    before = settle(call)["player"]
+    assert int(before["origin_y"]) == 0
+    path = game / "saves" / "Test" / "maxless" / "terrain.sqlite3"
+    assert path.is_file()
+    db = sqlite3.connect(path.as_uri() + "?mode=rw", uri=True)
+    try:
+        # The game is allowed to wait five seconds. One second already
+        # exceeds its normal movement reconciliation distance at flight speed.
+        db.execute("BEGIN IMMEDIATE")
+        call("key", "space", "down")
+        try:
+            start = time.monotonic()
+            blocked = sample("blocked", 16)
+            seconds = time.monotonic() - start
+            db.rollback()
+            resumed = sample("resumed", 24)
+        finally:
+            call("key", "space", "up")
+    finally:
+        db.close()
+    trace = blocked + resumed
+    assert all(row["chunks"] and row["origin"] == 0 for row in blocked)
+    assert seconds >= 0.75 and max(row["y"] for row in blocked) >= 224
+    assert resumed[-1]["origin"] == 128 and resumed[-1]["y"] > 229
+    reverse = max(a["y"] - b["y"] for a, b in itertools.pairwise(trace))
+    record(
+        "resume-after-stall",
+        held_seconds=seconds,
+        largest_reverse=max(0, reverse),
+        blocked_last=blocked[-1],
+        resumed_last=resumed[-1],
+    )
+    assert reverse < 0.01, "Flight moved backwards after the writer resumed"
+    call("wait", 14)
+    assert call("block", 1, 82, 0)["block"] == "minecraft:amethyst_block"
+
+
+def check_checkpoint(launch, settle, interrupt, record):
+    """An interrupted handoff must not erase or duplicate an inventory transfer."""
+    item = "minecraft:diamond"
+
+    def count(call):
+        return call("inventory")["counts"].get(item, 0)
+
+    def barrel(call):
+        call("command", "gamemode spectator")
+        call("command", "tp @s 0.5 210 0.5")
+        call("wait", 15)
+        y = 210 - int(settle(call)["player"]["origin_y"])
+        call("command", "gamemode survival")
+        call("wait", 12)
+        call("interact", 0, y, 1)
+        call("wait", 8)
+        slots = call("screen", timeout=15)["slots"]
+        slot = next(s for s in slots if s.get("slot") == 300)
+        return slot.get("count", 0) if slot.get("item") == item else 0
+
+    def leave(call, process, destination):
+        call("close")
+        call("wait", 8)
+        call("command", "gamemode spectator")
+        call("wait", 6)
+        call("command", f"tp @s 0.5 {destination} 0.5")
+        call("wait", 14)
+        position = settle(call)["player"]
+        assert Decimal(position["global_y"]) == destination, position
+        assert abs(int(position["origin_y"])) >= 128
+        record("interrupt-after-arrival", player=position, carried=count(call))
+        interrupt(process)
+
+    with launch("take", "--maxless") as (call, process, _):
+        for text in (
+            "gamemode spectator",
+            "tp @s 0.5 210 0.5",
+            "fill -2 209 -2 2 209 2 smooth_stone",
+            "fill -2 210 -2 2 213 2 air",
+            "setblock 0 210 1 barrel",
+            "item replace block 0 210 1 container.0 with minecraft:diamond 7",
+            "gamemode survival",
+        ):
+            call("command", text)
+            call("wait", 3)
+        call("wait", 15)
+        call("save")
+        assert count(call) == 0 and barrel(call) == 7
+        call("click-slot", 300, "shift")
+        call("wait", 8)
+        assert count(call) == 7
+        leave(call, process, 226)
+    with launch("put") as (call, process, _):
+        carried = count(call)
+        stored = barrel(call)
+        record("withdrawal-recovered", carried=carried, stored=stored)
+        assert (carried, stored) == (7, 0), (carried, stored)
+        inventory = call("inventory")
+        slot = next(
+            s["slot"] for s in inventory["main"] + inventory["hotbar"] if s.get("item") == item
+        )
+        call("click-slot", slot, "shift")
+        call("wait", 8)
+        assert count(call) == 0
+        leave(call, process, -(2**65))
+    with launch("verify") as (call, _, _sample):
+        carried = count(call)
+        stored = barrel(call)
+        record("deposit-recovered", carried=carried, stored=stored)
+        assert (carried, stored) == (0, 7), (carried, stored)
+
+
 def run(args):
     exe = ".exe" if os.name == "nt" else ""
     client, ctl = [args.bins.resolve() / (name + exe) for name in ("horizon-client", "horizon-ctl")]
@@ -247,7 +366,9 @@ def run(args):
     out.mkdir(exist_ok=False, parents=True)
     game = out / "game"
     game.mkdir()
-    fps = "maxFps:30\n" if args.mode in ("motion", "bounded", "cruise") else ""
+    fps = (
+        "maxFps:30\n" if args.mode in ("motion", "bounded", "cruise", "checkpoint", "stall") else ""
+    )
     (game / "options.txt").write_text(f"version:5023\ntutorialStep:none\n{fps}", encoding="utf8")
     report = {"mode": args.mode, "seed": args.seed, "distance": args.distance, "observations": []}
 
@@ -255,6 +376,17 @@ def run(args):
         report["observations"].append(dict(name=name, **fields))
         (out / "report.json").write_text(json.dumps(report, indent=2), encoding="utf8")
         print(name, json.dumps(fields)[:400], flush=True)
+
+    interrupted = None
+
+    def interrupt(process):
+        nonlocal interrupted
+        # Only the process created by this context, using the brand-new test
+        # world above. No process lookup, existing folder or real saves.
+        assert args.mode == "checkpoint" and process.poll() is None
+        process.kill()
+        interrupted = process
+        assert process.wait(timeout=30) != 0
 
     @contextmanager
     def launch(name, *options):
@@ -353,7 +485,14 @@ def run(args):
                     player=status.get("player"),
                     screen=status.get("screen"),
                 )
-                if args.mode not in ("maxless", "motion", "bounded", "cruise"):
+                if args.mode not in (
+                    "maxless",
+                    "motion",
+                    "bounded",
+                    "cruise",
+                    "checkpoint",
+                    "stall",
+                ):
                     assert "global_y" not in status["player"]
                 else:
                     assert "global_y" in status["player"]
@@ -369,7 +508,9 @@ def run(args):
                             process.terminate()
                             process.wait(timeout=30)
                         raise
-                if process.returncode:
+                if process is interrupted:
+                    endpoint.unlink(missing_ok=True)
+                elif process.returncode:
                     raise RuntimeError(f"Game exited with {process.returncode}, see {home}")
                 record(name + "-shutdown", exit_code=process.returncode)
 
@@ -462,7 +603,13 @@ def run(args):
             stats=bench,
         )
 
-    options = ["--maxless"] if args.mode in ("maxless", "motion", "bounded", "cruise") else []
+    if args.mode == "checkpoint":
+        return check_checkpoint(launch, settle, interrupt, record)
+    options = (
+        ["--maxless"]
+        if args.mode in ("maxless", "motion", "bounded", "cruise", "checkpoint", "stall")
+        else []
+    )
     if args.mode == "motion":
         options.extend(["--maxless-spacing", "4096"])
     if args.mode == "bounded":
@@ -476,6 +623,9 @@ def run(args):
         call("wait", 25)
         if args.mode == "bounded":
             check_limits(call, settle, capture, record)
+            return
+        if args.mode == "stall":
+            check_stall(call, sample, settle, record, game)
             return
         if args.mode == "cruise":
             check_cruise(call, sample, settle, capture, record, measure, process)
@@ -681,7 +831,17 @@ def main():
         parser.add_argument("--" + flag, type=Path, required=True)
     parser.add_argument(
         "--mode",
-        choices=["baseline", "vanilla", "maxless", "motion", "bounded", "cruise"],
+        choices=[
+            "baseline",
+            "vanilla",
+            "maxless",
+            "motion",
+            "bounded",
+            "cruise",
+            "checkpoint",
+            "stall",
+        ],
+        help="checkpoint abruptly stops its own isolated child after two vertical handoffs",
         required=True,
     )
     parser.add_argument("--seed", type=int, default=671233)

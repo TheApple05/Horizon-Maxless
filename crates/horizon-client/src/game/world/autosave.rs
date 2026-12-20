@@ -58,6 +58,62 @@ impl Game<'_> {
         self.player_autosaves.writes_finished()
     }
 
+    /// A retired writer just made the outgoing containers durable. Do not
+    /// leave their players' inventories at the previous autosave for another
+    /// five minutes. The guest record already has its final position and
+    /// paired origin. No player turn can mutate either until this completes.
+    pub(super) fn checkpoint_maxless_players(
+        &mut self,
+        connections: &std::collections::BTreeSet<u32>,
+    ) -> Result<()> {
+        use horizon_client::lan::playerdata;
+        use horizon_core::provenance::{Pass, Place};
+
+        self.finish_player_autosaves(true)?;
+        self.world_writes.flush()?;
+        let Some(host) = self.lan.as_mut() else {
+            return Ok(());
+        };
+        let owner = host.owner.as_ref().map(|o| o.uuid);
+        let now = host.hub.ticks;
+        let mut saved = Vec::new();
+        {
+            let (guests, mut provenance) = host.hub.provenance_parts();
+            for guest in guests.iter() {
+                if !connections.contains(&guest.conn)
+                    || !guest.placed
+                    || guest.released
+                    || guest.dead
+                    || guest.credits_pending
+                    || !guest.participates_in_player_simulation()
+                {
+                    continue;
+                }
+                playerdata::save_now_disk(guest, &self.world_root, provenance.is_some())?;
+                if let Some(observer) = provenance.as_deref_mut() {
+                    let max_stack = |stack: &ItemStack| stack.max_stack_size(world_items!(self));
+                    let mut view = observer.census_view(&max_stack);
+                    view.player(guest, true, false);
+                    view.saved_vehicle(guest);
+                    let held = view.finish();
+                    observer.census(now, Pass::Save, Place::Player(guest.uuid), &held);
+                }
+                saved.push((guest.uuid, guest.name.clone()));
+            }
+        }
+        let directory = playerdata::directory(&self.world_root);
+        for (uuid, name) in saved {
+            // The integrated owner loads the file named by level.dat. Repair
+            // an inherited or newly assigned profile once, not at every shift.
+            if owner == Some(uuid) && self.level.player_uuid != Some(playerdata::uuid_ints(uuid)) {
+                self.level.player_uuid = Some(playerdata::uuid_ints(uuid));
+                self.level.write_without_player(&self.world_root)?;
+            }
+            self.native_player_save_to_file(uuid, &name, &directory);
+        }
+        Ok(())
+    }
+
     /// `wait` makes this save synchronous: `level.dat` is written here, and a pending autosave
     /// write of it is waited for. The autosave queues the tag its tick built and lets the
     /// metadata writer put the file in place.

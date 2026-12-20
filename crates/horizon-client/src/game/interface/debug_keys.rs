@@ -749,7 +749,9 @@ impl Game<'_> {
                         f2(p.position.x),
                         self.remote_y_origin().map_or_else(
                             || f2(p.position.y),
-                            |origin| horizon_client::maxless::global_y(origin, p.position.y, 2),
+                            // Preserve the fractional Y accepted by Maxless commands.
+                            // Two digits can round a position into the next block.
+                            |origin| horizon_client::maxless::position_y(origin, p.position.y),
                         ),
                         f2(p.position.z),
                         f2(f64::from(self.yaw)),
@@ -1019,7 +1021,7 @@ impl Game<'_> {
         use horizon_core::java_number::format_fixed2 as f2;
         let y = self.remote_y_origin().map_or_else(
             || f2(pos.y),
-            |origin| horizon_client::maxless::global_y(origin, pos.y, 2),
+            |origin| horizon_client::maxless::position_y(origin, pos.y),
         );
         let mut command = format!("/summon {kind} {} {y} {}", f2(pos.x), f2(pos.z));
         if let Some(mut tag) = tag {

@@ -761,6 +761,8 @@ def portal_travel(report):
         last = arrival(peer, "overworld", y)
         check(abs(last["position"][2] - 4.5) < 0.05, "End exit lost the personal spawn")
         markers(pair, [(117, "diamond_block"), (y, "nether_portal")])
+        peer.call("look", 174, 12)
+        peer.call("wait", 12)
         peer.capture("after-credits")
         report.data["stages"]["end-credits"] = "passed"
 

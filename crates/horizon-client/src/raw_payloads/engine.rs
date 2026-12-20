@@ -54,7 +54,7 @@ pub(super) const DECLARATIONS: &[Declaration] = &[
         phase: Phase::Play,
         id: horizon_protocol::packets::custom_payload::MAXLESS_ORIGIN_CHANNEL,
         flow: Flow::ToClient,
-        version: "2",
+        version: "3",
     },
 ];
 

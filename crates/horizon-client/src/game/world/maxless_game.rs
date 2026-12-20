@@ -485,6 +485,8 @@ impl Game<'_> {
             .filter(|main| !origins.contains(&main.origin))
             .and_then(|_| origins.first());
         let mut vehicles = std::collections::BTreeMap::new();
+        let mut checkpoints = std::collections::BTreeSet::new();
+        let staying: std::collections::BTreeSet<_> = origins.iter().collect();
         for (guest, origin) in occupants.iter().zip(&origins) {
             if guest.keep
                 && guest.old != *origin
@@ -508,6 +510,17 @@ impl Game<'_> {
                     && (guest.dim == Dim::Overworld || promote != Some(origin)))
             {
                 continue;
+            }
+            // A departing player needs a checkpoint precisely when the old
+            // writer also retires. A still-active window saves its inventory
+            // transfers in the normal world save, with its live containers.
+            if !staying.contains(&guest.old) {
+                checkpoints.insert(guest.conn);
+            }
+            if guest.keep
+                && let Some(host) = &self.lan
+            {
+                host.hub.maxless_hold(guest.conn);
             }
             self.enter_level(guest.dim)?;
             if !guest.keep
@@ -624,6 +637,9 @@ impl Game<'_> {
         } else {
             Dim::Overworld
         })?;
+        if !checkpoints.is_empty() {
+            self.checkpoint_maxless_players(&checkpoints)?;
+        }
         Ok(())
     }
 

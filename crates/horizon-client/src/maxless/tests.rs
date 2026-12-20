@@ -10,6 +10,13 @@ fn clouds_and_cave_fog_ignore_the_choice_of_origin() {
             assert_eq!(a, (b.0 + 128.0, b.1));
         }
     }
+    // A descent past local Y 32 can still be far above the global horizon.
+    let high = BigInt::from(1) << 207usize;
+    for origin in [BigInt::from(128), high] {
+        assert!(atmosphere_y(&origin, 31.75) > 63.0);
+        assert!(atmosphere_y(&(origin - 128), 159.75) > 63.0);
+    }
+    assert!(atmosphere_y(&(-128).into(), 190.75) < 63.0);
     assert_eq!(sky_visibility(&(-256).into(), 192.0), 0.5);
     assert_eq!(sky_visibility(&(-128).into(), 64.0), 0.5);
     assert_eq!(sky_visibility(&(BigInt::from(-1) << 207), 128.0), 0.0);
@@ -74,6 +81,22 @@ fn exact_teleports_round_trip_without_global_floats() {
         let local = f64::from(offset) + fraction;
         assert_eq!(global_y(&origin, local, 0), floor);
         assert_eq!(global_y(&origin, local, 3), printed);
+    }
+}
+
+#[test]
+fn copied_altitude_does_not_round_across_the_block_edge() {
+    let world = Window::new(Settings::default()).unwrap();
+    for input in [
+        "18446744073709551616.999999999999",
+        "-18446744073709551616.000000000001",
+        "-0.00000030125",
+        "0.12500",
+    ] {
+        let (y, part) = split_y(input).unwrap();
+        let (base, offset) = world.locate(&y).unwrap();
+        let text = position_y(&base, f64::from(offset) + part);
+        assert_eq!(text, input);
     }
 }
 

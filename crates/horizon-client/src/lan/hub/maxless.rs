@@ -12,7 +12,7 @@ use horizon_protocol::packets::custom_payload::{
     CustomPayload, MAXLESS_ORIGIN_CHANNEL, MAXLESS_WIRE_DIGITS,
 };
 
-/// Version 2 of the optional, clientbound play channel. A rebase is continuous
+/// Version 3 of the optional, clientbound play channel. A rebase is continuous
 /// travel; a jump can be any distance, including within the current window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -22,6 +22,8 @@ pub enum Change {
     Jump = 2,
     /// Do not predict a fall between the old seat and its replacement.
     Remount = 3,
+    /// The old window has stopped taking input while its writer drains.
+    Hold = 4,
 }
 
 fn negotiated(g: &Guest) -> bool {
@@ -47,6 +49,7 @@ pub fn decode(data: &[u8]) -> Option<(Change, BigInt)> {
         1 => Change::Rebase,
         2 => Change::Jump,
         3 => Change::Remount,
+        4 => Change::Hold,
         _ => return None,
     };
     if text.len() > MAXLESS_WIRE_DIGITS + 1
@@ -65,7 +68,7 @@ impl Guest {
         if let Some(origin) = &self.maxless_origin {
             row["dimension"] = "minecraft:overworld".into();
             row["origin_y"] = origin.to_string().into();
-            row["global_y"] = crate::maxless::global_y(origin, self.position[1], 5).into();
+            row["global_y"] = crate::maxless::position_y(origin, self.position[1]).into();
         }
         row
     }
@@ -77,6 +80,18 @@ impl Hub {
         let g = &self.guests[i];
         if negotiated(g) {
             g.send(&packet(Change::Join, origin));
+        }
+    }
+
+    /// Sent before waiting on storage. This marker names the current
+    /// origin, has no destination and cannot commit a position change.
+    pub fn maxless_hold(&self, conn: u32) {
+        if let Some(g) = self.guest(conn)
+            && !g.credits_pending
+            && negotiated(g)
+            && let Some(origin) = &g.maxless_origin
+        {
+            g.send(&packet(Change::Hold, &origin.to_string()));
         }
     }
 
@@ -255,6 +270,13 @@ mod tests {
             Some((Change::Join, BigInt::from(1u128 << 64)))
         );
         assert!(hub.guests[0].sent_chunks.contains(&(0, 0)));
+        hub.guests.update(0, |g| g.maxless_origin = Some(BigInt::from(1u128 << 64)));
+        hub.maxless_hold(hub.guests[0].conn);
+        let C::CustomPayload(hold) = next(&rx) else {
+            panic!("missing pre-save hold")
+        };
+        assert_eq!(decode(&hold.data), Some((Change::Hold, BigInt::from(1u128 << 64))));
+        assert!(hub.guests[0].sent_chunks.contains(&(0, 0)));
         let destination = [0.5, 102.125, 0.5];
         hub.maxless_shift(0, destination, "18446744073709551744", true);
         let C::CustomPayload(marker) = next(&rx) else {
@@ -353,7 +375,8 @@ mod tests {
             decode(b"\x03-128"),
             Some((Change::Remount, BigInt::from(-128)))
         );
-        assert!(decode(b"\x04-128").is_none());
+        assert_eq!(decode(b"\x04-128"), Some((Change::Hold, BigInt::from(-128))));
+        assert!(decode(b"\x05-128").is_none());
         assert!(decode(b"\x00\xff").is_none());
         let large = format!("\x01-1{}", "0".repeat(MAXLESS_WIRE_DIGITS - 1));
         assert!(decode(large.as_bytes()).is_some());

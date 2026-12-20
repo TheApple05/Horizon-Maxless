@@ -16,7 +16,7 @@ A direct launch with prepared 26.3 resources can also create a world.
 
 Optional creation flags are `--maxless-spacing 256`, `--maxless-floor -1024` and `--maxless-ceiling 4096`. Omit both boundaries for unrestricted travel. Spacing accepts 128 to 4096. Bedrock caps must leave the starting region from 0 through 128 available. Change the world name to try a different recipe. Reopen an existing Maxless world by name without supplying the flags again.
 
-Use F3 for the global altitude. With cheats enabled, `/gamemode spectator` enables safe exploration inside solid rock. Try `/tp @s 0.5 -9223372036854775808.25 0.5` or `/tp @s 0.5 18446744073709551616.125 0.5`. Decimal fractions remain local to the addressed block. The world may contain stone or open air at an arbitrary destination. Find suitable ground before returning to survival.
+Press **F3** to see global altitude. For numbers longer than 68 whole digits the panel retains the ends and shows the number of hidden digits in brackets. **F3+C** copies a teleport command with the whole coordinate. A particularly long command may exceed the game's chat input limit. With cheats enabled, `/gamemode spectator` enables safe exploration inside solid rock. Try `/tp @s 0.5 -9223372036854775808.25 0.5` or `/tp @s 0.5 18446744073709551616.125 0.5`. Decimal fractions remain local to the addressed block. The world may contain stone or open air at an arbitrary destination. Find suitable ground before returning to survival.
 
 ### A tour of the terrain
 
@@ -25,10 +25,12 @@ For this route create a Creative world with seed `671233`, sky spacing `512` and
 | View | Command |
 | --- | --- |
 | Main island chain | `/tp @s 102 797.4 316 107.2 37.1` |
-| Through the arch | `/tp @s -93.9 760.4 214.6 -120.4 4.5` |
+| Above 2²⁰⁷ | `/tp @s -393.5 205688069665150755269371147819668813122841983204197482918576398.125 -338.5 117 14` |
+| Through the arch | `/tp @s -114.9 760.6 226.6 -120.4 4.3` |
 | Tidal inlet | `/tp @s 5.1 92.4 -25.3 -55.6 30.8` |
 | Hanging roots | `/tp @s 9.1 -906.4 37.8 -18.8 9.3` |
 | Dripstone | `/tp @s 2.5 -948.9 -21.0 113.0 5.7` |
+| Below −2²⁰⁷ | `/tp @s -143.5 -205688069665150755269371147819668813122841983204197482918576140 167.5 -78 15` |
 | Back over spawn | `/tp @s 0.5 90 0.5 0 45` |
 
 Use `/gamemode creative` above the meadow to resume building. Ordinary controls still apply. Double-tap Space to toggle creative flight, hold Space to rise and hold Left Shift to descend.
@@ -41,7 +43,7 @@ The ordinary Anvil and Horizon native converters, vanilla clients opening a save
 
 ## Hosting
 
-All players should use the same Maxless build. Singleplayer runs its own integrated server. Opening a Maxless world to LAN uses the same vertical address protocol. Use a new world name for your first dedicated server. For the engine's direct dedicated mode, set these values in `server.properties` before creating the world.
+All players should use the same Maxless build. The server negotiates version 3 of `horizon:maxless_origin` with each client. The marker distinguishes a join, continuous travel, a jump and a change of frame while riding. It only travels from the server to the client. Singleplayer runs its own integrated server. Opening a Maxless world to LAN uses the same vertical address protocol. Use a new world name for your first dedicated server. For the engine's direct dedicated mode, set these values in `server.properties` before creating the world.
 
 ```properties
 level-type=maxless:terrain
@@ -67,6 +69,12 @@ Horizon 26.3 already uses immutable, shared, palette-compressed 16³ sections. I
 The address model is `global Y = origin + local Y`. The origin is an arbitrary precision signed integer divisible by 128. The integer global part never passes through a float. The local player retains a floating-point displacement inside an ordinary -64 through 319 Overworld. At the movement thresholds the next origin is chosen by flooring (Y − 64) / 128 and multiplying by 128. The destination is in 64 through 191, leaving a guard on both sides. Hysteresis reduces back-and-forth changes when a player reverses direction. A distant jump takes one placement regardless of the number of intervening frames.
 
 Each column spans three groups of eight sections. A one-stride move reuses the addresses of two groups. A slab is persisted under record kind, signed absolute bottom, chunk X and chunk Z. Block entities, scheduled ticks, POIs, entities and their passengers use the slab's coordinate system when restored into a different local frame. A saved all-air section is meaningful. It can represent a fully excavated volume. Only a missing slab may be regenerated. SQLite's [write-ahead log](https://www.sqlite.org/wal.html) and transactions protect a batch. The save barrier precedes a change in writer ownership. The player record captures its own frame together with its position.
+
+### Movement across a boundary
+
+A one-step vertical move shares 256 of 384 blocks of height with the old view. The client can transfer confirmed sections and their render buffers in that overlap, discard stale jobs and continue moving while the server supplies fresh chunks. It clears unconfirmed data on a correction. Before waiting on disk the server tells the client to hold motion in the old view. A timeout prevents a lost update from freezing input indefinitely. For ordinary flight a small history of sent positions lets the client recognize a server position sampled before a slow save. The client still acknowledges the actual authoritative teleport. The server then validates subsequent movement. Explicit jumps, missing matches and large discrepancies use the new server position. For mounted crossings, a short grace period allows the replacement entity and seat to arrive.
+
+The server can carry up to 128 neighboring columns and 16 MiB of section data through an adjacent move. It reuses the overlap only after the outgoing writer saves. Saved edits take priority over the generated base, including air. The server can still pause on a busy disk. A larger view, slow storage or many active players can make that pause visible.
 
 ## Players at different heights
 

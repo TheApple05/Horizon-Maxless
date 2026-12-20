@@ -317,8 +317,12 @@ impl Game<'_> {
         } else {
             f64::from(self.pack.polytone_colors.env.horizon_height)
         };
+        // Crossing a local window boundary does not cross sea level.
+        let eye = self.remote_y_origin().map_or(camera.y, |origin| {
+            horizon_client::maxless::atmosphere_y(origin, camera.y)
+        });
         self.overworld_skybox()
-            && camera.y < horizon
+            && eye < horizon
             && self.camera_submersion([camera.x, camera.y, camera.z]) != FogType::Water
     }
     /// `Hud.extractCameraOverlays`: the `Equippable.cameraOverlay` textures

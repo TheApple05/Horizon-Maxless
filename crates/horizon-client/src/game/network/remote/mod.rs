@@ -626,6 +626,8 @@ pub(super) struct Remote {
     pub(in crate::game) maxless_origin: Option<horizon_client::maxless::BigInt>,
     /// Briefly suspend walking during an acknowledged replacement of a mount.
     maxless_seat_wait: u8,
+    /// Old-frame movement pauses during server I/O, with a failsafe timeout.
+    maxless_hold: u8,
     /// Recent local endpoints awaiting a continuous coordinate translation.
     maxless_steps: std::collections::VecDeque<Vec3>,
     /// The origin marker and following absolute teleport can arrive in different frames.
