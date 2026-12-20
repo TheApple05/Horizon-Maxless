@@ -54,6 +54,12 @@ impl TravelCause {
     }
 }
 
+/// State carried across the window assignment after a failed point search.
+pub(super) struct SpawnFallback {
+    missing: Option<RespawnConfig>,
+    left: Option<Dim>,
+}
+
 /// A trip under way: the player is in the destination's level, whose
 /// chunks are loading around `target`.
 pub(super) struct Trip {
@@ -432,9 +438,11 @@ impl Game<'_> {
 
     /// Whether `conn` has an active trip that requires the server thread's level table.
     pub(super) fn server_trip_needs_server(&self, conn: u32) -> bool {
-        self.server_trips
-            .iter()
-            .any(|t| t.is(conn) && t.needs_server())
+        self.maxless_placement_pending(conn)
+            || self
+                .server_trips
+                .iter()
+                .any(|t| t.is(conn) && t.needs_server())
     }
 
     /// Moves any in-flight `server_trips` belonging to `conns` from this game into `dest`:
@@ -1546,6 +1554,27 @@ impl Game<'_> {
         }
     }
 
+    /// Only the server thread can reserve a window. A resident Nether
+    /// region hands its missing-anchor fallback to that thread first.
+    pub(super) fn defer_maxless_spawn(
+        &mut self,
+        conn: u32,
+        missing: Option<RespawnConfig>,
+        left: Option<Dim>,
+    ) -> bool {
+        if self.level.maxless.is_none()
+            || self.level.spawn_dimension() != Dim::Overworld.id()
+            || self.regions.worker
+            || self.regions.link.is_some()
+        {
+            return false;
+        }
+        self.levels
+            .maxless_fallbacks
+            .insert(conn, SpawnFallback { missing, left });
+        true
+    }
+
     /// TeleportTransition.createDefault and missingRespawnBlock: the player
     /// waits at the world spawn for its chunks, then PlayerSpawnFinder puts
     /// it on a free column within the respawn radius.
@@ -1553,9 +1582,27 @@ impl Game<'_> {
         let Some([x, y, z]) = self.level.world_spawn else {
             return;
         };
-        let (dim, offset) = self
-            .maxless_spawn_projection(conn, true)
-            .unwrap_or((Dim::Overworld, 0));
+        let (dim, offset) = if self.level.maxless.is_some()
+            && self.level.spawn_dimension() == Dim::Overworld.id()
+        {
+            let Some(point) = self
+                .maxless_spawn_projection(conn, true)
+                .filter(|(dim, _)| {
+                    self.lan
+                        .as_ref()
+                        .and_then(|h| h.hub.guest(conn))
+                        .is_some_and(|g| g.dimension == dim.id())
+                })
+            else {
+                // A handoff may have arrived in the primary window while
+                // the shared spawn belongs to a different one.
+                self.defer_maxless_spawn(conn, missing, None);
+                return;
+            };
+            point
+        } else {
+            (Dim::Overworld, 0)
+        };
         let y = y.saturating_add(offset);
         self.server_trips.retain(|t| !t.is(conn));
         self.server_trips.push(Trip {
@@ -1582,6 +1629,56 @@ impl Game<'_> {
         });
     }
 
+    /// Start the usual safe-column search after placement. A player with
+    /// a missing Nether anchor still needs the actual dimension change.
+    pub(super) fn finish_maxless_spawn(
+        &mut self,
+        conn: u32,
+        fallback: SpawnFallback,
+    ) -> super::Result<()> {
+        let Some(guest) = self.lan.as_ref().and_then(|h| h.hub.guest(conn)) else {
+            return Ok(());
+        };
+        let source = Dim::from_name(guest.dimension);
+        let (target, offset) = self
+            .maxless_spawn_projection(conn, true)
+            .ok_or("Maxless world spawn has no active window")?;
+        let back = self.dim;
+        if source != target {
+            let mut at = self.world_spawn_position();
+            at[1] += f64::from(offset);
+            let origin = self
+                .maxless_frame(target)
+                .ok_or("Missing Maxless spawn window")?
+                .origin
+                .clone();
+            self.enter_level(source)?;
+            if let Some(host) = self.lan.as_mut() {
+                host.hub
+                    .update_guest(conn, |g| g.maxless_origin = Some(origin.clone()));
+            }
+            self.teleport_to_world_spawn(conn, target, at, fallback.missing);
+            if let Some(host) = self.lan.as_ref()
+                && let Some(i) = host
+                    .hub
+                    .guests
+                    .iter()
+                    .position(|g| g.conn == conn && g.dimension == target.id())
+            {
+                host.hub.maxless_origin(i, &origin.to_string());
+            }
+        } else {
+            self.enter_level(target)?;
+            self.world_spawn_trip(conn, fallback.missing);
+        }
+        if let Some(trip) = self.server_trips.iter_mut().find(|t| t.is(conn)) {
+            trip.left = fallback
+                .left
+                .or_else(|| (source != target).then_some(source));
+        }
+        self.enter_level(back)
+    }
+
     /// TeleportTransition.missingRespawnBlock: the world spawn, in the
     /// Overworld.
     fn respawn_at_world_spawn(&mut self, conn: u32, missing: RespawnConfig) {
@@ -1589,7 +1686,16 @@ impl Game<'_> {
         // lands at the same origin column a vehicle out of the End lands at, never a second
         // default of its own.
         let s = super::end::fallback_spawn(self.spawn, self.level.world_spawn);
-        let at = [s.x, s.y, s.z];
+        self.teleport_to_world_spawn(conn, Dim::Overworld, [s.x, s.y, s.z], Some(missing));
+    }
+
+    fn teleport_to_world_spawn(
+        &mut self,
+        conn: u32,
+        dim: Dim,
+        at: [f64; 3],
+        missing: Option<RespawnConfig>,
+    ) {
         // A resident region handing the player off to another level (or another region of the
         // Overworld) loses the guest in `run_level_teleports` below; carry the world-spawn
         // search on the guest (`AfterArrival::WorldSpawnTrip`) so the game that ends up holding
@@ -1605,7 +1711,7 @@ impl Game<'_> {
         }
         self.level_teleports.push(LevelTeleport {
             conn,
-            dim: Dim::Overworld,
+            dim,
             from: None,
             at,
             rotation: None,
@@ -1613,14 +1719,19 @@ impl Game<'_> {
             hurt: None,
         });
         self.run_level_teleports();
-        if !in_region || self.lan.as_ref().is_some_and(|h| h.hub.guest(conn).is_some()) {
+        if !in_region
+            || self
+                .lan
+                .as_ref()
+                .is_some_and(|h| h.hub.guest(conn).is_some())
+        {
             if in_region
                 && let Some(host) = self.lan.as_mut()
                 && let Some(i) = host.hub.guests.iter().position(|g| g.conn == conn)
             {
                 host.hub.guests.update(i, |g| g.after_arrival = None);
             }
-            self.world_spawn_trip(conn, Some(missing));
+            self.world_spawn_trip(conn, missing);
         }
     }
 
@@ -1890,6 +2001,8 @@ impl Game<'_> {
                             // No provisional level change: a missing point still
                             // gets one credits respawn at the world spawn.
                             self.start_server_trip(trip.conn, Dim::Overworld, None, true);
+                        } else if self.defer_maxless_spawn(trip.conn, Some(config), trip.left) {
+                            continue;
                         } else {
                             self.respawn_at_world_spawn(trip.conn, config);
                         }
@@ -3558,6 +3671,87 @@ mod spectator_tests;
 #[cfg(test)]
 #[path = "server_travel/hold_tests.rs"]
 mod hold_tests;
+
+#[cfg(test)]
+mod maxless_tests {
+    use super::hold_tests::{CONN, server};
+    use super::*;
+    use horizon_client::maxless::{BigInt, Window};
+
+    #[test]
+    #[ignore = "daily"]
+    fn spawnpoint_keeps_its_layer_when_a_private_slot_is_reused() {
+        let mut resources = None;
+        let (mut game, _rx) = server(&mut resources);
+        let mut window = Window::new(Default::default()).unwrap();
+        game.level.maxless = Some(window.clone());
+        game.level.world_spawn = Some([0, 80, 0]);
+        game.lan
+            .as_mut()
+            .unwrap()
+            .hub
+            .update_guest(CONN, |g| g.maxless_origin = Some(BigInt::default()))
+            .unwrap();
+
+        // A command issued in another window targets this guest.
+        let slot = Dim::Extra(mod_api::__private::dimension_key("maxless:frame/5"));
+        let high = BigInt::from(1) << 330usize;
+        window.origin = high.clone();
+        game.levels.maxless_windows.insert(slot, window.clone());
+        let point = RespawnConfig::forced(slot, [0, 100, 0], 45.0, 20.0);
+        game.as_guest(CONN, |g| assert!(g.set_respawn_point(Some(point))))
+            .unwrap();
+        assert_eq!(game.maxless_spawn_projection(CONN, false), Some((slot, 0)));
+        game.levels.maxless_windows.remove(&slot);
+        game.as_guest(CONN, |_| ()).unwrap();
+        window.origin = -&high;
+        game.levels.maxless_windows.insert(slot, window);
+        game.as_guest(CONN, |g| assert!(!g.same_respawn_point(point)))
+            .unwrap();
+        assert_eq!(game.maxless_spawn_trip(CONN, false).unwrap().origin, high);
+        assert!(game.maxless_spawn_projection(CONN, false).is_none());
+        assert_eq!(
+            game.maxless_spawn_projection(CONN, true),
+            Some((Dim::Overworld, 0))
+        );
+        game.levels.maxless_windows.remove(&slot);
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_missing_bed_defers_the_spawn_search_and_preserves_the_event() {
+        let mut resources = None;
+        let (mut game, _rx) = server(&mut resources);
+        let mut window = Window::new(Default::default()).unwrap();
+        window.origin = BigInt::from(-100_000_000);
+        game.lan
+            .as_mut()
+            .unwrap()
+            .hub
+            .update_guest(CONN, |g| g.maxless_origin = Some(window.origin.clone()))
+            .unwrap();
+        game.level.maxless = Some(window);
+        game.level.world_spawn = Some([0, 80, 0]);
+        let bed = RespawnConfig::wrapped(Dim::Overworld, [0, 100, 0], 0.0, false);
+        game.as_guest(CONN, |g| g.record_respawn_point(Some(bed)))
+            .unwrap();
+        assert!(game.maxless_spawn_projection(CONN, true).is_none());
+        game.respawn_trip(CONN, bed);
+        game.server_trips.last_mut().unwrap().left = Some(Dim::Nether);
+        game.arrive_server_trips();
+        assert!(!game.on_server_trip(CONN));
+        assert!(game.maxless_placement_pending(CONN));
+
+        // Supply the already-lit fixture as the destination window.
+        game.level.maxless.as_mut().unwrap().origin = BigInt::default();
+        game.tick_maxless().unwrap();
+        let trip = game.server_trips.iter().find(|t| t.is(CONN)).unwrap();
+        assert!(trip.world_spawn);
+        assert_eq!(trip.target.y, 80.0);
+        assert_eq!(trip.missing, Some(bed));
+        assert_eq!(trip.left, Some(Dim::Nether));
+    }
+}
 
 #[cfg(test)]
 #[path = "server_travel/idle_tests.rs"]

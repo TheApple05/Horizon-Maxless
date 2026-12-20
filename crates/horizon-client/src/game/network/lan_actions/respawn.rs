@@ -9,20 +9,7 @@ impl Game<'_> {
         let Some(i) = host.hub.guests.iter().position(|g| g.conn == conn) else {
             return;
         };
-        // The guest's own bed, else the world spawn: never the host's bed.
-        let world = self.world_spawn_position();
-        let projection = self.maxless_spawn_projection(conn, false);
-        let mut spawn = host.hub.guests[i].spawn.unwrap_or(world);
-        if let Some((_, delta)) = projection {
-            spawn[1] += f64::from(delta);
-        }
         if !host.hub.guests[i].dead {
-            return;
-        }
-        // A respawn point's local Y must be resolved in the frame in which it
-        // was saved. Change frames between ticks, before vanilla checks the bed.
-        if self.maxless_respawn_needed(conn) {
-            self.levels.maxless_respawns.insert(conn);
             return;
         }
         // A player of a resident region respawns in it, when the respawn point is in the region's level: the
@@ -62,6 +49,19 @@ impl Game<'_> {
                     respawn: true,
                 });
             return;
+        }
+        // Only the server thread publishes windows. A region must hand its
+        // cross-level deaths to that thread before queuing a destination.
+        if self.maxless_respawn_needed(conn) {
+            self.levels.maxless_respawns.insert(conn);
+            return;
+        }
+        // The guest's own bed, else the world spawn: never the host's bed.
+        let world = self.world_spawn_position();
+        let projection = self.maxless_spawn_projection(conn, false);
+        let mut spawn = host.hub.guests[i].spawn.unwrap_or(world);
+        if let Some((_, delta)) = projection {
+            spawn[1] += f64::from(delta);
         }
         let (uuid, entity_id) = (host.hub.guests[i].uuid, host.hub.guests[i].entity_id);
         let original = self.capture_original_player(conn);

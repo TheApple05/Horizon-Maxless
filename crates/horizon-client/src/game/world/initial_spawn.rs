@@ -404,8 +404,7 @@ impl Game<'_> {
             }
             // A second surface can be an island or the configured ceiling.
             // On the starting meadow, prefer the nearby supported ground.
-            if self.level.maxless.is_some()
-                && self.dim == super::Dim::Overworld
+            if self.maxless_frame(self.dim).is_some()
                 && let SpawnCandidate::Column(x, z) = candidate
             {
                 let c = self.spawn_columns();

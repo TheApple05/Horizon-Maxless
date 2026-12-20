@@ -76,6 +76,16 @@ impl RespawnConfig {
             self.forced,
         )
     }
+
+    /// A Maxless cursor is temporary. Keep the public dimension even in
+    /// memory so retiring or reusing its private slot cannot move a spawn.
+    pub(super) fn saved_for_guest(&self, anchored: bool) -> SavedRespawn {
+        let mut point = *self;
+        if anchored && horizon_client::maxless::slot_name(point.dim.id()) {
+            point.dim = Dim::Overworld;
+        }
+        point.saved()
+    }
 }
 
 /// `RespawnAnchorBlock.RESPAWN_HORIZONTAL_OFFSETS`, then the same a block
@@ -291,6 +301,13 @@ impl Game<'_> {
         if config.is_some() {
             self.spawn = None;
         }
+        self.record_respawn_point(config);
+        true
+    }
+
+    /// Remember the origin of the point itself. A command can target a
+    /// player in a different frame or even a different dimension.
+    pub(super) fn record_respawn_point(&mut self, config: Option<RespawnConfig>) {
         // The exact same local block can be a different personal spawn
         // after a window change. Record the address even when the local
         // spawn tuple itself has not changed.
@@ -306,8 +323,30 @@ impl Game<'_> {
             }
         }
         self.respawn_config = config;
-        true
     }
+
+    /// Compare beds in the same coordinate system as their saved point.
+    /// A reused slot may name a new bed with identical local coordinates.
+    pub(super) fn same_respawn_point(&self, config: RespawnConfig) -> bool {
+        let Some(old) = self.respawn_config else {
+            return false;
+        };
+        if let Some(window) = self.maxless_frame(config.dim)
+            && (old.dim == Dim::Overworld || horizon_client::maxless::slot_name(old.dim.id()))
+            && let Some(conn) = self.lan_acting
+            && let Some(origin) = self
+                .lan
+                .as_ref()
+                .and_then(|host| host.hub.guest(conn))
+                .and_then(|g| g.maxless_respawn_origin.as_ref())
+        {
+            return old.pos[0] == config.pos[0]
+                && old.pos[2] == config.pos[2]
+                && origin + old.pos[1] == &window.origin + config.pos[1];
+        }
+        old.dim == config.dim && old.pos == config.pos
+    }
+
     /// `RespawnAnchorBlock.useWithoutItem` on a charged anchor: outside the
     /// Nether it explodes; inside, it becomes the respawn point.
     pub(super) fn respawn_anchor_used(&mut self, pos: [i32; 3]) -> Result<()> {
@@ -323,18 +362,19 @@ impl Game<'_> {
             forced: false,
         };
         // RespawnConfig.isSamePosition: dimension and block.
-        let same = self
-            .respawn_config
-            .is_some_and(|c| c.dim == config.dim && c.pos == config.pos);
-        if !same {
+        if !self.same_respawn_point(config) {
             if self.spawn_point_change(self.dim, Some(pos), false) {
                 return Ok(());
             }
             // setRespawnPosition(config, true): the message, the point; the
             // anchor replaces a bed.
             self.system_message(Text::translate("block.minecraft.set_spawn", &[]));
-            self.respawn_config = Some(config);
-            if let Some([x, y, z]) = self.level.world_spawn {
+            self.record_respawn_point(Some(config));
+            if self.level.maxless.is_some() && self.lan_acting.is_some() {
+                // A guest's fallback follows the shared point, including a
+                // later /setworldspawn in a different window.
+                self.spawn = None;
+            } else if let Some([x, y, z]) = self.level.world_spawn {
                 self.spawn = Some(Vec3::new(
                     f64::from(x) + 0.5,
                     f64::from(y),
@@ -729,6 +769,22 @@ fn wrap_degrees(degrees: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn anchored_points_outlive_their_private_window() {
+        let dim = Dim::Extra(mod_api::__private::dimension_key("maxless:frame/7"));
+        let point = RespawnConfig::forced(dim, [12, 70, -8], 92.5, -17.5);
+        let saved = point.saved_for_guest(true);
+        assert_eq!(saved.0, "minecraft:overworld");
+        assert_eq!(
+            RespawnConfig::from_saved(&saved),
+            RespawnConfig::forced(Dim::Overworld, [12, 70, -8], 92.5, -17.5)
+        );
+        // A normal world could have a data-pack level with the same name.
+        assert_eq!(point.saved_for_guest(false).0, "maxless:frame/7");
+        let anchor = RespawnConfig::wrapped(Dim::Nether, [3, 5, 7], -267.0, false);
+        assert_eq!(anchor.saved_for_guest(true).0, "minecraft:the_nether");
+    }
 
     #[test]
     fn waking_up_next_to_a_bed_looks_toward_the_bed_head() {

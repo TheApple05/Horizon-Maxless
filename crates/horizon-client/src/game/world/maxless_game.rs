@@ -135,25 +135,62 @@ struct Occupant {
     old: BigInt,
 }
 
+/// A returning player has a final position. A new player has a search
+/// suggestion and may be waiting on a candidate in a now-retired level.
+fn align_login(
+    position: [f64; 3],
+    changed: bool,
+    returning: bool,
+    finder: &mut Option<horizon_client::world_spawn::PlayerSpawnFinder>,
+    spawn: &mut [f64; 3],
+    chosen: &mut Option<[f64; 3]>,
+) {
+    if returning {
+        *chosen = Some(position);
+    } else {
+        *spawn = position;
+        if changed {
+            *finder = None;
+            *chosen = None;
+        }
+    }
+}
+
+/// Subtract the exact signed origins before narrowing to a local offset.
+/// Fitting in i32 is insufficient: the destination must actually be loaded.
+fn projection<'a>(
+    origin: &BigInt,
+    y: f64,
+    windows: impl IntoIterator<Item = (Dim, &'a BigInt)>,
+) -> Option<(Dim, i32)> {
+    windows.into_iter().find_map(|(dim, base)| {
+        let offset = i32::try_from(origin - base).ok()?;
+        (-64.0..320.0)
+            .contains(&(y + f64::from(offset)))
+            .then_some((dim, offset))
+    })
+}
+
 impl Game<'_> {
-    fn maxless_respawn_trip(&self, conn: u32) -> Option<Trip> {
+    /// Death and a living player's return from the End share a destination.
+    /// A missing bed or anchor always selects the world spawn instead.
+    pub(super) fn maxless_spawn_trip(&self, conn: u32, world: bool) -> Option<Trip> {
         let frame = self.level.maxless.as_ref()?;
         let guest = self.lan.as_ref()?.hub.guest(conn)?;
-        if !guest.dead {
-            return None;
-        }
-        let personal = guest.spawn.is_some() || guest.respawn_elsewhere.is_some();
-        if !personal && self.level.spawn_dimension() != Dim::Overworld.id() {
-            return None;
-        }
-        let position = if let Some(saved) = &guest.respawn_elsewhere {
+        let personal = !world && (guest.spawn.is_some() || guest.respawn_elsewhere.is_some());
+        let position = if !personal {
+            if self.level.spawn_dimension() != Dim::Overworld.id() {
+                return None;
+            }
+            self.world_spawn_position()
+        } else if let Some(saved) = &guest.respawn_elsewhere {
             if saved.0 != Dim::Overworld.id() && !maxless::slot_name(&saved.0) {
                 return None;
             }
             let [x, y, z] = saved.1;
             [f64::from(x) + 0.5, f64::from(y), f64::from(z) + 0.5]
         } else {
-            guest.spawn.unwrap_or_else(|| self.world_spawn_position())
+            guest.spawn?
         };
         let origin = guest
             .maxless_respawn_origin
@@ -169,47 +206,37 @@ impl Game<'_> {
     }
 
     pub(super) fn maxless_respawn_needed(&self, conn: u32) -> bool {
-        let Some(target) = self.maxless_respawn_trip(conn) else {
+        let Some(target) = self.maxless_spawn_trip(conn, false) else {
             return false;
         };
         let Some(g) = self.lan.as_ref().and_then(|host| host.hub.guest(conn)) else {
             return false;
         };
-        let Some(origin) = g.maxless_origin.as_ref() else {
-            // A death in the Nether can target an Overworld altitude which
-            // currently has no active simulation at all.
-            return self.maxless_spawn_projection(conn, false).is_none();
-        };
-        i32::try_from(target.origin - origin).map_or(true, |d| {
-            !(-64.0..320.0).contains(&(target.position[1] + f64::from(d)))
-        })
+        g.dead
+            && self
+                .maxless_projection(&target.origin, target.position[1])
+                .is_none_or(|(dim, _)| g.maxless_origin.is_some() && g.dimension != dim.id())
     }
 
     /// Saved spawn coordinates are local to the origin paired with them, not
     /// necessarily local to the slot selected for the respawning player.
     pub(super) fn maxless_spawn_projection(&self, conn: u32, world: bool) -> Option<(Dim, i32)> {
-        let guest = self.lan.as_ref()?.hub.guest(conn)?;
-        let dim = Dim::from_name(guest.dimension);
-        if world {
-            let frame = self.maxless_frame(dim)?;
-            let spawn = &self.level.maxless.as_ref()?.spawn_origin;
-            return Some((dim, i32::try_from(spawn - &frame.origin).ok()?));
-        }
-        let point = self.maxless_respawn_trip(conn)?;
+        let point = self.maxless_spawn_trip(conn, world)?;
+        self.maxless_projection(&point.origin, point.position[1])
+    }
+
+    pub(super) fn maxless_projection(&self, origin: &BigInt, y: f64) -> Option<(Dim, i32)> {
         let main = self.level.maxless.as_ref()?;
-        std::iter::once((Dim::Overworld, main))
-            .chain(
+        projection(
+            origin,
+            y,
+            std::iter::once((Dim::Overworld, &main.origin)).chain(
                 self.levels
                     .maxless_windows
                     .iter()
-                    .map(|(&dim, frame)| (dim, frame)),
-            )
-            .find_map(|(slot, frame)| {
-                let offset = i32::try_from(&point.origin - &frame.origin).ok()?;
-                (-64.0..320.0)
-                    .contains(&(point.position[1] + f64::from(offset)))
-                    .then_some((slot, offset))
-            })
+                    .map(|(&dim, frame)| (dim, &frame.origin)),
+            ),
+        )
     }
 
     /// Resolve server play, command and streaming against the same signed
@@ -255,9 +282,17 @@ impl Game<'_> {
         }
     }
 
+    /// An incoming Nether or End player must stay on the server thread
+    /// until this tick's destination windows have been assigned.
+    pub(super) fn maxless_placement_pending(&self, conn: u32) -> bool {
+        self.levels.maxless_respawns.contains(&conn)
+            || self.levels.maxless_fallbacks.contains_key(&conn)
+    }
+
     pub(super) fn tick_maxless(&mut self) -> Result<()> {
         self.refresh_maxless_guests();
         let revive = std::mem::take(&mut self.levels.maxless_respawns);
+        let mut fallbacks = std::mem::take(&mut self.levels.maxless_fallbacks);
         let mut trips = std::mem::take(&mut self.levels.maxless_trips);
         let Some(host) = &self.lan else { return Ok(()) };
         trips.retain(|&conn, _| {
@@ -265,8 +300,29 @@ impl Game<'_> {
                 .guest(conn)
                 .is_some_and(|g| g.placed && !g.dead && g.maxless_origin.is_some())
         });
+        // Respawn already replaced the body when its bed proved unusable.
+        // Reserve its world spawn alongside deaths and commands. A later
+        // command supersedes the unfinished fallback as on a normal trip.
+        fallbacks.retain(|&conn, _| {
+            if !host
+                .hub
+                .guest(conn)
+                .is_some_and(|g| g.placed && !g.dead && !g.disconnect_pending)
+            {
+                return false;
+            }
+            if let std::collections::btree_map::Entry::Vacant(slot) = trips.entry(conn)
+                && let Some(destination) = self.maxless_spawn_trip(conn, true)
+            {
+                slot.insert(destination);
+                return true;
+            }
+            false
+        });
         for &conn in &revive {
-            if let Some(destination) = self.maxless_respawn_trip(conn) {
+            if host.hub.guest(conn).is_some_and(|g| g.dead)
+                && let Some(destination) = self.maxless_spawn_trip(conn, false)
+            {
                 trips.insert(conn, destination);
             }
         }
@@ -301,6 +357,9 @@ impl Game<'_> {
                 .any(|dim| !host.hub.guests.iter().any(|g| g.dimension == dim.id()));
         if needs {
             self.place_maxless(&trips)?;
+        }
+        for (conn, fallback) in fallbacks {
+            self.finish_maxless_spawn(conn, fallback)?;
         }
         if !revive.is_empty() {
             let back = self.dim;
@@ -372,13 +431,12 @@ impl Game<'_> {
             });
         }
         // Reserve a destination for players returning from another dimension.
-        // Vanilla's respawn packet, not a Maxless teleport in the old level,
-        // places their body after the destination is open.
+        // The level change places their body once the destination is open.
         for (&conn, trip) in requested {
             if host
                 .hub
                 .guest(conn)
-                .is_some_and(|g| g.dead && g.maxless_origin.is_none())
+                .is_some_and(|g| g.placed && g.maxless_origin.is_none())
             {
                 points.push((
                     &trip.origin + trip.position[1].floor() as i64,
@@ -505,6 +563,18 @@ impl Game<'_> {
                 });
             }
             if !placed {
+                if let Some((_, finder, _, spawn, _, chosen, returning)) =
+                    self.pending_spawns.iter_mut().find(|p| p.0 == conn)
+                {
+                    align_login(
+                        position,
+                        old != origin || dim != target,
+                        *returning,
+                        finder,
+                        spawn,
+                        chosen,
+                    );
+                }
                 if let Some(host) = self.lan.as_mut() {
                     host.hub.update_guest(conn, |g| {
                         g.dimension = target.id().into();
@@ -512,9 +582,6 @@ impl Game<'_> {
                         g.position = position;
                         g.previous_position = position;
                     });
-                }
-                if let Some(pending) = self.pending_spawns.iter_mut().find(|p| p.0 == conn) {
-                    pending.5 = Some(position);
                 }
                 continue;
             }
@@ -753,5 +820,68 @@ impl Game<'_> {
             started.elapsed().as_secs_f64() * 1000.
         );
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+
+    #[test]
+    fn spawn_projection_resolves_only_covering_windows_at_both_extremes() {
+        let slot = Dim::Extra(mod_api::__private::dimension_key("maxless:frame/1"));
+        let high = BigInt::from(1) << 330usize;
+        let low = -&high;
+        let windows = [(Dim::Overworld, &high), (slot, &low)];
+        // The saved point is one stride below a different active window.
+        let saved = &low - 128;
+        assert_eq!(projection(&saved, 64.0, windows), Some((slot, -128)));
+        assert_eq!(projection(&saved, 63.999, windows), None);
+        assert_eq!(
+            projection(&high, 319.999, windows),
+            Some((Dim::Overworld, 0))
+        );
+        assert_eq!(projection(&high, 320.0, windows), None);
+        assert_eq!(projection(&high, f64::NAN, windows), None);
+    }
+
+    #[test]
+    fn missing_bed_reserves_world_spawn_before_searching_for_a_column() {
+        let primary = BigInt::from(-100_000_000);
+        let spawn = BigInt::default();
+        // The offset fits i32, but a column search in that window would
+        // start a hundred million blocks above the native level.
+        assert_eq!(projection(&spawn, 80.0, [(Dim::Overworld, &primary)]), None);
+        let origins = maxless::placement::arrange(&[
+            (&primary + 100, primary.clone()),
+            (BigInt::from(80), spawn.clone()),
+        ]);
+        let slot = Dim::Extra(mod_api::__private::dimension_key("maxless:frame/2"));
+        let windows = [(Dim::Overworld, &origins[0]), (slot, &origins[1])];
+        assert_eq!(projection(&spawn, 80.0, windows), Some((slot, 0)));
+    }
+
+    #[test]
+    fn first_login_restarts_a_stale_search_but_reconnect_keeps_exact_feet() {
+        let mut finder = Some(horizon_client::world_spawn::PlayerSpawnFinder::new(
+            [0, 75, 0],
+            1,
+            |_| 0,
+        ));
+        let mut spawn = [0.5, 75.0, 0.5];
+        let mut chosen = Some([1.5, 76.0, 0.5]);
+        let shifted = [0.5, 203.0, 0.5];
+        align_login(shifted, true, false, &mut finder, &mut spawn, &mut chosen);
+        assert_eq!(spawn, shifted);
+        assert!(finder.is_none() && chosen.is_none());
+
+        let safe = [2.5, 204.0, 0.5];
+        chosen = Some(safe);
+        align_login(shifted, false, false, &mut finder, &mut spawn, &mut chosen);
+        assert_eq!(chosen, Some(safe));
+
+        let feet = [10.125, 107.75, -2.375];
+        align_login(feet, true, true, &mut finder, &mut spawn, &mut chosen);
+        assert_eq!(chosen, Some(feet));
     }
 }
