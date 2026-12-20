@@ -1767,7 +1767,10 @@ impl Game<'_> {
                 if replace {
                     // A Maxless coordinate may span thousands of digits. Clear
                     // the whole field, including the part beyond the caret.
-                    if matches!(title.mode, horizon_client::title::Mode::CreateMaxless { .. }) {
+                    if matches!(
+                        title.mode,
+                        horizon_client::title::Mode::CreateMaxless { .. }
+                    ) {
                         title.edit_focused_text_field(|field| field.set_value(""));
                     } else {
                         for _ in 0..64 {
