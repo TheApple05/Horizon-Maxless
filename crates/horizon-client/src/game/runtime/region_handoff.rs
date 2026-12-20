@@ -86,6 +86,8 @@ impl Game<'_> {
             ..
         } = h;
         let conn = kit.guest.conn;
+        let world_spawn = kit.guest.after_arrival
+            == Some(horizon_client::lan::guest::AfterArrival::WorldSpawnTrip);
         // Their packets are the server's again until a region has them.
         if let Some(set) = &mut set {
             forget_conn(set, conn);
@@ -101,6 +103,17 @@ impl Game<'_> {
         self.bind_lan_residents();
         if let Some(trip) = trip {
             self.make_portal_trip(conn, from, arrival, trip);
+            return;
+        }
+        // A region could not use the respawn anchor. The suggested Y is
+        // relative to world spawn, which may be far from the primary window.
+        if world_spawn
+            && arrival.dim == Dim::Overworld
+            && self.defer_maxless_spawn(conn, None, Some(from))
+        {
+            if let Some(host) = self.lan.as_mut() {
+                host.hub.update_guest(conn, |g| g.after_arrival = None);
+            }
             return;
         }
         self.arrive_player(super::commands::Target::Guest(conn), arrival);

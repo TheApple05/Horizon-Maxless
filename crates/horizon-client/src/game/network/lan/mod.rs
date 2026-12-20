@@ -3691,9 +3691,18 @@ impl Game<'_> {
                 g.position = feet;
                 g.previous_position = feet;
             });
-            if origin != frame.origin {
-                self.pending_spawns
-                    .push((conn, None, Vec::new(), spawn, None, Some(feet), known));
+            if origin != frame.origin || self.dim != super::Dim::Overworld {
+                // A first login has only a suggestion. Search around it in
+                // the selected window before treating it as a safe position.
+                self.pending_spawns.push((
+                    conn,
+                    None,
+                    Vec::new(),
+                    spawn,
+                    None,
+                    known.then_some(feet),
+                    known,
+                ));
                 return;
             }
         }
@@ -3922,7 +3931,7 @@ impl Game<'_> {
                 None => match self.server_player_spawn(spawn, &mut state) {
                     Ok(feet) => feet,
                     Err(chunk) => {
-                        self.spawn_wait.push((super::Dim::Overworld, chunk));
+                        self.spawn_wait.push((self.dim, chunk));
                         self.pending_spawns
                             .push((conn, state, entities, spawn, renamed, None, false));
                         continue;

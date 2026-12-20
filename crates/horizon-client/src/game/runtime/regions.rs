@@ -1849,6 +1849,18 @@ impl Game<'_> {
         let Some(host) = self.lan.as_ref() else {
             return Ok(());
         };
+        // A freshly handed-off player may still need an Overworld window
+        // assigned at the end of this tick. Splitting now would lend them
+        // back to their old level before the server can finish the move.
+        if self.level.maxless.is_some()
+            && host
+                .hub
+                .guests
+                .iter()
+                .any(|g| host.hub.here(g) && self.maxless_placement_pending(g.conn))
+        {
+            return Ok(());
+        }
         let view = host.hub.config.view_distance.clamp(2, 32);
         let players: Vec<(i32, i32)> = host
             .hub
@@ -6464,6 +6476,97 @@ pub(super) mod tests {
                     after_census[0].0 < before_census[0].0 && after_census[1].0 == 0,
                     "worker region tick must maintain encoder cache and evict dead weak sections (before={before_census:?}, after={after_census:?})"
                 );
+            });
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn maxless_nether_death_waits_on_server_until_world_spawn_is_covered() {
+        use horizon_client::maxless::{BigInt, Window};
+
+        crate::game::region_teleport_tests::on_server_stack(|| {
+            region_of_two_far_players(|worker, mut spare, shared, _spares| {
+                let mut window = Window::new(Default::default()).unwrap();
+                window.origin = BigInt::from(1) << 330usize;
+                worker.level.maxless = Some(window.clone());
+                worker.dim = Dim::Nether;
+                let host = worker.lan.as_mut().unwrap();
+                host.hub.config.dimension = Dim::Nether.id().to_owned();
+                host.hub
+                    .update_guest(12, |g| {
+                        g.dimension = Dim::Nether.id().into();
+                        g.dead = true;
+                        g.health = 0.0;
+                        g.spawn = None;
+                        g.respawn_elsewhere = None;
+                    })
+                    .unwrap();
+                worker.guest_respawn(12);
+                assert!(worker.lan.as_ref().unwrap().hub.guest(12).is_none());
+
+                // A second player's respawn started here, then its local
+                // Nether anchor proved unusable. Carry the search home too.
+                worker
+                    .lan
+                    .as_mut()
+                    .unwrap()
+                    .hub
+                    .update_guest(13, |g| {
+                        g.dimension = Dim::Nether.id().into();
+                        g.after_arrival =
+                            Some(horizon_client::lan::guest::AfterArrival::WorldSpawnTrip);
+                    })
+                    .unwrap();
+                worker.teleport_player_task(
+                    13,
+                    crate::game::region_tasks::Arrival {
+                        dim: Dim::Overworld,
+                        position: [0.5, 80.0, 0.5],
+                        rotation: None,
+                        keep_motion: false,
+                    },
+                );
+                let mut home = spare_game(worker);
+                home.regions.tasks = Arc::clone(&worker.regions.tasks);
+                let mut host = worker.lan.as_ref().unwrap().region_shell();
+                host.hub.region_shell = false;
+                home.lan = Some(host);
+                home.enter_level(Dim::Nether).unwrap();
+                home.lan.as_mut().unwrap().hub.config.dimension = Dim::Nether.id().to_owned();
+                home.level.world_spawn = Some([0, 80, 0]);
+                home.level.maxless = Some(window);
+                home.deliver_respawn_handoffs();
+                home.deliver_server_handoffs();
+
+                // The resident Nether would normally take its guest back
+                // before the server's window assignment runs.
+                spare.dim = Dim::Nether;
+                spare.regions.worker = true;
+                spare.lan = Some(home.lan.as_ref().unwrap().region_shell());
+                let mut set = ResidentSet {
+                    shared,
+                    games: vec![Slot::new(spare, 7)],
+                    lent: Arc::default(),
+                };
+                home.route_strays(&mut set);
+                assert!(home.lan.as_ref().unwrap().hub.guest(12).unwrap().dead);
+                assert!(home.maxless_spawn_projection(12, true).is_none());
+                let waiting = home.lan.as_ref().unwrap().hub.guest(13).unwrap();
+                assert_eq!(waiting.dimension, Dim::Nether.id());
+                assert!(waiting.after_arrival.is_none());
+
+                // The fixture has a parked Overworld. Let it cover spawn
+                // without opening a database or generating new terrain.
+                home.level.maxless.as_mut().unwrap().origin = BigInt::default();
+                home.tick_maxless().unwrap();
+                for conn in [12, 13] {
+                    let guest = home.lan.as_ref().unwrap().hub.guest(conn).unwrap();
+                    assert!(!guest.dead);
+                    assert_eq!(guest.dimension, Dim::Overworld.id());
+                    assert_eq!(guest.maxless_origin, Some(BigInt::default()));
+                    assert!(home.on_server_trip(conn));
+                }
             });
         });
     }

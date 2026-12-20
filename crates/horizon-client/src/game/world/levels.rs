@@ -578,6 +578,10 @@ pub(super) struct Levels {
     /// share one assignment, so no player observes a temporary empty level.
     pub(super) maxless_trips: std::collections::BTreeMap<u32, super::maxless_game::Trip>,
     pub(super) maxless_respawns: std::collections::BTreeSet<u32>,
+    /// A bed or anchor proved unusable after respawn. The world spawn
+    /// must participate in placement before its free-column search starts.
+    pub(super) maxless_fallbacks:
+        std::collections::BTreeMap<u32, super::server_travel::SpawnFallback>,
     /// The levels whose open the mods heard (`native_level_load`), each to
     /// be told closed once.
     heard_open: Vec<Dim>,
@@ -701,6 +705,7 @@ impl Levels {
         }
         self.maxless_trips.clear();
         self.maxless_respawns.clear();
+        self.maxless_fallbacks.clear();
         self.heard_open.clear();
         self.requested_saves.clear();
         self.runtime.clear();

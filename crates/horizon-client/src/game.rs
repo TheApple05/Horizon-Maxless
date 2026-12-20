@@ -7799,14 +7799,12 @@ impl Game<'_> {
             let config = respawn_anchor::RespawnConfig::wrapped(self.dim, head, yaw, false);
             // ServerPlayer.setRespawnPosition: the chat message only when the
             // point moved (`isSamePosition`).
-            let moved = self
-                .respawn_config
-                .is_none_or(|c| (c.dim, c.pos) != (config.dim, config.pos));
+            let moved = !self.same_respawn_point(config);
             // `canSetSpawn` calls the setter every time, the same bed too (it
             // refreshes the angle).
             let cancel = self.spawn_point_change(self.dim, Some(head), false);
             if !cancel {
-                self.respawn_config = Some(config);
+                self.record_respawn_point(Some(config));
                 if moved {
                     self.tell_sleeper("block.minecraft.set_spawn", "Respawn point set", false);
                 }
