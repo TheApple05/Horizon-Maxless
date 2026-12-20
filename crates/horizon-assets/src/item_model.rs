@@ -1168,6 +1168,14 @@ pub struct Context<'a> {
 
 /// Host services the resolver cannot derive from data alone.
 pub trait ItemEnv {
+    /// Resolve a lodestone block in the current level's coordinate system.
+    fn lodestone_target(
+        &self,
+        target: GlobalPos,
+        _custom_data: Option<&Value>,
+    ) -> Option<GlobalPos> {
+        Some(target)
+    }
     /// A mod's namespaced conditional property, false when no mod supplies it.
     fn item_model_property(&self, _property: &str, _stack: &StackView) -> bool {
         false
@@ -2091,6 +2099,10 @@ impl Resolve<'_> {
                             ]
                         },
                     })
+                })
+                .and_then(|target| {
+                    self.env
+                        .lodestone_target(target, self.component("minecraft:custom_data"))
                 }),
             CompassTarget::Spawn => level.respawn.clone(),
             CompassTarget::Recovery => owner.last_death_location.clone(),

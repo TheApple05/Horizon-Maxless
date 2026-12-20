@@ -82,6 +82,16 @@ impl Game<'_> {
 }
 
 impl ItemEnv for Env<'_, '_> {
+    fn lodestone_target(
+        &self,
+        target: GlobalPos,
+        custom_data: Option<&Value>,
+    ) -> Option<GlobalPos> {
+        let game = self.game;
+        let origin = game.lodestone_y_origin();
+        super::inventory_tick::lodestone::render_target(target, custom_data, origin, game.dim.id())
+    }
+
     fn item_model_property(&self, property: &str, stack: &StackView) -> bool {
         if !mod_api::__private::listened(mod_api::HookId::ItemModelProperty) {
             return false;

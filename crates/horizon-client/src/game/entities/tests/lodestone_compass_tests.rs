@@ -172,3 +172,51 @@ fn only_a_compass_ticks_its_lodestone_tracker() {
     // `CompassItem.inventoryTick` -> `LodestoneTracker.tick` clears it.
     assert_eq!(target(1), None);
 }
+
+#[test]
+#[ignore = "daily"]
+fn a_rolling_window_checks_only_the_bound_lodestone() {
+    use crate::game::inventory_tick::lodestone::Binding;
+    use horizon_client::maxless::{BigInt, Window};
+
+    let mut resources = None;
+    let mut game = server_game(&mut resources);
+    let mut stack = ItemStack::new("minecraft:compass", 1);
+    Binding::new("minecraft:overworld", Some(&BigInt::ZERO), [5, 80, 7])
+        .unwrap()
+        .apply(&mut stack);
+    let target = |g: &Game<'_>| {
+        g.stack_in(0)
+            .and_then(|stack| {
+                stack
+                    .data()?
+                    .other("minecraft:lodestone_tracker")?
+                    .get("target")
+            })
+            .is_some()
+    };
+    *game.stack_in_mut(0) = Some(stack);
+    let registry = game.pack.assets.registry;
+    let lodestone = registry.default_state("minecraft:lodestone").unwrap();
+    let air = registry.default_state("minecraft:air").unwrap();
+    // From the adjacent frame, global 80 is now local -48. Local 80 is air.
+    let mut window = Window::new(Default::default()).unwrap();
+    window.origin = 128.into();
+    game.level.maxless = Some(window);
+    game.world.set(5, -48, 7, lodestone).unwrap();
+    game.world.set(5, 80, 7, air).unwrap();
+    game.tick_lodestone_compasses();
+    assert!(target(&game));
+    // A distant owner loads the same X/Z. Even a physically missing target
+    // cannot be declared broken until its global block is resident again.
+    game.level.maxless.as_mut().unwrap().origin = BigInt::from(1u8) << 207usize;
+    game.tick_lodestone_compasses();
+    assert!(target(&game));
+    // Return after someone broke the real stone and placed an unrelated one
+    // at the old numeric position. The unrelated block cannot keep it valid.
+    game.level.maxless.as_mut().unwrap().origin = 128.into();
+    game.world.set(5, -48, 7, air).unwrap();
+    game.world.set(5, 80, 7, lodestone).unwrap();
+    game.tick_lodestone_compasses();
+    assert!(!target(&game));
+}

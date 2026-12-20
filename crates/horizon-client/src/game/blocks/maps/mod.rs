@@ -1486,6 +1486,13 @@ impl Game<'_> {
         self.swing_arm();
         true
     }
+    pub(super) fn lodestone_y_origin(&self) -> Option<&horizon_client::maxless::BigInt> {
+        match &self.remote {
+            Some(remote) => remote.maxless_origin.as_ref(),
+            None => self.maxless_frame(self.dim).map(|window| &window.origin),
+        }
+    }
+
     /// `CompassItem.useOn`: a compass used on a lodestone locks onto it (a
     /// single one in survival changes in place, else one is split off).
     pub(super) fn use_lodestone_compass(
@@ -1508,33 +1515,28 @@ impl Game<'_> {
         {
             return false;
         }
+        let origin = self.lodestone_y_origin();
+        let Some(binding) =
+            super::inventory_tick::lodestone::Binding::new(self.dimension_id(), origin, [x, y, z])
+        else {
+            return true;
+        };
+        let mut locked = stack.clone();
+        if !binding.apply(&mut locked) {
+            return true;
+        }
         let at = [x, y, z].map(|v| f64::from(v) + 0.5);
         self.trigger_block("minecraft:item_used_on_block", hit.pos, before);
         self.audio
             .play("minecraft:item.lodestone_compass.lock", Some(at), 1.0, 1.0);
-        let target = Tag::compound([
-            (
-                "target",
-                Tag::compound([
-                    ("dimension", Tag::String(self.dimension_id().into())),
-                    ("pos", Tag::IntArray(vec![x, y, z])),
-                ]),
-            ),
-            ("tracked", Tag::Byte(1)),
-        ]);
         if !self.creative && stack.count == 1 {
             self.edit_block_use_stack(|cell| {
                 if let Some(held) = cell {
-                    held.data_mut()
-                        .set_other("minecraft:lodestone_tracker", Some(target.clone()));
+                    binding.apply(held);
                 }
             });
         } else {
-            let mut locked = stack.clone();
             locked.count = 1;
-            locked
-                .data_mut()
-                .set_other("minecraft:lodestone_tracker", Some(target));
             self.consume_held();
             self.give_or_drop_stack(locked);
         }
@@ -1547,9 +1549,10 @@ impl Game<'_> {
     /// lodestone is gone loses its target (`inventory_tick`).
     pub(super) fn tick_lodestone_compasses(&mut self) {
         let (world, facts, dim) = (&self.world, self.res.facts(), self.dim.id());
+        let origin = super::inventory_tick::lodestone::origin(self.dim, &self.level, &self.levels);
         let stacks = self.inventory.iter_mut().chain([&mut self.offhand]);
         for stack in stacks.chain(self.armor.iter_mut()).flatten() {
-            super::inventory_tick::compass_inventory_tick(world, facts, dim, stack);
+            super::inventory_tick::compass_inventory_tick(world, facts, dim, origin, stack);
         }
     }
     fn give_or_drop_stack(&mut self, stack: ItemStack) {

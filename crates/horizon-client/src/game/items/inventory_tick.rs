@@ -2,9 +2,13 @@
 //! `EntityEquipment.tick` (`LivingEntity.aiStep`) and a player's `Inventory.tick`.
 //! In 26.3 only `CompassItem` and `MapItem` override it, and `MapItem.update`
 //! draws for players only (`game/blocks/maps`), so the compass is the rule here.
+use horizon_client::maxless::BigInt;
 use horizon_client::{blocks::BlockFacts, items::ItemStack, world::World};
 use horizon_core::nbt::Tag;
 use horizon_items::equipment::Equipment;
+
+#[path = "inventory_tick/lodestone.rs"]
+pub(super) mod lodestone;
 
 /// `CompassItem.inventoryTick` -> `LodestoneTracker.tick`: a compass tracking
 /// a lodestone in `dim` (the entity's level) that is gone, or out of the
@@ -15,14 +19,17 @@ pub(super) fn compass_inventory_tick(
     world: &World,
     facts: &BlockFacts,
     dim: &str,
+    origin: Option<&BigInt>,
     stack: &mut ItemStack,
 ) {
-    if stack.item.as_ref() == "minecraft:compass" && lodestone_target_gone(world, facts, dim, stack)
+    if stack.item.as_ref() == "minecraft:compass"
+        && lodestone_target_gone(world, facts, dim, origin, stack)
     {
         stack.data_mut().set_other(
             "minecraft:lodestone_tracker",
             Some(Tag::Compound(Default::default())),
         );
+        lodestone::remove_address(stack);
     }
 }
 
@@ -32,18 +39,25 @@ pub(super) fn equipment_inventory_tick(
     world: &World,
     facts: &BlockFacts,
     dim: &str,
+    origin: Option<&BigInt>,
     equipment: &mut Equipment,
 ) {
     for slot in 0..horizon_items::equipment::SLOT_NAMES.len() {
         if let Some(stack) = &mut equipment[slot] {
-            compass_inventory_tick(world, facts, dim, stack);
+            compass_inventory_tick(world, facts, dim, origin, stack);
         }
     }
 }
 
 /// `LodestoneTracker.tick`'s test: a tracked target in `dim` whose block,
 /// in a loaded chunk, is no longer a lodestone.
-fn lodestone_target_gone(world: &World, facts: &BlockFacts, dim: &str, stack: &ItemStack) -> bool {
+fn lodestone_target_gone(
+    world: &World,
+    facts: &BlockFacts,
+    dim: &str,
+    origin: Option<&BigInt>,
+    stack: &ItemStack,
+) -> bool {
     let Some(tracker) = stack
         .data()
         .and_then(|d| d.other("minecraft:lodestone_tracker"))
@@ -63,7 +77,31 @@ fn lodestone_target_gone(world: &World, facts: &BlockFacts, dim: &str, stack: &I
     }) else {
         return false;
     };
-    matches!(target.get("dimension"), Some(Tag::String(name)) if name.0.iter().copied().eq(dim.encode_utf16()))
-        && world.chunks.contains_key(&(x >> 4, z >> 4))
-        && facts.get(world.block(x, y, z)).name.as_ref() != "minecraft:lodestone"
+    let dimension = if origin.is_some() {
+        "minecraft:overworld"
+    } else {
+        dim
+    };
+    if !matches!(target.get("dimension"), Some(Tag::String(name)) if name.0.iter().copied().eq(dimension.encode_utf16()))
+        || !world.chunks.contains_key(&(x >> 4, z >> 4))
+    {
+        return false;
+    }
+    let y = if let Some(origin) = origin {
+        // An old tracker has no record of the window it was bound in. A player
+        // can rebind it at the lodestone; a different window cannot erase it.
+        let Some(y) = lodestone::local_y(stack, [x, y, z], origin) else {
+            return false;
+        };
+        if !world.shape.contains_y(y) {
+            return false;
+        }
+        y
+    } else {
+        if dim == "minecraft:overworld" && lodestone::has_address(stack) {
+            return false;
+        }
+        y
+    };
+    facts.get(world.block(x, y, z)).name.as_ref() != "minecraft:lodestone"
 }

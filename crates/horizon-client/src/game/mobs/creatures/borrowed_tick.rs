@@ -458,6 +458,11 @@ impl Game<'_> {
                                 &self.world,
                                 self.res.facts(),
                                 level_id,
+                                super::super::inventory_tick::lodestone::origin(
+                                    self.dim,
+                                    &self.level,
+                                    &self.levels,
+                                ),
                                 &mut m.extra.equipment,
                             );
                             if horizon_client::mobs::ai::tick_static_mannequin(
@@ -690,6 +695,11 @@ impl Game<'_> {
                             &self.world,
                             self.res.facts(),
                             level_id,
+                            super::super::inventory_tick::lodestone::origin(
+                                self.dim,
+                                &self.level,
+                                &self.levels,
+                            ),
                             &mut m.extra.equipment,
                         );
                     }
