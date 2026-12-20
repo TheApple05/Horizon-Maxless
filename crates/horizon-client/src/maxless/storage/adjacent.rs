@@ -10,7 +10,7 @@ use crate::{
     streaming::{ChunkGenerator, LodSampler, LodSource},
 };
 use horizon_core::nbt::Tag;
-use std::sync::Weak;
+use std::{ops::Range, sync::Weak};
 
 #[cfg(test)]
 mod tests;
@@ -22,10 +22,16 @@ const _: () = assert!(COUNT == 5 * page::WIDTH);
 
 struct Source {
     save: Weak<save::SaveDir>,
-    pages: Pages,
+    band: ReadBand,
     terrain: Arc<Terrain>,
     assets: Arc<Assets>,
     biomes: Arc<Biomes>,
+}
+
+struct ReadBand {
+    pages: Pages,
+    visible: Range<i32>,
+    reader: Arc<Mutex<Connection>>,
 }
 
 struct Sampler {
@@ -44,15 +50,16 @@ impl save::SaveDir {
         owner: &Window,
         seed: i64,
         dy: i32,
+        visible: Range<i32>,
         assets: Arc<Assets>,
         biomes: Arc<Biomes>,
     ) -> Result<Arc<dyn LodSource>> {
         let store = self.maxless_store().ok_or("missing Maxless owner")?;
-        let (origin, pages) = store.adjacent_pages(owner, seed, dy)?;
+        let (origin, band) = store.adjacent_pages(owner, seed, dy, visible)?;
         let terrain = Terrain::for_lod(seed, &origin, assets.registry, &biomes, &owner.settings)?;
         Ok(Arc::new(Source {
             save: Arc::downgrade(self),
-            pages,
+            band,
             terrain: Arc::new(terrain),
             assets,
             biomes,
@@ -61,11 +68,25 @@ impl save::SaveDir {
 }
 
 impl Store {
-    fn adjacent_pages(&self, owner: &Window, seed: i64, dy: i32) -> Result<(BigInt, Pages)> {
+    fn adjacent_pages(
+        &self,
+        owner: &Window,
+        seed: i64,
+        dy: i32,
+        visible: Range<i32>,
+    ) -> Result<(BigInt, ReadBand)> {
         self.check()?;
         let height = SHAPE.height as u32;
         if ![height, height * 2].contains(&dy.unsigned_abs()) {
             return Err("invalid adjacent Maxless offset".into());
+        }
+        if visible.is_empty()
+            || visible.start < BOTTOM
+            || visible.end > SHAPE.max_y()
+            || visible.start % HEIGHT != 0
+            || visible.end % HEIGHT != 0
+        {
+            return Err("invalid adjacent Maxless interval".into());
         }
         // Moving by whole windows preserves the phase, including below zero.
         let base = BOTTOM - self.phase as i32 * HEIGHT;
@@ -74,16 +95,26 @@ impl Store {
         }
         let origin = &owner.origin + dy;
         check_frame(&origin)?;
-        let db = self.reader.lock().map_err(|_| "Maxless reader poisoned")?;
-        verify_identity(&db, seed, owner)?;
+        let reader = self.observer(seed, owner)?;
         let mut pages: Pages = Default::default();
         {
+            let db = reader.lock().map_err(|_| "Maxless observer poisoned")?;
             let mut bind = address::reader(&db, &origin);
             for (i, key) in pages.iter_mut().enumerate().take(self.page_count()) {
-                *key = bind(base + (i * page::SPAN) as i32)?;
+                let bottom = base + (i * page::SPAN) as i32;
+                if bottom < visible.end && bottom + page::SPAN as i32 > visible.start {
+                    *key = bind(bottom)?;
+                }
             }
         }
-        Ok((origin, pages))
+        Ok((
+            origin,
+            ReadBand {
+                pages,
+                visible,
+                reader,
+            },
+        ))
     }
 }
 
@@ -140,13 +171,29 @@ impl LodSampler for Sampler {
             }
             return Vec::new();
         }
+        // Apply the same cut to generated and saved columns, including
+        // the all-unvisited fast path and narrow strips for liquid edges.
+        let visible = &self.source.band.visible;
+        if visible.start != BOTTOM || visible.end != SHAPE.max_y() {
+            for column in &mut columns {
+                let original = std::mem::take(column);
+                for &span in &original.spans {
+                    let min = span.min.max(visible.start as i16);
+                    let max = span.max.min(visible.end as i16);
+                    if min < max {
+                        column.push(Span { min, max, ..span });
+                    }
+                }
+            }
+        }
         columns
     }
 }
 
 impl Source {
     fn bindings(&self) -> [Option<&[u8]>; 6] {
-        self.pages
+        self.band
+            .pages
             .each_ref()
             .map(|k| k.as_ref().map(address::Key::stored))
     }
@@ -154,10 +201,14 @@ impl Source {
     /// The only SQL work for an untouched tile. Equality on X keeps the
     /// Z interval bounded by the composite index. The active reader's
     /// temporary frame and sky-probe keys are never changed or consulted.
-    fn coverage(&self, store: &Store, x: i32, z: i32, width: i32) -> Result<[u16; 16]> {
+    fn coverage(&self, x: i32, z: i32, width: i32) -> Result<[u16; 16]> {
         let mut covered = [0u16; 16];
         let [a, b, c, d, e, f] = self.bindings();
-        let db = store.reader.lock().map_err(|_| "Maxless reader poisoned")?;
+        let db = self
+            .band
+            .reader
+            .lock()
+            .map_err(|_| "Maxless observer poisoned")?;
         let mut query = db.prepare_cached(
             "WITH dx(i) AS (VALUES (0),(1),(2),(3),(4),(5),(6),(7),
                                    (8),(9),(10),(11),(12),(13),(14),(15)),
@@ -188,7 +239,11 @@ impl Source {
         let allowance = (*budget).min(Limits::saved().max_bytes);
         let mut remaining = allowance;
         {
-            let db = store.reader.lock().map_err(|_| "Maxless reader poisoned")?;
+            let db = self
+                .band
+                .reader
+                .lock()
+                .map_err(|_| "Maxless observer poisoned")?;
             let mut query = db.prepare_cached(
                 "WITH band(slot,bottom) AS (VALUES (0,?1),(1,?2),(2,?3),(3,?4),(4,?5),(5,?6))
                  SELECT band.slot, CASE WHEN length(s.payload)<=?9 THEN s.payload END
@@ -208,13 +263,17 @@ impl Source {
         let mut present = [false; COUNT];
         let mut sections = Vec::new();
         for (slot, blob) in blobs {
-            let bottom = self.pages[slot].as_ref().ok_or("missing far page key")?;
+            let bottom = self.band.pages[slot]
+                .as_ref()
+                .ok_or("missing far page key")?;
             page::visit("region", key, bottom, &blob, |n, source, raw| {
                 remaining = remaining
                     .checked_sub(raw.len())
                     .ok_or("oversized far tile")?;
                 let index = store.first(slot) + n as i32;
-                if (0..COUNT as i32).contains(&index) {
+                // Validate and charge the whole page, but do not decode
+                // blocks from a live writer's half of a shared page.
+                if self.band.visible.contains(&(BOTTOM + index * HEIGHT)) {
                     let index = index as usize;
                     present[index] = true;
                     sections.push(slabs::far_section(
@@ -239,10 +298,10 @@ impl Source {
         out: &mut [Column],
     ) -> Result<()> {
         store.check()?;
-        if self.pages.iter().all(Option::is_none) {
+        if self.band.pages.iter().all(Option::is_none) {
             return Ok(());
         }
-        let covered = self.coverage(store, x, z, stride)?;
+        let covered = self.coverage(x, z, stride)?;
         let width = stride as usize;
         let cells = 16 / width;
         // Work is bounded by one tile of at most 256 candidate columns.

@@ -215,18 +215,36 @@ pub(crate) fn compass_spawn_y(from: &BigInt, y: i32, to: &BigInt) -> i32 {
 }
 
 impl Window {
-    /// A read-only view may share a physical page with a live writer but
-    /// may not overlap any of its sections. All ranges are half-open.
-    pub fn adjacent_readable<'a>(
+    /// A writer and a view have equal width. Every intersection removes
+    /// a prefix or a suffix (or both), leaving at most one interval. Return
+    /// that interval in the adjacent frame's own local coordinates.
+    pub fn adjacent_visible<'a>(
         &self,
         dy: i32,
-        mut writers: impl Iterator<Item = &'a BigInt>,
-    ) -> bool {
+        writers: impl Iterator<Item = &'a BigInt>,
+    ) -> std::ops::Range<i32> {
         let start = &self.origin + dy;
-        check_frame(&start).is_ok()
-            && writers.all(|origin| {
-                local_bound(origin, &start).is_none_or(|d| d.unsigned_abs() >= SHAPE.height as u32)
-            })
+        if check_frame(&start).is_err() {
+            return 0..0;
+        }
+        let mut visible = SHAPE.min_y..SHAPE.max_y();
+        for writer in writers {
+            let Some(delta) = local_bound(writer, &start) else {
+                continue;
+            };
+            if delta.unsigned_abs() >= SHAPE.height as u32 {
+                continue;
+            }
+            if delta < 0 {
+                visible.start = visible.start.max(SHAPE.max_y() + delta);
+            } else {
+                visible.end = visible.end.min(SHAPE.min_y + delta);
+            }
+            if visible.is_empty() {
+                return 0..0;
+            }
+        }
+        visible
     }
 
     pub fn new(settings: Settings) -> Result<Self> {

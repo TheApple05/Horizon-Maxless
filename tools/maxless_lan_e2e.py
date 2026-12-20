@@ -1890,6 +1890,17 @@ def vertical_visibility(report):
         check(separated[0]["origin_y"] != separated[1]["origin_y"], "Guest stayed in host window")
         unchanged("opposite-window-view", reference)
 
+        # A writer below the saved deck can occupy part of the same
+        # 640-block view. Only that intersection should disappear.
+        partial = move_guest(base - 608, "guest-below-deck")
+        host_floor, _ = window(partial[0])
+        _, guest_ceiling = window(partial[1])
+        check(
+            host_floor - 640 < guest_ceiling <= base < base + 2 < host_floor,
+            f"Did not obtain a partial view of the deck band: {guest_ceiling} {host_floor}",
+        )
+        unchanged("partial-window-view", reference)
+
         editor_owns_deck(move_guest(editor_y, "guest-deck-window"))
         verify_deck(peer, "guest-before-edit", ("red_concrete", "emerald_block"))
         peer.command(f"fill -32 {base} -32 31 {base + 2} 31 blue_concrete")

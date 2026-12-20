@@ -12,6 +12,7 @@ use super::{
 use crate::{chunk::LevelShape, gfx::Renderer};
 use std::{
     collections::VecDeque,
+    ops::Range,
     sync::{
         Arc, Weak,
         atomic::{AtomicBool, Ordering},
@@ -27,26 +28,52 @@ use std::{
 #[derive(Clone)]
 pub struct VerticalSource {
     scope: Weak<()>,
-    offsets: Vec<i32>,
-    open: Arc<dyn Fn(i32) -> Option<Arc<dyn LodSource>> + Send + Sync>,
+    bands: Vec<Band>,
+    open: Arc<OpenBand>,
+}
+
+type OpenBand = dyn Fn(i32, Range<i32>) -> Option<Arc<dyn LodSource>> + Send + Sync;
+
+#[derive(Clone)]
+struct Band {
+    dy: i32,
+    visible: Range<i32>,
+    cuts: mesh::CutPlanes,
 }
 
 const BANDS: [i32; 4] = [-2, -1, 1, 2];
+
+fn bands(shape: LevelShape, visible: impl Fn(i32) -> Range<i32>) -> Vec<Band> {
+    BANDS
+        .into_iter()
+        .filter_map(|index| {
+            let dy = index * shape.height;
+            let range = visible(dy);
+            if range.is_empty() || range.start < shape.min_y || range.end > shape.max_y() {
+                return None;
+            }
+            Some(Band {
+                dy,
+                cuts: mesh::CutPlanes {
+                    bottom: (range.start != shape.min_y).then_some(range.start as i16),
+                    top: (range.end != shape.max_y()).then_some(range.end as i16),
+                },
+                visible: range,
+            })
+        })
+        .collect()
+}
 
 impl VerticalSource {
     pub fn new(
         scope: &Arc<()>,
         shape: LevelShape,
-        readable: impl Fn(i32) -> bool,
-        open: impl Fn(i32) -> Option<Arc<dyn LodSource>> + Send + Sync + 'static,
+        visible: impl Fn(i32) -> Range<i32>,
+        open: impl Fn(i32, Range<i32>) -> Option<Arc<dyn LodSource>> + Send + Sync + 'static,
     ) -> Self {
         Self {
             scope: Arc::downgrade(scope),
-            offsets: BANDS
-                .map(|band| band * shape.height)
-                .into_iter()
-                .filter(|&dy| readable(dy))
-                .collect(),
+            bands: bands(shape, visible),
             open: Arc::new(open),
         }
     }
@@ -55,8 +82,11 @@ impl VerticalSource {
         self.scope.strong_count() != 0
     }
 
-    fn allows(&self, dy: i32) -> bool {
-        self.current() && self.offsets.contains(&dy)
+    fn band(&self, dy: i32) -> Option<&Band> {
+        if !self.current() {
+            return None;
+        }
+        self.bands.iter().find(|band| band.dy == dy)
     }
 }
 
@@ -101,18 +131,21 @@ impl View {
             .max(0)
     }
 
-    fn plan(&self, shape: LevelShape) -> Vec<Piece> {
+    fn plan(&self, shape: LevelShape, bands: &[Band]) -> Vec<Piece> {
         let mut targets = Vec::new();
         let rr = i64::from(self.radius).pow(2);
-        for band in BANDS {
-            let dy = band * shape.height;
-            let yy = self.gap(1, shape.min_y + dy, shape.height).pow(2);
+        for band in bands {
+            let dy = band.dy;
+            let range = &band.visible;
+            let yy = self
+                .gap(1, range.start + dy, range.end - range.start)
+                .pow(2);
             if yy >= rr {
                 continue;
             }
             // At most sixteen tile widths across the diameter. The second
             // layer is already at least a full slice away.
-            let level = if band.abs() == 2 || self.reduced {
+            let level = if dy.abs() == 2 * shape.height || self.reduced {
                 4
             } else if self.radius > 512 {
                 3
@@ -224,12 +257,13 @@ impl Worker {
                         }
                     };
                     let piece = request.piece;
-                    if !source.allows(piece.dy) {
+                    let Some(band) = source.band(piece.dy) else {
                         break;
-                    }
+                    };
                     let sampler = samplers.get(request.plan, piece.dy, || {
-                        (source.open)(piece.dy).map(|owner| owner.sampler())
+                        (source.open)(piece.dy, band.visible.clone()).map(|owner| owner.sampler())
                     });
+                    mesher.window = Some(band.cuts);
                     mesher.looks = request.looks;
                     mesher.shader_pack = request.shader_pack;
                     let mesh = sampler.and_then(|sampler| {
@@ -351,8 +385,7 @@ impl Vertical {
         }
         self.view = Some(view);
         self.plan = self.plan.wrapping_add(1);
-        let mut plan = view.plan(self.shape);
-        plan.retain(|piece| self.source.allows(piece.dy));
+        let plan = view.plan(self.shape, &self.source.bands);
         self.wanted = plan.iter().copied().collect();
         self.loaded.retain(|piece| {
             if self.wanted.contains(piece) {
@@ -532,16 +565,38 @@ mod tests {
     #[test]
     fn maxless_vertical_readers_cannot_pin_or_reuse_a_revoked_view() {
         let mut scope = Arc::new(());
-        let source = VerticalSource::new(&scope, SHAPE, |dy| dy != -640, |_| None);
+        let source = VerticalSource::new(
+            &scope,
+            SHAPE,
+            |dy| if dy == -640 { 0..0 } else { -192..448 },
+            |_, _| None,
+        );
         let worker = source.clone();
-        assert!(!source.allows(-640));
-        assert!(worker.allows(-1280));
-        assert!(!worker.allows(0));
+        assert!(source.band(-640).is_none());
+        assert!(worker.band(-1280).is_some());
+        assert!(worker.band(0).is_none());
         scope = Arc::new(());
-        let fresh = VerticalSource::new(&scope, SHAPE, |_| true, |_| None);
+        let fresh = VerticalSource::new(&scope, SHAPE, |_| -192..448, |_, _| None);
         assert!(!source.current());
-        assert!(!worker.allows(-1280));
-        assert!(fresh.allows(-640));
+        assert!(worker.band(-1280).is_none());
+        assert!(fresh.band(-640).is_some());
+    }
+
+    #[test]
+    fn maxless_clipped_view_plans_against_the_first_readable_row() {
+        let scope = Arc::new(());
+        let source = VerticalSource::new(
+            &scope,
+            SHAPE,
+            |dy| if dy == 640 { 128..448 } else { 0..0 },
+            |_, _| None,
+        );
+        let visible =
+            |distance| View::new([0., 128., 0.], distance, false).plan(SHAPE, &source.bands);
+        // Upper edge of the camera cell is 160, the band starts at 768.
+        assert!(visible(38).is_empty());
+        assert!(!visible(39).is_empty());
+        assert!(visible(64).iter().all(|p| p.dy == 640));
     }
 
     #[test]
@@ -581,12 +636,13 @@ mod tests {
     #[test]
     fn maxless_vertical_plans_cover_near_and_far_positions_once_in_both_directions() {
         let at = [-70., 128., 3.];
-        assert!(View::new(at, 12, false).plan(SHAPE).is_empty());
+        let full = bands(SHAPE, |_| -192..448);
+        assert!(View::new(at, 12, false).plan(SHAPE, &full).is_empty());
         for reduced in [false, true] {
             for distance in [16, 24, 32, 33, 40, 64, 1024] {
                 for y in [-191, 32, 223, 447] {
                     let view = View::new([at[0], y as f64, at[2]], distance, reduced);
-                    let plan = view.plan(SHAPE);
+                    let plan = view.plan(SHAPE, &full);
                     let actual: FxHashSet<_> = plan.iter().copied().collect();
                     assert_eq!(actual.len(), plan.len());
                     assert!(plan.len() <= 502);
@@ -623,12 +679,15 @@ mod tests {
         // regime at its maximum radius. The widest tiling repeats every
         // 256 blocks, the camera cell every 64 horizontally and 32 upward.
         let mut biggest = 0;
+        let full = bands(SHAPE, |_| -192..448);
         for (distance, reduced) in [(32, false), (64, false), (64, true)] {
             for x in (0..256).step_by(64) {
                 for z in (0..256).step_by(64) {
                     for y in (SHAPE.min_y..SHAPE.max_y()).step_by(32) {
                         let camera = [x as f64, y as f64, z as f64];
-                        let n = View::new(camera, distance, reduced).plan(SHAPE).len();
+                        let n = View::new(camera, distance, reduced)
+                            .plan(SHAPE, &full)
+                            .len();
                         biggest = biggest.max(n);
                     }
                 }

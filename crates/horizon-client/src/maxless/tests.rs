@@ -1,26 +1,34 @@
 use super::*;
 
 #[test]
-fn maxless_adjacent_views_exclude_only_intersecting_writers_on_either_side() {
+fn maxless_adjacent_views_exclude_exactly_the_live_sections_on_either_side() {
     let mut view = Window::new(Default::default()).unwrap();
     for sign in [-1, 1] {
         view.origin = ((BigInt::from(1) << 207usize) + 16i32) * sign;
         let opposite = -&view.origin;
         for dy in [-1280, -640, 640, 1280] {
             let band = &view.origin + dy;
-            for offset in [-656i32, -640, -624, -16, 0, 16, 624, 640, 656] {
-                let writer = &band + offset;
-                let writers = [&view.origin, &opposite, &writer];
-                assert_eq!(
-                    view.adjacent_readable(dy, writers.into_iter()),
-                    offset.abs() >= 640
-                );
+            for low in (-656i32..=0).step_by(16) {
+                for high in (0i32..=656).step_by(16) {
+                    let (left, right) = (&band + low, &band + high);
+                    let writers = [&opposite, &right, &view.origin, &left];
+                    let visible = view.adjacent_visible(dy, writers.into_iter());
+                    for y in (-192..448).step_by(16) {
+                        let free = [low, high]
+                            .into_iter()
+                            .all(|d| !(d - 192..d + 448).contains(&y));
+                        assert_eq!(visible.contains(&y), free, "dy={dy} {low} {high} {y}");
+                    }
+                }
             }
         }
     }
     view.origin = (BigInt::from(1u8) << (8 * ADDRESS_BYTES - 1)) - 448;
-    assert!(!view.adjacent_readable(640, std::iter::empty()));
-    assert!(view.adjacent_readable(-640, std::iter::once(&view.origin)));
+    assert!(view.adjacent_visible(640, std::iter::empty()).is_empty());
+    assert_eq!(
+        view.adjacent_visible(-640, std::iter::once(&view.origin)),
+        -192..448
+    );
 }
 
 #[test]

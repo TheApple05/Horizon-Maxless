@@ -395,10 +395,10 @@ impl Game<'_> {
         Some(horizon_client::lod::VerticalSource::new(
             &self.levels.maxless_view_scope,
             maxless::SHAPE,
-            |dy| view.adjacent_readable(dy, self.maxless_origins().map(|(_, origin)| origin)),
-            move |dy| {
+            |dy| view.adjacent_visible(dy, self.maxless_origins().map(|(_, origin)| origin)),
+            move |dy, visible| {
                 let save = save.upgrade()?;
-                match save.adjacent_lod(&frame, seed, dy, assets.clone(), biomes.clone()) {
+                match save.adjacent_lod(&frame, seed, dy, visible, assets.clone(), biomes.clone()) {
                     Ok(source) => Some(source),
                     Err(e) => {
                         log::warn!(

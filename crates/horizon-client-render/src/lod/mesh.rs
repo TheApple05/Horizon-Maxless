@@ -81,9 +81,17 @@ impl Look for [u32; 2] {
         self
     }
 }
+/// A clipped band borders a live writer. There is no evidence of an air
+/// block across the cut, so do not add a cap or lower a fluid surface there.
+#[derive(Default, Clone, Copy)]
+pub(super) struct CutPlanes {
+    pub(super) bottom: Option<i16>,
+    pub(super) top: Option<i16>,
+}
+
 #[derive(Default)]
 pub(super) struct Mesher {
-    vertical_window: bool,
+    pub(super) window: Option<CutPlanes>,
     styles: FxHashMap<(BlockStateId, u8), Styles>,
     /// Whether quads get their looks (`crate::mesher::QuadLook`), as the section mesher's
     /// `looks`: 0 not, 1 with the Overworld's face shades, 2 with the Nether's.
@@ -103,7 +111,7 @@ pub(super) fn fluid_kind(name: &str) -> u8 {
 impl Mesher {
     pub(super) fn new(vertical_window: bool) -> Self {
         Self {
-            vertical_window,
+            window: vertical_window.then(CutPlanes::default),
             ..Self::default()
         }
     }
@@ -118,7 +126,7 @@ impl Mesher {
         finer: &[TileKey],
     ) -> SectionMesh {
         let (c, b) = (covered, covered_bounds);
-        let vertical = self.vertical_window;
+        let vertical = self.window;
         match self.looks != 0 {
             false => {
                 let material = |s: &Span, d, at| self.material(s, d, at, context);
@@ -528,7 +536,7 @@ fn mesh_columns_with_edges<L: Look>(
         covered_bounds,
         neighbors,
         finer,
-        false,
+        None,
         material,
     )
 }
@@ -539,7 +547,7 @@ fn mesh_tile<L: Look>(
     covered_bounds: Option<[i32; 4]>,
     neighbors: &[Vec<EdgeColumn<'_>>; 4],
     finer: &[TileKey],
-    vertical_window: bool,
+    window: Option<CutPlanes>,
     mut material: impl FnMut(&Span, Direction, [i32; 2]) -> Material<L>,
 ) -> SectionMesh {
     assert_eq!(columns.len(), CELLS * CELLS);
@@ -548,7 +556,7 @@ fn mesh_tile<L: Look>(
     let heightmap_refs: Vec<&[Span]>;
     let heightmap_edges: [Vec<Spans>; 4];
     let heightmap_neighbors: [Vec<EdgeColumn<'_>>; 4];
-    let (columns, neighbors) = if !vertical_window && key.level >= HEIGHTMAP_LEVEL {
+    let (columns, neighbors) = if window.is_none() && key.level >= HEIGHTMAP_LEVEL {
         let [ox, _, oz] = key.origin();
         let mut fluid = |span: &Span| material(span, Direction::Up, [ox, oz]).fluid != 0;
         heightmap_columns = columns
@@ -623,6 +631,7 @@ fn mesh_tile<L: Look>(
             [ox, oz]
         }
     };
+    let cuts = window.unwrap_or_default();
     let mut materials = Vec::new();
     let prepared: Vec<Vec<Segment<'_, L>>> = filled
         .iter()
@@ -639,12 +648,14 @@ fn mesh_tile<L: Look>(
                 .filter(|(_, span)| span.min < span.max)
                 .map(|(i, span)| {
                     let current = materials[i];
-                    let top = !column.get(i + 1).is_some_and(|next| {
-                        next.min == span.max && hides(next, materials[i + 1], span, current)
-                    });
-                    let bottom = i == 0
-                        || !(column[i - 1].max == span.min
-                            && hides(&column[i - 1], materials[i - 1], span, current));
+                    let top = cuts.top != Some(span.max)
+                        && !column.get(i + 1).is_some_and(|next| {
+                            next.min == span.max && hides(next, materials[i + 1], span, current)
+                        });
+                    let bottom = cuts.bottom != Some(span.min)
+                        && (i == 0
+                            || !(column[i - 1].max == span.min
+                                && hides(&column[i - 1], materials[i - 1], span, current)));
                     Segment {
                         span,
                         min: f32::from(span.min),
@@ -1417,7 +1428,7 @@ pub(super) fn vertical_water_fixture(
         None,
         neighbors,
         &[],
-        true,
+        Some(CutPlanes::default()),
         tests::material,
     )
 }
@@ -1530,7 +1541,7 @@ mod tests {
             None,
             &Default::default(),
             &[],
-            true,
+            Some(CutPlanes::default()),
             material,
         );
         let heights: std::collections::BTreeSet<_> =
@@ -1542,6 +1553,48 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn maxless_writer_cuts_have_no_false_lids_or_lowered_water_edges() {
+        let key = TileKey {
+            x: 0,
+            z: 0,
+            level: 2,
+        };
+        for state in [1, 2] {
+            let block = [span(-16, 32, state)];
+            let mut refs = vec![&[][..]; CELLS * CELLS];
+            refs[CELLS * 8 + 8] = &block;
+            let render = |cuts| {
+                mesh_tile(
+                    key,
+                    &refs,
+                    &FxHashSet::default(),
+                    None,
+                    &Default::default(),
+                    &[],
+                    Some(cuts),
+                    material,
+                )
+            };
+            let ordinary = render(CutPlanes::default());
+            let clipped = render(CutPlanes {
+                bottom: Some(-16),
+                top: Some(32),
+            });
+            let faces = |mesh: &SectionMesh| mesh.solid.len() + mesh.translucent.len();
+            assert_eq!(faces(&ordinary), faces(&clipped) + 8);
+            assert!(faces(&clipped) >= 16);
+            for quad in clipped
+                .solid
+                .chunks_exact(4)
+                .chain(clipped.translucent.chunks_exact(4))
+            {
+                assert!(quad.iter().any(|v| v.pos[1] == -16.0));
+                assert!(quad.iter().any(|v| v.pos[1] == 32.0));
+            }
+        }
+    }
+
     #[test]
     fn far_columns_are_heightmaps_of_their_surface_and_water() {
         let fluid = |s: &Span| s.state.0 == 2;

@@ -11,15 +11,24 @@ fn owner(root: &Path, frame: &Window) -> Arc<save::SaveDir> {
 }
 
 fn sampler(save: &Arc<save::SaveDir>, frame: &Window, dy: i32) -> Box<dyn LodSampler> {
-    let (origin, pages) = save
+    clipped_sampler(save, frame, dy, -192..448)
+}
+
+fn clipped_sampler(
+    save: &Arc<save::SaveDir>,
+    frame: &Window,
+    dy: i32,
+    visible: Range<i32>,
+) -> Box<dyn LodSampler> {
+    let (origin, band) = save
         .maxless_store()
         .unwrap()
-        .adjacent_pages(frame, 0, dy)
+        .adjacent_pages(frame, 0, dy, visible)
         .unwrap();
     let (registry, biomes) = resources();
     Arc::new(Source {
         save: Arc::downgrade(save),
-        pages,
+        band,
         terrain: Arc::new(Terrain::test_lod(0, &origin, &frame.settings)),
         assets: Arc::new(assets(registry)),
         biomes,
@@ -120,6 +129,47 @@ fn both_edges_of_all_four_deep_bands_survive_pending_and_committed_shared_pages(
 }
 
 #[test]
+fn maxless_clipped_bands_show_saved_air_and_only_readable_sections_on_shared_pages() {
+    let root = tempfile::tempdir().unwrap();
+    create_test_store(root.path()).unwrap();
+    let frame = test_window(-(BigInt::from(1u8) << 612usize) + 16);
+    for dy in [-640, 640] {
+        write(
+            root.path(),
+            &frame.origin + dy,
+            &[-192, -81, -80, 95, 96, 447],
+        );
+    }
+    let save = owner(root.path(), &frame);
+    let store = save.maxless_store().unwrap();
+    // Include coverage and payload queries while both gameplay locks are held.
+    let gameplay = store.reader.lock().unwrap();
+    let writer = store.writer.lock().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::scope(|threads| {
+        threads.spawn(|| {
+            for dy in [-640, 640] {
+                let mut sampler = clipped_sampler(&save, &frame, dy, -80..96);
+                let tile = sampler.grid(-256, -256, 16, 16);
+                check_tile(&tile);
+                assert_eq!(ranges(&tile[255]), [(-80, -79), (95, 96)]);
+                assert!(tile[254].spans.is_empty(), "saved air");
+                assert!(!tile[0].spans.is_empty(), "unvisited rock");
+                assert!(
+                    tile.iter()
+                        .all(|column| column.spans.iter().all(|s| s.min >= -80 && s.max <= 96))
+                );
+            }
+            tx.send(()).unwrap();
+        });
+        let completed = rx.recv_timeout(Duration::from_secs(10));
+        drop(writer);
+        drop(gameplay);
+        completed.unwrap();
+    });
+}
+
+#[test]
 fn natural_overlap_and_mined_intervals_preserve_order_and_gaps() {
     use horizon_world::registry::BlockStateId;
     let material = |min, max, id| Span {
@@ -193,18 +243,20 @@ fn unknown_prefixes_stay_absent_and_a_source_does_not_hold_its_writer_open() {
             .unwrap()
     };
     assert_eq!(count(), 1);
-    let (_, pages) = store.adjacent_pages(&frame, 0, 1280).unwrap();
-    assert!(pages.iter().all(Option::is_none));
+    let (_, band) = store.adjacent_pages(&frame, 0, 1280, -192..448).unwrap();
+    assert!(band.pages.iter().all(Option::is_none));
     let mut reader = sampler(&save, &frame, 1280);
     check_tile(&reader.grid(0, 0, 4, 16));
     assert!(reader.grid(0, 0, 1, 16).is_empty());
     assert!(reader.grid(1, 0, 16, 16).is_empty());
     assert!(reader.grid(0, 0, 16, usize::MAX).is_empty());
     assert_eq!(count(), 1);
-    assert!(store.adjacent_pages(&frame, 42, 640).is_err());
-    assert!(store.adjacent_pages(&frame, 0, 128).is_err());
+    assert!(store.adjacent_pages(&frame, 42, 640, -192..448).is_err());
+    assert!(store.adjacent_pages(&frame, 0, 128, -192..448).is_err());
+    assert!(store.adjacent_pages(&frame, 0, 640, -191..448).is_err());
+    assert!(store.adjacent_pages(&frame, 0, 640, -192..464).is_err());
     let other = test_window(&frame.origin + 16);
-    assert!(store.adjacent_pages(&other, 0, 640).is_err());
+    assert!(store.adjacent_pages(&other, 0, 640, -192..448).is_err());
     drop(save);
     assert!(reader.grid(0, 0, 4, 16).is_empty());
 }
