@@ -1,6 +1,6 @@
 //! Translate absolute command coordinates in the active Maxless frame. The
 //! Brigadier layer handles syntax, relative/local positions and dimensions.
-use super::{BigInt, Settings, global_y, integer, split_y};
+use super::{BigInt, Settings, compact::Prefix, global_y, integer, split_y};
 use crate::chunk::LevelShape;
 use horizon_client_core::registries::{VerticalCoordinateError, VerticalCoordinates};
 use std::sync::Arc;
@@ -29,6 +29,15 @@ pub fn projection(
     })
 }
 
+impl MaxlessY {
+    fn checked_block(&self, y: &BigInt, local: i32) -> Result<i32, VerticalCoordinateError> {
+        if !self.shape.contains_y(local) || self.settings.as_ref().is_some_and(|s| !s.contains(y)) {
+            return Err(VerticalCoordinateError::Outside);
+        }
+        Ok(local)
+    }
+}
+
 impl VerticalCoordinates for MaxlessY {
     fn applies(&self, dimension: Option<&str>) -> bool {
         dimension.map_or(self.overworld, |id| id == "minecraft:overworld")
@@ -43,18 +52,28 @@ impl VerticalCoordinates for MaxlessY {
         } else {
             split_y(text).map_err(|_| Invalid)?
         };
-        if self.settings.as_ref().is_some_and(|s| !s.contains(&y)) {
-            return Err(Outside);
+        let local = i32::try_from(&y - &self.origin).map_err(|_| Outside)?;
+        Ok(f64::from(self.checked_block(&y, local)?) + fraction)
+    }
+
+    fn local_block_reference(&self, token: &str) -> Result<i32, VerticalCoordinateError> {
+        use VerticalCoordinateError::{Invalid, Outside};
+        // Even ".0" belongs to the position grammar.
+        if token.contains('.') {
+            return Err(Invalid);
         }
-        let local = i32::try_from(y - &self.origin).map_err(|_| Outside)?;
-        if !self.shape.contains_y(local) {
-            return Err(Outside);
-        }
-        Ok(f64::from(local) + fraction)
+        let (prefix, _) = Prefix::parse(token).ok_or(Invalid)?;
+        let (local, y) = prefix.project_resident(&self.origin).ok_or(Outside)?;
+        self.checked_block(&y, local)
+    }
+
+    fn suggest_block_y(&self, local: i32) -> String {
+        let y = &self.origin + local;
+        Prefix::for_resident_block(&y).map_or_else(|| y.to_string(), |key| key.to_string())
     }
 
     fn is_return_address(&self, token: &str) -> bool {
-        super::compact::Prefix::parse(token).is_some()
+        Prefix::parse(token).is_some()
     }
 
     fn global_y(&self, local: f64, decimals: usize) -> String {
@@ -81,16 +100,15 @@ mod tests {
     const HIGH: &str = "18446744073709551616";
 
     fn registry(origin: &str) -> Registries {
+        registry_at(&integer(origin).unwrap(), None)
+    }
+
+    fn registry_at(origin: &BigInt, settings: Option<&Settings>) -> Registries {
         let mut reg = Registries {
             permission: 4,
             summonable: vec!["minecraft:pig".into()],
             entity_types: vec!["minecraft:pig".into()],
-            vertical_coordinates: Some(projection(
-                &integer(origin).unwrap(),
-                crate::maxless::SHAPE,
-                true,
-                None,
-            )),
+            vertical_coordinates: Some(projection(origin, crate::maxless::SHAPE, true, settings)),
             ..Registries::default()
         };
         reg.blocks.insert("minecraft:stone".into(), vec![]);
@@ -118,6 +136,7 @@ mod tests {
             format!("tp @s {raw} 0 0"),
             format!("tp @s 0 ~{raw} 0"),
             format!("setblock 0 {raw} 0 stone"),
+            format!("setblock 0 {} 0 stone", raw.trim_end_matches(".125")),
             format!("summon pig 0 {raw} 0"),
             format!("execute in minecraft:the_nether run tp @s 0 {raw} 0"),
         ] {
@@ -126,6 +145,123 @@ mod tests {
         let cmd = format!("tp @s 0 {raw} 0");
         reg.vertical_coordinates = None;
         assert!(!dispatcher().parse(&cmd, &reg).is_valid());
+    }
+
+    #[test]
+    fn compact_block_completion_fits_two_absolute_positions_in_chat() {
+        let d = dispatcher();
+        // Cover ordinary chat, the decimal command budget, the old signed
+        // byte limit and the long self-return grammar. Check both signs at a carry.
+        for bits in [1024usize, 16384, 32719, 131072] {
+            let h = BigInt::from(1u8) << bits;
+            for origin in [h.clone(), -h] {
+                let mut reg = registry_at(&origin, None);
+                let suggestions = |input: &str, reg: &Registries| {
+                    d.client_suggestions(&d.parse(input, reg), input.len(), reg)
+                        .1
+                        .into_iter()
+                        .map(|s| s.text)
+                        .collect::<Vec<_>>()
+                };
+                reg.target_block = Some([-29_999_990, -1, 29_999_990]);
+                let first = suggestions("fill ", &reg)
+                    .into_iter()
+                    .find(|s| s.ends_with(" 29999990"))
+                    .expect("first absolute corner");
+                let token = first.split(' ').nth(1).unwrap();
+                assert!(token.starts_with('#') && token.ends_with(":65535"));
+                assert!(suggestions("setblock -29999990 #", &reg).contains(&first));
+                let set = format!("setblock {first} stone");
+                assert_eq!(
+                    position(&reg, &set, "pos"),
+                    [-29_999_990.0, -1.0, 29_999_990.0]
+                );
+                let left = format!("fill {first} ");
+                reg.target_block = Some([-29_999_989, 1, 29_999_991]);
+                let second = suggestions(&left, &reg)
+                    .into_iter()
+                    .find(|s| s.ends_with(" 29999991"))
+                    .expect("second absolute corner");
+                assert!(second.contains(":1 "));
+                let fill = format!("{left}{second} minecraft:stone");
+                assert!(format!("/{fill}").encode_utf16().count() <= 256);
+                assert_eq!(position(&reg, &fill, "from")[1], -1.0);
+                assert_eq!(position(&reg, &fill, "to")[1], 1.0);
+                reg.permission = 0;
+                assert!(!d.parse(&set, &reg).is_valid());
+                assert!(!d.parse(&fill, &reg).is_valid());
+                assert!(suggestions("setblock ", &reg).is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn compact_block_arguments_are_rechecked_in_the_execution_window() {
+        let d = dispatcher();
+        let origin = BigInt::from(1u8) << 32768usize;
+        let mut reg = registry_at(&origin, None);
+        let key = Prefix::for_block(&(&origin + 85)).unwrap().to_string();
+        let input = format!("execute at B run setblock 1 {key} 0 stone");
+        let parsed = d.parse(&input, &reg);
+        assert!(parsed.is_valid());
+        let leaf = parsed.context.last_child();
+        let adjacent = registry_at(&(&origin + 128), None);
+        let rebound = d.bind_vertical(leaf, &input, &adjacent).unwrap();
+        let Some(Arg::Coords(coords)) = rebound.get("pos") else {
+            panic!("missing position");
+        };
+        assert_eq!(coords.position([0.0; 3], [0.0; 2])[1], -43.0);
+        // Same low bits in a different interval must not alias the target.
+        let distant = registry_at(&(&origin + 65536), None);
+        assert_eq!(
+            d.bind_vertical(leaf, &input, &distant).unwrap_err().key,
+            "argument.pos.outofworld"
+        );
+        for bad in [
+            format!("setblock 1 {key}.0 0 stone"),
+            format!("fill 1 ~ 0 1 {key}.125 0 stone"),
+            format!("setblock 1 ~{key} 0 stone"),
+            format!("setblock {key} 1 0 stone"),
+            format!("summon pig 1 {key} 0"),
+            format!("execute in the_nether run setblock 1 {key} 0 stone"),
+        ] {
+            assert!(!d.parse(&bad, &reg).is_valid(), "{bad}");
+        }
+        assert_eq!(
+            position(&reg, &format!("tp @s 1 {key} 0"), "location")[1],
+            f64::INFINITY
+        );
+        reg.vertical_coordinates = None;
+        assert!(
+            !d.parse(&format!("setblock 1 {key} 0 stone"), &reg)
+                .is_valid()
+        );
+    }
+
+    #[test]
+    fn compact_block_arguments_respect_shape_and_configured_layers() {
+        let d = dispatcher();
+        let h = BigInt::from(1u8) << 32768usize;
+        let bounds = Settings {
+            floor: Some(-&h - 5),
+            ceiling: Some(&h + 5),
+            ..Settings::default()
+        };
+        let low = -&h;
+        for (origin, border, inside) in [(&h, 5, 4), (&low, -5, -4)] {
+            let reg = registry_at(origin, Some(&bounds));
+            let command = |local: i32| {
+                let token = Prefix::for_block(&(origin + local)).unwrap();
+                format!("setblock 0 {token} 0 stone")
+            };
+            assert_eq!(
+                position(&reg, &command(inside), "pos")[1],
+                f64::from(inside)
+            );
+            for outside in [border, -193, 448] {
+                assert!(!d.parse(&command(outside), &reg).is_valid());
+            }
+        }
     }
 
     #[test]

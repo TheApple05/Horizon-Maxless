@@ -1,7 +1,6 @@
-//! A coordinate that will not fit in a command can name a 65,536-block
-//! interval already present in this world's prefix dictionary. No unbounded
-//! data travels in chat, a block label, or a stack of compasses. Only
-//! the authoritative database can turn the reference back into a jump.
+//! A compact coordinate names a 65,536-block interval and an offset.
+//! Block commands can verify an address against the current window. Only
+//! the authoritative prefix dictionary can turn a stored address into a jump.
 use super::{BigInt, returns};
 use sha2::{Digest, Sha256};
 
@@ -37,21 +36,49 @@ impl Prefix {
         if y.bits() < INLINE_BYTES as u64 * 8 - 1 {
             return None;
         }
+        Self::from_height(y, Self::digest)
+    }
+
+    /// Two positions must fit in a single chat line. At 240 bits even the
+    /// shortest decimal has 72 digits, longer than any block reference.
+    /// Inline heights can be verified locally without adding a dictionary row.
+    pub(super) fn for_resident_block(y: &BigInt) -> Option<Self> {
+        if y.bits() < 240 {
+            return None;
+        }
+        Self::from_height(y, |high| Some(Sha256::digest(high).into()))
+    }
+
+    fn from_height(y: &BigInt, digest: impl FnOnce(&[u8]) -> Option<[u8; 32]>) -> Option<Self> {
         let bytes = y.to_signed_bytes_be();
         let (high, &low) = bytes.split_last_chunk::<2>()?;
         Some(Self {
-            digest: Self::digest(high)?,
+            digest: digest(high)?,
             low: u16::from_be_bytes(low),
         })
+    }
+
+    pub fn project(self, origin: &BigInt) -> Option<i32> {
+        self.project_with(origin, Self::for_block).map(|(dy, _)| dy)
+    }
+
+    /// Keep the verified absolute block for the configured floor/ceiling check.
+    pub(super) fn project_resident(self, origin: &BigInt) -> Option<(i32, BigInt)> {
+        self.project_with(origin, Self::for_resident_block)
     }
 
     /// All active windows are shorter than a half interval. There is at
     /// most one local signed difference with this residue. Verify its high
     /// bytes as well before treating the target as reachable.
-    pub fn project(self, origin: &BigInt) -> Option<i32> {
+    fn project_with(
+        self,
+        origin: &BigInt,
+        reference: impl FnOnce(&BigInt) -> Option<Self>,
+    ) -> Option<(i32, BigInt)> {
         let here = low16(origin);
         let dy = i32::from(self.low.wrapping_sub(here) as i16);
-        (Self::for_block(&(origin + dy))? == self).then_some(dy)
+        let block = origin + dy;
+        (reference(&block)? == self).then_some((dy, block))
     }
 
     /// The offset is unsigned, including in a negative interval. The
@@ -198,6 +225,22 @@ mod tests {
                 assert_eq!(Prefix::parse(&want.to_string()), Some((want, 0.0)));
             }
         }
+    }
+
+    #[test]
+    fn resident_block_keys_leave_inline_addresses_out_of_the_return_dictionary() {
+        // SHA-256 of the signed big-endian prefix of 2^1024 - 1: the
+        // leading sign byte followed by 126 bytes of 0xff.
+        let raw = "#1b7921135708277d5d7eb400e07d4d4c5c059231817569ed39b6cdd9a2e531ba:65535";
+        let (key, _) = Prefix::parse(raw).unwrap();
+        let origin = BigInt::from(1u8) << 1024usize;
+        let target = &origin - 1i32;
+        assert_eq!(Prefix::for_resident_block(&target), Some(key));
+        assert_eq!(block(&target), target.to_string());
+        assert!(Prefix::for_block(&target).is_none());
+        assert!(key.project(&origin).is_none());
+        assert!(key.project_resident(&(&origin + 65536)).is_none());
+        assert_eq!(key.project_resident(&origin), Some((-1, target)));
     }
 
     #[test]

@@ -843,6 +843,23 @@ pub(super) fn parse_vertical(
     axis: &dyn VerticalCoordinates,
 ) -> CmdResult<Coord> {
     let start = reader.cursor;
+    if block && reader.remaining().starts_with('#') {
+        // An absolute block reference must consume the entire Y token.
+        // A teleport has its own grammar and deferred resolution path.
+        let token = reader.remaining().split(' ').next().unwrap_or_default();
+        let local = axis.local_block_reference(token).map_err(|error| {
+            let key = match error {
+                VerticalCoordinateError::Outside => "argument.pos.outofworld",
+                VerticalCoordinateError::Invalid => "parsing.int.expected",
+            };
+            CommandError::tr_at(key, &[], reader)
+        })?;
+        reader.cursor += token.len();
+        return Ok(Coord {
+            relative: false,
+            value: f64::from(local),
+        });
+    }
     let text = reader.read_number_text();
     let kind = if block { "int" } else { "double" };
     if text.is_empty() {
@@ -958,21 +975,26 @@ fn suggest_coordinates(
 ) {
     let remaining = builder.remaining().to_owned();
     let three = matches!(ty, ArgType::BlockPos | ArgType::Vec3 { .. });
-    let mut coords: [String; 3] = if remaining.starts_with('^') {
+    let coords: [String; 3] = if remaining.starts_with('^') {
         ["^".into(), "^".into(), "^".into()]
     } else if let (true, Some(t)) = (relevant, reg.target_block) {
-        [t[0].to_string(), t[1].to_string(), t[2].to_string()]
+        let y = match projection {
+            Some(axis) if three => axis.suggest_block_y(t[1]),
+            _ => t[1].to_string(),
+        };
+        [t[0].to_string(), y, t[2].to_string()]
     } else if let (false, Some(p)) = (relevant, &reg.target_point) {
-        p.clone()
+        let mut coords = p.clone();
+        if three
+            && let Some(axis) = projection
+            && let Ok(y) = coords[1].parse::<f64>()
+        {
+            coords[1] = axis.global_y(y, 2);
+        }
+        coords
     } else {
         ["~".into(), "~".into(), "~".into()]
     };
-    if three
-        && let Some(axis) = projection
-        && let Ok(y) = coords[1].parse::<f64>()
-    {
-        coords[1] = axis.global_y(y, if relevant { 0 } else { 2 });
-    }
     let valid = |text: &str| {
         let mut r = Reader::new(text);
         ty.parse_projected(&mut r, reg, projection).is_ok()
@@ -1006,6 +1028,14 @@ fn suggest_coordinates(
                 let full = format!("{} {} {z}", fields[0], fields[1]);
                 if valid(&full) {
                     result.push(full);
+                } else if relevant && fields[1].starts_with('#') && y.starts_with(fields[1]) {
+                    // Complete a partial key from the crosshair. A complete,
+                    // valid offset typed by the player takes precedence above.
+                    let full = format!("{} {y} {z}", fields[0]);
+                    if valid(&full) {
+                        result.push(format!("{} {y}", fields[0]));
+                        result.push(full);
+                    }
                 }
             }
             (1, false) => {
