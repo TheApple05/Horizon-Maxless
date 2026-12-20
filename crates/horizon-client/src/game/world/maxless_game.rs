@@ -119,6 +119,8 @@ pub(super) fn prepare(
     Ok(())
 }
 
+#[path = "maxless_game/boosts.rs"]
+mod boosts;
 #[path = "maxless_game/portals.rs"]
 pub(super) mod portals;
 
@@ -514,6 +516,7 @@ impl Game<'_> {
             .filter(|main| !origins.contains(&main.origin))
             .and_then(|_| origins.first());
         let mut vehicles = std::collections::BTreeMap::new();
+        let mut gliding = Vec::new();
         let mut checkpoints = std::collections::BTreeSet::new();
         let staying: std::collections::BTreeSet<_> = origins.iter().collect();
         for (guest, origin) in occupants.iter().zip(&origins) {
@@ -552,6 +555,9 @@ impl Game<'_> {
                 host.hub.maxless_hold(guest.conn);
             }
             self.enter_level(guest.dim)?;
+            if guest.keep && self.rockets.iter().any(|r| boosts::follows(r, guest.conn)) {
+                gliding.push((guest, origin));
+            }
             if !guest.keep
                 && let Some(i) = self.lan.as_ref().and_then(|host| {
                     host.hub
@@ -582,6 +588,9 @@ impl Game<'_> {
                 }
             }
         }
+        // Capture seats for every rider before any rocket tree leaves its
+        // source. Exactly one writer must own each in-flight boost.
+        let mut boosts = self.take_maxless_boosts(gliding, &staying)?;
         let assignments = self.assign_maxless_windows(&origins, &occupants)?;
         for ((guest, (y, _)), origin) in occupants.into_iter().zip(points).zip(origins) {
             let Occupant {
@@ -656,6 +665,9 @@ impl Game<'_> {
                 },
                 shift,
             )?;
+            if let Some(active) = boosts.remove(&conn) {
+                self.resume_maxless_boosts(conn, active)?;
+            }
         }
         self.enter_level(if Dim::exists(back.id()) {
             back

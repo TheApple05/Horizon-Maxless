@@ -1683,7 +1683,7 @@ impl Game<'_> {
     }
     /// `Entity.teleportCrossDimension` away from the loaded dimension: the
     /// entity is saved and removed, and waits for its dimension to load.
-    fn remove_portal_vehicle_tree(&mut self, root: u32) {
+    pub(super) fn remove_portal_vehicle_tree(&mut self, root: u32) {
         let tree = self.passenger_tree(root);
         self.mobs.retain(|m| !tree.contains(&m.id));
         self.persist.off_level.retain(|id, _| !tree.contains(id));

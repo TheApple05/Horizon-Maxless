@@ -309,7 +309,9 @@ fn shift_anchors(fields: &mut Compound, delta: i32) -> Result<()> {
     Ok(())
 }
 
-fn shift_entity(entity: &mut Tag, delta: i32) -> Result<()> {
+/// Translate a captured entity tree into the receiving simulation frame.
+/// This updates position and block anchors, never velocity or identity.
+pub fn shift_entity(entity: &mut Tag, delta: i32) -> Result<()> {
     let mut pending = vec![entity];
     while let Some(node) = pending.pop() {
         // A nested passenger can omit Pos. Its root determines its

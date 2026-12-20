@@ -29,7 +29,7 @@ mod native_tests;
 mod page;
 mod raids;
 mod slabs;
-pub use slabs::rebase_vehicle;
+pub use slabs::{rebase_vehicle, shift_entity};
 #[cfg(test)]
 mod tests;
 
