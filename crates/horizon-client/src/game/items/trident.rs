@@ -9,6 +9,7 @@ use horizon_client::{
     arrows::{Pickup, back_off, clip_block_hit},
     collisions::SceneCollisions,
     enchant::EffectContext,
+    entities::VerticalWindow,
     items::ItemStack,
     lan::guest::Guest,
     mesher::Vertex,
@@ -650,6 +651,7 @@ impl Game<'_> {
         self.native_trident_sizes();
         let catchers = self.trident_catchers();
         let ticking = self.entity_ticking_area();
+        let window = VerticalWindow::of(&self.world);
         let mut round = self.native_tick_round();
         let mut targets = self.projectile_targets();
         targets.extend(self.lan_projectile_targets());
@@ -693,7 +695,6 @@ impl Game<'_> {
             }
             let mut t = self.tridents.remove(i);
             t.previous = t.position;
-            t.age += 1;
             if t.in_ground_time > 4 {
                 t.dealt_damage = true;
             }
@@ -779,6 +780,12 @@ impl Game<'_> {
                 }
                 t.returning += 1;
             }
+            if t.waits_at_window_edge(window) {
+                self.tridents.insert(i, t);
+                self.native_tick_post_one(&round, id, "minecraft:trident");
+                continue;
+            }
+            t.age += 1;
             // AbstractArrow.tick opens here: with physics on, a position inside
             // the block's collision shape stops it.
             let inside = !t.no_physics && {
@@ -846,6 +853,8 @@ impl Game<'_> {
                 t.velocity = t.velocity.scale(f64::from(0.99f32));
             } else {
                 t.turn_towards_movement();
+                let path = t.flight_path(window);
+                let mut partial_miss = false;
                 // Mobs on the path, then blocks.
                 let mut hit_mob = None;
                 // ProjectileUtil.computeMargin: the boxes it meets grow from
@@ -854,8 +863,7 @@ impl Game<'_> {
                 let grow = Vec3::new(margin, margin, margin);
                 if !t.dealt_damage {
                     for m in self.mobs.iter().filter(|m| m.alive()) {
-                        if let Some(d) =
-                            segment_box(t.position, t.velocity, m.bounds().inflate(grow))
+                        if let Some(d) = segment_box(t.position, path.ray, m.bounds().inflate(grow))
                             && hit_mob.is_none_or(|(_, best)| d < best)
                         {
                             hit_mob = Some((m.id, d));
@@ -870,7 +878,7 @@ impl Game<'_> {
                             && self
                                 .trident_guest_conn(id)
                                 .is_some_and(|c| Some(c) != t.guest)
-                            && let Some(d) = segment_box(t.position, t.velocity, b.inflate(grow))
+                            && let Some(d) = segment_box(t.position, path.ray, b.inflate(grow))
                             && hit_mob.is_none_or(|(_, best)| d < best)
                         {
                             hit_mob = Some((id, d));
@@ -892,7 +900,7 @@ impl Game<'_> {
                         )
                     {
                         if let Who::Mob(id) = who
-                            && let Some(d) = segment_box(t.position, t.velocity, b.inflate(grow))
+                            && let Some(d) = segment_box(t.position, path.ray, b.inflate(grow))
                             && hit_mob.is_none_or(|(_, best)| d < best)
                         {
                             hit_mob = Some((id, d));
@@ -904,14 +912,7 @@ impl Game<'_> {
                 // Where the movement enters the mob's box, fixed before the
                 // block effects (`AbstractArrow.stepMoveAndHit` keeps the hit
                 // result while honey changes the motion).
-                let hit_at = hit_mob.map(|(id, d)| {
-                    let at = Vec3::new(
-                        t.position.x + t.velocity.x * d,
-                        t.position.y + t.velocity.y * d,
-                        t.position.z + t.velocity.z * d,
-                    );
-                    (id, at)
-                });
+                let hit_at = hit_mob.map(|(id, d)| (id, t.position.add_vector(path.ray.scale(d))));
                 let canceled_mob = hit_at.is_some_and(|(id, at)| {
                     let from = t.position;
                     self.trident_block_effects(&mut t, from, at);
@@ -1204,7 +1205,9 @@ impl Game<'_> {
                     // (`ClipContext.Block.COLLIDER`, no fluids), then
                     // `AbstractArrow.onHitBlock` on a hit.
                     let from = t.position;
-                    let flight = t.velocity;
+                    let flight = path.ray;
+                    let partial = path.movement.y != t.velocity.y;
+                    let on_miss = from.add_vector(path.movement);
                     let clip =
                         clip_block_hit(&self.world, self.res.facts(), self.collision, from, flight);
                     // `clipIncludingBorder`: a ray that would leave the world
@@ -1212,7 +1215,8 @@ impl Game<'_> {
                     let end = clip.map_or(from.add_vector(flight), |(at, _, _)| at);
                     let border = border_stop(from, end, self.border.bounds());
                     // Block effects reach the clip location before onHitBlock backs off.
-                    let fire_to = border.map_or(end, |b| b.at);
+                    let reached = if clip.is_some() { end } else { on_miss };
+                    let fire_to = border.map_or(reached, |b| b.at);
                     self.trident_block_effects(&mut t, from, fire_to);
                     // `hitTargetOrDeflectSelf` on the border: REVERSE at 0.2,
                     // no `onHit`, so no impact hook, sound or sticking.
@@ -1269,12 +1273,12 @@ impl Game<'_> {
                         self.audio
                             .play(&sound, Some([stop.x, stop.y, stop.z]), 1.0, 1.0);
                     } else if border.is_none() {
-                        // A MISS moves the whole segment.
-                        t.position =
-                            Vec3::new(from.x + flight.x, from.y + flight.y, from.z + flight.z);
+                        t.position = on_miss;
+                        // Keep the original motion until the path opens.
+                        partial_miss = partial;
                     }
                 }
-                if !t.in_ground {
+                if !t.in_ground && !partial_miss {
                     // A trident's water inertia (0.99) equals the air drag, a float in
                     // vanilla (`AbstractArrow.tick`); gravity 0.05.
                     let drag = f64::from(0.99f32);
@@ -1490,6 +1494,50 @@ impl Game<'_> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[ignore = "daily"]
+    fn maxless_trident_impact_waits_for_the_first_new_block() {
+        use crate::game::native_projectiles::impact_probe::{Action, point, with_probe};
+        use horizon_client::chunk::Chunk;
+        use horizon_core::geometry::Vec3;
+        use std::sync::Arc;
+        with_probe(Action::Allow, true, |game, observed| {
+            game.world.shape = horizon_client::maxless::SHAPE;
+            game.world.vertical_window = true;
+            let layout = game.world.layout();
+            game.world
+                .chunks
+                .insert((0, 0), Arc::new(Chunk::with_layout(0, 0, layout)));
+            let mut t = super::ThrownTrident::remote(71, Vec3::new(0.5, -191.0, 0.5), 0.0, 0.0);
+            t.velocity.y = -2.0;
+            game.tridents.push(t);
+            game.tickets.update(None);
+            for _ in 0..10 {
+                game.tick_tridents();
+            }
+            assert!(observed.hits.lock().unwrap().is_empty());
+            let t = &game.tridents[0];
+            assert!(t.position.y > -192.0 && t.position.y < -191.95);
+            assert_eq!((t.velocity.y, t.age, t.in_ground), (-2.0, 1, false));
+
+            game.tridents[0].position.y += 128.0;
+            let stone = game
+                .pack
+                .assets
+                .registry
+                .default_state("minecraft:stone")
+                .unwrap();
+            game.world.set(0, -65, 0, stone).unwrap();
+            game.tick_tridents();
+            assert!(game.tridents[0].in_ground);
+            let hits = observed.hits.lock().unwrap();
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].block, [0, -65, 0]);
+            assert_eq!(hits[0].face, [0, 1, 0]);
+            point(hits[0].at, [0.5, -64.0, 0.5]);
+        });
+    }
+
     /// `AbstractArrow.tick`'s `clipIncludingBorder`, then the border branch of
     /// `hitTargetOrDeflectSelf`: a trident thrown at the world border stops on
     /// it and comes back at a tenth of its speed (`REVERSE` at 0.2), without

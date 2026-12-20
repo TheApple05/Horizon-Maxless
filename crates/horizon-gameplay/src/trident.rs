@@ -1,7 +1,11 @@
 //! `ThrownTrident` (arrow flight with 0.99 water inertia, the reversed bounce off a hit, sticking,
 //! Loyalty's return to the owner) and the pure rules around it: the Breeze deflection and the segment test.
-use horizon_client::arrows::{Pickup, back_off};
-use horizon_client::{items::ItemStack, projectiles::ProjectileWorld};
+use horizon_client::{
+    arrows::{Pickup, back_off},
+    entities::VerticalWindow,
+    items::ItemStack,
+    projectiles::{FlightPath, ProjectileWorld},
+};
 use horizon_core::{
     geometry::{Aabb, Vec3},
     random::{EntityRandom, RandomSource},
@@ -246,6 +250,17 @@ impl ThrownTrident {
             Vec3::new(p.x + half, p.y + f64::from(h), p.z + half),
         )
     }
+    /// Check after Loyalty has had a chance to start a return. Only free
+    /// flight waits for terrain. A pickup or a return can still proceed.
+    pub fn waits_at_window_edge(&self, window: Option<VerticalWindow>) -> bool {
+        !self.in_ground
+            && !self.no_physics
+            && window.is_some_and(|w| FlightPath::paused(w, self.bounds(), self.velocity.y))
+    }
+    pub fn flight_path(&self, window: Option<VerticalWindow>) -> FlightPath {
+        let limit = if self.no_physics { None } else { window };
+        FlightPath::new(limit, self.position, self.velocity, || self.bounds())
+    }
     /// The check that opens `AbstractArrow.tick`, with `inside` its answer: a
     /// position inside the block's collision shape stops the trident.
     /// `setInGround(true)` starts the shake (`onSyncedDataUpdated`), except on
@@ -430,6 +445,10 @@ impl ThrownTrident {
             self.in_ground = false;
             self.loyalty_pull(owner.eye);
         }
+        let window = w.vertical_window();
+        if self.waits_at_window_edge(window) {
+            return false;
+        }
         // AbstractArrow.tick opens here, before its `--shakeTime`.
         self.settle_inside_block(!self.no_physics && w.inside_collision(self.position));
         self.shake -= i32::from(self.shake > 0);
@@ -444,12 +463,13 @@ impl ThrownTrident {
         self.first_tick = false;
         // The same turn as the host's tick: a fifth of the way, `Mth.atan2`.
         self.turn_towards_movement();
-        let m = self.velocity;
-        let to = self.position.add_vector(m);
+        let path = self.flight_path(window);
+        let partial = path.movement.y != self.velocity.y;
+        let to = self.position.add_vector(path.movement);
         let (hit, border) = if self.no_physics {
             (None, false)
         } else {
-            w.clip_with_border_flag(self.position, to)
+            w.clip_with_border_flag(self.position, self.position.add_vector(path.ray))
         };
         // `stepMoveAndHit` applies the block effects up to the hit before it.
         let reached = hit.map_or(to, |(at, _, _)| at);
@@ -468,7 +488,12 @@ impl ThrownTrident {
                 self.critical = false;
                 return false;
             }
-            None => self.position = to,
+            None => {
+                self.position = to;
+                if partial {
+                    return false;
+                }
+            }
         }
         // A trident's water inertia (0.99) equals the air drag, a float in
         // vanilla, as the server's tick has it.
@@ -581,7 +606,7 @@ impl horizon_client::entity_rules::EntityRules for ThrownTrident {}
 
 #[cfg(test)]
 mod tests {
-    use super::{ThrownTrident, breeze_deflect};
+    use super::{ThrownTrident, VerticalWindow, breeze_deflect};
     use horizon_client::{mobs::Who, projectiles::ProjectileWorld};
     use horizon_core::geometry::{Aabb, Vec3};
 
@@ -652,6 +677,75 @@ mod tests {
         fn targets(&self) -> &[(Who, Aabb)] {
             &[]
         }
+    }
+
+    struct Edge(VerticalWindow);
+    impl ProjectileWorld for Edge {
+        fn vertical_window(&self) -> Option<VerticalWindow> {
+            Some(self.0)
+        }
+        fn clip(&self, from: Vec3, to: Vec3) -> Option<(Vec3, [i32; 3], [i32; 3])> {
+            use horizon_core::{geometry::VoxelShape, position::BlockPos};
+            let hit = VoxelShape::block().clip(from, to, BlockPos::new(0, -65, 0))?;
+            Some((hit.location, [0, -65, 0], hit.direction.normal()))
+        }
+        fn in_water(&self, _: Aabb) -> bool {
+            false
+        }
+        fn targets(&self) -> &[(Who, Aabb)] {
+            &[]
+        }
+    }
+
+    fn throw_to_edge() -> (Edge, ThrownTrident) {
+        use horizon_client::world::World;
+        use horizon_world::registry::BlockStateId;
+        let mut world = World::new(BlockStateId(0), 0);
+        world.shape = horizon_client::maxless::SHAPE;
+        world.vertical_window = true;
+        let edge = Edge(VerticalWindow::of(&world).unwrap());
+        let mut t = ThrownTrident::remote(1, Vec3::new(0.5, -191.0, 0.5), 0.0, 0.0);
+        t.velocity.y = -2.0;
+        t.pickup = super::Pickup::Allowed;
+        t.owner_uuid = Some([1, 2, 3, 4]);
+        assert!(!t.remote_tick(&edge, None));
+        assert!(t.position.y > -192.0 && t.position.y < -191.95);
+        assert_eq!(t.velocity.y, -2.0);
+        (edge, t)
+    }
+
+    #[test]
+    fn maxless_trident_keeps_its_owner_and_motion_until_the_floor_loads() {
+        let (edge, mut t) = throw_to_edge();
+        let registry = stone_registry();
+        let tag = t.to_nbt([5; 4], &registry, None);
+        let n = horizon_client::entity_nbt::trident_from_nbt(&tag).unwrap();
+        let mut saved = ThrownTrident::from_nbt(n, &tag, &registry);
+        assert!(!saved.remote_tick(&edge, None));
+        assert!(!saved.in_ground);
+        assert_eq!((saved.position, saved.velocity), (t.position, t.velocity));
+        assert_eq!((saved.owner_uuid, saved.pickup), (t.owner_uuid, t.pickup));
+
+        t.velocity.y = 2.0;
+        assert!(!t.remote_tick(&edge, None));
+        assert!(t.position.y > -190.0);
+
+        saved.position.y += 128.0;
+        assert!(!saved.remote_tick(&edge, None));
+        assert!(saved.in_ground && saved.velocity == Vec3::ZERO);
+        assert!((saved.position.y - (-64.0 + f64::from(0.05_f32))).abs() < 1.0e-9);
+    }
+
+    #[test]
+    fn maxless_edge_does_not_block_a_loyalty_return() {
+        let (edge, mut t) = throw_to_edge();
+        (t.loyalty, t.dealt_damage) = (3, true);
+        let owner = super::ReturnOwner {
+            eye: Vec3::ZERO,
+            width: None,
+        };
+        assert!(!t.remote_tick(&edge, Some(owner)));
+        assert!(t.no_physics && t.position.y > -190.0);
     }
 
     /// A trident summoned at rest still reads pitch 0 after its first tick
