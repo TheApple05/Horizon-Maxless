@@ -20,6 +20,155 @@ fn terrain(seed: i64, origin: &BigInt, settings: &crate::maxless::Settings) -> T
 }
 
 #[test]
+fn stronghold_locator_and_twelve_inward_frames_agree() {
+    let seed = 671233;
+    let t = terrain(seed, &0.into(), &settings());
+    let without = terrain(
+        seed,
+        &0.into(),
+        &crate::maxless::Settings {
+            structures: false,
+            ..settings()
+        },
+    );
+    assert_eq!(nearest_stronghold(seed, 0, 0), [440, 12, -424]);
+    for (x, z) in [
+        (i32::MIN, i32::MIN),
+        (i32::MAX, i32::MIN),
+        (i32::MIN, i32::MAX),
+        (i32::MAX, i32::MAX),
+    ] {
+        let [cx, y, cz] = nearest_stronghold(seed, x, z);
+        assert_eq!(nearest_stronghold(seed, cx, cz), [cx, y, cz]);
+        let chunk = t.base_column(cx >> 4, cz >> 4);
+        let plain = without.base_column(cx >> 4, cz >> 4);
+        for i in -1..=1 {
+            for (dx, dz, b) in [
+                (-2, i, Block::FrameEast),
+                (2, i, Block::FrameWest),
+                (i, -2, Block::FrameSouth),
+                (i, 2, Block::FrameNorth),
+            ] {
+                assert_eq!(chunk.get(cx + dx, y, cz + dz), t.mat.id(b));
+                assert_ne!(plain.get(cx + dx, y, cz + dz), t.mat.id(b));
+            }
+        }
+        assert_eq!(chunk.get(cx, y, cz), 0);
+        assert_eq!(chunk.get(cx, y - 2, cz), t.mat.id(Block::Lava));
+        assert_ne!(chunk.get(cx, y - 3, cz), 0);
+        assert_eq!(chunk.get(cx, y, cz + 6), 0);
+        // Outside the vaulted shell the existing strata remain untouched.
+        for at in y - 4..=y + 5 {
+            for dz in -8_i32..8 {
+                for dx in -8_i32..8 {
+                    if dx.abs() > 5 || dz.abs() > 6 || !(y - 3..=y + 4).contains(&at) {
+                        assert_eq!(
+                            chunk.get(cx + dx, at, cz + dz),
+                            plain.get(cx + dx, at, cz + dz)
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn surface_lava_is_accessible_and_contained_with_tight_caps_and_no_structures() {
+    for seed in [0, 671233, i64::MIN, i64::MAX] {
+        let [x, y, z] = lava_spring(seed);
+        assert!(x.abs().max(z.abs()) >= 24);
+        assert!((SEA + 1..=105).contains(&y));
+        let config = crate::maxless::Settings {
+            floor: Some(0.into()),
+            ceiling: Some(128.into()),
+            structures: false,
+            ..settings()
+        };
+        let t = terrain(seed, &0.into(), &config);
+        let chunk = t.base_column(x >> 4, z >> 4);
+        let lava = t.mat.id(Block::Lava);
+        assert_eq!(chunk.get(x, y, z), lava);
+        let mut sources = 0;
+        for dz in -3..=3 {
+            for dx in -4..=4 {
+                let (wx, wz) = (x + dx, z + dz);
+                if chunk.get(wx, y, wz) != lava {
+                    continue;
+                }
+                sources += 1;
+                assert_eq!(chunk.get(wx, y + 1, wz), 0);
+                let stone = |id| {
+                    [Block::Basalt, Block::Andesite, Block::Tuff]
+                        .into_iter()
+                        .any(|b| id == t.mat.id(b))
+                };
+                assert!(stone(chunk.get(wx, y - 1, wz)));
+                for (sx, sz) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
+                    let side = chunk.get(wx + sx, y, wz + sz);
+                    assert!(side == lava || stone(side));
+                }
+            }
+        }
+        assert_eq!(sources, 14);
+    }
+}
+
+#[test]
+fn progression_landmarks_match_cold_windows_and_individual_sections() {
+    let seed = 671233;
+    let config = crate::maxless::Settings {
+        floor: Some(0.into()),
+        ceiling: Some(128.into()),
+        spacing: 435,
+        ..settings()
+    };
+    let lower = terrain(seed, &0.into(), &config);
+    let shifted = terrain(seed, &STRIDE.into(), &config);
+    for [x, y, z] in [nearest_stronghold(seed, 0, 0), lava_spring(seed)] {
+        let (cx, cz) = (x >> 4, z >> 4);
+        let chunk = lower.base_column(cx, cz);
+        let upper = shifted.base_column(cx, cz);
+        for sy in (y - 5).div_euclid(16)..=(y + 9).div_euclid(16) {
+            let bottom = sy * 16;
+            let single =
+                lower.generate_band::<true>(cx, cz, ColumnLayout::new(bottom, 16).unwrap());
+            let expected = &chunk.sections[chunk.section_index(bottom).unwrap()];
+            assert!(expected.same_as(&single.sections[0]));
+            assert!(
+                expected.same_as(&upper.sections[upper.section_index(bottom - STRIDE).unwrap()])
+            );
+        }
+    }
+}
+
+#[test]
+fn distant_mesh_shows_the_exposed_surface_spring() {
+    let seed = 671233;
+    let [x, y, z] = lava_spring(seed);
+    let t = terrain(
+        seed,
+        &0.into(),
+        &crate::maxless::Settings {
+            spacing: 4096,
+            ..settings()
+        },
+    );
+    let near = t.base_column(x >> 4, z >> 4);
+    let column = t.far_column(x, z);
+    let top = column.surface.unwrap();
+    assert_eq!(top.height, y + 1);
+    assert_eq!(top.state.0, near.get(x, y, z));
+    assert_eq!(top.state.0, t.mat.id(Block::Lava));
+    assert!(
+        column
+            .spans
+            .iter()
+            .any(|s| i32::from(s.min) == y && s.state == top.state && s.light & 15 == 15)
+    );
+}
+
+#[test]
 fn generated_sections_match_native_palette_order_width_and_words() {
     let mat = Materials::for_test();
     for colors in [1, 2, 15, 16, 17, 31] {

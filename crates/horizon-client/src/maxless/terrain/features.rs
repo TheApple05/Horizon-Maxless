@@ -5,10 +5,26 @@ use super::{
     noise::{at, mix},
 };
 
+pub(super) fn ruin_anchor(seed: u64, gx: i64, gz: i64) -> Option<(i64, i64, u64)> {
+    let h = at(seed ^ 4099, gx, gz);
+    h.is_multiple_of(4).then(|| {
+        (
+            gx * 72 + ((h >> 9) % 72) as i64,
+            gz * 72 + ((h >> 30) % 72) as i64,
+            h,
+        )
+    })
+}
+
 impl Terrain {
     /// Candidate anchors in the halo write only the part of a feature inside
     /// this column. Nothing mutates a neighbor, even when workers race.
-    pub(super) fn features(&self, buf: &mut Buffer, layer: Option<SkyLayer>) {
+    pub(super) fn features(
+        &self,
+        buf: &mut Buffer,
+        layer: Option<SkyLayer>,
+        spring: Option<[i32; 3]>,
+    ) {
         let seed = layer.map_or(self.seed, |l| l.seed);
         for gz in (buf.z - 3).div_euclid(9)..=(buf.z + 18).div_euclid(9) {
             for gx in (buf.x - 3).div_euclid(9)..=(buf.x + 18).div_euclid(9) {
@@ -17,6 +33,9 @@ impl Terrain {
                 let z = gz * 9 + ((h >> 12) % 9) as i64;
                 if !buf.near(x, z, 3)
                     || (x.unsigned_abs().max(z.unsigned_abs()) < 8 && layer.is_none())
+                    || spring.is_some_and(|[sx, _, sz]| {
+                        (x - i64::from(sx)).abs() <= 4 && (z - i64::from(sz)).abs() <= 3
+                    })
                 {
                     continue;
                 }
@@ -58,12 +77,9 @@ impl Terrain {
         // side walls. All four corners need stable, nearly level ground.
         for gz in (buf.z - 4).div_euclid(72)..=(buf.z + 19).div_euclid(72) {
             for gx in (buf.x - 4).div_euclid(72)..=(buf.x + 19).div_euclid(72) {
-                let h = at(seed ^ 4099, gx, gz);
-                if !h.is_multiple_of(4) {
+                let Some((x, z, h)) = ruin_anchor(seed, gx, gz) else {
                     continue;
-                }
-                let x = gx * 72 + ((h >> 9) % 72) as i64;
-                let z = gz * 72 + ((h >> 30) % 72) as i64;
+                };
                 if !buf.near(x, z, 4)
                     || (layer.is_none() && x.unsigned_abs().max(z.unsigned_abs()) < 12)
                 {
@@ -172,7 +188,23 @@ impl Terrain {
         .any(|b| self.mat.id(b) == id)
     }
 
-    pub(super) fn transmits_sky(&self, id: u32) -> bool {
+    pub(super) fn stops_generated_sky(&self, above: u32, below: u32) -> bool {
+        // An empty End portal frame has a full lower face and an open upper
+        // face. A descending ray can enter it, but cannot leave below it.
+        let frame = |id| {
+            [
+                Block::FrameNorth,
+                Block::FrameSouth,
+                Block::FrameEast,
+                Block::FrameWest,
+            ]
+            .into_iter()
+            .any(|f| id == self.mat.id(f))
+        };
+        (!self.transmits_sky(below) && !frame(below)) || (above != 0 && frame(above))
+    }
+
+    fn transmits_sky(&self, id: u32) -> bool {
         id == self.mat.id(Block::Air)
             || self.is_plant(id)
             || [

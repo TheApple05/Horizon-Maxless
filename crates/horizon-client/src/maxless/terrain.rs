@@ -7,6 +7,8 @@ mod features;
 mod handoff;
 pub use handoff::Handoff;
 mod land;
+mod landmarks;
+pub use landmarks::{lava_spring, nearest_stronghold};
 mod materials;
 mod noise;
 #[cfg(test)]
@@ -39,6 +41,10 @@ const CAVE_GROWTH: i32 = 6;
 const ISLAND_REACH: i32 = 130;
 const HEIGHT: usize = (MAX - MIN + 1) as usize;
 
+fn terrain_seed(seed: i64) -> u64 {
+    mix(seed as u64 ^ 0x6d61_786c_6573_7301)
+}
+
 pub struct Terrain {
     seed: u64,
     frame_origin: BigInt,
@@ -48,6 +54,7 @@ pub struct Terrain {
     floor: i32,
     ceiling: i32,
     structures: bool,
+    spring: std::sync::OnceLock<[i32; 3]>,
     layers: Vec<SkyLayer>,
     caves: Caves,
     // Includes one section below and above the window for cross-face veins.
@@ -193,7 +200,7 @@ impl Terrain {
         mat: Materials,
         biomes: BiomeIds,
     ) -> Self {
-        let seed = mix(seed as u64 ^ 0x6d61_786c_6573_7301);
+        let seed = terrain_seed(seed);
         let zero = local(&BigInt::from(0), origin);
         let floor = settings
             .floor
@@ -249,6 +256,7 @@ impl Terrain {
             floor,
             ceiling,
             structures: settings.structures,
+            spring: std::sync::OnceLock::new(),
             layers,
             caves: Caves::new(seed, origin),
             section_seeds,
@@ -442,10 +450,17 @@ impl Terrain {
             self.geodes(&mut buf, low, high);
         }
         if (low - 180..=high).contains(&self.zero) {
-            self.features(&mut buf, None);
+            let spring = self.spring_in(cx, cz);
+            self.features(&mut buf, None, spring);
+            if let Some(at) = spring {
+                self.carve_spring(&mut buf, at);
+            }
+            if self.structures {
+                self.portal_room(&mut buf, cx, cz);
+            }
         }
         for layer in layers {
-            self.features(&mut buf, Some(*layer));
+            self.features(&mut buf, Some(*layer), None);
         }
         // A quart touching either inclusive cap keeps the procedural biome.
         // Entirely excluded quarts agree with a wholly empty window after a shift.
@@ -886,6 +901,10 @@ impl Terrain {
     }
 
     fn distant<const VOLUME: bool>(&self, x: i32, z: i32) -> Column {
+        let spring = (self.zero <= MAX && self.zero + 180 >= MIN)
+            .then(|| self.spring_in(x >> 4, z >> 4))
+            .flatten()
+            .and_then(|site| landmarks::SpringLane::at(site, x, z));
         let (x, z) = (i64::from(x), i64::from(z));
         let mut out = Column {
             spans: Spans::new(),
@@ -906,7 +925,13 @@ impl Terrain {
                 max: (high + 1) as i16,
                 state,
                 biome,
-                light: if high < ground.top - 2 { 0 } else { 0xf0 },
+                light: if block == Block::Lava {
+                    0xff
+                } else if high < ground.top - 2 {
+                    0
+                } else {
+                    0xf0
+                },
             });
             if block == Block::Water {
                 if let Some(surface) = &mut out.surface {
@@ -925,7 +950,8 @@ impl Terrain {
         // Sample the same eight-block groups whether or not this slice
         // contains the surface. A pure surface lookup can skip the caves
         // when the overlying skin already supplies the highest solid.
-        let rock_end = MAX.min(ground.top - 3);
+        let spring_base = spring.map_or(i32::MAX, |s| s.base.min(ground.top));
+        let rock_end = MAX.min(ground.top - 3).min(spring_base - 1);
         if rock_end >= MIN && (VOLUME || ground.top - 2 > MAX) {
             let line = self.caves.line(x, z);
             let mut start = MIN;
@@ -952,8 +978,18 @@ impl Terrain {
                 span(start, rock_end, previous, ground.biome);
             }
         }
-        span(ground.top - 2, ground.top, ground.skin, ground.biome);
-        span(ground.top + 1, self.zero + SEA, Block::Water, ground.biome);
+        span(
+            ground.top - 2,
+            ground.top.min(spring_base - 1),
+            ground.skin,
+            ground.biome,
+        );
+        if let Some(s) = spring {
+            span(spring_base, s.top - 1, s.rim, ground.biome);
+            span(s.top, s.top, s.surface, ground.biome);
+        } else {
+            span(ground.top + 1, self.zero + SEA, Block::Water, ground.biome);
+        }
         for layer in &self.layers {
             if let Some(land) = layer.land(x, z) {
                 if let Some((lo, hi)) = land.arch {
