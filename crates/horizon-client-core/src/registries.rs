@@ -34,6 +34,16 @@ pub trait VerticalCoordinates: std::fmt::Debug + Send + Sync {
     fn applies(&self, dimension: Option<&str>) -> bool;
     fn local_y(&self, text: &str, block: bool) -> Result<f64, VerticalCoordinateError>;
     fn global_y(&self, local: f64, decimals: usize) -> String;
+    /// Optional absolute block Y starting with '#'. It must identify an
+    /// editable block in this provider's current frame without loading a
+    /// different one. The dispatcher rechecks this on execution redirects.
+    fn local_block_reference(&self, _token: &str) -> Result<i32, VerticalCoordinateError> {
+        Err(VerticalCoordinateError::Invalid)
+    }
+    /// The chat spelling of the targeted block's absolute Y.
+    fn suggest_block_y(&self, local: i32) -> String {
+        self.global_y(f64::from(local), 0)
+    }
     /// Optional non-numeric absolute Y for a teleport destination. Only
     /// execution in the target world can resolve this text to a location.
     fn is_return_address(&self, _token: &str) -> bool {
