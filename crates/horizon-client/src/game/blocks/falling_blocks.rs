@@ -190,6 +190,10 @@ impl Game<'_> {
             return Ok(FallStep::Gone);
         }
         f.previous = f.position;
+        let window = horizon_client::entities::VerticalWindow::of(&self.world);
+        if window.is_some_and(|w| w.paused(f.bounds(), f.velocity.y)) {
+            return Ok(FallStep::Falling);
+        }
         f.age = f.age.wrapping_add(1);
         f.velocity.y -= horizon_client::entity_rules::EntityRules::get_gravity(f);
         let wanted = f.velocity;
@@ -210,6 +214,9 @@ impl Game<'_> {
             wanted = wanted.multiply(f.stuck);
             f.stuck = Vec3::ZERO;
             f.velocity = Vec3::ZERO;
+        }
+        if let Some(window) = window {
+            wanted = window.clip(f.bounds(), wanted);
         }
         let scene = collisions::SceneCollisions {
             world: &self.world,
@@ -397,7 +404,9 @@ impl Game<'_> {
             return Ok(FallStep::Gone);
         }
         let y = next.y.floor() as i32;
-        let outside = y <= self.world.bottom_y() || y >= self.world.top_y();
+        // The first and last layer of a moving window are valid places
+        // to wait. The usual lifetime still counts active ticks.
+        let outside = window.is_none() && (y <= self.world.bottom_y() || y >= self.world.top_y());
         // isStuckInWater: concrete powder in water lands there like on the
         // ground (only the server runs this branch).
         let mut at = [

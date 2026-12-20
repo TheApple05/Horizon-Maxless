@@ -1197,6 +1197,12 @@ pub fn tick_until_consumption(
         m.removed = true;
         return TickProgress::Complete(false);
     }
+    if m.motion_window(w)
+        .is_some_and(|window| window.paused(m.bounds(), m.velocity.y))
+    {
+        m.previous = m.position;
+        return TickProgress::Complete(true);
+    }
     // Entity.commonTick: `invulnerableTime` counts down before setOldPosAndRot.
     if m.invulnerable_time > 0 {
         m.invulnerable_time -= 1;

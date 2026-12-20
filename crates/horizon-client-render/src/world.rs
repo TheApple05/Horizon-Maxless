@@ -119,6 +119,9 @@ pub struct World {
     /// The level's build range and skylight (its dimension type); its
     /// chunks hold `shape.column()`.
     pub shape: LevelShape,
+    /// This level owns a moving vertical slice. Its ends are unloaded
+    /// terrain, not a permanent build limit or the void.
+    pub vertical_window: bool,
     /// Optional server-side editable interval inside the column. Its boundary
     /// blocks remain loaded and collidable even when edits are prohibited.
     pub editable_y: Option<std::ops::Range<i32>>,
@@ -412,6 +415,7 @@ impl World {
             infiniburn: None,
             golem_heads: None,
             shape: LevelShape::OVERWORLD,
+            vertical_window: false,
             editable_y: None,
             generator_type: None,
             chunks: Default::default(),
@@ -629,6 +633,7 @@ impl World {
     pub fn stand_in(&self) -> World {
         let mut w = World::new(self.air, 0);
         w.shape = self.shape;
+        w.vertical_window = self.vertical_window;
         w.editable_y.clone_from(&self.editable_y);
         w.fast_lava = self.fast_lava;
         w.infiniburn.clone_from(&self.infiniburn);

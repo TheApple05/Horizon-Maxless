@@ -157,6 +157,7 @@ impl Game<'_> {
                 self.level.maxless_death_origin = Some(origin.clone());
             }
             remote.set_maxless_origin(Some(origin));
+            self.world.vertical_window = true;
             self.streaming.use_server_lighting();
             self.sync_maxless_command_y();
         } else {
@@ -262,6 +263,7 @@ impl Game<'_> {
         }
         if let Some(remote) = self.remote.as_mut() {
             remote.set_maxless_origin(Some(origin));
+            self.world.vertical_window = true;
             remote.maxless_hold = 0;
             remote.maxless_seat_wait = if change == Change::Remount { 20 } else { 0 };
             remote.maxless_steps.clear();

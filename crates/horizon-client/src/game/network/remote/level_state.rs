@@ -160,6 +160,7 @@ impl Game<'_> {
         r.maxless_steps.clear();
         if !same {
             r.set_maxless_origin(None);
+            self.world.vertical_window = false;
         }
         // A Horizon server's bulk edit sends whole columns with the light
         // from before its relight; any other server's packet light is final.

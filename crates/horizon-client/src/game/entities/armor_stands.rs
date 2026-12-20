@@ -1457,7 +1457,16 @@ impl Game<'_> {
             self.armor_stands[i].powder_snow_walkable = pass.powder_snow_walkable;
         }
         let at = self.armor_stands[i].position;
-        if !ticking(at.x.floor() as i32, at.z.floor() as i32) {
+        if !ticking(at.x.floor() as i32, at.z.floor() as i32)
+            || horizon_client::entities::VerticalWindow::of(&self.world).is_some_and(|window| {
+                let stand = &self.armor_stands[i];
+                stand.vehicle.is_none()
+                    && !stand.marker
+                    && !stand.no_gravity
+                    && stand.health > 0.0
+                    && window.paused(stand.bounds(), stand.velocity.y)
+            })
+        {
             // Written only if it changes: a `&mut` is a touch, and a stand out of range that
             // rests does not need to be told again.
             if self.armor_stands[i].previous != at
