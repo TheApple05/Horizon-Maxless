@@ -853,7 +853,7 @@ impl NativePack {
         self.write(queue, frame, size, output.display(), scene.as_ref());
         self.frame
             .block_light
-            .update(queue, frame.camera, lights, light_revision);
+            .update(queue, frame.camera, (lights, min_y), light_revision);
         // Kept only while the passes trace: in a frame without the scene they miss anyway.
         if let (Some(r), Some(_)) = (&mut self.frame.ray_lights, &scene) {
             r.update(queue, frame.camera, (lights, min_y), light_revision);

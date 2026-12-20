@@ -2584,6 +2584,50 @@ mod tests {
     }
 
     #[test]
+    fn maxless_negotiates_the_full_column_even_with_a_known_core_pack() {
+        use crate::maxless::SHAPE;
+        use horizon_protocol::{buf::Reader, packets::configuration::Clientbound};
+        let mut sync = SyncData::empty();
+        sync.registries.push((
+            "minecraft:dimension_type".into(),
+            Entries {
+                names: vec!["minecraft:overworld".into(), "minecraft:the_end".into()],
+                data: vec![
+                    Tag::compound([("min_y", Tag::Int(-64)), ("height", Tag::Int(384))]),
+                    Tag::compound([("min_y", Tag::Int(0)), ("height", Tag::Int(256))]),
+                ],
+                from_pack: vec![false, false],
+            },
+        ));
+        let levels = LevelShapes {
+            overworld: SHAPE,
+            ..LevelShapes::VANILLA
+        };
+        for known in [true, false] {
+            let packet = sync.registry_packets(known, &levels).pop().unwrap();
+            let wire = Clientbound::RegistryData(packet).encode();
+            let mut reader = Reader::new(&wire);
+            let id = reader.varint().unwrap();
+            let Clientbound::RegistryData(packet) = Clientbound::decode(id, reader.rest()).unwrap()
+            else {
+                panic!("expected a dimension registry");
+            };
+            assert_eq!(packet.entries[1].data.is_none(), known);
+            let mut client = Dynamic::default();
+            client.try_add(packet).unwrap();
+            let dimension = client.dimension(0);
+            assert_eq!(dimension.name, "minecraft:overworld");
+            assert_eq!(dimension.min_y, SHAPE.min_y);
+            assert_eq!(dimension.height, SHAPE.height);
+            assert_eq!(dimension.logical_height, SHAPE.logical_height);
+            assert_eq!(dimension.sections(), SHAPE.column().sections());
+            assert_eq!(client.dimension(1).height, levels.end.height);
+        }
+        let normal = sync.registry_packets(true, &LevelShapes::VANILLA);
+        assert!(normal[0].entries[0].data.is_none());
+    }
+
+    #[test]
     fn a_changed_dimension_type_is_sent_with_its_shape() {
         let vanilla: Value =
             serde_json::from_str(r#"{"min_y":-64,"height":384,"logical_height":384,"has_skylight":true,"ultrawarm":false}"#)

@@ -6,6 +6,7 @@ use horizon_client::{
     save,
 };
 use horizon_core::{geometry::Vec3, nbt::Tag};
+use horizon_world::dimension_type::DimensionFacts;
 use std::path::Path;
 
 /// Refuse a change of storage type before any legacy migration, data fixer
@@ -172,6 +173,25 @@ fn projection<'a>(
             .contains(&(y + f64::from(offset)))
             .then_some((dim, offset))
     })
+}
+
+/// Slots have private level keys but share the live Overworld's type. The
+/// normal fallback for an unknown key is the *vanilla* Overworld instead.
+fn register_slot(id: &str, overworld: &'static DimensionFacts) -> Result<Dim> {
+    debug_assert!(maxless::slot_name(id));
+    Dim::add_extra(id);
+    let Some(dim) = Dim::extra(id) else {
+        Dim::remove_extra(id);
+        return Err("Maxless slot registration failed".into());
+    };
+    DimensionFacts::add_level(dim.level().key(), overworld);
+    Ok(dim)
+}
+
+pub(super) fn unregister_slot(dim: Dim) {
+    debug_assert!(maxless::slot_name(dim.id()));
+    DimensionFacts::remove_level(dim.level().key());
+    Dim::remove_extra(dim.id());
 }
 
 impl Game<'_> {
@@ -696,7 +716,7 @@ impl Game<'_> {
             if let Some(host) = self.lan.as_mut() {
                 host.mob_state.remove(&dim);
             }
-            Dim::remove_extra(dim.id());
+            unregister_slot(dim);
         }
         if self
             .level
@@ -719,6 +739,7 @@ impl Game<'_> {
                 .collect();
             self.replace_maxless_window(&primary, &centers)?;
         }
+        let overworld = DimensionFacts::of_level(horizon_core::LevelKey::OVERWORLD);
         let mut slot = 0usize;
         for origin in origins {
             if assigned.contains_key(origin) {
@@ -731,18 +752,17 @@ impl Game<'_> {
                     break name;
                 }
             };
-            Dim::add_extra(&id);
-            let dim = Dim::extra(&id).ok_or("Maxless slot registration failed")?;
             let mut frame = self
                 .level
                 .maxless
                 .clone()
                 .ok_or("Missing Maxless settings")?;
             frame.origin.clone_from(origin);
+            let dim = register_slot(&id, overworld)?;
             self.levels.maxless_windows.insert(dim, frame);
             if let Err(why) = self.enter_level(dim) {
                 self.levels.maxless_windows.remove(&dim);
-                Dim::remove_extra(dim.id());
+                unregister_slot(dim);
                 return Err(why);
             }
             assigned.insert(origin.clone(), dim);
@@ -865,6 +885,36 @@ impl Game<'_> {
 #[cfg(test)]
 mod recovery_tests {
     use super::*;
+
+    #[test]
+    fn a_private_frame_shares_its_type_until_clear_or_server_drop() {
+        use crate::game::{levels::Levels, world_loading::dimension_facts_test_lock};
+        let _guard = dimension_facts_test_lock();
+        let mut facts = DimensionFacts::overworld().clone();
+        facts.height.min_y = maxless::SHAPE.min_y;
+        facts.height.height = maxless::SHAPE.height;
+        facts.height.logical_height = maxless::SHAPE.logical_height;
+        let facts: &'static DimensionFacts = Box::leak(Box::new(facts));
+        let id = "maxless:frame/4000000001";
+        let key = horizon_core::LevelKey::parse(id).unwrap();
+        for explicit in [true, false] {
+            let mut levels = Levels::default();
+            let dim = register_slot(id, facts).unwrap();
+            levels
+                .maxless_windows
+                .insert(dim, Window::new(Default::default()).unwrap());
+            assert!(std::ptr::eq(DimensionFacts::of_level(key), facts));
+            if explicit {
+                levels.clear();
+            }
+            drop(levels);
+            assert!(!Dim::exists(id));
+            assert!(std::ptr::eq(
+                DimensionFacts::of_level(key),
+                DimensionFacts::overworld()
+            ));
+        }
+    }
 
     #[test]
     fn spawn_projection_resolves_only_covering_windows_at_both_extremes() {
