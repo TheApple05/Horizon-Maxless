@@ -95,11 +95,7 @@ fn frame_adoption(glow_first: bool) {
             0,
             false,
             false,
-            Framed {
-                pos: frame.pos,
-                facing: frame.facing,
-                id: id as i32,
-            },
+            MapFrame::at(frame.pos, frame.facing, id as i32, None),
         );
     }
     assert_eq!(game.map(0).unwrap().frames.len(), 2);
@@ -171,11 +167,7 @@ fn frame_adoption(glow_first: bool) {
             // Re-establish the actual production map association for the next independent write.
             let frame = game.item_frames.iter_mut().find(|f| f.id == id).unwrap();
             frame.item = Some(stack.clone());
-            let f = Framed {
-                pos: frame.pos,
-                facing: frame.facing,
-                id: id as i32,
-            };
+            let f = MapFrame::at(frame.pos, frame.facing, id as i32, None);
             game.map(0).unwrap().tick_framed(1, 0, false, false, f);
         }
     }

@@ -36,11 +36,13 @@ fn default_map_fields_are_omitted_without_losing_nondefaults() {
     map.tracking = false;
     map.unlimited = true;
     map.banners.push(MapBanner {
+        height: None,
         pos: [7, 70, -11],
         color: "red".into(),
         name: None,
     });
     map.frames.push(MapFrame {
+        height: None,
         pos: [-3, 80, 9],
         rotation: 270,
         entity_id: 42,
@@ -214,6 +216,7 @@ fn saved_map_codec_fixture() {
         }
         if case["frame"].as_bool().unwrap() {
             map.frames.push(MapFrame {
+                height: None,
                 pos: [-3, 80, 9],
                 rotation: 270,
                 entity_id: 42,
@@ -228,4 +231,108 @@ fn saved_map_codec_fixture() {
     }
     let output = std::env::var("HORIZON_MAP_SAVE_OUTPUT").unwrap();
     std::fs::write(output, lines.join("\n") + "\n").unwrap();
+}
+
+#[test]
+fn maxless_banner_validation_waits_for_its_own_height_and_toggle_survives_reload() {
+    use super::MarkerHeight;
+    use horizon_client::maxless::BigInt;
+
+    let wide = BigInt::from(1) << 82_000usize;
+    for origin in [BigInt::ZERO, wide.clone(), -wide] {
+        let local = [7, 215, -11];
+        let banner = |pos| MapBanner {
+            pos,
+            height: None,
+            color: "red".into(),
+            name: None,
+        };
+        let bound = |origin: &BigInt, pos| {
+            let mut b = banner(pos);
+            b.height = MarkerHeight::bind(&mut b.pos, Some(origin));
+            b
+        };
+        let shifted = &origin + 128;
+        let distant = &origin + 65_536;
+        let mut map = MapData::fresh(0., 0., 0, "minecraft:overworld");
+        for owner in [&origin, &distant] {
+            assert!(map.toggle_banner(local, Some(bound(owner, local)), 0));
+        }
+        let saved = map.to_nbt();
+        let mut loaded = MapData::from_nbt(&saved).unwrap();
+        assert_eq!(
+            loaded.decorations.len(),
+            2,
+            "coincident X/Z in separate intervals"
+        );
+        loaded.check_banners(7, -11, Some(&shifted), |p| {
+            assert_eq!(p, [7, 87, -11], "unloaded markers must not be probed");
+            Some(banner(p))
+        });
+        assert_eq!(loaded.banners.len(), 2);
+        assert!(loaded.toggle_banner([7, 87, -11], Some(bound(&shifted, [7, 87, -11])), 1));
+        assert_eq!(loaded.banners, vec![bound(&distant, local)]);
+        assert_eq!(loaded.decorations.len(), 1);
+        loaded.check_banners(7, -11, Some(&distant), |p| {
+            assert_eq!(p, local);
+            None
+        });
+        assert!(loaded.banners.is_empty());
+        assert!(loaded.decorations.is_empty());
+    }
+}
+
+#[test]
+fn maxless_framed_maps_survive_id_reuse_and_remove_the_correct_frame() {
+    use horizon_client::maxless::BigInt;
+    let near = -(BigInt::from(1) << 82_000usize);
+    let distant = &near - 65_536;
+    let mut map = MapData::fresh(0., 0., 0, "minecraft:overworld");
+    for origin in [&near, &distant] {
+        map.tick_framed(
+            1,
+            10,
+            false,
+            false,
+            MapFrame::at([8, 215, 5], 2, 81, Some(origin)),
+        );
+    }
+    let mut loaded = MapData::from_nbt(&map.to_nbt()).unwrap();
+    assert_eq!(loaded.frames.len(), 2);
+    assert_eq!(
+        loaded.decorations.len(),
+        2,
+        "entity IDs alone cannot identify saved frames"
+    );
+    let regrouped = &near + 128;
+    let frame = MapFrame::at([8, 87, 5], 2, 99, Some(&regrouped));
+    loaded.tick_framed(2, 20, false, false, frame.clone());
+    assert_eq!(loaded.frames.len(), 2);
+    loaded.removed_from_frame(frame);
+    let remaining = MapFrame::at([8, 215, 5], 2, 81, Some(&distant));
+    assert_eq!(loaded.decorations.len(), 1);
+    assert_eq!(loaded.decorations[0].key, remaining.key());
+    assert_eq!(loaded.frames, vec![remaining]);
+}
+
+#[test]
+fn a_legacy_banner_is_removed_only_by_an_explicit_matching_click_in_maxless() {
+    use super::MarkerHeight;
+    use horizon_client::maxless::BigInt;
+    let local = [1, 80, 2];
+    let legacy = MapBanner {
+        pos: local,
+        height: None,
+        color: "white".into(),
+        name: None,
+    };
+    let origin = BigInt::from(128);
+    let mut map = MapData::fresh(0., 0., 0, "minecraft:overworld");
+    map.toggle_banner(local, Some(legacy.clone()), 0);
+    map.check_banners(1, 2, Some(&origin), |_| panic!("unknown legacy origin"));
+    let mut bound = legacy;
+    bound.height = MarkerHeight::bind(&mut bound.pos, Some(&origin));
+    assert!(map.toggle_banner(local, Some(bound), 1));
+    assert!(map.banners.is_empty());
+    assert!(map.decorations.is_empty());
 }

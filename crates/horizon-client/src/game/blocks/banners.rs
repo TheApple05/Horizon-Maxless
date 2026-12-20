@@ -51,6 +51,7 @@ pub(super) fn map_banner(
         .or_else(|| block.strip_suffix("_banner"))?;
     Some(MapBanner {
         pos,
+        height: None,
         color: color.to_owned(),
         // `MapBanner.fromWorld` keeps the component (`getCustomName`).
         name: banner.name.clone(),

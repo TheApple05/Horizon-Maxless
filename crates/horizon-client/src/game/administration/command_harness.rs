@@ -868,6 +868,7 @@ impl Game<'_> {
                         if horizon_client::lan::playerdata::ints_uuid(actual) != uuid {
                             return Err("frame map: UUID mismatch".into());
                         }
+                        let marker = g.map_frame_marker(&frame);
                         let map = g.map(map_id).ok_or("frame map: no backed map")?;
                         let saved = map.to_nbt();
                         let data = saved.get("data").ok_or("frame map: no saved data compound")?;
@@ -876,8 +877,7 @@ impl Game<'_> {
                             Some(horizon_core::nbt::Tag::List(list)) => list.as_slice(),
                             _ => return Err("frame map: frames is not a list".into()),
                         };
-                        let record = records.iter().find(|r|
-                            horizon_client::save::number(r.get("entity_id")) == Some(i64::from(id)));
+                        let record = records.iter().find(|r| marker.matches_record(r));
                         let pos = record.map(|r| match r.get("pos") {
                             Some(horizon_core::nbt::Tag::IntArray(pos)) => Ok(pos.clone()),
                             _ => Err("frame map: invalid saved position"),
@@ -888,7 +888,7 @@ impl Game<'_> {
                         Ok(json!({"id":map_id,"uuid":actual,"kind":frame.kind(),"pos":frame.pos,
                             "center":map.center,"scale":map.scale,"dimension":map.dimension,
                             "saved":record.is_some(),"saved_pos":pos,"saved_rotation":rotation,
-                            "decoration":map.decorations.iter().any(|d|d.key==super::maps::Key::Frame(id as i32)),
+                            "decoration":map.decorations.iter().any(|d|d.key==marker.key()),
                             "frame_records":records.len(),
                             "frame_decorations":map.decorations.iter().filter(|d|d.sprite=="map/decorations/frame").count()}))
                     })?;

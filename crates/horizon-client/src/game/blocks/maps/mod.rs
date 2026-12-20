@@ -18,8 +18,11 @@ use horizon_core::{
 use std::collections::HashSet;
 use std::sync::Arc;
 
+mod marker_height;
 mod part_color;
 mod store;
+
+use marker_height::MarkerHeight;
 
 /// What a decoration is filed under in `MapItemSavedData.decorations` (a
 /// `LinkedHashMap<String, MapDecoration>`): a player's marker by their
@@ -32,7 +35,8 @@ pub(super) enum Key {
     Item(JavaString),
     /// A decoration a server sent (`addClientSideDecorations`).
     Remote,
-    Banner([i32; 3]),
+    Banner([i32; 3], Option<MarkerHeight>),
+    MaxlessFrame([i32; 3], MarkerHeight),
     Frame(i32),
 }
 /// A decoration (`MapDecoration`): sprite, map position (-128..127, half
@@ -53,6 +57,7 @@ pub(super) struct Decoration {
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct MapBanner {
     pub pos: [i32; 3],
+    pub(super) height: Option<MarkerHeight>,
     /// `DyeColor.getName` of the banner's base colour.
     pub color: String,
     /// The banner's custom name, the `Component` as NBT: a string tag for a
@@ -61,6 +66,9 @@ pub(super) struct MapBanner {
     pub name: Option<Tag>,
 }
 impl MapBanner {
+    fn key(&self) -> Key {
+        Key::Banner(self.pos, self.height.clone())
+    }
     /// `MapBanner.getDecoration`: the marker of the banner's colour.
     fn sprite(&self) -> &'static str {
         decoration_sprite(&format!("banner_{}", self.color)).unwrap_or(BANNER_WHITE)
@@ -71,6 +79,9 @@ impl MapBanner {
             ("pos", Tag::IntArray(self.pos.to_vec())),
             ("color", Tag::String(self.color.as_str().into())),
         ];
+        if let Some(y) = &self.height {
+            entries.push(("horizon_maxless_y", y.tag()));
+        }
         if let Some(name) = &self.name {
             entries.push(("name", name.clone()));
         }
@@ -88,6 +99,7 @@ impl MapBanner {
             .unwrap_or_else(|| "white".to_owned());
         Some(Self {
             pos: block_pos(tag.get("pos"))?,
+            height: MarkerHeight::read(tag)?,
             color,
             name: tag
                 .get("name")
@@ -107,26 +119,62 @@ fn is_component(tag: &Tag) -> bool {
     }
 }
 /// `MapFrame`: an item frame a map hangs in, as `frames` saves it.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct MapFrame {
     pub pos: [i32; 3],
+    height: Option<MarkerHeight>,
     /// The frame's `Direction.get2DDataValue` times 90.
     pub rotation: i32,
     pub entity_id: i32,
 }
 impl MapFrame {
+    fn at(
+        mut pos: [i32; 3],
+        facing: u8,
+        entity_id: i32,
+        origin: Option<&horizon_client::maxless::BigInt>,
+    ) -> Self {
+        let height = MarkerHeight::bind(&mut pos, origin);
+        Self {
+            pos,
+            rotation: direction_2d(facing) * 90,
+            entity_id,
+            height,
+        }
+    }
+
+    fn same_position(&self, other: &Self) -> bool {
+        self.pos == other.pos && self.height == other.height
+    }
+
+    pub(super) fn matches_record(&self, tag: &Tag) -> bool {
+        Self::from_nbt(tag)
+            .is_some_and(|other| self.same_position(&other) && self.entity_id == other.entity_id)
+    }
+
+    pub(super) fn key(&self) -> Key {
+        match &self.height {
+            Some(y) => Key::MaxlessFrame(self.pos, y.clone()),
+            None => Key::Frame(self.entity_id),
+        }
+    }
     /// `MapFrame.CODEC`.
-    fn to_nbt(self) -> Tag {
-        Tag::compound([
+    fn to_nbt(&self) -> Tag {
+        let mut fields = vec![
             ("pos", Tag::IntArray(self.pos.to_vec())),
             ("rotation", Tag::Int(self.rotation)),
             ("entity_id", Tag::Int(self.entity_id)),
-        ])
+        ];
+        if let Some(y) = &self.height {
+            fields.push(("horizon_maxless_y", y.tag()));
+        }
+        Tag::compound(fields)
     }
     fn from_nbt(tag: &Tag) -> Option<Self> {
         let int = |k: &str| horizon_client::save::number(tag.get(k)).map(|v| v as i32);
         Some(Self {
             pos: block_pos(tag.get("pos"))?,
+            height: MarkerHeight::read(tag)?,
             rotation: int("rotation")?,
             entity_id: int("entity_id")?,
         })
@@ -145,15 +193,6 @@ fn block_pos(tag: Option<&Tag>) -> Option<[i32; 3]> {
         }
         _ => None,
     }
-}
-/// The item frame a map hangs in, as `tickCarriedBy` reads it
-/// (`placedInFrame`): the block it is in, its `Direction.get3DDataValue`
-/// (down 0, up 1, north 2, south 3, west 4, east 5) and its entity id.
-#[derive(Clone, Copy)]
-struct Framed {
-    pos: [i32; 3],
-    facing: u8,
-    id: i32,
 }
 /// `Direction.get2DDataValue` of a 3D data value: south 0, west 1, north 2,
 /// east 3, and -1 for up and down.
@@ -505,7 +544,7 @@ impl MapData {
     /// `invisible` whether they wear map invisibility gear. Without a carried
     /// copy the player has no marker; the frame gets its own, which replaces
     /// the marker of another frame entity remembered at the same block.
-    fn tick_framed(&mut self, who: u32, now: i64, carries: bool, invisible: bool, frame: Framed) {
+    fn tick_framed(&mut self, who: u32, now: i64, carries: bool, invisible: bool, frame: MapFrame) {
         let h = self.holder(who);
         h.framed = now;
         h.invisible = invisible;
@@ -516,38 +555,40 @@ impl MapData {
         if !self.tracking {
             return;
         }
-        let pos = frame.pos;
-        if let Some(old) = self.frames.iter().find(|f| f.pos == pos).copied()
-            && old.entity_id != frame.id
+        let index = self.frames.iter().position(|f| f.same_position(&frame));
+        if let Some(old) = index.map(|i| &self.frames[i])
+            && old.height.is_none()
+            && old.entity_id != frame.entity_id
         {
             self.remove_decoration(Key::Frame(old.entity_id));
         }
-        let rotation = direction_2d(frame.facing) * 90;
-        let (x, z) = (f64::from(pos[0]), f64::from(pos[2]));
-        let key = Key::Frame(frame.id);
-        self.add_decoration(FRAME, Some(now), key, x, z, f64::from(rotation), None);
-        let marker = MapFrame {
-            pos,
-            rotation,
-            entity_id: frame.id,
-        };
-        match self.frames.iter().position(|f| f.pos == pos) {
-            Some(i) if self.frames[i] == marker => {}
+        let [x, _, z] = frame.pos;
+        self.add_decoration(
+            FRAME,
+            Some(now),
+            frame.key(),
+            f64::from(x),
+            f64::from(z),
+            f64::from(frame.rotation),
+            None,
+        );
+        match index {
+            Some(i) if self.frames[i] == frame => {}
             Some(i) => {
-                self.frames[i] = marker;
+                self.frames[i] = frame;
                 self.dirty = true;
             }
             None => {
-                self.frames.push(marker);
+                self.frames.push(frame);
                 self.dirty = true;
             }
         }
     }
     /// `MapItemSavedData.removedFromFrame`: the frame entity's marker goes,
     /// and the frame remembered at its block.
-    fn removed_from_frame(&mut self, pos: [i32; 3], entity_id: i32) {
-        self.remove_decoration(Key::Frame(entity_id));
-        self.frames.retain(|f| f.pos != pos);
+    fn removed_from_frame(&mut self, frame: MapFrame) {
+        self.remove_decoration(frame.key());
+        self.frames.retain(|f| !f.same_position(&frame));
         self.dirty = true;
     }
     /// `MapItemSavedData.isTrackedCountOverLimit`: more than `limit`
@@ -575,22 +616,33 @@ impl MapData {
         let Some(banner) = current else {
             return false;
         };
-        if let Some(i) = self.banners.iter().position(|b| *b == banner) {
-            self.banners.remove(i);
-            self.remove_decoration(Key::Banner(pos));
+        if let Some(i) = self.banners.iter().position(|b| *b == banner).or_else(|| {
+            // Old Maxless maps saved only local coordinates. Never guess on a
+            // scan; an explicit click on a matching banner can clear its mark.
+            self.banners.iter().position(|b| {
+                banner.height.is_some()
+                    && b.height.is_none()
+                    && b.pos == pos
+                    && b.color == banner.color
+                    && b.name == banner.name
+            })
+        }) {
+            let removed = self.banners.remove(i);
+            self.remove_decoration(removed.key());
             self.dirty = true;
             return true;
         }
         if self.tracked_over_limit(256) {
             return false;
         }
-        self.banners.retain(|b| b.pos != pos);
+        self.banners
+            .retain(|b| b.pos != banner.pos || b.height != banner.height);
         self.banners.push(banner.clone());
         let sprite = banner.sprite();
         self.add_decoration(
             sprite,
             Some(game_time),
-            Key::Banner(pos),
+            banner.key(),
             x_pos,
             z_pos,
             180.0,
@@ -602,16 +654,38 @@ impl MapData {
     /// `MapItemSavedData.checkBanners`: a banner marker in the column `x`,
     /// `z` whose banner is gone or changed (`current` reads
     /// `MapBanner.fromWorld` at a position) is dropped with its decoration.
-    fn check_banners(&mut self, x: i32, z: i32, current: impl Fn([i32; 3]) -> Option<MapBanner>) {
+    fn check_banners(
+        &mut self,
+        x: i32,
+        z: i32,
+        origin: Option<&horizon_client::maxless::BigInt>,
+        current: impl Fn([i32; 3]) -> Option<MapBanner>,
+    ) {
         let stale: Vec<MapBanner> = self
             .banners
             .iter()
-            .filter(|b| b.pos[0] == x && b.pos[2] == z && current(b.pos).as_ref() != Some(*b))
+            .filter(|b| {
+                if b.pos[0] != x || b.pos[2] != z {
+                    return false;
+                }
+                let y = match (&b.height, origin) {
+                    (Some(height), Some(origin)) => match height.project(origin) {
+                        Some(y) => y,
+                        None => return false,
+                    },
+                    (None, None) => b.pos[1],
+                    // Legacy Maxless records lack an origin. Scanning arbitrary
+                    // local heights must never remove their markers.
+                    _ => return false,
+                };
+                current([x, y, z])
+                    .is_none_or(|actual| actual.color != b.color || actual.name != b.name)
+            })
             .cloned()
             .collect();
         for banner in stale {
             self.banners.retain(|b| *b != banner);
-            self.remove_decoration(Key::Banner(banner.pos));
+            self.remove_decoration(banner.key());
             self.dirty = true;
         }
     }
@@ -701,7 +775,7 @@ impl MapData {
         if !self.frames.is_empty() {
             data.push((
                 "frames",
-                Tag::List(self.frames.iter().copied().map(MapFrame::to_nbt).collect()),
+                Tag::List(self.frames.iter().map(MapFrame::to_nbt).collect()),
             ));
         }
         if !self.custom_data.is_empty() {
@@ -770,12 +844,12 @@ impl MapData {
         // The constructor adds each marker without a level: no Nether spin.
         for b in map.banners.clone() {
             let (x, z) = (f64::from(b.pos[0]), f64::from(b.pos[2]));
-            map.add_decoration(b.sprite(), None, Key::Banner(b.pos), x, z, 180.0, b.name);
+            map.add_decoration(b.sprite(), None, b.key(), x, z, 180.0, b.name);
         }
         for f in map.frames.clone() {
             let (x, z) = (f64::from(f.pos[0]), f64::from(f.pos[2]));
             let rotation = f64::from(f.rotation);
-            map.add_decoration(FRAME, None, Key::Frame(f.entity_id), x, z, rotation, None);
+            map.add_decoration(FRAME, None, f.key(), x, z, rotation, None);
         }
         Some(map)
     }
@@ -1019,7 +1093,11 @@ fn decoration_rotation(nether: bool, game_time: i64, y_rot: f64) -> u8 {
 }
 impl Game<'_> {
     fn dimension_id(&self) -> &'static str {
-        self.dim.id()
+        if self.maxless_frame(self.dim).is_some() {
+            super::Dim::Overworld.id()
+        } else {
+            self.dim.id()
+        }
     }
     fn map_path(&self, name: &str) -> std::path::PathBuf {
         self.world_root.join("data/minecraft/maps").join(name)
@@ -1034,16 +1112,26 @@ impl Game<'_> {
                     return None;
                 }
                 horizon_client::save::read_saved_dat(&self.map_path(&format!("{id}.dat")))
-                    .and_then(|saved| MapData::from_nbt(&saved))
+                    .and_then(|saved| self.read_map(&saved))
             },
             f,
         )
+    }
+    fn read_map(&self, saved: &Tag) -> Option<MapData> {
+        let mut map = MapData::from_nbt(saved)?;
+        // Development saves could persist a transient slot. Only a Maxless
+        // world's old slots are aliases for its public Overworld.
+        if self.level.maxless.is_some() && horizon_client::maxless::slot_name(&map.dimension) {
+            map.dimension = super::Dim::Overworld.id().into();
+            map.dirty = true;
+        }
+        Some(map)
     }
     /// The map's data, loaded from `data/minecraft/maps/<id>.dat` on first use.
     pub(super) fn map(&mut self, id: i32) -> Option<std::sync::MutexGuard<'_, MapData>> {
         if !self.maps.missing.contains(&id) && !self.maps.data.contains_key(id) {
             let loaded = horizon_client::save::read_saved_dat(&self.map_path(&format!("{id}.dat")))
-                .and_then(|t| MapData::from_nbt(&t));
+                .and_then(|t| self.read_map(&t));
             match loaded {
                 Some(m) => {
                     self.maps.data.insert(id, m);
@@ -1449,9 +1537,19 @@ impl Game<'_> {
         let Some(id) = frame.item.as_ref().and_then(map_id) else {
             return;
         };
+        let marker = self.map_frame_marker(frame);
         if let Some(mut m) = self.map(id) {
-            m.removed_from_frame(frame.pos, frame.id as i32);
+            m.removed_from_frame(marker);
         }
+    }
+
+    pub(super) fn map_frame_marker(&self, frame: &horizon_client::entities::ItemFrame) -> MapFrame {
+        MapFrame::at(
+            frame.pos,
+            frame.facing,
+            frame.id as i32,
+            self.lodestone_y_origin(),
+        )
     }
     /// `MapItem.useOn`: a map used on a banner toggles that banner's marker
     /// on the map; when the map's data says no (`toggleBanner` fails) the use
@@ -1473,7 +1571,10 @@ impl Game<'_> {
         if !self.named_block_in_tag("minecraft:banners", &block) {
             return false;
         }
-        let current = self.map_banner_at(hit.pos);
+        let current = self.map_banner_at(hit.pos).map(|mut banner| {
+            banner.height = MarkerHeight::bind(&mut banner.pos, self.lodestone_y_origin());
+            banner
+        });
         let game_time = self.world.game_time;
         let failed = self
             .map(id)
@@ -1683,7 +1784,7 @@ impl Game<'_> {
             .collect();
         let now = self.world.game_time;
         if now % 10 == 0 && host.hub.here(g) {
-            let framed: Vec<(i32, Framed, bool)> = self
+            let framed: Vec<(i32, MapFrame, bool)> = self
                 .item_frames
                 .iter()
                 // ServerEntity.sendChanges: only a framed MapItem (a filled
@@ -1693,11 +1794,7 @@ impl Game<'_> {
                     if &*item.item != "minecraft:filled_map" {
                         return None;
                     }
-                    let frame = Framed {
-                        pos: f.pos,
-                        facing: f.facing,
-                        id: f.id as i32,
-                    };
+                    let frame = self.map_frame_marker(f);
                     let id = map_id(item)?;
                     let carries = g
                         .inventory
@@ -1768,7 +1865,8 @@ impl Game<'_> {
         if m.banners.is_empty() {
             return;
         }
-        m.check_banners(x, z, |pos| {
+        let origin = super::inventory_tick::lodestone::origin(self.dim, &self.level, &self.levels);
+        m.check_banners(x, z, origin, |pos| {
             let state = world.block(pos[0], pos[1], pos[2]);
             super::banners::map_banner(
                 pos,
