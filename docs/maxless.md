@@ -318,6 +318,7 @@ Use a new output directory for each additional scenario. For the optional damage
 | [Interaction scenarios](../tools/maxless_interactions.py) | `--mode waterfall` or `--mode frame` | Falling water at a loaded edge or an item frame just below an unloaded support, then restart and return |
 | Singleplayer | `--mode currents` | Two 873-block water columns, Survival ascent and descent, reversing and removing the sources, and two restarts |
 | Singleplayer | `--mode circuits` | Frozen pistons, a delayed repeater, the same local position at an unrelated height, a step mid-movement and a restart |
+| Singleplayer | `--mode supports` | A moving boundary between a dropper and chest, a horizontal control, scaffolding, falling sand and an actual support removal after reopening |
 | Singleplayer | `--mode map` or `--mode nested` | Real banner marking and removal, or stored sculk, vibration and bee positions across two shifts and a restart |
 | Singleplayer | `--mode revive-keep` or `--mode revive-drop` | Interrupt only the test process after a respawn and check the surviving inventory or dropped items |
 | Singleplayer | `--mode eyes` or `--mode progression` | Survival throws from three altitudes or collecting lava, making obsidian, inserting twelve Eyes into a generated ring and entering the End after reopening |
@@ -345,6 +346,7 @@ Use a new output directory for each additional scenario. For the optional damage
 | Multiplayer | `--scenario gravity` | Five players on a tight layout, a real Survival floor, restart and shared edit |
 | Multiplayer | `--scenario lighting`, `portals` or `redirects` | Live overhead edits, dimension travel or command ownership |
 | Multiplayer | `--scenario sleep` | Sleep percentages with a player in a different interval, a bed changing frames and wake-up positions |
+| Multiplayer | `--scenario spectators` | Three clients, a watched ascent and descent beyond 64 bits, a deliberate exit and a joint Nether return to a different occupied interval |
 | Multiplayer | `--scenario portal-stack`, `portal-boat` or `portal-empty` | Stacked portal choices, a shared vehicle and a newly created exit |
 | Multiplayer | `--scenario power-anchors` | Opposite one MiB origins, local tracking and death-marker isolation over loopback with a full restart |
 | Multiplayer | `--scenario wide-anchors` or `--scenario far-terrain` | Separate huge signed positions, death and recovery, or the owner-specific far view |

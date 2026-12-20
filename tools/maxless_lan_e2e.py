@@ -72,6 +72,8 @@ class Report:
             "transport": "127.0.0.1",
             "players": STACK
             if args.scenario == "gravity"
+            else TOWER[:3]
+            if args.scenario == "spectators"
             else TOWER
             if args.scenario == "tower"
             else NAMES[:1]
@@ -386,7 +388,10 @@ def launch(report, run, port=None, peer_index=1):
             "--headless"
             if args.scenario == "tower"
             or (
-                (args.scenario in ("lighting", "sleep") or args.scenario.startswith("portal-"))
+                (
+                    args.scenario in ("lighting", "sleep", "spectators")
+                    or args.scenario.startswith("portal-")
+                )
                 and args.no_screenshots
             )
             or (args.scenario == "gravity" and (port is not None or args.no_screenshots))
@@ -410,6 +415,7 @@ def launch(report, run, port=None, peer_index=1):
                 if args.scenario in (
                     "lighting",
                     "sleep",
+                    "spectators",
                     "visibility",
                     "far-terrain",
                 ) or args.scenario.startswith("portal-"):
@@ -857,6 +863,129 @@ def portal_travel(report):
         peer.call("wait", 12)
         peer.capture("after-credits")
         report.data["stages"]["end-credits"] = "passed"
+
+
+def spectators(report):
+    """Follow a player through both faces and a private Overworld return."""
+    base = -(1 << 66)
+    seconds = report.args.timeout
+
+    def send(game, text, ticks=9):
+        game.command(text)
+        game.call("wait", ticks)
+
+    def arrive(game, dim, goal=None):
+        def loaded(row):
+            check(row["screen"] not in ("title", "disconnected"), "Lost a spectating client")
+            return (
+                row["dimension"] == "minecraft:" + dim
+                and row["screen"] == "playing"
+                and row["chunks"]
+                and not row["terrain_loading"]
+                and row["position"] is not None
+                and (
+                    goal is None
+                    or (row["global_y"] is not None and abs(Decimal(row["global_y"]) - goal) <= EPS)
+                )
+            )
+
+        row = wait_for(dim, game.read_position, loaded, seconds)
+        report.record("arrived", player=game.name, **row)
+        return row
+
+    def sample():
+        guests = host.call("lan", "status")["guests"]
+        out = {}
+        for game in (actor, watcher):
+            guest = next(g for g in guests if g["name"] == game.name)
+            out[game.name] = {
+                k: guest.get(k)
+                for k in ("position", "origin_y", "global_y", "game_mode", "tracked")
+            }
+        out["camera"] = watcher.call("status")["player"].get("spectating")
+        return out
+
+    def followed(label):
+        state = sample()
+        a, b = (state[g.name] for g in (actor, watcher))
+        report.record(label, **state)
+        check(a["origin_y"] == b["origin_y"], "Spectator and actor in different windows")
+        check(
+            all(abs(x - y) < 0.1 for x, y in zip(a["position"], b["position"])),
+            "Spectator stopped following the actor",
+        )
+        camera = state["camera"]
+        check(camera and camera.get("position"), "Client lost the tracked camera")
+        check(
+            all(abs(x - y) < 0.1 for x, y in zip(a["position"], camera["position"])),
+            "Client view does not follow the tracked player",
+        )
+        return state
+
+    with connected(report, "first") as (host, actor, watcher):
+        for g in (host, actor, watcher):
+            send(g, "gamemode spectator")
+        for rule in (
+            "gamerule fall_damage false",
+            "difficulty peaceful",
+            "gamerule random_tick_speed 0",
+        ):
+            send(host, rule)
+        send(host, "tp @s 0.5 100 0.5", 22)
+        for i, g in enumerate((actor, watcher)):
+            send(g, f"tp @s {i * 3}.5 {base + 110} 0.5", 26)
+            arrive(g, "overworld", base + 110)
+        send(actor, f"fill -4 {base + 110} -4 4 {base + 265} 4 air")
+        for y in [109, 266]:
+            send(actor, f"fill -4 {base + y} -4 4 {base + y} 4 stone")
+        send(actor, f"setblock 0 {base + 209} 0 stone")
+        send(actor, f"tp @s 0.5 {base + 210} 0.5", 16)
+        send(actor, "gamemode survival", 18)
+        before = arrive(actor, "overworld", base + 210)
+        check(int(before["origin_y"]) == base, "Unexpected initial phase")
+        send(watcher, f"spectate {actor.name}", 28)
+        initial = followed("watching")
+        send(actor, "effect give @s minecraft:levitation 20 13 true", 75)
+        send(actor, f"setblock 0 {base + 209} 0 air", 28)
+        top = followed("risen")
+        check(Decimal(top[actor.name]["global_y"]) > base + 261, "Actor did not rise")
+        check(int(top[actor.name]["origin_y"]) != base, "No upward crossing")
+        send(actor, "effect clear @s", 90)
+        arrive(actor, "overworld", base + 110)
+        actor.call("wait", 20)
+        bottom = followed("fallen")
+        check(
+            int(bottom[actor.name]["origin_y"]) < int(top[actor.name]["origin_y"]),
+            "No downward crossing",
+        )
+        check(
+            initial["camera"]["id"] == top["camera"]["id"] == bottom["camera"]["id"],
+            "A different target acquired the camera",
+        )
+        send(watcher, "tp @s 1.5 1124 0.5", 28)
+        arrive(watcher, "overworld", 1124)
+        check(sample()["camera"] is None, "Direct jump left the camera attached")
+        send(watcher, "fill -4 1123 -4 4 1123 4 stone")
+        send(watcher, "setblock 3 1124 0 gold_block")
+        report.data["stages"]["watch"] = "passed"
+        send(actor, "gamemode spectator")
+        for i, g in enumerate((actor, watcher)):
+            send(g, f"execute in minecraft:the_nether run tp @s {i * 3}.5 150 0.5", 28)
+            arrive(g, "the_nether")
+        send(actor, "fill -4 149 -4 4 149 4 stone")
+        send(actor, "gamemode creative")
+        send(watcher, f"spectate {actor.name}", 28)
+        followed("watching-nether")
+        send(actor, "execute in minecraft:overworld run tp @s 0.5 1124 0.5", 35)
+        a = arrive(actor, "overworld", 1124)
+        b = arrive(watcher, "overworld", 1124)
+        for client, row in [(actor, a), (watcher, b)]:
+            marker = client.call("block", 3, 1124 - int(row["origin_y"]), 0)
+            check(marker["block"] == "minecraft:gold_block", "Lost the return marker")
+        check(int(a["origin_y"]) == int(b["origin_y"]) != 0, "Wrong private return slot")
+        check(sample()["camera"] is None, "Camera should release after a dimension change")
+        arrive(host, "overworld", 100)
+        report.data["stages"]["watch-return"] = "passed"
 
 
 def sleep_across_windows(report):
@@ -1790,6 +1919,8 @@ def exercise(report):
         return gravity(report)
     if chosen == "tower":
         return tower(report)
+    if chosen == "spectators":
+        return spectators(report)
     if chosen == "sleep":
         return sleep_across_windows(report)
     if chosen == "lighting":
@@ -1867,6 +1998,7 @@ def main():
             "portal-empty",
             "lighting",
             "sleep",
+            "spectators",
             "tower",
             "gravity",
             "stability",

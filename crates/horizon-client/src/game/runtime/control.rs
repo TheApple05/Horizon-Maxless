@@ -2130,6 +2130,14 @@ impl Game<'_> {
                 "food": p.health.food.food,
             });
             self.add_maxless_coordinates(&mut player, p.position.y);
+            if let Some(id) = self.remote_camera_id() {
+                // Report a live tracked entity only. A stale retained view
+                // can make a dropped spectator camera look attached.
+                player["spectating"] = json!({
+                    "id": id,
+                    "position": self.camera_entities().view(id).map(|v| v.position),
+                });
+            }
             player
         });
         let target = self.pick().map(|hit| {
