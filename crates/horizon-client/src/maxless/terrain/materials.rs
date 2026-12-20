@@ -192,10 +192,10 @@ mod registry_tests {
     use super::*;
 
     #[test]
-    #[ignore = "requires HORIZON_MAXLESS_TEST_RESOURCES pointing at prepared game assets"]
+    #[ignore = "daily"]
     fn generated_palette_transmits_exactly_the_native_skylight_edges() {
         let root = std::path::PathBuf::from(
-            std::env::var_os("HORIZON_MAXLESS_TEST_RESOURCES").expect("prepared game assets"),
+            std::env::var_os("HORIZON_TEST_RESOURCES").expect("prepared game assets"),
         );
         let registry = horizon_world::level::data::load_registry(&root).unwrap();
         let facts = crate::blocks::BlockFacts::load(&root, &registry).unwrap();
