@@ -145,7 +145,8 @@ fn maxless_water_and_lava_resume_at_both_edges_after_a_window_save() {
             game.pack.context.light.clone(),
         )
         .unwrap();
-        let save = SaveDir::with_backend(window.auxiliary_dir(dir.path()), SHAPE, Arc::new(store));
+        let mut save =
+            SaveDir::with_backend(window.auxiliary_dir(dir.path()), SHAPE, Arc::new(store));
         save.enable_trusted_fluid_load();
         save.tables
             .get_or_init(|| Arc::new(horizon_client::save::SaveTables::new(&game.pack.assets)));
