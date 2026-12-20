@@ -93,6 +93,90 @@ fn checksum(id: i64, prefix: &[u8]) -> u32 {
     crc.finalize()
 }
 
+// Let H = 2^(8*INLINE_BYTES - 1). A v6 origin was inside [-H,H), but
+// its first physical page could start at -H-64, and overhead probes could
+// reach H. Both extensions are shorter than a 65,536-block interval. Only
+// these two signed prefixes can therefore need a new return hash.
+const LEGACY_BITS: u64 = (crate::maxless::compact::INLINE_BYTES * 8 - 1) as u64;
+
+fn legacy_edges() -> &'static [Vec<u8>; 2] {
+    use std::sync::LazyLock;
+    static KEYS: LazyLock<[Vec<u8>; 2]> = LazyLock::new(|| {
+        let h = BigInt::from(1u8) << (LEGACY_BITS as usize - SUFFIX * 8);
+        [h.to_signed_bytes_be(), (-h - 1i32).to_signed_bytes_be()]
+    });
+    &KEYS
+}
+
+/// A one-time, bounded-per-row check before advancing a v6 schema. A
+/// damaged prefix must not make an old backup unreadable to its old build.
+/// No slab payloads are read or rewritten here.
+pub(super) fn verify_legacy(db: &Connection) -> Result<()> {
+    let largest = crate::maxless::compact::INLINE_BYTES + 1 - SUFFIX;
+    let mut query = db.prepare(
+        "SELECT id,CASE WHEN length(prefix) BETWEEN ?1 AND ?2 THEN prefix END,crc FROM prefixes",
+    )?;
+    let mut rows = query.query(params![(INLINE + 1 - SUFFIX) as i64, largest as i64])?;
+    while let Some(row) = rows.next()? {
+        let id = row.get::<_, i64>(0)?;
+        let key = row.get_ref(1)?.as_blob()?;
+        let crc = row.get::<_, u32>(2)?;
+        if id <= 0 || crc != checksum(id, key) {
+            return Err("Invalid Maxless altitude prefix during upgrade".into());
+        }
+        signed_value(key)?;
+        if key.len() == largest && !legacy_edges().iter().any(|edge| edge == key) {
+            return Err("Maxless v6 prefix outside the supported address range".into());
+        }
+    }
+    Ok(())
+}
+
+/// Some early v7 upgrades added the lookup column but missed v6 page
+/// padding. Two indexed probes cover these rows even on a return from a
+/// different altitude. A read-only view must never perform a repair.
+pub(super) fn missing_legacy_digest(db: &Connection) -> Result<bool> {
+    let mut query =
+        db.prepare("SELECT EXISTS(SELECT 1 FROM prefixes WHERE prefix=?1 AND digest IS NULL)")?;
+    for key in legacy_edges() {
+        if query.query_row([key], |r| r.get::<_, bool>(0))? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Run inside the writer's upgrade transaction. Reconstruct only absent
+/// derived metadata, never overwrite a mismatched digest or repair a CRC.
+pub(super) fn backfill_legacy(tx: &rusqlite::Transaction<'_>) -> Result<()> {
+    for key in legacy_edges() {
+        let row = tx
+            .query_row(
+                "SELECT id,crc FROM prefixes WHERE prefix=?1 AND digest IS NULL",
+                [key],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, u32>(1)?)),
+            )
+            .optional()?;
+        let Some((id, crc)) = row else {
+            // Also verify any companion row from a partial, older upgrade.
+            find(tx, key)?;
+            continue;
+        };
+        if id <= 0 || crc != checksum(id, key) {
+            return Err("Invalid Maxless altitude prefix during upgrade".into());
+        }
+        let digest = Prefix::digest(key).ok_or("Expected a wide Maxless padding address")?;
+        let changed = tx.execute(
+            "UPDATE prefixes SET digest=?1 WHERE id=?2 AND digest IS NULL",
+            params![digest, id],
+        )?;
+        if changed != 1 || find(tx, key)? != Some(id) {
+            return Err("Missing Maxless padding address during upgrade".into());
+        }
+    }
+    Ok(())
+}
+
 fn find(db: &Connection, prefix: &[u8]) -> Result<Option<i64>> {
     let row = db
         .prepare_cached("SELECT id, crc, digest FROM prefixes WHERE prefix=?1")?

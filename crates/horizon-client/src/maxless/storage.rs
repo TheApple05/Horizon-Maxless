@@ -183,23 +183,24 @@ fn verify_lookup(db: &Connection) -> Result<()> {
 
 /// Only opening the first live writer may upgrade a compatible v6 world.
 /// Probes, world lists, failed identity matches and damaged files stay read-only.
-/// v6 never stored a prefix long enough to require a compact return.
 fn prepare_writer(db: &mut Connection, seed: i64, window: &Window) -> Result<()> {
     let version = |db: &Connection| db.query_row("PRAGMA user_version", [], |r| r.get::<_, i32>(0));
-    if version(db)? == FORMAT {
+    if version(db)? == FORMAT && !address::missing_legacy_digest(db)? {
         return Ok(());
     }
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     verify_identity(&tx, seed, window)?;
     match version(&tx)? {
         6 => {
+            address::verify_legacy(&tx)?;
             tx.execute_batch(ADD_LOOKUP)?;
-            verify_lookup(&tx)?;
             tx.pragma_update(None, "user_version", FORMAT)?;
         }
-        FORMAT => verify_lookup(&tx)?,
+        FORMAT => (),
         _ => return Err("Maxless store changed during open".into()),
     }
+    verify_lookup(&tx)?;
+    address::backfill_legacy(&tx)?;
     tx.commit()?;
     Ok(())
 }

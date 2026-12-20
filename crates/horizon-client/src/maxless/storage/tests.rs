@@ -115,6 +115,93 @@ fn a_v6_writer_upgrades_once_and_keeps_its_original_page_checksums() {
     }
 }
 
+fn downgrade_with_old_padding(dir: &TempDir) -> (Connection, [BigInt; 2]) {
+    let h = BigInt::from(1u8) << (4090 * 8 - 1usize);
+    let exterior = [h.clone(), -&h - 64i32];
+    let db = connect(&dir.path().join(DIRECTORY).join(FILE)).unwrap();
+    // One address is the last physical page before the lower limit.
+    // The other belongs to a probe above the last legal v6 block.
+    for origin in [&h + 192i32, -&h + 192i32] {
+        drop(open(dir, origin));
+    }
+    db.execute_batch("DROP INDEX returns_by_digest; ALTER TABLE prefixes DROP COLUMN digest; PRAGMA user_version=6;").unwrap();
+    let n: i64 = db
+        .query_row(
+            "SELECT count(*) FROM prefixes WHERE length(prefix)=4089",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(n, 2);
+    (db, exterior)
+}
+
+#[test]
+fn maxless_v6_padding_gets_valid_returns_before_crossing_both_limits() {
+    use crate::maxless::compact::Prefix;
+    for old_v7 in [false, true] {
+        let dir = create();
+        let (db, exterior) = downgrade_with_old_padding(&dir);
+        if old_v7 {
+            db.execute_batch(ADD_LOOKUP).unwrap();
+            db.pragma_update(None, "user_version", FORMAT).unwrap();
+        }
+        let first = BigInt::ZERO;
+        Store::verify_world(dir.path(), 0, &test_window(first.clone())).unwrap();
+        let store = open(&dir, first);
+        for y in &exterior {
+            let token = Prefix::for_block(y).unwrap();
+            assert_eq!(&store.return_block(&token).unwrap(), y);
+            drop(open(&dir, y.clone()));
+        }
+        let n: i64 = db
+            .query_row(
+                "SELECT count(*) FROM prefixes WHERE digest IS NOT NULL",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 2);
+    }
+}
+
+#[test]
+fn maxless_corrupt_v6_prefixes_cannot_advance_the_schema() {
+    let dir = create();
+    let (db, exterior) = downgrade_with_old_padding(&dir);
+    let padding = (&exterior[1] >> 16usize).to_signed_bytes_be();
+    let inside = ((&exterior[1] + 64i32) >> 16usize).to_signed_bytes_be();
+    for key in [padding, inside] {
+        assert_eq!(
+            db.execute(
+                "UPDATE prefixes SET crc=(crc+1)%4294967296 WHERE prefix=?1",
+                [&key]
+            )
+            .unwrap(),
+            1
+        );
+        assert!(Store::with_generator(dir.path(), BigInt::ZERO, empty_column).is_err());
+        let version: i32 = db
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 6);
+        assert!(db.prepare("SELECT digest FROM prefixes").is_err());
+        let indexes: i64 = db
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE name='returns_by_digest'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(indexes, 0);
+        db.execute(
+            "UPDATE prefixes SET crc=(crc+4294967295)%4294967296 WHERE prefix=?1",
+            [&key],
+        )
+        .unwrap();
+    }
+}
+
 #[test]
 fn compact_returns_cover_both_sides_of_a_page_and_fail_closed_on_corruption() {
     use crate::maxless::compact::Prefix;
