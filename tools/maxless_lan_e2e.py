@@ -12,18 +12,21 @@ nearby restart check, but the process exits nonzero.
 """
 
 import argparse
+import itertools
 import json
+import math
 import os
 import re
 import subprocess
 import sys
 import tempfile
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from decimal import Decimal, getcontext
 from pathlib import Path
 
 NAMES = ("MaxlessHost", "MaxlessPeer")
+TOWER = (*NAMES, "MaxlessNorth", "MaxlessSouth")
 NEAR = ("210.25", "210.25")
 FAR = ("18446744073709551616.125", "-18446744073709551616.125")
 HEIGHT = 2**64
@@ -64,7 +67,7 @@ class Report:
             "seed": args.seed,
             "render_distance": args.distance,
             "transport": "127.0.0.1",
-            "players": NAMES,
+            "players": TOWER if args.scenario == "tower" else NAMES,
             "result": "running",
             "stages": {},
             "observations": [],
@@ -140,7 +143,7 @@ def isolated_environment(home):
 class Client:
     def __init__(self, report, index, run, endpoint):
         self.report, self.args = report, report.args
-        self.name, self.x = NAMES[index], (0.5, 3.5)[index]
+        self.name, self.x = TOWER[index], 0.5 + 3 * index
         self.label = f"{run}-{self.name}"
         self.game = self.args.out / self.name / "game"
         self.game.mkdir(parents=True, exist_ok=True)
@@ -306,19 +309,23 @@ class Client:
 
 
 @contextmanager
-def launch(report, run, port=None):
+def launch(report, run, port=None, peer_index=1):
     args = report.args
     # TCP control capability files live outside the artifacts and are erased
     # even when Horizon crashes before it can remove its own endpoint.
     with tempfile.TemporaryDirectory(prefix="maxless-ctl-") as private:
-        game = Client(report, int(port is not None), run, Path(private) / "control.json")
+        game = Client(
+            report, peer_index if port is not None else 0, run, Path(private) / "control.json"
+        )
         cmd = [
             args.client,
             "--game-dir",
             game.game,
             "--resources",
             args.resources,
-            "--headless" if args.scenario == "lighting" and args.no_screenshots else "--offscreen",
+            "--headless"
+            if args.scenario == "tower" or (args.scenario == "lighting" and args.no_screenshots)
+            else "--offscreen",
             "--no-pause",
             "--width",
             "960",
@@ -394,7 +401,12 @@ def connected(report, run):
     with launch(report, run) as host:
         port = host.call("lan", "open", 0, "commands")["port"]
         check(isinstance(port, int) and 0 < port < 65536, "Invalid loopback port")
-        with launch(report, run, port) as peer:
+        with ExitStack() as stack:
+            players = 4 if report.args.scenario == "tower" else 2
+            peers = [
+                stack.enter_context(launch(report, run, port, index)) for index in range(1, players)
+            ]
+            names = {peer.name for peer in peers}
 
             def roster():
                 lan = host.call("lan", "status")
@@ -410,19 +422,19 @@ def connected(report, run):
             guests = wait_for(
                 "guest login",
                 roster,
-                lambda rows: any(
-                    g["name"] == peer.name and g["placed"] and g["loaded"] for g in rows
+                lambda rows: names.issubset(
+                    {g["name"] for g in rows if g["placed"] and g["loaded"]}
                 ),
                 report.args.timeout,
             )
             report.record("roster", run=run, port=port, guests=guests)
-            yield host, peer
+            yield (host, *peers)
         # Stop the external client first. Keep the host alive for its final
         # player-data write before taking the integrated server down.
         wait_for(
             "guest logout",
             roster,
-            lambda rows: all(g["name"] != peer.name for g in rows),
+            lambda rows: all(g["name"] not in names for g in rows),
             report.args.timeout,
         )
         host.call("save", timeout=120)
@@ -835,8 +847,74 @@ def lighting(report):
         report.stage("returned-sun", pair, lambda: sample(pair, "reloaded", "f"))
 
 
+def tower(report):
+    """Four native clients occupy disjoint, constrained and shared frames."""
+    base = 2**66
+    far = (2**65, -(2**66), 2**127, -(2**145))
+    heights = tuple(f"{y}.125" for y in far)
+    sites = tuple(zip(far, ("gold_block", "lapis_block", "iron_block", "diamond_block")))
+
+    def verify(pair, targets, step, guaranteed=0):
+        states = positions(pair, step, targets)
+        origins = [int(row["origin_y"]) for row in states]
+        width = report.args.window_height
+        low = 128 - width // 2
+        margin = min(
+            min(y - origin - low, origin + low + width - 1 - y)
+            for y, origin in zip((math.floor(Decimal(t)) for t in targets), origins)
+        )
+        unique = sorted(set(origins))
+        check(all(b - a >= width for a, b in itertools.pairwise(unique)), "writers overlap")
+        check(margin >= guaranteed, f"minimum margin {margin} below {guaranteed}")
+        report.record(step + "-coverage", windows=len(unique), minimum_margin=margin)
+        return len(unique)
+
+    with connected(report, "first") as pair:
+        for game in pair:
+            game.command("gamemode spectator")
+            wait_for(
+                game.name + " spectator",
+                lambda game=game: game.call("state").get("gamemode"),
+                lambda mode: mode == "spectator",
+                game.args.timeout,
+            )
+        travel(pair, heights, "distant")
+        check(verify(pair, heights, "independent") == 4, "four windows expected")
+        for game, (y, block) in zip(pair, sites):
+            game.write(y, block)
+        markers(pair, sites)
+        pair[0].call("save", timeout=120)
+        report.data["stages"]["four-writers"] = "passed"
+    with connected(report, "restart") as pair:
+        check(verify(pair, heights, "after-restart") == 4, "missing independent window")
+        markers(pair, sites)
+        report.data["stages"]["four-restarts"] = "passed"
+        # Tight example for the 640-block layout. A legal cover exists with
+        # 64 blocks on each side of every player, but 65 is impossible.
+        crowded = tuple(str(base + dy) for dy in (-192, -128, 0, 256))
+        travel(pair, crowded, "constrained")
+        verify(pair, crowded, "tower", 64 if report.args.window_height == 640 else 0)
+        for game, target, (_, block) in zip(pair, crowded, sites):
+            game.write(int(target), block)
+        markers(pair, [(int(y), b) for y, (_, b) in zip(crowded, sites)])
+        report.data["stages"]["constrained-edits"] = "passed"
+        same = tuple(str(base + 90 + i) for i in range(4))
+        travel(pair, same, "reunited")
+        check(verify(pair, same, "single-owner") == 1, "expected one shared writer")
+        for i, game in enumerate(pair):
+            block = sites[i][1]
+            game.write(base + 91, block)
+            markers(pair, [(base + 91, block)] * 4)
+        report.data["stages"]["shared-edits"] = "passed"
+        travel(pair, heights, "return-to-markers")
+        markers(pair, sites)
+        report.data["stages"]["slot-reuse"] = "passed"
+
+
 def exercise(report):
     chosen = report.args.scenario
+    if chosen == "tower":
+        return tower(report)
     if chosen == "lighting":
         return lighting(report)
     if chosen == "portals":
@@ -898,14 +976,15 @@ def main():
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument(
         "--scenario",
-        choices=("all", "nearby", "split", "portals", "lighting"),
+        choices=("all", "nearby", "split", "portals", "lighting", "tower"),
         default="all",
         help="nearby checks joint flight, split checks distant edits and reunion. "
         "Portals pins one player at spawn during a second player's Nether and End trips. "
-        "Lighting tests a roof in a separate vertical frame.",
+        "Lighting tests a roof in a separate vertical frame. Tower runs four headless players.",
     )
     parser.add_argument("--seed", type=int, default=671233)
     parser.add_argument("--distance", type=int, default=3)
+    parser.add_argument("--window-height", type=int, choices=(384, 640), default=384)
     parser.add_argument("--timeout", type=int, default=60, help="seconds per observation")
     parser.add_argument("--startup-timeout", type=int, default=480)
     parser.add_argument("--no-screenshots", action="store_true")

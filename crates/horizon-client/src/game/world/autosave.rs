@@ -79,7 +79,8 @@ impl Game<'_> {
         let mut saved = Vec::new();
         {
             let (guests, mut provenance) = host.hub.provenance_parts();
-            for guest in guests.iter() {
+            for i in 0..guests.len() {
+                let guest = &guests[i];
                 if !connections.contains(&guest.conn)
                     || !guest.placed
                     || guest.released
@@ -89,13 +90,20 @@ impl Game<'_> {
                 {
                     continue;
                 }
-                playerdata::save_now_disk(guest, &self.world_root, provenance.is_some())?;
-                if let Some(observer) = provenance.as_deref_mut() {
+                // A census can assign missing stack IDs. The very same IDs
+                // must reach disk before publishing the inventory seal.
+                let held = provenance.as_deref_mut().map(|observer| {
                     let max_stack = |stack: &ItemStack| stack.max_stack_size(world_items!(self));
                     let mut view = observer.census_view(&max_stack);
-                    view.player(guest, true, false);
-                    view.saved_vehicle(guest);
-                    let held = view.finish();
+                    guests.update(i, |guest| {
+                        view.player(guest, true, false);
+                        view.saved_vehicle(guest);
+                    });
+                    view.finish()
+                });
+                let guest = &guests[i];
+                playerdata::save_now_disk(guest, &self.world_root, provenance.is_some())?;
+                if let (Some(observer), Some(held)) = (provenance.as_deref_mut(), held) {
                     observer.census(now, Pass::Save, Place::Player(guest.uuid), &held);
                 }
                 saved.push((guest.uuid, guest.name.clone()));
