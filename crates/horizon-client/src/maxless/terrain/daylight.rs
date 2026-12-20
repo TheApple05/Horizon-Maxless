@@ -82,6 +82,45 @@ impl FarSky {
     }
 }
 
+/// Optional join data for the renderer. The server's movement limits and
+/// chunk contents remain authoritative. Reproject only on a window change.
+pub struct CeilingSky {
+    height: BigInt,
+    spacing: i32,
+    top: i32,
+}
+
+impl CeilingSky {
+    pub fn from_hint(data: &[u8], origin: &BigInt, spacing: u16) -> Option<Self> {
+        if !horizon_protocol::packets::custom_payload::valid_maxless_ceiling(data)
+            || !(128..=4096).contains(&spacing)
+        {
+            return None;
+        }
+        let mut sky = Self {
+            height: BigInt::from_bytes_be(Sign::Plus, data),
+            spacing: i32::from(spacing),
+            top: MAX,
+        };
+        sky.project(origin);
+        Some(sky)
+    }
+
+    pub fn project(&mut self, origin: &BigInt) {
+        let ceiling =
+            super::super::local_bound(&self.height, origin).unwrap_or(if &self.height < origin {
+                -1_000_000
+            } else {
+                1_000_000
+            });
+        self.top = FarSky::new(origin, mainland_zero(origin), self.spacing, ceiling).top;
+    }
+
+    pub fn visibility(&self, local: f64) -> f32 {
+        ((f64::from(self.top) + 16.0 - local) / 16.0).clamp(0.0, 1.0) as f32
+    }
+}
+
 impl Daylight {
     pub(super) fn new(
         seed: i64,

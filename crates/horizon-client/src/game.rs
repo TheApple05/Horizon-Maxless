@@ -9014,10 +9014,8 @@ impl Game<'_> {
             sky.sky_light_factor = 1.0;
             sky.lightning_flash = true;
         }
-        if !self.shows_panorama()
-            && let Some(origin) = self.remote_y_origin()
-        {
-            let sun = horizon_client::maxless::sky_visibility(origin, camera.y);
+        if !self.shows_panorama() && self.remote_y_origin().is_some() {
+            let sun = self.maxless_sky_visibility(camera.y);
             let (height, fade) = self
                 .world
                 .vertical_climate

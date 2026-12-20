@@ -9,7 +9,8 @@ use crate::{
 };
 use horizon_core::geometry::Vec3;
 use horizon_protocol::packets::custom_payload::{
-    CustomPayload, MAXLESS_DEATH_CHANNEL, MAXLESS_ORIGIN_CHANNEL, MAXLESS_REJECT_USE_CHANNEL,
+    CustomPayload, MAXLESS_CEILING_CHANNEL, MAXLESS_DEATH_CHANNEL, MAXLESS_ORIGIN_CHANNEL,
+    MAXLESS_REJECT_USE_CHANNEL,
 };
 
 mod death;
@@ -240,13 +241,13 @@ impl Hub {
     }
 
     /// Announce an already-entered overworld without invalidating its chunks.
-    pub fn maxless_origin(&self, i: usize, origin: &BigInt, spacing: u32) {
+    pub fn maxless_origin(&self, i: usize, origin: &BigInt, settings: &crate::maxless::Settings) {
         let g = &self.guests[i];
         if !g.receives_packets() || !negotiated(g) {
             return;
         }
         let join = encode(
-            Change::Join(spacing as u16),
+            Change::Join(settings.spacing as u16),
             g.teleport_counter,
             origin,
             None,
@@ -261,7 +262,21 @@ impl Hub {
                 .into_iter()
                 .flat_map(|data| packets(MAXLESS_DEATH_CHANNEL, data)),
         );
-        send_frames(g, parts);
+        // The private death record, when present, must immediately follow
+        // its join. A roof is a separate optional hint sent after that pair.
+        let ceiling = settings
+            .ceiling
+            .as_ref()
+            .filter(|_| {
+                raw_payloads::negotiated(g.sender.payload_transport(), MAXLESS_CEILING_CHANNEL)
+            })
+            .map(|y| {
+                C::CustomPayload(CustomPayload {
+                    channel: MAXLESS_CEILING_CHANNEL.into(),
+                    data: y.to_bytes_be().1,
+                })
+            });
+        send_frames(g, parts.chain(ceiling));
     }
 
     /// Sent before waiting on storage. This marker names the current
@@ -497,6 +512,47 @@ pub(super) mod tests {
         assert!(!hub.guests[0].can_receive_maxless_lod(slot, &origin));
     }
 
+    fn settings() -> crate::maxless::Settings {
+        crate::maxless::Settings {
+            spacing: 513,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn only_a_negotiated_bounded_join_announces_the_exact_ceiling() {
+        let (mut hub, _rx) = hub_with_a_guest();
+        let (origin, ceiling) = (BigInt::ZERO, (BigInt::from(1u8) << 207usize) + 137i32);
+        let bounded = crate::maxless::Settings {
+            ceiling: Some(ceiling.clone()),
+            ..settings()
+        };
+        let old = peer(&mut hub, 0, &[MAXLESS_ORIGIN_CHANNEL]);
+        hub.maxless_origin(0, &origin, &bounded);
+        assert!(matches!(next(&old), C::CustomPayload(p) if p.channel == MAXLESS_ORIGIN_CHANNEL));
+        assert!(old.try_recv().is_err());
+        let viewer = peer(
+            &mut hub,
+            0,
+            &[MAXLESS_ORIGIN_CHANNEL, MAXLESS_CEILING_CHANNEL],
+        );
+        hub.maxless_origin(0, &origin, &settings());
+        assert!(
+            matches!(next(&viewer), C::CustomPayload(p) if p.channel == MAXLESS_ORIGIN_CHANNEL)
+        );
+        assert!(viewer.try_recv().is_err());
+        hub.maxless_origin(0, &origin, &bounded);
+        assert!(
+            matches!(next(&viewer), C::CustomPayload(p) if p.channel == MAXLESS_ORIGIN_CHANNEL)
+        );
+        let C::CustomPayload(p) = next(&viewer) else {
+            panic!("missing roof")
+        };
+        assert_eq!(p.channel, MAXLESS_CEILING_CHANNEL);
+        assert_eq!(p.data, ceiling.to_bytes_be().1);
+        assert!(viewer.try_recv().is_err());
+    }
+
     #[test]
     fn distant_death_is_sent_only_to_its_owner_with_both_channels_negotiated() {
         let (mut hub, _rx) = hub_with_a_guest();
@@ -515,15 +571,15 @@ pub(super) mod tests {
         let observer = peer(&mut hub, 1, &both);
         assert!(hub.spawn_info(0, 0, 63).last_death.is_none());
         let missing_origin = peer(&mut hub, 0, &[MAXLESS_DEATH_CHANNEL]);
-        hub.maxless_origin(0, &BigInt::ZERO, 513);
+        hub.maxless_origin(0, &BigInt::ZERO, &settings());
         assert!(missing_origin.try_recv().is_err());
         let old = peer(&mut hub, 0, &[MAXLESS_ORIGIN_CHANNEL]);
-        hub.maxless_origin(0, &BigInt::ZERO, 513);
+        hub.maxless_origin(0, &BigInt::ZERO, &settings());
         assert!(matches!(next(&old), C::CustomPayload(p) if p.channel == MAXLESS_ORIGIN_CHANNEL));
         assert!(old.try_recv().is_err());
 
         let owner = peer(&mut hub, 0, &both);
-        hub.maxless_origin(0, &BigInt::ZERO, 513);
+        hub.maxless_origin(0, &BigInt::ZERO, &settings());
         assert!(matches!(next(&owner), C::CustomPayload(p) if p.channel == MAXLESS_ORIGIN_CHANNEL));
         let C::CustomPayload(marker) = next(&owner) else {
             panic!("expected private marker");
@@ -539,7 +595,7 @@ pub(super) mod tests {
         );
         assert!(owner.try_recv().is_err());
         assert!(observer.try_recv().is_err());
-        hub.maxless_origin(1, &BigInt::ZERO, 513);
+        hub.maxless_origin(1, &BigInt::ZERO, &settings());
         assert!(
             matches!(next(&observer), C::CustomPayload(p) if p.channel == MAXLESS_ORIGIN_CHANNEL)
         );
@@ -556,7 +612,7 @@ pub(super) mod tests {
                 g.last_death = Some((dimension.into(), [1, 100, -3]));
             });
             assert!(hub.spawn_info(0, 0, 63).last_death.is_some());
-            hub.maxless_origin(0, &BigInt::ZERO, 513);
+            hub.maxless_origin(0, &BigInt::ZERO, &settings());
             assert!(
                 matches!(next(&owner), C::CustomPayload(p) if p.channel == MAXLESS_ORIGIN_CHANNEL)
             );
@@ -578,7 +634,7 @@ pub(super) mod tests {
             g.sent_chunks.insert((0, 0));
             g.position = [0.5, 230.125, 0.5];
         });
-        hub.maxless_origin(0, &BigInt::from(1u128 << 64), 513);
+        hub.maxless_origin(0, &BigInt::from(1u128 << 64), &settings());
         let C::CustomPayload(join) = next(&rx) else {
             panic!("no origin")
         };
@@ -660,7 +716,7 @@ pub(super) mod tests {
         hub.guests.update(0, |g| {
             g.sent_chunks.insert((-2, 3));
         });
-        hub.maxless_origin(0, &BigInt::ZERO, 513);
+        hub.maxless_origin(0, &BigInt::ZERO, &settings());
         hub.maxless_shift(0, [0.5, 72.0, 0.5], &(-128).into(), None);
         assert!(matches!(next(&rx), C::ForgetLevelChunk(p) if p.pos == [-2, 3]));
         assert!(matches!(next(&rx), C::PlayerPosition(p) if p.relatives == 0));
@@ -745,7 +801,7 @@ pub(super) mod tests {
             *bytes.last_mut().unwrap() &= 0xf0;
             let y = BigInt::from_signed_bytes_be(&bytes);
             for origin in [y.clone(), -y] {
-                hub.maxless_origin(0, &origin, 513);
+                hub.maxless_origin(0, &origin, &settings());
                 let data = loop {
                     let C::CustomPayload(join) = next(&rx) else {
                         panic!("missing origin part");

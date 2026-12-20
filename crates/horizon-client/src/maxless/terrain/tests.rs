@@ -248,15 +248,16 @@ fn a_bedrock_roof_shades_distant_land_water_and_crowns_until_the_next_sky_opens(
     assert!(day.last().unwrap().spans.iter().any(|s| s.light == 0xf0));
     for (sealed, day) in sealed.iter().zip(&day) {
         assert_eq!(sealed.surface, day.surface);
-        assert_eq!(sealed.spans.len(), day.spans.len());
-        for (a, b) in sealed.spans.iter().zip(&day.spans) {
-            assert_eq!(
-                *a,
-                Span {
-                    light: a.light,
-                    ..*b
-                }
-            );
+        // Spans with the same state may coalesce after darkening.
+        let material = |column: &Column, y: i16| {
+            column
+                .spans
+                .iter()
+                .rev()
+                .find_map(|s| (s.min <= y && y < s.max).then_some((s.state, s.biome)))
+        };
+        for y in MIN as i16..=MAX as i16 {
+            assert_eq!(material(sealed, y), material(day, y));
         }
     }
 }
@@ -282,6 +283,27 @@ fn an_odd_spaced_ceiling_only_blocks_the_last_sky_even_after_wide_rebases() {
             [15, 15, 15, 14, 1, 0, 0]
         );
     }
+}
+
+#[test]
+fn maxless_camera_sky_fades_above_the_last_source_across_shifts_and_jumps() {
+    let anchor: BigInt = (BigInt::from(4095) << 207usize) + 2277;
+    let cap: BigInt = &anchor + 4095;
+    let mut hint = CeilingSky::from_hint(&cap.to_bytes_be().1, &BigInt::ZERO, 4095).unwrap();
+    assert_eq!(hint.visibility(110.0), 1.0);
+    for shift in [-128_i32, 0, 128] {
+        hint.project(&(&anchor - 5 + shift));
+        let y = f64::from(5 - shift);
+        assert_eq!(hint.visibility(y), 1.0);
+        assert_eq!(hint.visibility(y + 8.0), 0.5);
+        assert_eq!(hint.visibility(y + 16.0), 0.0);
+    }
+    hint.project(&(&anchor + 3979));
+    assert_eq!(hint.visibility(90.0), 0.0);
+    hint.project(&BigInt::ZERO);
+    assert_eq!(hint.visibility(110.0), 1.0);
+    let shut = CeilingSky::from_hint(&[128], &BigInt::ZERO, 4095).unwrap();
+    assert_eq!(shut.visibility(110.0), 0.0);
 }
 
 #[test]

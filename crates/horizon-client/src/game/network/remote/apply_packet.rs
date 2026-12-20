@@ -28,6 +28,12 @@ impl Game<'_> {
             }
             C::CustomPayload(p)
                 if p.channel
+                    == horizon_protocol::packets::custom_payload::MAXLESS_CEILING_CHANNEL =>
+            {
+                self.receive_maxless_ceiling(&p.data);
+            }
+            C::CustomPayload(p)
+                if p.channel
                     == horizon_protocol::packets::custom_payload::MAXLESS_REJECT_USE_CHANNEL =>
             {
                 self.receive_maxless_rejected_use(&p.data);

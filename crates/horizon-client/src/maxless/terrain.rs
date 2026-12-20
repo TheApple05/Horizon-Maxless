@@ -4,6 +4,7 @@
 mod canopy;
 mod caves;
 mod daylight;
+pub use daylight::CeilingSky;
 pub(crate) use daylight::FarSky;
 pub(super) use daylight::sky_grid;
 mod features;

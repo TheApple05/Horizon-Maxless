@@ -111,6 +111,13 @@ impl super::Remote {
         if self.maxless_origin != origin {
             self.debug_query.forget_target();
             self.maxless_item_prefixes = Default::default();
+            if let Some(position) = &origin {
+                if let Some(ceiling) = &mut self.maxless_ceiling {
+                    ceiling.project(position);
+                }
+            } else {
+                self.maxless_ceiling = None;
+            }
             self.maxless_origin = origin;
         }
     }
@@ -121,6 +128,35 @@ impl Game<'_> {
         let remote = self.remote.as_ref()?;
         let origin = remote.maxless_origin.as_ref()?;
         Some(Projection::cached(origin, &remote.maxless_item_prefixes))
+    }
+
+    /// The first ceiling announcement belongs to this Overworld session.
+    /// Repeated joins cannot move an existing roof.
+    pub(super) fn receive_maxless_ceiling(&mut self, data: &[u8]) {
+        if let Some(remote) = self.remote.as_mut()
+            && remote.logged_in
+            && remote.maxless_ceiling.is_none()
+            && let Some(origin) = remote.maxless_origin.as_ref()
+            && let Some(climate) = self.world.vertical_climate
+        {
+            remote.maxless_ceiling = horizon_client::maxless::terrain::CeilingSky::from_hint(
+                data,
+                origin,
+                climate.spacing,
+            );
+        }
+    }
+
+    pub(in crate::game) fn maxless_sky_visibility(&self, y: f64) -> f32 {
+        let Some(origin) = self.remote_y_origin() else {
+            return 1.0;
+        };
+        let roof = self
+            .remote
+            .as_ref()
+            .and_then(|r| r.maxless_ceiling.as_ref())
+            .map_or(1.0, |sky| sky.visibility(y));
+        horizon_client::maxless::sky_visibility(origin, y).min(roof)
     }
 
     /// Roll back only the denied start. Running the normal release would

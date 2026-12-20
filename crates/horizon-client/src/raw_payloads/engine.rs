@@ -65,6 +65,12 @@ pub(super) const DECLARATIONS: &[Declaration] = &[
     },
     Declaration {
         phase: Phase::Play,
+        id: horizon_protocol::packets::custom_payload::MAXLESS_CEILING_CHANNEL,
+        flow: Flow::ToClient,
+        version: "1",
+    },
+    Declaration {
+        phase: Phase::Play,
         id: horizon_protocol::packets::custom_payload::MAXLESS_REJECT_USE_CHANNEL,
         flow: Flow::ToClient,
         version: "1",

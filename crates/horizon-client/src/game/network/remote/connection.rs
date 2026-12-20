@@ -356,6 +356,7 @@ impl Game<'_> {
         self.replay.connections += 1;
         self.remote = Some(Remote {
             maxless_origin: None,
+            maxless_ceiling: None,
             maxless_item_prefixes: Default::default(),
             maxless_seen: false,
             maxless_recovery: Default::default(),
@@ -652,6 +653,7 @@ impl Game<'_> {
         let replay_biomes = super::super::remote_chunks::default_biome_map(self.res.biomes());
         self.remote = Some(Remote {
             maxless_origin: None,
+            maxless_ceiling: None,
             maxless_item_prefixes: Default::default(),
             maxless_seen: false,
             maxless_recovery: Default::default(),

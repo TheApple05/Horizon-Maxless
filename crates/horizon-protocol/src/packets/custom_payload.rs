@@ -59,6 +59,19 @@ pub const MAXLESS_ORIGIN_CHANNEL: &str = "horizon:maxless_origin";
 pub const MAXLESS_DEATH_CHANNEL: &str = "horizon:maxless_death";
 pub const MAXLESS_PART_LIMIT: usize = 8194;
 
+/// A configured roof is a positive, unsigned big-endian height. The largest
+/// 4096-digit creation setting occupies ceil(4096 * log2(10) / 8) bytes.
+pub const MAXLESS_CEILING_CHANNEL: &str = "horizon:maxless_ceiling";
+const MAXLESS_CEILING_BYTES: usize = 1701;
+
+pub fn valid_maxless_ceiling(data: &[u8]) -> bool {
+    match data {
+        [height] => *height >= 128,
+        [first, ..] => *first != 0 && data.len() <= MAXLESS_CEILING_BYTES,
+        [] => false,
+    }
+}
+
 /// Refused item starts are matched to their positive play prediction sequence.
 pub const MAXLESS_REJECT_USE_CHANNEL: &str = "horizon:maxless_reject_use";
 pub fn maxless_rejected_use_sequence(data: &[u8]) -> Option<i32> {
@@ -98,6 +111,7 @@ fn uses_registered_payload_codec(channel: &str, play: bool, clientbound: bool) -
         | crate::passage_sync::CHANNEL
         | MAXLESS_ORIGIN_CHANNEL
         | MAXLESS_DEATH_CHANNEL
+        | MAXLESS_CEILING_CHANNEL
         | MAXLESS_REJECT_USE_CHANNEL
         | "horizon:recipe_content"
         | "horizon:selector_tokens" => play && clientbound,
@@ -126,6 +140,18 @@ pub fn is_reserved_channel(channel: &str) -> bool {
 
 impl<const CLIENTBOUND: bool, const PLAY: bool> PayloadCodec<CLIENTBOUND, PLAY> {
     fn check(channel: &str, size: usize, codecs: Option<&PayloadCodecs>) -> Result<()> {
+        if channel == MAXLESS_CEILING_CHANNEL {
+            if !PLAY || !CLIENTBOUND || size == 0 {
+                return Err(Error::new("expected a clientbound Maxless ceiling"));
+            }
+            if size > MAXLESS_CEILING_BYTES {
+                return Err(Error::payload_too_large(
+                    channel,
+                    size,
+                    MAXLESS_CEILING_BYTES,
+                ));
+            }
+        }
         if channel == MAXLESS_REJECT_USE_CHANNEL && (!PLAY || !CLIENTBOUND || size != 4) {
             return Err(Error::new("expected one clientbound Maxless use sequence"));
         }
@@ -154,6 +180,9 @@ impl<const CLIENTBOUND: bool, const PLAY: bool> PayloadCodec<CLIENTBOUND, PLAY> 
     }
 
     fn validate_body(channel: &str, body: &[u8]) -> Result<()> {
+        if channel == MAXLESS_CEILING_CHANNEL && !valid_maxless_ceiling(body) {
+            return Err(Error::new("invalid Maxless ceiling"));
+        }
         if channel == MAXLESS_REJECT_USE_CHANNEL && maxless_rejected_use_sequence(body).is_none() {
             return Err(Error::new("invalid Maxless use sequence"));
         }
@@ -465,6 +494,31 @@ mod tests {
         assert!(ClientboundPlayPayload::read(&mut Reader::new(&body.data)).is_ok());
         body.data.push(b'0');
         assert!(ClientboundPlayPayload::read(&mut Reader::new(&body.data)).is_err());
+    }
+
+    #[test]
+    fn maxless_ceiling_is_one_bounded_unsigned_clientbound_height() {
+        assert!(is_reserved_channel(MAXLESS_CEILING_CHANNEL));
+        let packet = |bytes: &[u8]| {
+            let mut body = Writer::new();
+            body.string(MAXLESS_CEILING_CHANNEL);
+            body.bytes(bytes);
+            body.data
+        };
+        let valid = packet(&[128]);
+        assert!(ServerboundPlayPayload::read(&mut Reader::new(&valid)).is_err());
+        assert!(ClientboundPayload::read(&mut Reader::new(&valid)).is_err());
+        assert!(ClientboundPlayPayload::read(&mut Reader::new(&valid)).is_ok());
+        let full = packet(&[1; 1701]);
+        assert!(ClientboundPlayPayload::read(&mut Reader::new(&full)).is_ok());
+        for data in [
+            packet(&[]),
+            packet(&[127]),
+            packet(&[0, 128]),
+            packet(&[1; 1702]),
+        ] {
+            assert!(ClientboundPlayPayload::read(&mut Reader::new(&data)).is_err());
+        }
     }
 
     #[test]

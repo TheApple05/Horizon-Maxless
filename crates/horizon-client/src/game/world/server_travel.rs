@@ -1491,7 +1491,7 @@ impl Game<'_> {
             && let Some(host) = &self.lan
             && let Some(origin) = &host.hub.guests[i].maxless_origin
         {
-            host.hub.maxless_origin(i, origin, window.settings.spacing);
+            host.hub.maxless_origin(i, origin, &window.settings);
         }
     }
 
@@ -2374,7 +2374,7 @@ impl Game<'_> {
                     if let (Some(origin), Some(window)) =
                         (&host.hub.guests[i].maxless_origin, &self.level.maxless)
                     {
-                        host.hub.maxless_origin(i, origin, window.settings.spacing);
+                        host.hub.maxless_origin(i, origin, &window.settings);
                     }
                 }
                 if defer {
