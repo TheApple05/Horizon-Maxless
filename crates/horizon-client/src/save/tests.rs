@@ -121,6 +121,72 @@ fn maxless_recovery_preserves_the_store_and_local_position_pair() {
 }
 
 #[test]
+fn maxless_player_legacy_fallback_rejects_bad_anchors_only_when_selected() {
+    use super::*;
+    use crate::maxless::{DEATH_ORIGIN, NETHER_RETURN, PLAYER_TAG, Window};
+    let temp = tempfile::tempdir().unwrap();
+    let world = temp.path();
+    let uuid = [1, 2, 3, 4];
+    let mut level = Level {
+        maxless: Some(Window::new(Default::default()).unwrap()),
+        player_uuid: Some(uuid),
+        position: Some([1.5, 66.0, -2.5]),
+        maxless_player_origin: Some(1024.into()),
+        ..Level::default()
+    };
+    level.write_without_player(world).unwrap();
+    let header = world.join("level.dat");
+    let mut root = read_dat(&header).unwrap();
+    let read = || Level::try_read_with_registry(world, Default::default());
+    for (key, invalid) in [
+        (PLAYER_TAG, Tag::String("17".into())),
+        ("MaxlessRespawnOrigin", Tag::Int(128)),
+        (NETHER_RETURN, Tag::String("bad".into())),
+    ] {
+        let mut tag = level.player_tag();
+        put(&mut tag, key, invalid);
+        put(root.get_mut("Data").unwrap(), "Player", tag);
+        write_dat(&header, root.clone()).unwrap();
+        let original = fs::read(&header).unwrap();
+        assert!(Level::read(world).unwrap().position.is_none());
+        let Err(error) = read() else {
+            panic!("invalid {key} accepted");
+        };
+        assert!(error.to_string().contains(key), "{error}");
+        assert_eq!(fs::read(&header).unwrap(), original);
+    }
+
+    // A misplaced compass target costs only the optional marker.
+    let mut tag = level.player_tag();
+    put(&mut tag, DEATH_ORIGIN, Tag::String("invalid".into()));
+    put(root.get_mut("Data").unwrap(), "Player", tag);
+    write_dat(&header, root.clone()).unwrap();
+    let legacy = read().unwrap().unwrap();
+    assert_eq!(legacy.maxless_player_origin, Some(1024.into()));
+    assert_eq!(legacy.position, level.position);
+    assert!(legacy.maxless_death_origin.is_none());
+
+    // Both named files take precedence over an unrelated legacy compound.
+    let mut bad = level.player_tag();
+    put(&mut bad, PLAYER_TAG, Tag::String("1".into()));
+    put(root.get_mut("Data").unwrap(), "Player", bad.clone());
+    write_dat(&header, root).unwrap();
+    level.write_player(world).unwrap();
+    let main = world.join(format!("players/data/{}.dat", uuid_text(uuid)));
+    assert!(read().unwrap().unwrap().singleplayer_file);
+    write_dat(&main, bad).unwrap();
+    let before = fs::read(&main).unwrap();
+    let restored = read().unwrap().unwrap();
+    assert!(restored.singleplayer_file);
+    assert_eq!(restored.position, level.position);
+    assert_eq!(restored.maxless_player_origin, Some(1024.into()));
+    assert_eq!(fs::read(&main).unwrap(), before);
+    fs::remove_file(main.with_extension("dat_old")).unwrap();
+    assert!(read().is_err());
+    assert_eq!(fs::read(main).unwrap(), before);
+}
+
+#[test]
 fn dedicated_startup_refuses_incomplete_native_worlds_before_creation() {
     use super::*;
     let temp = tempfile::tempdir().unwrap();

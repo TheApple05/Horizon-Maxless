@@ -5186,10 +5186,27 @@ pub fn try_read_dat_with_bytes(path: &Path) -> std::result::Result<(Vec<u8>, Tag
 /// keeps the file of a player who hasn't joined since an older version in that version's format;
 /// `upgrade_older_world` only runs for an older level.dat (#20903).
 pub fn read_player_dat(path: &Path) -> Option<Tag> {
-    let mut tag = read_dat(path)?;
-    // Treat a malformed frame marker like a broken position record. The
-    // normal reader backs it up and tries .dat_old, instead of pairing the
-    // local position with the currently loaded altitude and overwriting it.
+    let mut tag = read_player_file(path, is_maxless_player_path(path)).ok()?;
+    upgrade_player_tag(&mut tag);
+    Some(tag)
+}
+
+fn is_maxless_player_path(path: &Path) -> bool {
+    path.parent()
+        .is_some_and(|dir| dir.ends_with("players/data"))
+        && path
+            .ancestors()
+            .nth(3)
+            .is_some_and(|world| world.join("maxless/terrain.sqlite3").is_file())
+}
+
+// A missing anchor can be legitimate, e.g. the player is in the Nether.
+// A malformed one must never pair a local position with a different frame.
+// The optional death marker is handled separately by Level::read_player.
+fn validate_maxless_player(tag: &Tag) -> std::result::Result<(), &'static str> {
+    if !matches!(tag, Tag::Compound(_)) {
+        return Err("player compound");
+    }
     for key in [
         crate::maxless::PLAYER_TAG,
         "MaxlessRespawnOrigin",
@@ -5202,16 +5219,54 @@ pub fn read_player_dat(path: &Path) -> Option<Tag> {
                 crate::maxless::decode_origin(value)
             })
             .is_err()
-            && path
-                .ancestors()
-                .nth(3)
-                .is_some_and(|world| world.join("maxless/terrain.sqlite3").is_file())
         {
-            return None;
+            return Err(key);
         }
     }
-    upgrade_player_tag(&mut tag);
-    Some(tag)
+    Ok(())
+}
+
+fn read_player_file(path: &Path, maxless: bool) -> std::result::Result<Tag, DatIssue> {
+    let tag = try_read_dat(path)?;
+    if maxless {
+        validate_maxless_player(&tag)
+            .map_err(|key| DatIssue::Unreadable(format!("invalid {key}")))?;
+    }
+    Ok(tag)
+}
+
+/// Read one profile, before data fixes. Keep the actual source for migration's
+/// timestamp comparison. In a Maxless world only two absent files mean a new
+/// player. A bad record must not be replaced by a first-join save.
+pub(crate) fn read_player_pair(
+    main: &Path,
+    maxless: bool,
+    backup: bool,
+) -> Result<Option<(Tag, PathBuf)>> {
+    let issue = match read_player_file(main, maxless) {
+        Ok(tag) => return Ok(Some((tag, main.to_owned()))),
+        Err(issue) => issue,
+    };
+    if backup && !maxless && matches!(issue, DatIssue::Unreadable(_)) {
+        let _ = copy_bad_player(main, false);
+    }
+    let old = main.with_extension("dat_old");
+    match read_player_file(&old, maxless) {
+        Ok(tag) => Ok(Some((tag, old))),
+        Err(other) if maxless => {
+            let (path, why) = match (issue, other) {
+                (DatIssue::Unreadable(why), _) => (main, why),
+                (_, DatIssue::Unreadable(why)) => (old.as_path(), why),
+                _ => return Ok(None),
+            };
+            Err(format!(
+                "Cannot load Maxless player file {} ({why}). Restore the player from a backup.",
+                path.display()
+            )
+            .into())
+        }
+        Err(_) => Ok(None),
+    }
 }
 /// [`read_player_dat`]'s upgrade of a player compound already read: its DataFixers when its
 /// DataVersion (-1 when it has none, `NbtUtils.getDataVersion`) is older than this version, then
@@ -5758,8 +5813,14 @@ fn restore_level_dat(dir: &Path) {
 /// planted symlink there, is left alone rather than truncated or followed out of
 /// the player-data directory. With no existing destination the copy is vanilla's.
 pub(crate) fn back_up_unreadable_player(path: &Path) {
+    // Maxless defers even the backup until an actual replacement, below.
+    if path.is_file() && !is_maxless_player_path(path) && read_dat(path).is_none() {
+        let _ = copy_bad_player(path, false);
+    }
+}
+
+fn copy_bad_player(path: &Path, durable: bool) -> std::io::Result<()> {
     if path.is_file()
-        && read_dat(path).is_none()
         && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
     {
         // The same unreadable bytes already copied aside (by the load that
@@ -5786,21 +5847,25 @@ pub(crate) fn back_up_unreadable_player(path: &Path) {
                             .is_ok_and(|m| m.len() == bytes.len() as u64)
                         && read_dat_bytes(&entry.path(), max).is_ok_and(|seen| seen == bytes)
                     {
-                        return;
+                        return Ok(());
                     }
                 }
             }
         }
         let destination = path.with_file_name(format!("{stem}_corrupted_{}.dat", backup_stamp()));
-        if let Ok(mut backup) = fs::OpenOptions::new()
+        let mut source = fs::File::open(path)?;
+        let mut backup = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(&destination)
-            && let Ok(mut source) = fs::File::open(path)
-        {
-            let _ = std::io::copy(&mut source, &mut backup);
+            .open(&destination)?;
+        std::io::copy(&mut source, &mut backup)?;
+        if durable {
+            backup.sync_all()?;
+            sync_folder(path)?;
         }
+        return Ok(());
     }
+    Err(std::io::Error::other("Cannot back up player data"))
 }
 /// Write a gzip NBT file the way vanilla does (`<name>_new`, keep `_old`).
 pub fn write_dat(path: &Path, tag: Tag) -> Result<()> {
@@ -6166,9 +6231,27 @@ fn stage_dat_bytes(path: &Path, bytes: &[u8], durable: bool) -> Result<PathBuf> 
     Ok(temporary)
 }
 
+/// A recovered Maxless player still has their only good save in .dat_old.
+/// Check at commit, not login: dormant profiles and failed opens stay untouched.
+/// All save paths, including queued and batched guest writes, converge here.
+fn preserve_player_backup(path: &Path) -> Result<bool> {
+    if path.extension().is_none_or(|extension| extension != "dat") || !is_maxless_player_path(path)
+    {
+        return Ok(false);
+    }
+    let recovered = read_player_pair(path, true, false)?.is_some_and(|(_, source)| source != path);
+    if recovered && path.try_exists()? {
+        copy_bad_player(path, true)?;
+    }
+    Ok(recovered)
+}
+
 /// The staged `temporary` renamed to `path`, the file it replaces kept as `_old`.
 fn put_in_place(path: &Path, temporary: &Path) -> Result<()> {
-    if path.exists() {
+    let preserve = preserve_player_backup(path).inspect_err(|_| {
+        let _ = fs::remove_file(temporary);
+    })?;
+    if !preserve && path.exists() {
         let file = path
             .file_name()
             .and_then(|n| n.to_str())
@@ -6830,16 +6913,29 @@ impl Level {
     /// The actual world opening is `Level::read_with_registry`.
     pub fn read(dir: &Path) -> Option<Self> {
         Self::read_root(dir, read_level_dat(dir)?, Default::default(), false)
+            .ok()
+            .flatten()
     }
     /// Load a world using its session rule definitions: the actual world
     /// opening, whose player-file read is vanilla `PlayerDataStorage.load`'s
     /// (`load_owner`): an unreadable named player file is copied aside before
-    /// its `.dat_old` is tried.
+    /// its `.dat_old` is tried. Maxless keeps both files intact until saving.
     pub fn read_with_registry(
         dir: &Path,
         registry: std::sync::Arc<crate::gamerules::RuleRegistry>,
     ) -> Option<Self> {
-        Self::read_root(dir, read_level_dat(dir)?, registry, true)
+        Self::try_read_with_registry(dir, registry).ok().flatten()
+    }
+    /// An existing Maxless world with an unreadable player must not take the
+    /// new-world path or install fresh player data on the next autosave.
+    pub fn try_read_with_registry(
+        dir: &Path,
+        registry: std::sync::Arc<crate::gamerules::RuleRegistry>,
+    ) -> Result<Option<Self>> {
+        let Some(root) = read_level_dat(dir) else {
+            return Ok(None);
+        };
+        Self::read_root(dir, root, registry, true)
     }
     /// Read the current world metadata without falling back to level.dat_old.
     /// `readLevelSummary`: a `Data.version` `makeLevelSummary` rejects makes the
@@ -6856,6 +6952,8 @@ impl Level {
             Default::default(),
             false,
         )
+        .ok()
+        .flatten()
     }
     /// `backup_unreadable`: only an actual player load backs a player file
     /// that does not read up aside first (vanilla `PlayerDataStorage.load`,
@@ -6869,19 +6967,20 @@ impl Level {
         root: Tag,
         registry: std::sync::Arc<crate::gamerules::RuleRegistry>,
         backup_unreadable: bool,
-    ) -> Option<Self> {
+    ) -> Result<Option<Self>> {
         if is_native_guard(&root) {
-            return None;
+            return Ok(None);
         }
-        let data = root.get("Data")?;
+        let Some(data) = root.get("Data") else {
+            return Ok(None);
+        };
         let n = |t: Option<&Tag>| number(t).unwrap_or(0);
         let mut level = Self {
             rule_registry: registry,
             maxless: data
                 .get(crate::maxless::WORLD_TAG)
                 .map(crate::maxless::Window::from_tag)
-                .transpose()
-                .ok()?,
+                .transpose()?,
             name: text(data.get("LevelName")).unwrap_or_else(|| "World".into()),
             creative: n(data.get("GameType")) == 1,
             game_mode: n(data.get("GameType")) as i32,
@@ -7000,21 +7099,41 @@ impl Level {
         // own file, not another player's (`PlayerList.loadPlayerData`): `load_owner` does.
         let uuid = uuid_from_tag(data.get("singleplayer_uuid"));
         let player_dir = dir.join("players").join("data");
-        // `PlayerDataStorage.load` (actual loads only, `backup_unreadable`): the player's
-        // file; if it does not read, copy it aside (`<uuid>_corrupted_<time>.dat`) before
-        // its `.dat_old` is tried, as the guest load does. Probe reads try the same files
-        // for their settings and copy nothing.
-        let owner = uuid.and_then(|u| {
+        // As for guests, probes try the same files as a real load. Only a
+        // vanilla load copies a broken file aside here. A Maxless load must
+        // report a failed recovery before any player data can be replaced.
+        let maxless = level.maxless.is_some();
+        let owner = if let Some(u) = uuid {
             let name = uuid_text(u);
             let main = player_dir.join(format!("{name}.dat"));
-            let read = read_player_dat(&main);
-            if backup_unreadable && read.is_none() {
-                back_up_unreadable_player(&main);
+            match read_player_pair(&main, maxless, backup_unreadable) {
+                Ok(Some((mut tag, _))) => {
+                    upgrade_player_tag(&mut tag);
+                    Some(tag)
+                }
+                Err(error) if backup_unreadable => return Err(error),
+                _ => None,
             }
-            read.or_else(|| read_player_dat(&player_dir.join(format!("{name}.dat_old"))))
-        });
+        } else {
+            None
+        };
         level.singleplayer_file = owner.is_some();
-        let player = owner.or_else(|| data.get("Player").cloned());
+        let player = if owner.is_some() {
+            owner
+        } else if let Some(legacy) = data.get("Player")
+            && maxless
+            && let Err(key) = validate_maxless_player(legacy)
+        {
+            if backup_unreadable {
+                return Err(format!(
+                    "Invalid Maxless Data.Player {key}. Restore the player from a backup."
+                )
+                .into());
+            }
+            None
+        } else {
+            data.get("Player").cloned()
+        };
         level.player_uuid = uuid_from_tag(player.as_ref().and_then(|p| p.get("UUID"))).or(uuid);
         let spawn = level
             .world_spawn
@@ -7024,7 +7143,7 @@ impl Level {
             level.read_player(p);
         }
         level.player_extra = player;
-        Some(level)
+        Ok(Some(level))
     }
     pub fn read_player(&mut self, p: &Tag) {
         self.maxless_respawn_origin = p

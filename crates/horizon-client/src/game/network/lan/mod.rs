@@ -2825,6 +2825,16 @@ impl Game<'_> {
                         host.hub.former_names.insert(uuid, old.name);
                     }
                     self.lan_guest_joined(conn, entities, spawn);
+                    if self.level.maxless.is_some()
+                        && self
+                            .lan
+                            .as_ref()?
+                            .hub
+                            .guest(conn)
+                            .is_some_and(|g| g.disconnect_pending)
+                    {
+                        continue;
+                    }
                     // PlayerList.placeNewPlayer: the joined player is added
                     // to the nameToIdCache (and the file saved), on an
                     // integrated server's joins as on a dedicated one's, so
@@ -3619,13 +3629,26 @@ impl Game<'_> {
         let levels = host.hub.config.levels;
         let owner = host.owner.as_mut();
         let tick = host.hub.ticks;
+        let maxless = self.level.maxless.is_some();
         let (guests, provenance) = host.hub.provenance_parts();
-        let Some((known, uuid, name)) = guests.update_connection(conn, |g| {
+        let Some(loaded) = guests.update_connection(conn, |g| -> horizon_client::Result<_> {
             // PlayerList.loadPlayerData: the owner gets the world's player file,
             // everyone else their own.
             let known = match owner.filter(|o| o.uuid == g.uuid) {
-                Some(o) => playerdata::load_owner(g, &root, o.saved.take().as_deref(), &prototypes),
-                None => playerdata::load_disk(g, &root, &prototypes, provenance.is_some()),
+                Some(o) => {
+                    let known = playerdata::try_load_owner(
+                        g,
+                        &root,
+                        o.saved.as_deref(),
+                        &prototypes,
+                        maxless,
+                    )?;
+                    o.saved = None;
+                    known
+                }
+                None => {
+                    playerdata::try_load_disk(g, &root, &prototypes, provenance.is_some(), maxless)?
+                }
             };
             // ServerRecipeBook.loadUntrusted: recipes the manager does not have are dropped.
             g.recipe_book.recipes.retain(|r| recipe_index.contains(r));
@@ -3646,9 +3669,28 @@ impl Game<'_> {
             }
             // PlayerEvent.LoadFromFile: the player's data is read and applied,
             // the player not yet placed.
-            (known, g.uuid, g.name.clone())
+            Ok((known, g.uuid, g.name.clone()))
         }) else {
             return;
+        };
+        let (known, uuid, name) = match loaded {
+            Ok(loaded) => loaded,
+            Err(error) => {
+                log::warn!("Horizon: rejecting login: {error}");
+                if let Some(owner) = &host.owner
+                    && host.hub.guest(conn).is_some_and(|g| g.uuid == owner.uuid)
+                {
+                    self.keep_owner_files = true;
+                }
+                host.hub.kick(
+                    conn,
+                    horizon_protocol::text::translatable(
+                        "multiplayer.disconnect.invalid_player_data",
+                        &[],
+                    ),
+                );
+                return;
+            }
         };
         self.initialize_server_player(uuid, conn);
         self.native_player_load_from_file(uuid, &name, &playerdata::directory(&root));
