@@ -159,19 +159,37 @@ fn punch(game: &mut Game<'_>, at: [f64; 3], id: i32) {
 #[test]
 #[ignore = "daily"]
 fn the_protected_area_follows_the_world_spawns_dimension() {
+    use crate::game::Dim;
+    use horizon_client::maxless::Window;
+
     let mut resources = None;
     let mut game = crate::game::game_tests::tests::server_game(&mut resources);
     game.build_registries();
     game.set_allow_commands(true);
     assert!(game.run_command("setworldspawn 8 200 8"));
     assert!(
-        game.spawn_protects(RADIUS, "minecraft:overworld", SPAWN),
+        game.spawn_protects(RADIUS, Dim::Overworld, SPAWN),
         "the Overworld block at the spawn is protected"
     );
     assert!(
-        !game.spawn_protects(RADIUS, "minecraft:the_nether", SPAWN),
+        !game.spawn_protects(RADIUS, Dim::Nether, SPAWN),
         "an Overworld spawn protects nothing in the Nether"
     );
+    // A Maxless slot has a separate local Y frame and the same spawn square.
+    let slot = Dim::Extra(mod_api::__private::dimension_key(
+        "maxless:frame/4000000017",
+    ));
+    game.levels
+        .maxless_windows
+        .insert(slot, Window::new(Default::default()).unwrap());
+    game.dim = slot;
+    assert!(game.spawn_protects(RADIUS, slot, [24, -120, 8]));
+    assert!(!game.spawn_protects(RADIUS, slot, [25, -120, 8]));
+    assert!(game.spawn_protection_area(Some(RADIUS)).is_some());
+    game.dim = Dim::Overworld;
+    game.levels.maxless_windows.clear();
+    assert!(!game.spawn_protects(RADIUS, slot, SPAWN));
+
     // The spawn moved into the Nether: `RespawnData` carries the dimension,
     // so the same coordinates are protected there and nowhere else.
     assert!(
@@ -179,11 +197,11 @@ fn the_protected_area_follows_the_world_spawns_dimension() {
         "setworldspawn runs in the Nether"
     );
     assert!(
-        game.spawn_protects(RADIUS, "minecraft:the_nether", SPAWN),
+        game.spawn_protects(RADIUS, Dim::Nether, SPAWN),
         "a Nether spawn protects the Nether"
     );
     assert!(
-        !game.spawn_protects(RADIUS, "minecraft:overworld", SPAWN),
+        !game.spawn_protects(RADIUS, Dim::Overworld, SPAWN),
         "and no longer the Overworld's block at those coordinates"
     );
     // `spawn.dimension` is in level.dat (`GlobalPos.MAP_CODEC`): the level
@@ -194,11 +212,11 @@ fn the_protected_area_follows_the_world_spawns_dimension() {
     game.level = crate::save::Level::read(&dir).unwrap();
     let _ = std::fs::remove_dir_all(&dir);
     assert!(
-        game.spawn_protects(RADIUS, "minecraft:the_nether", SPAWN),
+        game.spawn_protects(RADIUS, Dim::Nether, SPAWN),
         "the saved spawn keeps its dimension"
     );
     assert!(
-        !game.spawn_protects(RADIUS, "minecraft:overworld", SPAWN),
+        !game.spawn_protects(RADIUS, Dim::Overworld, SPAWN),
         "and the Overworld has none at those coordinates"
     );
 }

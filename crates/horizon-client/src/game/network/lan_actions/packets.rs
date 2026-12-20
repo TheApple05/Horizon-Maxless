@@ -11,7 +11,7 @@ impl Game<'_> {
         };
         let g = &host.hub.guests[gi];
         self.spawn_protection_for(host, g.uuid)
-            .is_some_and(|radius| self.spawn_protects(radius, &g.dimension, pos))
+            .is_some_and(|radius| self.spawn_protects(radius, Dim::from_name(g.dimension), pos))
     }
 
     pub(in crate::game) fn spawn_protection_for(&self, host: &LanHost, uuid: u128) -> Option<i32> {
@@ -43,14 +43,14 @@ impl Game<'_> {
     ) -> Option<horizon_client::motion::SpawnProtection> {
         let radius = radius?;
         let spawn = self.level.world_spawn?;
-        (self.dim.id() == self.level.spawn_dimension())
+        (self.levels.public_dimension_id(self.dim) == self.level.spawn_dimension())
             .then_some(horizon_client::motion::SpawnProtection { spawn, radius })
     }
 
     pub(in crate::game) fn spawn_protects(
         &self,
         radius: i32,
-        dimension: &str,
+        dimension: Dim,
         pos: [i32; 3],
     ) -> bool {
         let Some(spawn) = self.level.world_spawn else {
@@ -58,7 +58,8 @@ impl Game<'_> {
         };
         let dx = pos[0].abs_diff(spawn[0]);
         let dz = pos[2].abs_diff(spawn[2]);
-        dimension == self.level.spawn_dimension() && dx.max(dz) <= radius as u32
+        self.levels.public_dimension_id(dimension) == self.level.spawn_dimension()
+            && dx.max(dz) <= radius as u32
     }
 
     /// ServerPlayer.sendSpawnProtectionMessage.

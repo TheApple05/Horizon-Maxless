@@ -619,6 +619,15 @@ impl Drop for Levels {
 }
 
 impl Levels {
+    /// A private simulation slot never changes the public Overworld key.
+    pub(super) fn public_dimension_id(&self, dim: Dim) -> &'static str {
+        if self.maxless_windows.contains_key(&dim) {
+            Dim::Overworld.id()
+        } else {
+            dim.id()
+        }
+    }
+
     fn clear_maxless_slots(&mut self) {
         for (dim, _) in self.maxless_windows.drain() {
             super::maxless_game::unregister_slot(dim);

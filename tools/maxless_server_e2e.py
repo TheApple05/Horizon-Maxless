@@ -6,7 +6,7 @@ Run from a checkout with prepared resources and prebuilt binaries.
   python tools/maxless_server_e2e.py --bins target/fast --resources PATH --out NEW_DIR --agree-eula
 
 --agree-eula records the operator's agreement to https://aka.ms/MinecraftEULA
-only inside the disposable test server directory. Both processes use loopback,
+only inside the disposable test server directory. All processes use loopback,
 offline test identities, private control endpoints and isolated homes. Only the
 report and optional F3 captures survive the test.
 """
@@ -31,6 +31,7 @@ from maxless_lan_e2e import (
     HEIGHT,
     MARKER,
     NAMES,
+    TOWER,
     Client,
     Failure,
     Report,
@@ -47,6 +48,7 @@ from maxless_lan_e2e import (
 LOOPBACK = "127.0.0.1"
 LEVEL = "MaxlessQA"
 PEER = NAMES[1]
+ANCHOR = 2
 TARGET = FAR[0]
 BLOCK = "emerald_block"
 
@@ -54,7 +56,7 @@ BLOCK = "emerald_block"
 class ServerReport(Report):
     def __init__(self, args):
         super().__init__(args)
-        self.data["players"] = [PEER]
+        self.data["players"] = [PEER, TOWER[ANCHOR]] if args.protected_spawn else [PEER]
         self.data["level_type"] = "maxless:terrain"
 
     def record(self, name, **values):
@@ -80,9 +82,9 @@ def configure(game, args):
         "enable-rcon": "false",
         "management-server-enabled": "false",
         "log-ips": "false",
-        "max-players": 1,
+        "max-players": 2 if args.protected_spawn else 1,
         "white-list": "true",
-        "spawn-protection": 0,
+        "spawn-protection": 16 if args.protected_spawn else 0,
         "allow-flight": "true",
         "force-gamemode": "false",
         "gamemode": "creative",
@@ -104,10 +106,12 @@ def configure(game, args):
     properties.write_text(text, encoding="ascii")
     check(properties.read_text(encoding="ascii") == text, "Incomplete server.properties")
     # The offline UUID is exactly the one computed by horizon_protocol::crypto.
-    # Keep the dedicated whitelist on and admit only the synthetic guest.
-    digest = hashlib.md5(f"OfflinePlayer:{PEER}".encode(), usedforsecurity=False).digest()
-    entry = {"name": PEER, "uuid": str(uuid.UUID(bytes=digest, version=3))}
-    (game / "whitelist.json").write_text(json.dumps([entry]), encoding="ascii")
+    # Keep the dedicated whitelist on and admit only the synthetic players.
+    entries = []
+    for name in [PEER, TOWER[ANCHOR]] if args.protected_spawn else [PEER]:
+        digest = hashlib.md5(f"OfflinePlayer:{name}".encode(), usedforsecurity=False).digest()
+        entries.append({"name": name, "uuid": str(uuid.UUID(bytes=digest, version=3))})
+    (game / "whitelist.json").write_text(json.dumps(entries), encoding="ascii")
     (game / "eula.txt").write_text("eula=true\n", encoding="ascii")
     return port
 
@@ -285,6 +289,60 @@ def check_permissions(peer):
     )
 
 
+def protected_builds(host, peer):
+    """An operator holds the original frame open. Try the same edit in three frames."""
+    report = peer.report
+    with launch(report, "anchor", port=host.port, peer_index=ANCHOR) as anchor:
+        wait_for("anchor login", host.status, lambda s: s["online"] == 2, peer.args.timeout)
+        host.console(f"op {anchor.name}")
+        host.console(f"gamemode spectator {anchor.name}")
+        host.console(f"tp {anchor.name} {anchor.x} 124 0.5")
+        context = f"execute as {peer.name} at @s run"
+        for height in (128, HEIGHT + 128, -HEIGHT + 128):
+            host.console(f"gamemode spectator {peer.name}")
+            host.console(f"tp {peer.name} {peer.x} {height} 0.5 0 90")
+            main, row = positions((anchor, peer), "spawn-frames", ("124", str(height)))
+            if height != 128:
+                check(main["origin_y"] != row["origin_y"], "Expected two simulation frames")
+            host.console(f"{context} fill ~ ~ ~ ~ ~2 ~ air")
+            host.console(f"{context} setblock ~ ~-2 ~ stone")
+            host.console(f"{context} setblock ~ ~-1 ~ gold_block")
+            host.console(f"gamemode creative {peer.name}")
+            wait_for(
+                "creative builder",
+                lambda: peer.call("state").get("gamemode"),
+                lambda mode: mode == "creative",
+                peer.args.timeout,
+            )
+            local = height - int(row["origin_y"]) - 1
+
+            def target(local=local):
+                return peer.call("block", int(peer.x), local, 0).get("block")
+
+            wait_for("test block", target, lambda b: b == "minecraft:gold_block", peer.args.timeout)
+            peer.call("look", 0, 90)
+            for protected in (True, False):
+                # Move the same square away for the positive control. The player,
+                # held item and camera stay fixed between the two mouse clicks.
+                host.console(f"setworldspawn {3 if protected else 64} 124 0")
+                peer.call("wait", 14)
+                peer.call("mouse", "left", "click")
+                peer.call("wait", 17)
+                actual = target()
+                report.record("spawn-block", height=str(height), protected=protected, block=actual)
+                expected = "minecraft:gold_block" if protected else "minecraft:air"
+                check(
+                    actual == expected,
+                    f"Expected {expected} at {height} with protection {protected}",
+                )
+        host.console(f"deop {anchor.name}")
+        host.console("setworldspawn 3 124 0")
+        host.console(f"gamemode spectator {peer.name}")
+        host.console(f"tp {peer.name} {peer.x} 124 0.5")
+        positions((anchor, peer), "spawn-return", ("124", "124"))
+    wait_for("anchor logout", host.status, lambda s: s["online"] == 1, peer.args.timeout)
+
+
 def extreme_trip(host, peer, digits):
     """Drive the privileged console beyond both binary64 and native packet precision."""
     # Carry into an extra digit through movement and a relative command.
@@ -345,6 +403,8 @@ def visit(report, run):
                 )
                 if run == "first":
                     check_permissions(peer)
+                    if report.args.protected_spawn:
+                        protected_builds(host, peer)
                     host.console(f"gamemode spectator {peer.name}")
                     wait_for(
                         "spectator",
@@ -472,6 +532,11 @@ def main():
         "--far-terrain",
         action="store_true",
         help="also test negotiated 16-chunk far terrain at widely separated heights",
+    )
+    parser.add_argument(
+        "--protected-spawn",
+        action="store_true",
+        help="check protected and ordinary building with a second player holding spawn open",
     )
     parser.add_argument(
         "--address-digits",

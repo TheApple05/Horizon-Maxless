@@ -64,15 +64,6 @@ use horizon_world::registry::BlockStateId;
 pub(super) type R<T> = Result<T, CommandError>;
 
 impl super::levels::Levels {
-    /// A private simulation slot never changes the public Overworld key.
-    fn command_dimension_id(&self, dim: Dim) -> &'static str {
-        if self.maxless_windows.contains_key(&dim) {
-            Dim::Overworld.id()
-        } else {
-            dim.id()
-        }
-    }
-
     /// Naming the public Overworld from a private Overworld frame keeps
     /// that frame. Its internal, recyclable key is never a command target.
     fn command_dimension(&self, source: Dim, named: Dim) -> Option<Dim> {
@@ -3326,7 +3317,7 @@ impl Game<'_> {
     fn command_block_height(&self, local: i32) -> Text {
         self.ui
             .registries
-            .y_projection(Some(self.levels.command_dimension_id(self.dim)))
+            .y_projection(Some(self.levels.public_dimension_id(self.dim)))
             .map_or_else(
                 || Text::literal(local.to_string()),
                 |axis| feedback_height(axis.global_y(f64::from(local), 0)),
@@ -3826,7 +3817,7 @@ impl Game<'_> {
                 )));
             });
         }
-        let dim = Text::literal(self.levels.command_dimension_id(level));
+        let dim = Text::literal(self.levels.public_dimension_id(level));
         let mut args = vec![
             Text::literal(pos[0].to_string()),
             self.command_block_height(pos[1]),
@@ -3862,18 +3853,18 @@ impl Game<'_> {
         let rot = [wrap_degrees(yaw), pitch.clamp(-90.0, 90.0)];
         let previous_point = self.world_spawn_position().map(|v| v.floor() as i32);
         let old_angle = self.level.world_spawn_angle;
-        let moved_level = self.level.spawn_dimension() != level.id();
+        let level_id = self.levels.public_dimension_id(level);
+        let moved_level = self.level.spawn_dimension() != level_id;
         let old = self.level.world_spawn.replace(pos);
-        let level = if let Some(origin) = self.maxless_frame(level).map(|w| w.origin.clone()) {
-            if let Some(window) = &mut self.level.maxless {
-                window.spawn_origin = origin;
-            }
-            Dim::Overworld
-        } else {
-            level
-        };
+        let mut moved_origin = false;
+        if let Some(origin) = self.maxless_frame(level).map(|w| w.origin.clone())
+            && let Some(window) = &mut self.level.maxless
+        {
+            moved_origin = window.spawn_origin != origin;
+            window.spawn_origin = origin;
+        }
         self.level.world_spawn_angle = rot;
-        self.level.world_spawn_dimension = Some(level.id().to_string());
+        self.level.world_spawn_dimension = Some(level_id.to_string());
         // The acting body's spawn square follows the spawn it just moved.
         self.player_spawn_protection();
         // MinecraftServer.setRespawnData compares the whole RespawnData, its
@@ -3881,6 +3872,7 @@ impl Game<'_> {
         if previous_point != pos
             || old_angle.map(f32::to_bits) != rot.map(f32::to_bits)
             || moved_level
+            || moved_origin
         {
             self.lan_broadcast_world_spawn();
         }
@@ -3923,7 +3915,7 @@ impl Game<'_> {
             Text::literal(pos[2].to_string()),
             Text::literal(float_to_string(yaw)),
             Text::literal(float_to_string(pitch)),
-            Text::literal(self.levels.command_dimension_id(level)),
+            Text::literal(self.levels.public_dimension_id(level)),
         ];
         self.feedback(Text::translate("commands.setworldspawn.success", &args));
         Ok(1)

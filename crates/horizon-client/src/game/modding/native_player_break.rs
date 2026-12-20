@@ -77,7 +77,7 @@ impl Game<'_> {
         // ServerPlayerGameMode.handleBlockBreakAction's `mayInteract`.
         !self
             .lan_acting_spawn_protection
-            .is_some_and(|radius| self.spawn_protects(radius, self.dim.id(), pos))
+            .is_some_and(|radius| self.spawn_protects(radius, self.dim, pos))
     }
 
     fn break_as_acting_player(&mut self, pos: [i32; 3], into_inventory: bool) -> bool {

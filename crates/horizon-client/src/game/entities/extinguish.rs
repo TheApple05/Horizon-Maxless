@@ -13,9 +13,9 @@ impl Game<'_> {
         self.border
             .geometry()
             .is_within_bounds(f64::from(pos.x), f64::from(pos.z), 0.0)
-            && !self.lan_acting_spawn_protection.is_some_and(|radius| {
-                self.spawn_protects(radius, self.dim.id(), [pos.x, pos.y, pos.z])
-            })
+            && !self
+                .lan_acting_spawn_protection
+                .is_some_and(|radius| self.spawn_protects(radius, self.dim, [pos.x, pos.y, pos.z]))
     }
     /// `Projectile.mayInteract` for a projectile a player owns, applied
     /// outside that player's turn: `ServerPlayer.mayInteract` of guest `conn`

@@ -485,7 +485,7 @@ impl Game<'_> {
     }
     pub(super) fn cmd_waypoint(&mut self, id: &str, ctx: &Context) -> R<i32> {
         if id == "waypoint.list" {
-            let dimension = self.levels.command_dimension_id(self.dim);
+            let dimension = self.levels.public_dimension_id(self.dim);
             let waypoints = self.waypoint_transmitters();
             if waypoints.is_empty() {
                 self.feedback(Text::translate(
@@ -511,7 +511,7 @@ impl Game<'_> {
                     names.push(match pos {
                         Some(pos) => maxless_waypoint_link(
                             name,
-                            self.levels.command_dimension_id(level),
+                            self.levels.public_dimension_id(level),
                             self.maxless_frame(level).map(|w| &w.origin),
                             pos,
                             color,

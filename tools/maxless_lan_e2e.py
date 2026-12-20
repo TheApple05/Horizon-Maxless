@@ -390,6 +390,7 @@ def launch(report, run, port=None, peer_index=1):
             or (
                 (
                     args.scenario in ("lighting", "sleep", "spectators")
+                    or (args.scenario == "dedicated" and not args.far_terrain)
                     or args.scenario.startswith("portal-")
                 )
                 and args.no_screenshots

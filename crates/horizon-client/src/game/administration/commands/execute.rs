@@ -1071,8 +1071,8 @@ impl Game<'_> {
                     if self.level.maxless.is_some() {
                         let level = self.target_level(t);
                         if level != s.dimension
-                            && self.levels.command_dimension_id(level)
-                                == self.levels.command_dimension_id(s.dimension)
+                            && self.levels.public_dimension_id(level)
+                                == self.levels.public_dimension_id(s.dimension)
                         {
                             positioned.dimension = level;
                             positioned.level = Some(level);
@@ -1638,7 +1638,7 @@ impl Game<'_> {
         if c.has("dimension") {
             let dimension = self.command_source.map_or(self.dim, |s| s.dimension);
             return Ok(flag(matches!(c.get("dimension"), Some(Arg::Resource(d))
-                if d.as_str() == self.levels.command_dimension_id(dimension))));
+                if d.as_str() == self.levels.public_dimension_id(dimension))));
         }
         if c.has("block") {
             let p = self.block_pos_arg(c, "pos")?;
@@ -1875,7 +1875,7 @@ mod tests {
         levels
             .maxless_windows
             .insert(slot, Window::new(Default::default()).unwrap());
-        assert_eq!(levels.command_dimension_id(slot), "minecraft:overworld");
+        assert_eq!(levels.public_dimension_id(slot), "minecraft:overworld");
         assert_eq!(levels.command_dimension(slot, Dim::Overworld), Some(slot));
         assert_eq!(
             levels.command_dimension(slot, Dim::Nether),
