@@ -35,7 +35,12 @@ pub trait SpawnLevel {
     fn block_light(&self, x: i32, y: i32, z: i32) -> i32;
     fn sky_darken(&self) -> i32;
     fn thundering(&self) -> bool;
+    /// Sea level in this level's local coordinates.
     fn sea_level(&self) -> i32;
+    /// Local threshold for a rule defined at a fixed absolute altitude.
+    fn height_threshold(&self, global: i32) -> i32 {
+        global
+    }
     /// `getHeight(WORLD_SURFACE, x, z)`: above the highest non-air block.
     fn world_surface(&self, x: i32, z: i32) -> i32;
     fn peaceful(&self) -> bool;
@@ -641,7 +646,10 @@ fn slime_rules<L: SpawnLevel>(
     if is_spawner(reason) {
         return mob_rules(s, l, reason, x, y, z);
     }
-    if l.biome_tag("minecraft:allows_surface_slime_spawns", x, y, z) && y > 50 && y < 70 {
+    if l.biome_tag("minecraft:allows_surface_slime_spawns", x, y, z)
+        && y > l.height_threshold(50)
+        && y < l.height_threshold(70)
+    {
         let chance = l.surface_slime_chance(x, y, z);
         if random.next_float() < chance
             && raw_brightness(l, x, y, z, l.sky_darken()) <= random.next_int_bound(8).unwrap_or(0)
@@ -653,7 +661,7 @@ fn slime_rules<L: SpawnLevel>(
         .next_int_bound(10)
         .unwrap_or(1)
         == 0;
-    if random.next_int_bound(10).unwrap_or(1) == 0 && slime_chunk && y < 40 {
+    if random.next_int_bound(10).unwrap_or(1) == 0 && slime_chunk && y < l.height_threshold(40) {
         return mob_rules(s, l, reason, x, y, z);
     }
     false
@@ -704,7 +712,10 @@ impl SpawnLevel for super::MobWorld<'_> {
         self.thundering
     }
     fn sea_level(&self) -> i32 {
-        self.sea_level
+        self.local_sea_level()
+    }
+    fn height_threshold(&self, global: i32) -> i32 {
+        self.world.height_threshold(global)
     }
     fn world_surface(&self, x: i32, z: i32) -> i32 {
         self.world.world_surface(x, z, |id| self.facts.is_air(id))
@@ -759,6 +770,67 @@ mod underwater_sky_tests {
                 properties,
             })
             .unwrap()
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn maxless_spawns_follow_the_sea_and_slime_cutoffs_across_shifts() {
+        use crate::{
+            chunk::Chunk,
+            maxless::{BigInt, SHAPE, climate},
+        };
+        // Chunk (0,0) at seed 671233 passes the slime-chunk roll. Seed zero
+        // supplies the independent 1-in-10 roll for every placement attempt.
+        for (band, dy) in [(0, 0), (0, 16), (0, 128), (0, -144), (1, 0), (-1, 0)] {
+            let origin = (BigInt::from(band) << 207usize) + dy;
+            let ran = with_built_test_world(
+                &[],
+                |world, registry| {
+                    world.shape = SHAPE;
+                    world.vertical_window = true;
+                    world.vertical_climate = Some(climate(&origin, 513));
+                    let chunk = Chunk::with_layout(0, 0, SHAPE.column());
+                    world.chunks.insert((0, 0), std::sync::Arc::new(chunk));
+                    let water = registry.default_state("minecraft:water").unwrap();
+                    let stone = registry.default_state("minecraft:stone").unwrap();
+                    for y in 36..=60 {
+                        world.set(1, y - dy, 2, water).unwrap();
+                    }
+                    for (x, y) in [(2, 39), (3, 40), (4, 80)] {
+                        world.set(x, y - dy - 1, 2, stone).unwrap();
+                    }
+                },
+                |world, _| {
+                    let mut w = crate::mobs::MobWorld::clone(world);
+                    w.world_seed = 671233;
+                    let natural = |name, species, x, y| {
+                        check_spawn_rules(
+                            name,
+                            species,
+                            &w,
+                            Reason::Natural,
+                            &mut LegacyRandom::new(0),
+                            [x, y - dy, 2],
+                        )
+                    };
+                    for y in [37, 38, 58, 59] {
+                        assert_eq!(
+                            natural("minecraft:nautilus", Species::Nautilus, 1, y),
+                            band == 0 && (38..=58).contains(&y),
+                            "nautilus at {y} with band {band}, dy {dy}"
+                        );
+                    }
+                    for (x, y) in [(2, 39), (3, 40), (4, 80)] {
+                        assert_eq!(
+                            natural("minecraft:slime", Species::Slime, x, y),
+                            band < 0 || (band == 0 && y < 40),
+                            "slime at {y} with band {band}, dy {dy}"
+                        );
+                    }
+                },
+            );
+            assert!(ran, "vanilla data is missing");
+        }
     }
 
     /// `Guardian.checkGuardianSpawnRules`: below sea level the 1-in-20 roll is

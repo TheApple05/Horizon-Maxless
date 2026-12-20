@@ -33,6 +33,19 @@ impl VerticalClimate {
 }
 
 impl World {
+    /// Project a global altitude test into local block space. Only compare this
+    /// value with resident positions. Clamp outside the frame with room for
+    /// the sea-level offsets (-33 through +4) used by spawn predicates, so a
+    /// downward water scan also stays bounded at an arbitrary negative origin.
+    pub fn height_threshold(&self, global: i32) -> i32 {
+        self.vertical_climate.map_or(global, |climate| {
+            i64::from(global).saturating_sub(climate.origin).clamp(
+                i64::from(self.shape.min_y) - 64,
+                i64::from(self.shape.max_y()) + 64,
+            ) as i32
+        })
+    }
+
     /// The mainland keeps absolute temperature heights. Each independent
     /// sky above it repeats the same cooling curve relative to its source.
     /// Otherwise even a warm biome far above spawn could never have rain.

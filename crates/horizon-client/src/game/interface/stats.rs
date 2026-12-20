@@ -448,7 +448,7 @@ impl Game<'_> {
         let attempt = match result.unwrap_or(PhantomSpawnResult::Default) {
             PhantomSpawnResult::Allow => true,
             PhantomSpawnResult::Default => {
-                pos[1] >= self.dim.sea_level()
+                pos[1] >= self.world.height_threshold(self.dim.sea_level())
                     && self.mob_world_base(&[]).can_see_sky(pos[0], pos[1], pos[2])
             }
             PhantomSpawnResult::Deny => false,

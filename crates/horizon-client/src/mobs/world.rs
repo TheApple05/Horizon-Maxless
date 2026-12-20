@@ -728,6 +728,12 @@ impl MobWorld<'_> {
         }
         self.clear_between_for(feet_y, from_eye, to, false)
     }
+    /// Sea level in local coordinates for movement and spawn decisions.
+    /// The biome temperature curve still uses the dimension's own datum.
+    pub fn local_sea_level(&self) -> i32 {
+        self.world.height_threshold(self.sea_level)
+    }
+
     /// Level.canSeeSky: sky light 15 at the position (no roof above).
     pub fn can_see_sky(&self, x: i32, y: i32, z: i32) -> bool {
         if !self.dimension_type.height.has_skylight {

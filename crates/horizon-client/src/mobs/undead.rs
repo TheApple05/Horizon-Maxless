@@ -439,7 +439,7 @@ impl Goal for DrownedGoToBeach {
         self.0.find_nearest(m, cx.w, beach_target)
             && !cx.w.daylight
             && m.fluids.in_water
-            && m.position.y >= f64::from(cx.w.sea_level - 3)
+            && m.position.y >= f64::from(cx.w.local_sea_level() - 3)
     }
     fn can_continue(&mut self, _m: &mut Mob, cx: &mut Cx) -> bool {
         self.0.can_continue(cx.w, beach_target)
@@ -466,7 +466,7 @@ impl Goal for DrownedSwimUp {
         "DrownedSwimUpGoal"
     }
     fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
-        !cx.w.daylight && m.fluids.in_water && m.position.y < f64::from(cx.w.sea_level - 2)
+        !cx.w.daylight && m.fluids.in_water && m.position.y < f64::from(cx.w.local_sea_level() - 2)
     }
     fn can_continue(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
         self.can_use(m, cx) && !self.stuck
@@ -479,7 +479,7 @@ impl Goal for DrownedSwimUp {
         m.extra.flag2 = false;
     }
     fn tick(&mut self, m: &mut Mob, cx: &mut Cx) {
-        let sea = f64::from(cx.w.sea_level);
+        let sea = f64::from(cx.w.local_sea_level());
         if m.position.y < sea - 1.0 && (m.ai.nav.is_done() || drowned_close_to_next_pos(m)) {
             let to = [m.position.x, sea - 1.0, m.position.z];
             match m.default_random_pos_towards(cx.w, 4, 8, to, std::f64::consts::FRAC_PI_2) {

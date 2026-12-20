@@ -1560,7 +1560,7 @@ impl<'a, 'w> Finder<'a, 'w> {
             if prefers_shallow {
                 for &n in out.as_slice() {
                     let node = &mut self.nodes[n as usize];
-                    if node.kind == PathType::Water && node.y < self.w.sea_level - 10 {
+                    if node.kind == PathType::Water && node.y < self.w.local_sea_level() - 10 {
                         node.cost_malus += 1.0;
                     }
                 }

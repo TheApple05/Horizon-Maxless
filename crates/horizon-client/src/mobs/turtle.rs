@@ -458,7 +458,7 @@ impl Goal for Travel {
         let xt = m.random.next_int_bound(1025).unwrap_or(0) - 512;
         let mut yt = m.random.next_int_bound(9).unwrap_or(0) - 4;
         let zt = m.random.next_int_bound(1025).unwrap_or(0) - 512;
-        if f64::from(yt) + m.position.y > f64::from(cx.w.sea_level - 1) {
+        if f64::from(yt) + m.position.y > f64::from(cx.w.local_sea_level() - 1) {
             yt = 0;
         }
         m.extra.point = Some([

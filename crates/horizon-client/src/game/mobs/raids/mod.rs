@@ -172,6 +172,9 @@ impl SpawnLevel for PatrolCx<'_, '_, '_> {
     fn sea_level(&self) -> i32 {
         self.level.sea_level()
     }
+    fn height_threshold(&self, global: i32) -> i32 {
+        self.level.height_threshold(global)
+    }
     fn world_surface(&self, x: i32, z: i32) -> i32 {
         self.level.world_surface(x, z)
     }
