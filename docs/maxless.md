@@ -4,7 +4,7 @@ Maxless is an opt-in Overworld type for this fork. A high or deep position is an
 
 ## Playing
 
-Choose **Singleplayer → Create New World → World → World Type → Maxless**. In **Customize**, leave **Floor** and **Ceiling** on **Unlimited** to travel both ways. Click a setting for a preset, or choose **Edit…** to type exact whole heights. A blank bound leaves that direction open. The floor must be at or below 0, and the ceiling at or above 128. The bounds themselves are bedrock. **Sky spacing** accepts 128 through 4096 blocks, including values between the presets. Smaller values bring island belts closer together. **Structures** controls the ruins and strongholds. The Nether and End keep their native generation.
+Choose **Singleplayer → Create New World → World → World Type → Maxless**. Leave **Floor** and **Ceiling** on **Unlimited** to travel both ways. Click a setting for a preset, or choose **Edit…** to type exact whole heights. A blank bound leaves that direction open. The floor must be at or below 0, and the ceiling at or above 128. The bounds themselves are bedrock. **Sky spacing** accepts 128 through 4096 blocks, including values between the presets. Smaller values bring island belts closer together. **Structures** controls the ruins and strongholds. The Nether and End keep their native generation.
 
 The world list labels a Maxless save beside its game mode. Re-creating one retains its generation choices. The seed determines the starting meadow, coastline, underground galleries and the shape of each archipelago. Explore coves, arches, overhangs, hanging gardens of glow berries and limestone chambers. Generator version 4 includes exposed lava springs with supported banks and underground End portal rooms. Start a fresh world. Ordinary saves keep their own generator.
 
@@ -87,6 +87,8 @@ Eight sections are the largest uniform group aligning with both the default 128-
 SQLite's [write-ahead log](https://www.sqlite.org/wal.html) and transactions protect a batch. The save barrier precedes a change in writer ownership. The player record captures its own frame together with its position. When a writer retires, the server also saves the matching players' inventories and origins. This protects against stopping after a completed transfer. Player files and terrain batches have separate commit points. An interruption in the middle of a save can still separate them.
 
 A lodestone compass bound in a Maxless Overworld records its block address on the item. Large anchors use an interval reference to keep the item small. The compass can pass to another player or be stored in a barrel. The game only checks for a missing stone once the owning area is loaded. Rebind compasses from early development builds that stored only a local position by using them on their lodestones again.
+
+A sleeping ender pearl has its own position, which may be far from its owner. When an anchor would require more than 4,090 signed bytes, the player file can instead hold a [world ID, interval reference and block offset](../crates/horizon-client/src/game/network/lan_ender_pearls/references.rs) with the fraction in the pearl's local position. A window touches at most two intervals. The game checks a matching interval against the current world once per batch of pearls. A missing, foreign or damaged reference stays dormant. The earlier decimal and binary pearl records can still be read.
 
 ### Movement across a boundary
 
@@ -257,6 +259,6 @@ Use a new output directory for each additional scenario. For the optional damage
 | Multiplayer | `--scenario lighting`, `portals` or `redirects` | Live overhead edits, dimension travel or command ownership |
 | Multiplayer | `--scenario wide-anchors` or `--scenario far-terrain` | Separate huge signed positions, death and recovery, or the owner-specific far view |
 | [Dedicated](../tools/maxless_server_e2e.py) | `--address-digits 4096` | Loopback permission checks, natural decimal carry and full process restart |
-| Dedicated | `--far-terrain` | Loopback far terrain across two independently owned height windows |
+| Dedicated | `--far-terrain` | Negotiated 16-chunk distant terrain at widely separated heights and again after a restart |
 
 The dedicated test additionally requires the owner to accept the Minecraft EULA and explicitly pass `--agree-eula`. It records that agreement only in the test server's temporary folder. Use test worlds only with the recovery and interruption scenarios. The main game does not enable the control socket by default.

@@ -305,7 +305,10 @@ impl Game<'_> {
             .filter(|p| theirs(p))
             .map(|p| p.id)
             .collect();
-        let mut saved = Vec::new();
+        if ids.is_empty() {
+            return Vec::new();
+        }
+        let mut saved = Vec::with_capacity(ids.len());
         let bindings = Bindings::new(self.maxless_frame(self.dim).map(|frame| (self.dim, frame)));
         for id in ids {
             let Some(i) = self.creatures.projectiles.iter().position(|p| p.id == id) else {
