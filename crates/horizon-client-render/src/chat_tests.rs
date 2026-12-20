@@ -8,6 +8,100 @@ fn full() -> ChatAbilities {
 }
 
 #[test]
+fn staged_return_is_previewed_without_suggestions_and_enter_takes_it_once() {
+    use winit::keyboard::KeyCode as K;
+    let font = font();
+    let m = Measure(&font);
+    let c = Commands {
+        dispatcher: crate::command::vanilla::game_dispatcher(),
+        registries: &Registries::default(),
+    };
+    let history = VecDeque::new();
+    let mut screen = ChatScreen::new(&m, &c, "/", false, 0, 320, 180, full());
+    let command = format!(
+        "/tp @s 0.50 {}.12500 12345.50 90.00 -30.00",
+        "9".repeat(4097)
+    );
+    let preview = "/tp @s 0.50 9999999999...[4075]...999999999999.12500 12345.50 90.00 -30.00";
+    screen.stage_command_paste(&m, preview.into(), Some(command.clone()));
+    assert_eq!(screen.value(), "");
+    assert_eq!(
+        screen.key(&m, &c, &history, K::Tab, false, false),
+        ChatAction::None
+    );
+    screen.resize(&m, &c, 300, 160);
+    assert_eq!(screen.staged_preview(), Some(preview));
+    assert!(screen.take_request().is_none());
+    assert!(screen.take_chat_query().is_none());
+    assert!(!screen.suggestions_visible());
+    assert!(screen.draw(&m, (0, 0), 0, 0).iter().any(
+        |draw| matches!(draw, Draw::Text { text, .. } if text.plain().contains("Enter to teleport"))
+    ));
+    assert_eq!(
+        screen.key(&m, &c, &history, K::Enter, false, false),
+        ChatAction::SubmitStaged(command)
+    );
+    assert!(screen.staged_preview().is_none());
+    assert!(!matches!(
+        screen.key(&m, &c, &history, K::Enter, false, false),
+        ChatAction::SubmitStaged(_)
+    ));
+}
+
+#[test]
+fn rejected_edited_and_cancelled_pastes_cannot_send_the_staged_command() {
+    use winit::keyboard::KeyCode as K;
+    let font = font();
+    let m = Measure(&font);
+    let c = Commands {
+        dispatcher: crate::command::vanilla::game_dispatcher(),
+        registries: &Registries::default(),
+    };
+    let history = VecDeque::new();
+    let mut screen = ChatScreen::new(&m, &c, "/say keep", false, 0, 320, 180, full());
+    screen.stage_command_paste(&m, "Paste the complete command".into(), None);
+    assert_eq!(
+        screen.key(&m, &c, &history, K::Enter, false, false),
+        ChatAction::None
+    );
+    assert_eq!(screen.value(), "/say keep");
+    screen.type_text(&m, &c, "\r\t");
+    assert_eq!(
+        screen.key(&m, &c, &history, K::Enter, false, false),
+        ChatAction::None
+    );
+    screen.type_text(&m, &c, "!");
+    assert_eq!(
+        screen.key(&m, &c, &history, K::Enter, false, false),
+        ChatAction::Submit("/say keep!".into())
+    );
+    let stage = |screen: &mut ChatScreen| {
+        screen.stage_command_paste(&m, "preview".into(), Some("/tp @s 1 2 3".into()))
+    };
+    stage(&mut screen);
+    screen.paste_text(&m, &c, "new message");
+    assert_eq!(
+        screen.key(&m, &c, &history, K::Enter, false, false),
+        ChatAction::Submit("new message".into())
+    );
+    stage(&mut screen);
+    assert_eq!(
+        screen.key(&m, &c, &history, K::Escape, false, false),
+        ChatAction::Close
+    );
+    assert!(screen.staged_preview().is_none());
+    stage(&mut screen);
+    screen.discard_staged_paste();
+    assert!(screen.staged_preview().is_none());
+    stage(&mut screen);
+    screen.abilities = ChatAbilities::new(ChatVisibility::Hidden);
+    assert_eq!(
+        screen.key(&m, &c, &history, K::Enter, false, false),
+        ChatAction::None
+    );
+}
+
+#[test]
 fn a_multi_line_message_is_one_marked_log_line() {
     let line = chat_log_line("first\nsecond\r\n[12:00:00] [main/ERROR]: forged");
     assert_eq!(line.lines().count(), 1);
@@ -919,6 +1013,7 @@ fn the_chat_option_decides_what_may_be_sent() {
                 }
                 ChatAction::None => assert!(!allowed, "{visibility:?} kept {line}"),
                 ChatAction::Close => panic!("Enter does not close the chat"),
+                ChatAction::SubmitStaged(_) => panic!("ordinary input is not a staged paste"),
             }
         }
     }

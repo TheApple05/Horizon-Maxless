@@ -1655,6 +1655,11 @@ impl Game<'_> {
                 self.require_world()?;
                 // Typed keys: the open screen's narration hears them.
                 self.narration.keyboard_action();
+                // A bulk Maxless return uses the same isolated preview as a
+                // native clipboard paste. Only a later Enter can submit it.
+                if self.screen == Screen::Chat && self.try_return_paste(text) {
+                    return ok();
+                }
                 // ScreenEvent.CharacterTyped.Pre: the open screen hears of
                 // each character before a text box takes it, as the window's
                 // key event fires it. A cancelled character is dropped, so
@@ -1985,6 +1990,19 @@ impl Game<'_> {
             return Ok(());
         }
         if self.screen == Screen::Chat {
+            if key == KeyCode::KeyV
+                && horizon_client::clipboard::private_for_test()
+                && horizon_client::clipboard::edit_shortcut(
+                    Some('v'),
+                    self.has_control_down_with_quirk(),
+                    self.has_shift_down(),
+                    self.modifiers.alt_key(),
+                )
+                .is_some()
+            {
+                self.paste_chat_clipboard();
+                return Ok(());
+            }
             self.chat_key_code(key, None);
             return Ok(());
         }

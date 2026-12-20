@@ -147,6 +147,7 @@ impl Game<'_> {
                 }
             }
             C::Login(p) => {
+                self.forget_return_paste();
                 // A client's parts, from the tags it plays with.
                 if let Err(e) = self.bind_parts() {
                     log::warn!("Horizon: {e}");
