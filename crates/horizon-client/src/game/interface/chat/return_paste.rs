@@ -119,7 +119,7 @@ impl Game<'_> {
             field.value.is_empty() || field.value == "/" || field.selected_text() == field.value;
         let (preview, command) = if !replaces {
             (
-                "Select all chat text before pasting a long teleport.".into(),
+                horizon_client::lang::get("horizon.maxless.paste.select_all"),
                 None,
             )
         } else if let Some(preview) = return_preview(text) {
@@ -131,11 +131,14 @@ impl Game<'_> {
                 };
                 (preview, Some(command))
             } else {
-                ("This return command is unavailable here.".into(), None)
+                (
+                    horizon_client::lang::get("horizon.maxless.paste.unavailable"),
+                    None,
+                )
             }
         } else {
             (
-                "Paste a complete Maxless self-teleport. The command was too long for chat.".into(),
+                horizon_client::lang::get("horizon.maxless.paste.incomplete"),
                 None,
             )
         };
@@ -158,7 +161,7 @@ impl Game<'_> {
         {
             self.dispatch_chat_input(command);
         } else {
-            self.system_message_local(Text::literal("This return command is unavailable here."));
+            self.system_message_local(Text::translate("horizon.maxless.paste.unavailable", &[]));
         }
     }
 }

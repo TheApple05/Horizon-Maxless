@@ -563,7 +563,133 @@ def far_terrain(launch, settle, record, capture):
         call("save")
 
 
+def exact_return(launch, settle, record, capture):
+    """Use the in-game chat path without reading or writing the desktop clipboard."""
+
+    def key(button, action="tap"):
+        call("key", button, action)
+
+    def chord(modifier, button):
+        key(modifier, "down")
+        try:
+            key(button)
+        finally:
+            key(modifier, "up")
+
+    def command(line, ticks=12):
+        call("command", line)
+        call("wait", ticks)
+
+    def pose():
+        state = call("status")
+        return (state["dimension"], state["player"]["position"], state["player"].get("global_y"))
+
+    def stage(value, label):
+        before = pose()
+        key("t")
+        call("wait", 3)
+        assert call("status")["screen"] == "chat"
+        if value is not None:
+            call("type", value)
+        else:
+            chord("ctrl", "v")
+        call("wait", 6)
+        assert pose() == before, "Pasting must never dispatch a command"
+        if label:
+            capture(call, label)
+        return before
+
+    def copy_here(y):
+        assert call("status")["debug"].get("private_clipboard") is True
+        chord("f3", "c")
+        call("wait", 5)
+        text = call("status")["debug"]["clipboard"]
+        assert text.startswith("/execute in minecraft:overworld run tp @s ")
+        assert Decimal(text.split()[7]) == Decimal(y)
+        return text
+
+    def arrived(label, y, z, yaw=90.0, pitch=-30.0):
+        call("wait", 31)
+        state = settle(call)
+        p = state["player"]
+        record(
+            label,
+            dimension=state["dimension"],
+            position=p["position"],
+            digits=len(y.lstrip("-").split(".")[0]),
+            last_digits=p.get("global_y", "")[-16:],
+            angles=[state["yaw"], state["pitch"]],
+        )
+        assert state["dimension"] == "minecraft:overworld"
+        assert Decimal(p["global_y"]) == Decimal(y), label
+        assert p["position"][0] == 0.5 and p["position"][2] == z
+        assert abs((state["yaw"] - yaw + 180) % 360 - 180) < 0.02
+        assert abs(state["pitch"] - pitch) < 0.02
+
+    def visit(y):
+        return f"/execute in minecraft:overworld run tp @s 0.50 {y} 0.50 90.00 -30.00"
+
+    # In the ordinary EditBox this paste ended in " 12", a different valid Z.
+    y = "9" * 200 + ".12500"
+    first = visit(y).replace(".12500 0.50", ".12500 12345.50")
+    assert len(first) == 275 and first[:256].endswith(" 12")
+    # Decimal(int) renders these without raising Python's text-to-int limit.
+    edge = 1 << 32719
+    wide = [
+        (str(Decimal(10**4096)) + ".12500", "carry", "emerald_block"),
+        (str(Decimal(edge - 1)) + ".12500", "upper", "gold_block"),
+        (str(Decimal(-edge + 1)) + ".87500", "lower", "iron_block"),
+    ]
+    with launch("waypoints", "--maxless") as (call, _, _):
+        assert call("status")["debug"].get("private_clipboard") is True
+        command("gamemode spectator")
+        here = stage(first, "preview")
+        key("escape")
+        call("wait", 4)
+        assert pose() == here and call("status")["screen"] == "playing"
+        stage(first, None)
+        key("enter")
+        arrived("tail-intact", y, 12345.50)
+        copied = copy_here(y)
+        assert copied == first
+        command("execute in minecraft:the_nether run tp @s 4.5 100 0.5", 40)
+        assert pose()[0] == "minecraft:the_nether"
+        stage(None, "from-nether")
+        key("enter")
+        arrived("clipboard-return", y, 12345.50)
+        command("tp @s 0.5 100 0.5", 25)
+        # A malformed tail must not allow a valid prefix to run.
+        before = stage(first + " 4", None)
+        key("enter")
+        call("wait", 12)
+        assert pose() == before
+        if call("status")["screen"] == "chat":
+            key("escape")
+            call("wait", 4)
+        for goal, label, material in wide:
+            stage(visit(goal), "upper-preview" if label == "upper" else None)
+            key("enter")
+            arrived(label, goal, 0.5)
+            # Keep both markers inside the very first/last addressable section.
+            command(f"setblock ~2 ~ ~ {material}")
+            copy_here(goal)
+            command("tp @s 0.5 100 0.5", 25)
+            stage(None, None)
+            key("enter")
+            arrived(label + "-copied", goal, 0.5)
+        call("save", timeout=120)
+    with launch("verify") as (call, _, _):
+        arrived("resume", wide[-1][0], 0.5)
+        for goal, label, material in reversed(wide):
+            stage(visit(goal), None)
+            key("enter")
+            arrived(label + "-restored", goal, 0.5)
+            here = math.floor(call("status")["player"]["position"][1])
+            assert call("block", 2, here, 0)["block"] == "minecraft:" + material
+
+
 CHECKS = {
+    "exact-return": exact_return,
     "far-terrain": far_terrain,
     "boosts": boosts,
     "waterfall": waterfall,

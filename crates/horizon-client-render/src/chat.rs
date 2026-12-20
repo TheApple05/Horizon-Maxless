@@ -2651,7 +2651,11 @@ impl ChatScreen {
         if let Some(paste) = &self.paste {
             let mut lines = m.split(&Text::literal(paste.preview.as_str()), w - 10);
             if paste.command.is_some() {
-                lines.push(Text::literal("Enter to teleport   Esc to cancel"));
+                let hint = crate::lang::get_or(
+                    "horizon.maxless.paste.confirm",
+                    "Enter to teleport   Esc to cancel",
+                );
+                lines.extend(m.split(&Text::literal(hint), w - 10));
             }
             let mut y = h - 13 - 10 * (lines.len() as i32 - 1);
             d::fill(&mut out, 2, y - 2, w - 2, h - 2, self.layout.fill);

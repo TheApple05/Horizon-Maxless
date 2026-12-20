@@ -8,6 +8,8 @@ use num_traits::ToPrimitive;
 
 pub mod commands;
 pub mod placement;
+mod returns;
+pub use returns::return_preview;
 pub mod storage;
 pub mod terrain;
 
@@ -303,9 +305,16 @@ impl Window {
         raw: Option<&str>,
         resolved: f64,
         relative: bool,
+        command: Option<&str>,
     ) -> Result<(BigInt, f64)> {
         let (mut y, fraction) = if !relative && let Some(input) = raw {
-            split_y(input)?
+            if input.len() > INPUT_DIGITS
+                && let Some(absolute) = returns::exact_y(command, input)
+            {
+                absolute
+            } else {
+                split_y(input)?
+            }
         } else {
             if !resolved.is_finite() || resolved.abs() >= 9_007_199_254_740_992. {
                 return Err("Use an exact absolute Maxless coordinate".into());
@@ -447,11 +456,15 @@ pub fn projected_death(
 /// Parse the whole part separately. In particular, -0.25 is block -1 with
 /// fraction 0.75 and remains exact even beyond 2^53.
 pub fn split_y(s: &str) -> Result<(BigInt, f64)> {
+    split_digits(s, INPUT_DIGITS)
+}
+
+fn split_digits(s: &str, digits: usize) -> Result<(BigInt, f64)> {
     let Some((whole, fraction)) = s.split_once('.') else {
-        return Ok((integer(s)?, 0.0));
+        return Ok((decimal(s, digits)?, 0.0));
     };
     if fraction.is_empty() {
-        return Ok((integer(whole)?, 0.0));
+        return Ok((decimal(whole, digits)?, 0.0));
     }
     if fraction.len() > 12 || !fraction.bytes().all(|c| c.is_ascii_digit()) {
         return Err("Expected 1 to 12 fractional digits for Maxless Y".into());
@@ -459,7 +472,7 @@ pub fn split_y(s: &str) -> Result<(BigInt, f64)> {
     let value = if matches!(whole, "" | "-") {
         BigInt::default()
     } else {
-        integer(whole)?
+        decimal(whole, digits)?
     };
     let part = fraction.parse::<u64>()? as f64 / 10f64.powi(fraction.len() as i32);
     Ok(if whole.starts_with('-') && part > 0.0 {

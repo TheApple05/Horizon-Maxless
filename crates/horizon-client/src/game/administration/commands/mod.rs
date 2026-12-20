@@ -2472,7 +2472,12 @@ impl Game<'_> {
             let raw = self.absolute_y_token(ctx, "location");
             let relative_y = !matches!(ctx.get("location"), Some(Arg::Coords(Coordinates::World(c))) if !c[1].relative);
             let (origin, local) = frame
-                .destination(raw, pos[1], relative_y)
+                .destination(
+                    raw,
+                    pos[1],
+                    relative_y,
+                    self.exec.native_command_input.as_deref(),
+                )
                 .map_err(|_| err("commands.teleport.invalidPosition", &[]))?;
             pos[1] = local;
             Some((origin.clone(), origin != frame.origin))

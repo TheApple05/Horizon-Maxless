@@ -1632,9 +1632,7 @@ impl Game<'_> {
     pub(super) fn handle_chat_input(&mut self, message: &str) {
         let (message, clipped) = normalize_chat_submission(message);
         if clipped && message.starts_with('/') && return_paste::teleport_input(&message) {
-            self.system_message_local(Text::literal(
-                "Open chat and paste the complete teleport to review it.",
-            ));
+            self.system_message_local(Text::translate("horizon.maxless.paste.review", &[]));
             return;
         }
         if message.is_empty() || !self.chat_abilities().allows(&message) {

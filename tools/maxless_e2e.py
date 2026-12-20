@@ -1355,6 +1355,8 @@ def run(args):
     def launch(name, *options):
         home = Path(tempfile.mkdtemp(prefix=name + "-", dir=out))
         env = game_env(home)
+        if args.mode == "exact-return":
+            env["HORIZON_TEST_PRIVATE_CLIPBOARD"] = "1"
         endpoint = home / "control.json"
         cmd = [
             client,

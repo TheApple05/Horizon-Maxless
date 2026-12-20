@@ -2284,6 +2284,9 @@ impl Game<'_> {
                 .eye_position()
                 .map(|e| self.shown_name_tags(glam::DVec3::from_array(e))),
         });
+        if horizon_client::clipboard::private_for_test() {
+            status["debug"]["private_clipboard"] = true.into();
+        }
         status["lod"] = lod;
         // Why `frames` stands still, if it does (#19436).
         let not_drawn = self.renderer.as_ref().and_then(|r| r.not_drawn());

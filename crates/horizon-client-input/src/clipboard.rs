@@ -136,6 +136,12 @@ pub struct SystemClipboard {
     copied: RefCell<Option<String>>,
 }
 
+/// A game test opting into real copy/paste key handling can keep the user's
+/// desktop clipboard entirely outside the process.
+pub fn private_for_test() -> bool {
+    std::env::var_os("HORIZON_TEST_PRIVATE_CLIPBOARD").is_some_and(|value| value == "1")
+}
+
 impl SystemClipboard {
     /// The text last copied by the game.
     pub fn copied(&self) -> Option<String> {
@@ -152,6 +158,9 @@ impl SystemClipboard {
     }
     /// `KeyboardHandler.getClipboard`: empty when there is no text.
     pub fn text(&self) -> String {
+        if private_for_test() {
+            return self.copied().unwrap_or_default();
+        }
         #[cfg(target_os = "android")]
         return self.copied().unwrap_or_default();
         #[cfg(not(target_os = "android"))]
@@ -177,6 +186,9 @@ impl SystemClipboard {
             return;
         }
         *self.copied.borrow_mut() = Some(text.to_owned());
+        if private_for_test() {
+            return;
+        }
         #[cfg(not(target_os = "android"))]
         {
             let mut system = self.system();
