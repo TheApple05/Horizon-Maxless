@@ -15,7 +15,7 @@ pub const SERIES: &str = "horizon_maxless_1";
 pub const PRESET: &str = "maxless:terrain";
 /// Covers density, surface decoration and the placement of sky sources.
 /// Never silently stitch different procedural recipes into an existing save.
-pub const GENERATOR_VERSION: i32 = 3;
+pub const GENERATOR_VERSION: i32 = 4;
 /// Private server cursors. Only registered slots in a Maxless game use these
 /// names. Players see the same Overworld key in packets and in player data.
 pub const SLOT_PREFIX: &str = "maxless:frame/";
@@ -31,7 +31,7 @@ pub(crate) const NETHER_RETURN: &str = "MaxlessNetherReturnY";
 pub(crate) const DEATH_ORIGIN: &str = "MaxlessDeathOrigin";
 /// Normal solo travel advances eight native sections at a time.
 pub const STRIDE: i32 = 128;
-/// One section per storage unit lets a group move its shared window
+/// Ownership in units of one section lets a group move its shared window
 /// independently of the solo travel cadence. Forty sections leave a
 /// 224-block halo around the preferred band, enough for a 12-chunk view.
 pub const SLAB_HEIGHT: i32 = 16;
