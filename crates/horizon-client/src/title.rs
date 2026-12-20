@@ -238,6 +238,8 @@ pub struct WorldEntry {
     pub modified: std::time::SystemTime,
     pub commands: bool,
     pub version: String,
+    /// Requires this fork's vertical storage, even when both limits are set.
+    pub maxless: bool,
     /// `LevelSummary.isLocked`: another running copy has the world open.
     pub locked: bool,
     /// McRegion saves require conversion in an older game before Anvil can read them.
@@ -266,6 +268,7 @@ impl WorldEntry {
             && self.game_mode == other.game_mode
             && self.hardcore == other.hardcore
             && self.version == other.version
+            && self.maxless == other.maxless
             && self.manual_conversion == other.manual_conversion
             && self.corrupted == other.corrupted
     }
@@ -300,6 +303,7 @@ impl WorldEntry {
             modified,
             commands: false,
             version: String::new(),
+            maxless: false,
             locked: false,
             manual_conversion: false,
             corrupted: true,
@@ -800,6 +804,7 @@ fn read_world(path: &Path, folder: String) -> Option<WorldEntry> {
                 _ => None,
             })
             .unwrap_or_else(|| lang::get_or("selectWorld.versionUnknown", "Unknown")),
+        maxless: data.get(crate::maxless::WORLD_TAG).is_some(),
         locked: crate::save::SessionLock::is_locked(path),
         manual_conversion: crate::save::level_data_version(data) == Some(19132),
         corrupted: false,
@@ -890,6 +895,16 @@ fn world_info(world: &WorldEntry) -> crate::text::Text {
             _ => ("gameMode.survival", "Survival Mode"),
         };
         crate::text::Text::literal(lang::get_or(key, fallback))
+    };
+    let mode = if world.maxless {
+        crate::text::Text::colored(
+            lang::get_or("generator.maxless.terrain", "Maxless"),
+            0x55FFFF,
+        )
+        .append(crate::text::Text::literal(", "))
+        .append(mode)
+    } else {
+        mode
     };
     let commands = if world.commands {
         format!(", {}", lang::get_or("selectWorld.commands", "Commands"))

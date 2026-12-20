@@ -41,6 +41,41 @@ fn plan_at(at: BlockPos) -> Plan {
 
 #[test]
 #[ignore = "daily"]
+fn maxless_portals_are_found_in_both_extensions_of_the_active_column() {
+    let mut resources = None;
+    let mut game = server_game(&mut resources);
+    let shape = horizon_client::maxless::SHAPE;
+    game.world.shape = shape;
+    let portal = game
+        .pack
+        .assets
+        .registry
+        .default_state("minecraft:nether_portal")
+        .unwrap();
+    let mut column = Chunk::with_layout(0, 0, shape.column());
+    for y in [-119, 399] {
+        for x in 4..=5 {
+            for row in y..y + 3 {
+                column.set(x, row, 8, portal.0);
+            }
+        }
+    }
+    game.world.chunks.insert((0, 0), Arc::new(column));
+    for y in [-119, 399] {
+        let plan = plan_at(BlockPos::new(7, y, 8));
+        let expected = BlockPos::new(5, y, 8);
+        let center = game.arrival_centre(&plan);
+        assert_eq!([center.x, center.y, center.z], [5.5, f64::from(y), 8.5]);
+        let ExitSearch::Found(found, rectangle) = game.search_exit_portal(&plan) else {
+            panic!("missing portal at Y {y}");
+        };
+        assert_eq!(found, expected);
+        assert_eq!((rectangle.axis1_size, rectangle.axis2_size), (2, 3));
+    }
+}
+
+#[test]
+#[ignore = "daily"]
 fn an_exit_portal_in_an_unloaded_chunk_waits_for_it() {
     let mut resources = None;
     let mut game = server_game(&mut resources);

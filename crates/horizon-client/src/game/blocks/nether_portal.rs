@@ -746,14 +746,17 @@ impl Game<'_> {
         let to_nether = plan.dim == Dim::Nether;
         let radius = if to_nether { 16 } else { 128 };
         let portals = self.portal_blocks_in(side, plan.approximate, radius, include_saved)?;
-        let (min_section, max_section) = if to_nether { (0, 15) } else { (-4, 19) };
+        // The destination can be a parked 640-block Maxless window. Use
+        // that level's inclusive section interval even when the player is
+        // presently in the Nether.
+        let shape = side.world.shape;
         let Some(found) = closest_portal(
             &portals,
             plan.approximate,
             to_nether,
             &side.border,
-            min_section,
-            max_section,
+            shape.min_section(),
+            (shape.max_y() - 1) >> 4,
         ) else {
             return Ok(ExitSearch::NoPortal);
         };
@@ -801,8 +804,6 @@ impl Game<'_> {
     /// `portal_create`. Places no portal ticket.
     pub(super) fn create_exit_portal(&mut self, plan: &Plan) -> Option<FoundRectangle> {
         let target = plan.dim;
-        let to_nether = target == Dim::Nether;
-        let logical = if to_nether { 128 } else { 384 };
         let border = self.border_bounds_of(target);
         let (approximate, x_axis) = (plan.approximate, plan.entry_x_axis);
         let switched = target != self.dim;
@@ -811,6 +812,7 @@ impl Game<'_> {
             self.levels.parked_world(target)?;
             self.enter_level(target).ok()?;
         }
+        let logical = self.world.shape.logical_height;
         let created = self.with_level(|b, level, ticks| {
             if level.debug && !level.client_side {
                 return None;
@@ -971,15 +973,15 @@ impl Game<'_> {
     pub(super) fn arrival_centre(&self, plan: &Plan) -> Vec3 {
         let to_nether = plan.dim == Dim::Nether;
         let portals = self.portal_blocks(plan.approximate, if to_nether { 16 } else { 128 });
-        let (min_section, max_section) = if to_nether { (0, 15) } else { (-4, 19) };
+        let shape = self.world.shape;
         let border = self.border_bounds();
         let found = closest_portal(
             &portals,
             plan.approximate,
             to_nether,
             &border,
-            min_section,
-            max_section,
+            shape.min_section(),
+            (shape.max_y() - 1) >> 4,
         );
         let centre = found.unwrap_or(plan.approximate);
         Vec3::new(
@@ -3608,7 +3610,9 @@ impl Game<'_> {
     /// BaseFireBlock.onPlace: lighting fire inside a frame creates a portal,
     /// only in the Overworld and the Nether (`inPortalDimension`).
     pub(super) fn try_light_portal(&mut self, at: [i32; 3]) -> Result<bool> {
-        if !matches!(self.dim, Dim::Overworld | Dim::Nether) {
+        if !matches!(self.dim, Dim::Overworld | Dim::Nether)
+            && self.maxless_frame(self.dim).is_none()
+        {
             return Ok(false);
         }
         for x_axis in [true, false] {

@@ -1927,6 +1927,36 @@ fn world_list_names_every_game_mode_and_hardcore_in_red() {
 }
 
 #[test]
+fn maxless_world_list_distinguishes_saves_with_the_same_name_and_version() {
+    let f = Fixture::new();
+    f.world("ordinary", "Islands");
+    f.world("vertical", "Islands");
+    let path = f.title.saves.join("vertical").join("level.dat");
+    let mut root = crate::save::read_dat(&path).unwrap();
+    let data = root.get_mut("Data").unwrap();
+    let frame = crate::maxless::Window::new(Default::default()).unwrap();
+    crate::save::put(data, crate::maxless::WORLD_TAG, frame.to_tag());
+    crate::save::put(
+        data.get_mut("Version").unwrap(),
+        "Series",
+        Tag::String(crate::maxless::SERIES.into()),
+    );
+    crate::save::write_dat(&path, root).unwrap();
+
+    let worlds = list_worlds(&f.title.saves);
+    let row = |folder: &str| worlds.iter().find(|world| world.folder == folder).unwrap();
+    assert_eq!(
+        world_info(row("vertical")).plain(),
+        "Maxless, Creative Mode, Commands, Version: 26.3"
+    );
+    assert_eq!(
+        world_info(row("ordinary")).plain(),
+        "Creative Mode, Commands, Version: 26.3"
+    );
+    assert!(row("vertical").can_play());
+}
+
+#[test]
 fn a_world_from_before_difficulty_settings_still_shows_hardcore() {
     let f = Fixture::new();
     // A 1.21 world: level.dat has the legacy Difficulty, hardcore and
@@ -3907,6 +3937,7 @@ fn optimize_entry(folder: &str) -> WorldEntry {
         modified: std::time::SystemTime::now(),
         commands: true,
         version: String::new(),
+        maxless: false,
         locked: false,
         corrupted: false,
         incompatible: None,
