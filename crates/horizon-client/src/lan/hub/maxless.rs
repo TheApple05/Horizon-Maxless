@@ -298,6 +298,19 @@ impl Hub {
         origin: &BigInt,
         shift: Option<i32>,
     ) {
+        self.maxless_shift_with_camera(i, position, origin, shift, false);
+    }
+
+    /// A continuous shift of a validated player camera keeps the watcher
+    /// hidden. The game reattaches the camera after entity pairing.
+    pub fn maxless_shift_with_camera(
+        &mut self,
+        i: usize,
+        position: [f64; 3],
+        origin: &BigInt,
+        shift: Option<i32>,
+        keep_camera: bool,
+    ) {
         let keep_motion = shift.is_some();
         self.close_container_for(i);
         if self.guests[i].replay.is_some() {
@@ -316,7 +329,7 @@ impl Hub {
             .retain_reveals(self.guests[i].conn, &self.config.dimension, |_| false);
         self.guests.update(i, |g| {
             g.sender.level_changing();
-            if g.watching || g.camera_target.is_some() {
+            if (g.watching && !(keep_motion && keep_camera)) || g.camera_target.is_some() {
                 g.watching = false;
                 g.camera_target = None;
                 g.send(&C::SetCamera(play::SetCamera {

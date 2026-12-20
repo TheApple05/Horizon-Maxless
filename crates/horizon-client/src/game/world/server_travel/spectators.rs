@@ -74,10 +74,10 @@ impl Game<'_> {
             .iter()
             .filter(|g| host.hub.here(g))
             .filter(|g| {
-                self.cmds
-                    .guest_cameras
-                    .get(&g.conn)
-                    .is_some_and(|c| c.id == camera)
+                self.cmds.guest_cameras.get(&g.conn).is_some_and(|c| {
+                    c.id == camera
+                        && (self.level.maxless.is_none() || c.follows_travel(&host.hub, g))
+                })
             })
             .map(|g| (g.conn, g.entity_id))
             .collect();
@@ -142,6 +142,28 @@ impl Game<'_> {
             (yaw, pitch, g.position)
         });
         let cooldown = host.play.get(&conn).map_or(0, |p| p.portal.cooldown);
+        // absSnapTo can trail the player by one tick. For a player portal,
+        // use the departure in this same level, not the spectator's last tick
+        // or the height of the bounded Nether exit.
+        let portal_y = portal
+            .filter(|p| {
+                self.level.maxless.is_some()
+                    && along.to == Dim::Nether
+                    && !p.end
+                    && p.plan.is_some()
+            })
+            .map(|p| {
+                if let With::Player(player) = p.leader
+                    && let Some(trip) = self
+                        .server_trips
+                        .iter()
+                        .find(|t| t.is(player) && t.source == source && t.dim == along.to)
+                {
+                    return trip.origin[1];
+                }
+                origin[1]
+            });
+        self.set_maxless_travel_frame(gi, along.to, portal_y);
         let defer = self.defers_command_tree();
         let ctx = server_ctx!(self);
         if let Some(host) = self.lan.as_mut() {
@@ -156,6 +178,7 @@ impl Game<'_> {
                 !defer,
             );
         }
+        self.announce_maxless_travel_frame(gi);
         // A deferred tree: the permission nodes are asked with the spectator in the new level,
         // then its tree is sent.
         if defer {

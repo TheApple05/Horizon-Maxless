@@ -3,6 +3,7 @@
 //! when the entity dies, the player sneaks, is teleported or leaves
 //! spectator mode.
 use super::{Game, commands::Target};
+use horizon_client::lan::{guest::Guest, hub::Hub};
 use horizon_core::geometry::{Aabb, Vec3};
 use horizon_protocol::packets::play::{self, Clientbound as C};
 
@@ -21,6 +22,56 @@ pub(super) struct GuestCamera {
     /// The guest's teleport counter once the view moved to the camera: a
     /// later teleport is `teleportTo(.., resetCamera = true)`.
     teleports: i32,
+    /// A Maxless server can rebind the same player after a rebase.
+    /// An entity id alone could refer to a different occupant in a new slot.
+    player: Option<MaxlessPlayer>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MaxlessPlayer {
+    conn: u32,
+    uuid: u128,
+    waiting: bool,
+}
+
+impl GuestCamera {
+    /// During placement the actor may already be in the destination or still
+    /// in the source. Check the shared level afterwards, in the camera tick.
+    fn visible_player<'a>(&self, hub: &'a Hub, viewer: &Guest) -> Option<&'a Guest> {
+        let player = self.player?;
+        let actor = hub.guest(player.conn)?;
+        (actor.entity_id == self.id
+            && actor.uuid == player.uuid
+            && actor.placed
+            && actor.participates_online()
+            && !actor.dead
+            && !actor.disconnect_pending
+            && !actor.watching
+            && hub.viewer_sees_guest(viewer, actor))
+        .then_some(actor)
+    }
+
+    pub(super) fn follows_player(&self, hub: &Hub, viewer: &Guest) -> bool {
+        self.player.is_some() && self.follows_travel(hub, viewer)
+    }
+
+    pub(super) fn follows_travel(&self, hub: &Hub, viewer: &Guest) -> bool {
+        viewer.watching
+            && viewer.camera_target.is_none()
+            && !camera_ends(
+                self.player.is_none() || self.visible_player(hub, viewer).is_some(),
+                viewer.sneaking,
+                viewer.spectator(),
+                viewer.teleport_counter != self.teleports,
+            )
+    }
+
+    pub(super) fn rebased(&mut self, teleports: i32) {
+        if let Some(player) = &mut self.player {
+            self.teleports = teleports;
+            player.waiting = true;
+        }
+    }
 }
 
 /// Whether `ServerPlayer.tick` hands the view back to the player: the
@@ -170,9 +221,9 @@ impl Game<'_> {
         };
         let guest = &host.hub.guests[gi];
         let (conn, own, uuid, name) = (guest.conn, guest.entity_id, guest.uuid, guest.name.clone());
-        let previous = self.cmds.guest_cameras.get(&conn).map(|c| c.id);
+        let previous = self.cmds.guest_cameras.get(&conn).copied();
         let camera = camera.filter(|id| *id != own);
-        if self.cmds.guest_cameras.get(&conn).map(|c| c.id) == camera {
+        if previous.map(|c| c.id) == camera {
             return;
         }
         // A target with no state (gone, dead, in another level) is no camera: nothing changes
@@ -184,11 +235,38 @@ impl Game<'_> {
             },
             None => Some(host.hub.guests[gi].position),
         };
+        // A portal is holding its landing, or a jump already sent its
+        // position. Ending that watch must not issue another teleport.
+        let moved = self.level.maxless.is_some()
+            && camera.is_none()
+            && previous.is_some_and(|c| c.teleports != guest.teleport_counter);
+        let mut packet = (!moved || guest.watching).then_some(camera.unwrap_or(own));
         match camera {
             Some(id) => {
-                self.cmds
-                    .guest_cameras
-                    .insert(conn, GuestCamera { id, teleports: 0 });
+                let mut watch = GuestCamera {
+                    id,
+                    teleports: 0,
+                    player: None,
+                };
+                if self.level.maxless.is_some()
+                    && let Some(actor) = host.hub.guests.find_entity(id, |g| host.hub.here(g))
+                {
+                    let waiting = guest.tracker.id_of(actor.uuid) != Some(id);
+                    watch.player = Some(MaxlessPlayer {
+                        conn: actor.conn,
+                        uuid: actor.uuid,
+                        waiting,
+                    });
+                    if watch.visible_player(&host.hub, guest).is_none() {
+                        return;
+                    }
+                    // A command can also arrive before the first pairing.
+                    if waiting {
+                        packet =
+                            (previous.is_some() || guest.camera_target.is_some()).then_some(own);
+                    }
+                }
+                self.cmds.guest_cameras.insert(conn, watch);
             }
             None => {
                 self.cmds.guest_cameras.remove(&conn);
@@ -208,15 +286,15 @@ impl Game<'_> {
             });
         }
         // teleportTo(level, camera.x, y, z): same look.
-        host.hub.teleport(gi, at);
+        if !moved {
+            host.hub.teleport(gi, at);
+        }
         // `setCamera` moves the tickets at once: to the camera, or back to the player.
         host.hub.guests.update(gi, |guest| guest.release_tickets());
-        host.hub.send_to(
-            conn,
-            &C::SetCamera(play::SetCamera {
-                camera_id: camera.unwrap_or(own),
-            }),
-        );
+        if let Some(camera_id) = packet {
+            host.hub
+                .send_to(conn, &C::SetCamera(play::SetCamera { camera_id }));
+        }
         let teleports = host.hub.guests[gi].teleport_counter;
         if let Some(c) = self.cmds.guest_cameras.get_mut(&conn) {
             c.teleports = teleports;
@@ -225,9 +303,9 @@ impl Game<'_> {
             self.native_player_start_spectating_entity(uuid, &name, entity_id);
         }
         if camera.is_none()
-            && let Some(entity_id) = previous
+            && let Some(old) = previous
         {
-            self.native_player_stop_spectating_entity(uuid, &name, entity_id);
+            self.native_player_stop_spectating_entity(uuid, &name, old.id);
         }
     }
 
@@ -268,7 +346,14 @@ impl Game<'_> {
             if !host.hub.here(g) {
                 continue;
             }
-            let state = self.camera_state(camera.id);
+            let state = if camera.player.is_some() {
+                camera
+                    .visible_player(&host.hub, g)
+                    .filter(|actor| host.hub.here(actor))
+                    .map(|actor| (actor.position, [actor.yaw, actor.pitch]))
+            } else {
+                self.camera_state(camera.id)
+            };
             if camera_ends(
                 state.is_some(),
                 g.sneaking,
@@ -277,6 +362,26 @@ impl Game<'_> {
             ) {
                 self.guest_set_camera(gi, None);
             } else if let Some((at, [yaw, pitch])) = state {
+                // A frame change retires all tracker pairs. SetCamera is
+                // ignored before AddEntity, so resume once the same actor is
+                // paired, without another teleport or spectator start hook.
+                if let Some(mut player) = camera.player
+                    && player.waiting
+                    && g.tracker.is_tracking(camera.id)
+                    && g.tracker.id_of(player.uuid) == Some(camera.id)
+                    && let Some(bound) = self.cmds.guest_cameras.get_mut(&conn)
+                {
+                    if g.camera_target.is_none() {
+                        host.hub.send_to(
+                            conn,
+                            &C::SetCamera(play::SetCamera {
+                                camera_id: camera.id,
+                            }),
+                        );
+                    }
+                    player.waiting = false;
+                    bound.player = Some(player);
+                }
                 // absSnapTo; the level's chunk source follows the player.
                 let Some(host) = self.lan.as_mut() else {
                     return;
