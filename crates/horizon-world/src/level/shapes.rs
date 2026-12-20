@@ -297,7 +297,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                     || dir == Direction::Down
                     || (dir == Direction::Up
                         && !b.is_block(nstate, block)
-                        && self.bubble_column_can_occupy(nstate))
+                        && b.bubble_column_can_occupy(nstate))
                 {
                     self.schedule_tick(pos, block, 5);
                 }
@@ -1228,16 +1228,6 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             let block = self.b.block(state);
             self.schedule_tick(pos, block, delay);
         }
-    }
-    /// `BubbleColumnBlock.canOccupy`.
-    pub(crate) fn bubble_column_can_occupy(&self, state: BlockStateId) -> bool {
-        let b = self.b;
-        let fluid = b.fluid(state);
-        b.is_block(state, b.named.bubble_column)
-            || (b.fluid_in(fluid.kind(), b.fluid_tags.bubble_column_can_occupy)
-                && b.instance_of(state, Class::Liquid)
-                && fluid.is_source()
-                && fluid.amount() >= 8)
     }
     pub(crate) fn should_bubble_column_occupy(&self, state: BlockStateId) -> bool {
         let fluid = self.b.fluid(state);

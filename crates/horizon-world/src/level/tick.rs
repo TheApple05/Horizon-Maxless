@@ -670,23 +670,19 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         below_state: BlockStateId,
     ) {
         let b = self.b;
-        if !self.bubble_column_can_occupy(occupy) {
+        if !b.bubble_column_can_occupy(occupy) {
             return;
         }
-        let column_state = if b.is_block(below_state, column) {
-            below_state
-        } else if b.in_set(below_state, &b.tags.enables_bubble_column_push_up) {
-            b.table.set_bool(b.default_of(column), b.props.drag, false)
-        } else if b.in_set(below_state, &b.tags.enables_bubble_column_drag_down) {
-            b.table.set_bool(b.default_of(column), b.props.drag, true)
-        } else if b.is_block(occupy, column) {
-            b.default_of(b.named.water)
-        } else {
+        // Don't turn an entire working elevator into still water when an
+        // update samples the absent row just below a moving window.
+        let column_state = if pos.y == self.level.min_y() && self.level.unloaded_below_floor() {
             occupy
+        } else {
+            b.bubble_column_state(column, occupy, below_state)
         };
         self.set_block(pos, column_state, 2);
         let mut up = above(pos);
-        while self.bubble_column_can_occupy(self.state(up)) {
+        while b.bubble_column_can_occupy(self.state(up)) {
             if !self.set_block(up, column_state, 2) {
                 return;
             }
@@ -1954,6 +1950,51 @@ pub struct Precipitation {
 }
 
 impl Behaviours {
+    /// Palette filter for reconnecting bubble columns across loaded sections.
+    pub fn bubble_column_or_source(&self, state: BlockStateId) -> bool {
+        self.is_block(state, self.named.bubble_column)
+            || self.in_set(state, &self.tags.enables_bubble_column_push_up)
+            || self.in_set(state, &self.tags.enables_bubble_column_drag_down)
+    }
+
+    /// A newly visible vertical neighbor needs a tick only when it would
+    /// change the column. Respect the same fluid tags as the normal tick.
+    pub fn bubble_column_needs_tick(&self, state: BlockStateId, below: BlockStateId) -> bool {
+        self.bubble_column_can_occupy(state)
+            && self.bubble_column_state(self.named.bubble_column, state, below) != state
+    }
+
+    /// `BubbleColumnBlock.canOccupy`.
+    pub(crate) fn bubble_column_can_occupy(&self, state: BlockStateId) -> bool {
+        let fluid = self.fluid(state);
+        self.is_block(state, self.named.bubble_column)
+            || (self.fluid_in(fluid.kind(), self.fluid_tags.bubble_column_can_occupy)
+                && self.instance_of(state, Class::Liquid)
+                && fluid.is_source()
+                && fluid.amount() >= 8)
+    }
+
+    fn bubble_column_state(
+        &self,
+        column: super::states::BlockId,
+        occupy: BlockStateId,
+        below: BlockStateId,
+    ) -> BlockStateId {
+        if self.is_block(below, column) {
+            below
+        } else if self.in_set(below, &self.tags.enables_bubble_column_push_up) {
+            self.table
+                .set_bool(self.default_of(column), self.props.drag, false)
+        } else if self.in_set(below, &self.tags.enables_bubble_column_drag_down) {
+            self.table
+                .set_bool(self.default_of(column), self.props.drag, true)
+        } else if self.is_block(occupy, column) {
+            self.default_of(self.named.water)
+        } else {
+            occupy
+        }
+    }
+
     /// Run due scheduled ticks for the level's current game time, in vanilla
     /// order: block ticks then fluid ticks (65536 each at most). The caller
     /// runs them inside the level tick's `handlingTick`

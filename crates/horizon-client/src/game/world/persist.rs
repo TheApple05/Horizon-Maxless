@@ -690,6 +690,59 @@ pub(super) fn wait_for_edge_fluid(
     true
 }
 
+/// Maxless windows always end on a section boundary. A rising column
+/// can reach a former top face, or lose its support while the upper
+/// section is asleep. Check only joined faces, using the saved scheduler
+/// to wait until the column actually ticks. No reads outside this chunk.
+fn reconnect_bubble_columns(
+    behaviours: &horizon_world::level::Behaviours,
+    chunk: &Chunk,
+    ticks: &mut Vec<horizon_core::ticks::SavedTick>,
+) {
+    use horizon_core::ticks::{SavedTick, TickPriority, TickTypeId};
+    let mut pending = None;
+    let mut lower = false;
+    for (i, section) in chunk.sections.iter().enumerate() {
+        let upper = section.blocks.is_global()
+            || section
+                .blocks
+                .maybe_has(|v| behaviours.bubble_column_or_source(BlockStateId(v)));
+        if i > 0 && (lower || upper) {
+            let y = chunk.min_y() + 16 * i as i32;
+            for dz in 0..16 {
+                for dx in 0..16 {
+                    let x = (chunk.x << 4) + dx;
+                    let z = (chunk.z << 4) + dz;
+                    let state = BlockStateId(chunk.get(x, y, z));
+                    let below = BlockStateId(chunk.get(x, y - 1, z));
+                    if !behaviours.bubble_column_needs_tick(state, below) {
+                        continue;
+                    }
+                    let pos = BlockPos::new(x, y, z);
+                    let kind = TickTypeId(u32::from(behaviours.block(state).0));
+                    // Each candidate is distinct. Preserve any earlier
+                    // scheduled delay, priority and relative order.
+                    let saved = pending.get_or_insert_with(|| {
+                        ticks
+                            .iter()
+                            .map(|t| (t.pos, t.kind))
+                            .collect::<HashSet<_>>()
+                    });
+                    if !saved.contains(&(pos, kind)) {
+                        ticks.push(SavedTick {
+                            pos,
+                            kind,
+                            delay: 0,
+                            priority: TickPriority::Normal,
+                        });
+                    }
+                }
+            }
+        }
+        lower = upper;
+    }
+}
+
 /// Only the save snapshot gets the retries as normal fluid ticks. An
 /// existing scheduled or pending tick always keeps its delay and order.
 fn pack_fluid_ticks(extras: &mut ChunkExtras, live: Option<&ChunkTicks>, time: i64) {
@@ -878,9 +931,14 @@ impl Game<'_> {
         }
         // ChunkAccess.inhabitedTime as saved.
         read_inhabited_time(&mut self.world.inhabited, key, saved.as_deref());
-        let (blocks, fluids) = saved.as_deref().map_or((Vec::new(), Vec::new()), |s| {
+        let (mut blocks, fluids) = saved.as_deref().map_or((Vec::new(), Vec::new()), |s| {
             (s.block_ticks.clone(), s.fluid_ticks.clone())
         });
+        if self.world.vertical_window
+            && let Some(c) = self.world.chunks.get(&key)
+        {
+            reconnect_bubble_columns(self.res.behaviours(), c, &mut blocks);
+        }
         let loaded = !blocks.is_empty() || !fluids.is_empty();
         if self
             .block_ticks

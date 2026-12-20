@@ -60,6 +60,76 @@ fn fluid_ticks(game: &Game<'_>, key: (i32, i32)) -> Option<usize> {
 
 #[test]
 #[ignore = "daily"]
+fn maxless_bubble_currents_rejoin_without_polling_or_replacing_a_pending_tick() {
+    use horizon_client::maxless::SHAPE;
+    use horizon_core::{
+        position::BlockPos,
+        ticks::{SavedTick, TickPriority, TickTypeId},
+    };
+
+    let mut resources = None;
+    let mut game = game(&mut resources);
+    let registry = game.pack.assets.registry;
+    let column = registry.default_state("minecraft:bubble_column").unwrap();
+    let water = registry.default_state("minecraft:water").unwrap();
+    let sand = registry.default_state("minecraft:soul_sand").unwrap();
+    let stone = registry.default_state("minecraft:stone").unwrap();
+    let key = (-1, 1);
+    let mut chunk = Chunk::with_layout(key.0, key.1, SHAPE.column());
+    // The join at -32 covers an extension, a pending activation, a
+    // consistent current, a removed source and a solid obstruction.
+    for (x, lower, upper) in [
+        (-14, column, water),
+        (-13, sand, water),
+        (-12, column, column),
+        (-11, stone, column),
+        (-10, column, stone),
+    ] {
+        chunk.set(x, -33, 21, lower.0);
+        chunk.set(x, -32, 21, upper.0);
+    }
+    let pending = SavedTick {
+        kind: TickTypeId(u32::from(game.res.behaviours().block(water).0)),
+        pos: BlockPos::new(-13, -32, 21),
+        delay: 13,
+        priority: TickPriority::High,
+    };
+    chunk.saved = Some(Arc::new(horizon_client::chunk::ChunkExtras {
+        block_ticks: vec![pending],
+        ..Default::default()
+    }));
+    let bottom = BlockPos::new(-8, SHAPE.min_y, 21);
+    for y in bottom.y..bottom.y + 4 {
+        chunk.set(bottom.x, y, bottom.z, column.0);
+    }
+    game.world.shape = SHAPE;
+    game.world.vertical_window = true;
+    game.world.chunks.insert(key, Arc::new(chunk));
+    game.register_chunk_ticks(key);
+    let pos = ChunkPos::new(key.0, key.1);
+    let saved = game.block_ticks.blocks.chunk(pos).unwrap().pack(0);
+    assert_eq!(saved.len(), 3);
+    assert_eq!(saved[0], pending);
+    for (x, block) in [(-14, water), (-11, column)] {
+        let target = BlockPos::new(x, -32, 21);
+        let kind = TickTypeId(u32::from(game.res.behaviours().block(block).0));
+        assert!(
+            saved
+                .iter()
+                .any(|t| t.pos == target && t.kind == kind && t.delay == 0)
+        );
+    }
+    // A tick on the first visible bubble must not drain the entire shaft.
+    game.with_level(|b, level, ticks| b.scheduled_block_tick(level, ticks, bottom));
+    assert_eq!(game.world.block(bottom.x, bottom.y + 2, bottom.z), column);
+    assert_eq!(game.block_ticks.blocks.chunk(pos).unwrap().count(), 3);
+    game.world.vertical_window = false;
+    game.with_level(|b, level, ticks| b.scheduled_block_tick(level, ticks, bottom));
+    assert_eq!(game.world.block(bottom.x, bottom.y + 2, bottom.z), water);
+}
+
+#[test]
+#[ignore = "daily"]
 fn maxless_water_and_lava_resume_at_both_edges_after_a_window_save() {
     use horizon_client::maxless::{SHAPE, Window, storage::Store, terrain::Terrain};
     use horizon_client::motion::PlayerMotion;

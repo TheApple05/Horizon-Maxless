@@ -521,6 +521,11 @@ pub trait LevelAccess: BlockEntityNeighbors {
     fn allow_spread(&self, _kind: Spread, _from: BlockPos, _to: BlockPos) -> bool {
         true
     }
+    /// The bottom row may have an unloaded supporting block below it.
+    /// Such a level rechecks bubble currents when the two rows next meet.
+    fn unloaded_below_floor(&self) -> bool {
+        false
+    }
     /// A moving level boundary can temporarily hide a fluid's next cell
     /// or its supply. Return true if the level will retry this position
     /// after a reload. Fixed build limits retain the usual spread rules.
