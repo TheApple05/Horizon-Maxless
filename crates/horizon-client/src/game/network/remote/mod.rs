@@ -624,6 +624,8 @@ pub(super) struct Remote {
     /// Exact Y of local zero in the server's current Maxless window. Connection-owned,
     /// so another server, replay, or world never inherits a previous origin.
     pub(in crate::game) maxless_origin: Option<horizon_client::maxless::BigInt>,
+    /// One optional private recovery marker may follow a spawn's first Join.
+    maxless_recovery: maxless::Recovery,
     /// Briefly suspend walking during an acknowledged replacement of a mount.
     maxless_seat_wait: u8,
     /// Old-frame movement pauses during server I/O, with a failsafe timeout.

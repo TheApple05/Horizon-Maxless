@@ -4,12 +4,65 @@
 use super::{Chunk, Game, Result, Vec3, play};
 use horizon_client::{
     chunk::{Light, Section, sky_frame::SkyFrame},
-    lan::hub::maxless::{Change, decode},
+    lan::hub::maxless::{Change, decode, decode_death},
     maxless::{BigInt, STRIDE, position_y},
 };
 use std::sync::Arc;
 
+/// Vanilla SpawnInfo always wins. When its marker was absent, only the
+/// first Join can introduce the optional owner-only supplement. Close that
+/// opportunity on the next play packet, including an unrelated packet.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum Recovery {
+    #[default]
+    Closed,
+    Spawned,
+    Joined,
+}
+
+impl Recovery {
+    pub(super) fn spawn(spawn: &play::SpawnInfo) -> Self {
+        if spawn.dimension == "minecraft:overworld" && spawn.last_death.is_none() {
+            Self::Spawned
+        } else {
+            Self::Closed
+        }
+    }
+
+    fn origin(&mut self, change: Change) {
+        *self = if *self == Self::Spawned && change == Change::Join {
+            Self::Joined
+        } else {
+            Self::Closed
+        };
+    }
+
+    pub(super) fn take_join(&mut self) -> bool {
+        if *self != Self::Joined {
+            return false;
+        }
+        *self = Self::Closed;
+        true
+    }
+}
+
 impl Game<'_> {
+    /// An invalid or stale supplement cannot replace a spawn marker, change
+    /// the origin or affect teleport handling. It is safe to lose this hint.
+    pub(super) fn receive_maxless_death(&mut self, data: &[u8]) {
+        let Some(remote) = &self.remote else { return };
+        if remote.logged_in
+            && remote.level == "minecraft:overworld"
+            && remote.maxless_pending.is_none()
+            && self.level.last_death.is_none()
+            && let Some(frame) = remote.maxless_origin.as_ref()
+            && let Some((origin, pos)) = decode_death(data, frame)
+        {
+            self.level.last_death = Some(("minecraft:overworld".into(), pos));
+            self.level.maxless_death_origin = Some(origin);
+        }
+    }
+
     pub(super) fn receive_maxless_origin(&mut self, data: &[u8]) -> Result<()> {
         let (change, origin) = decode(data).ok_or("invalid Maxless origin")?;
         let Some(remote) = self.remote.as_mut() else {
@@ -21,6 +74,7 @@ impl Game<'_> {
         if remote.maxless_pending.is_some() {
             return Err("second Maxless origin before teleport".into());
         }
+        remote.maxless_recovery.origin(change);
         if change == Change::Hold {
             if remote.maxless_origin.as_ref() != Some(&origin) {
                 return Err("Maxless hold outside its active window".into());
@@ -249,6 +303,13 @@ impl Game<'_> {
             player["window_min_y"] = self.world.shape.min_y.into();
             player["window_height"] = self.world.shape.height.into();
             player["global_y"] = position_y(origin, y).into();
+            // Match the recovery compass. Do not expose an unreachable
+            // death origin or a different dimension's coordinates.
+            player["recovery_target"] = serde_json::json!(
+                self.local_last_death()
+                    .filter(|(dimension, _)| dimension == "minecraft:overworld")
+                    .map(|(_, pos)| pos)
+            );
         }
     }
 }

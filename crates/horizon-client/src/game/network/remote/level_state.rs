@@ -153,6 +153,7 @@ impl Game<'_> {
         }
         let r = self.remote.as_mut().unwrap();
         r.maxless_pending = None;
+        r.maxless_recovery = maxless::Recovery::spawn(spawn);
         r.maxless_seat_wait = 0;
         r.maxless_hold = 0;
         r.maxless_steps.clear();

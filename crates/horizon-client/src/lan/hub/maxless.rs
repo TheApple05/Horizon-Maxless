@@ -9,8 +9,11 @@ use crate::{
 };
 use horizon_core::geometry::Vec3;
 use horizon_protocol::packets::custom_payload::{
-    CustomPayload, MAXLESS_ORIGIN_CHANNEL, MAXLESS_WIRE_DIGITS,
+    CustomPayload, MAXLESS_DEATH_CHANNEL, MAXLESS_ORIGIN_CHANNEL, MAXLESS_WIRE_DIGITS,
 };
+
+mod death;
+pub use death::decode_death;
 
 /// Version 3 of the optional, clientbound play channel. A rebase is continuous
 /// travel; a jump can be any distance, including within the current window.
@@ -80,8 +83,20 @@ impl Hub {
     /// Announce an already-entered overworld without invalidating its chunks.
     pub fn maxless_origin(&self, i: usize, origin: &str) {
         let g = &self.guests[i];
-        if negotiated(g) {
-            g.send(&packet(Change::Join, origin));
+        if !g.receives_packets() || !negotiated(g) {
+            return;
+        }
+        let join = packet(Change::Join, origin);
+        // Stage the two packets together on the owner's connection. The
+        // client accepts the supplement only immediately after its Join.
+        if raw_payloads::negotiated(g.sender.payload_transport(), MAXLESS_DEATH_CHANNEL)
+            && let Some(marker) = death::packet(g)
+            && let (Ok(first), Ok(second)) = (join.try_encode(), marker.try_encode())
+        {
+            g.sender.send_many([first, second]);
+        } else {
+            // Older v3 peers and invalid optional records keep the ordinary Join.
+            g.send(&join);
         }
     }
 
@@ -245,18 +260,98 @@ mod tests {
         C::decode(reader.varint().unwrap(), reader.rest()).unwrap()
     }
 
+    fn peer(hub: &mut Hub, i: usize, channels: &[&str]) -> mpsc::Receiver<Out> {
+        let transport = Transport::capture(Side::Server).unwrap();
+        let accepted = transport
+            .local
+            .manifest
+            .entries()
+            .iter()
+            .filter(|entry| channels.contains(&entry.id()))
+            .cloned()
+            .collect::<Vec<_>>();
+        transport.accept(&accepted).unwrap();
+        transport.finish_configuration().unwrap();
+        let (tx, rx) = mpsc::channel();
+        hub.guests.update(i, |g| {
+            g.sender = PlayerSender::new_with_payload_transport(tx, Arc::default(), transport);
+        });
+        rx
+    }
+
+    #[test]
+    fn distant_death_is_sent_only_to_its_owner_with_both_channels_negotiated() {
+        let (mut hub, _rx) = hub_with_a_guest();
+        let _old = crate::lan::hub::tests::add_broadcast_test_guest(&mut hub, 2);
+        hub.guests.update(0, |g| {
+            g.permission = 0;
+            g.maxless_origin = Some(0.into());
+            g.maxless_death_origin = Some((-1024).into());
+            g.last_death = Some(("minecraft:overworld".into(), [1, 100, -3]));
+        });
+        hub.guests.update(1, |g| {
+            g.permission = 4;
+            g.maxless_origin = Some(0.into());
+        });
+        let both = [MAXLESS_ORIGIN_CHANNEL, MAXLESS_DEATH_CHANNEL];
+        let observer = peer(&mut hub, 1, &both);
+        assert!(hub.spawn_info(0, 0, 63).last_death.is_none());
+        let missing_origin = peer(&mut hub, 0, &[MAXLESS_DEATH_CHANNEL]);
+        hub.maxless_origin(0, "0");
+        assert!(missing_origin.try_recv().is_err());
+        let old = peer(&mut hub, 0, &[MAXLESS_ORIGIN_CHANNEL]);
+        hub.maxless_origin(0, "0");
+        assert!(matches!(next(&old), C::CustomPayload(p) if p.channel == MAXLESS_ORIGIN_CHANNEL));
+        assert!(old.try_recv().is_err());
+
+        let owner = peer(&mut hub, 0, &both);
+        hub.maxless_origin(0, "0");
+        assert!(matches!(next(&owner), C::CustomPayload(p) if p.channel == MAXLESS_ORIGIN_CHANNEL));
+        let C::CustomPayload(marker) = next(&owner) else {
+            panic!("expected private marker");
+        };
+        assert_eq!(marker.channel, MAXLESS_DEATH_CHANNEL);
+        assert_eq!(
+            decode_death(&marker.data, &BigInt::default()),
+            Some(((-1024).into(), [1, 100, -3]))
+        );
+        assert!(owner.try_recv().is_err());
+        assert!(observer.try_recv().is_err());
+        hub.maxless_origin(1, "0");
+        assert!(
+            matches!(next(&observer), C::CustomPayload(p) if p.channel == MAXLESS_ORIGIN_CHANNEL)
+        );
+        assert!(observer.try_recv().is_err());
+
+        // A locally visible death, or a death outside the Maxless Overworld,
+        // already travels in SpawnInfo and must not get a second marker.
+        for (dimension, anchor) in [
+            ("minecraft:overworld", Some(128.into())),
+            ("minecraft:the_nether", None),
+        ] {
+            hub.guests.update(0, |g| {
+                g.maxless_death_origin = anchor;
+                g.last_death = Some((dimension.into(), [1, 100, -3]));
+            });
+            assert!(hub.spawn_info(0, 0, 63).last_death.is_some());
+            hub.maxless_origin(0, "0");
+            assert!(
+                matches!(next(&owner), C::CustomPayload(p) if p.channel == MAXLESS_ORIGIN_CHANNEL)
+            );
+            assert!(owner.try_recv().is_err());
+        }
+    }
+
     #[test]
     fn negotiated_rebase_preserves_motion_and_requeues_the_same_xz() {
         use play::relative::{DELTA_X, DELTA_Y, DELTA_Z, X, Y, Z};
         let (mut hub, _old) = hub_with_a_guest();
-        let transport = Transport::capture(Side::Server).unwrap();
-        transport
-            .accept(transport.local.manifest.entries())
-            .unwrap();
-        transport.finish_configuration().unwrap();
-        let (tx, rx) = mpsc::channel();
+        let rx = peer(
+            &mut hub,
+            0,
+            &[MAXLESS_ORIGIN_CHANNEL, MAXLESS_DEATH_CHANNEL],
+        );
         hub.guests.update(0, |g| {
-            g.sender = PlayerSender::new_with_payload_transport(tx, Arc::default(), transport);
             g.center = Some((0, 0));
             g.sent_chunks.insert((0, 0));
             g.position = [0.5, 230.125, 0.5];
