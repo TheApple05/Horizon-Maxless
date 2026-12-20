@@ -20,6 +20,26 @@ fn terrain(seed: i64, origin: &BigInt, settings: &crate::maxless::Settings) -> T
 }
 
 #[test]
+fn generated_sections_match_native_palette_order_width_and_words() {
+    let mat = Materials::for_test();
+    for colors in [1, 2, 15, 16, 17, 31] {
+        let tokens: [u8; 4096] = std::array::from_fn(|i| {
+            let (x, y, z) = (i % 16, i / 256, i / 16 % 16);
+            ((x + 16 * (z / 3) + 17 * (y / 2)) % colors + 2) as u8
+        });
+        let native = Section::from_blocks(&tokens.map(|token| mat.state(token)));
+        assert_eq!(native.palette_len(), colors);
+        assert_eq!(mat.pack_blocks(&tokens).to_wire(), native.to_wire());
+    }
+    // A specified air block and untouched space can share the same registry state.
+    let air = std::array::from_fn(|i| if i % 2 == 0 { 0 } else { Block::Air.token() });
+    assert_eq!(
+        mat.pack_blocks(&air).to_wire(),
+        Section::default().blocks.to_wire()
+    );
+}
+
+#[test]
 fn overlapping_windows_agree_on_every_block_and_biome() {
     let huge: BigInt = (BigInt::from(1) << 207_usize) + 128;
     for origin in [BigInt::from(0), BigInt::from(-128), huge.clone(), -huge] {
