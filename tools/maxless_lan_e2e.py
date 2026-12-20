@@ -147,6 +147,33 @@ def game_env(home):
     )
 
 
+def check_power_snapshot(row, player):
+    """Check the full origin and both compact positions without decimal expansion."""
+    import hashlib
+
+    power = 8388606
+    raw = player.get("origin_hex")
+    check(isinstance(raw, str) and len(raw) <= (1 << 21) + 1, "Missing bounded hex origin")
+    origin = int(raw, 16)
+    side = 1 if origin > 0 else -1
+    offset = origin - (side << power)
+    check(abs(offset) < 65536 and origin % 16 == 0, "Unexpected power frame")
+    row["power"] = ("#2^" if side > 0 else "#-2^") + str(power)
+    row["origin_offset"] = offset
+    local = Decimal(str(row["position"][1]))
+    row["offset"] = str(Decimal(offset) + local)
+    check(row["window_min_y"] == -192 and row["window_height"] == 640, "Incorrect window")
+
+    for name, delta in [("origin_y", Decimal(0)), ("global_y", local)]:
+        block = math.floor(delta)
+        signed = (origin + block).to_bytes(1 << 20, "big", signed=True)
+        digest = hashlib.sha256(signed[:-2]).hexdigest()
+        low = int.from_bytes(signed[-2:], "big")
+        interval, sep, rest = row[name].partition(":")
+        check(interval == "#" + digest and sep, f"Incorrect {name} prefix")
+        check(abs(Decimal(rest) - low - (delta - block)) <= EPS, f"Incorrect {name} offset")
+
+
 class Client:
     def __init__(self, report, index, run, endpoint):
         self.report, self.args = report, report.args
@@ -209,6 +236,8 @@ class Client:
             }
         )
         self.last["loaded"] = (status.get("server") or {}).get("loaded")
+        if self.args.scenario == "power-anchors" and player.get("origin_hex"):
+            check_power_snapshot(self.last, player)
         return self.last
 
     def snapshot(self):
@@ -217,6 +246,8 @@ class Client:
             "minecraft:the_nether",
             "minecraft:the_end",
         ):
+            return self.last
+        if "power" in self.last:
             return self.last
         origin, y = self.last["origin_y"], self.last["global_y"]
         check(
@@ -547,12 +578,22 @@ def tracking(pair, together):
             if len(tracked) != 1:
                 return False
             x, local_y, z = tracked[0]
-            global_y = Decimal(states[i]["origin_y"]) + Decimal(str(local_y))
-            if (
-                abs(x - pair[1 - i].x) > 0.1
-                or abs(z - 0.5) > 0.1
-                or abs(global_y - Decimal(states[1 - i]["global_y"])) > Decimal("0.1")
-            ):
+            other = states[1 - i]
+            if "power" in states[i]:
+                if states[i]["power"] != other.get("power"):
+                    return False
+                gap = (
+                    Decimal(states[i]["origin_offset"])
+                    + Decimal(str(local_y))
+                    - Decimal(other["offset"])
+                )
+            else:
+                gap = (
+                    Decimal(states[i]["origin_y"])
+                    + Decimal(str(local_y))
+                    - Decimal(other["global_y"])
+                )
+            if abs(x - pair[1 - i].x) > 0.1 or abs(z - 0.5) > 0.1 or abs(gap) > Decimal("0.1"):
                 return False
         return True
 
@@ -1489,6 +1530,9 @@ def wide_anchors(report):
     rng = random.Random(671233)
     high = "6" + "".join(str(rng.randrange(10)) for _ in range(20000))
     low = "-7" + "".join(str(rng.randrange(10)) for _ in range(20000))
+    powers = report.args.scenario == "power-anchors"
+    if powers:
+        high, low = "#2^8388606", "#-2^8388606"
     expected = (high, low)
     marks = ("emerald_block", "iron_block")
 
@@ -1498,6 +1542,11 @@ def wide_anchors(report):
 
     def reached(players, goals, label):
         def arrived(rows):
+            if powers:
+                return all(
+                    ready(s) and s.get("power") == goal and Decimal(s["offset"]) == 0
+                    for s, goal in zip(rows, goals)
+                )
             return all(
                 ready(row) and Decimal(row["global_y"]) == Decimal(target)
                 for row, target in zip(rows, goals)
@@ -1508,7 +1557,8 @@ def wide_anchors(report):
         )
         report.record(
             label,
-            origin_digits=[len(s["origin_y"].lstrip("-")) for s in states],
+            origins=[(s["power"], s["origin_offset"]) for s in states] if powers else None,
+            origin_digits=None if powers else [len(s["origin_y"].lstrip("-")) for s in states],
             position=[s["position"] for s in states],
         )
         return states
@@ -1578,7 +1628,12 @@ def wide_anchors(report):
             tracking(pair, True)
             owner = peer.call("status")["player"]
             actual = owner["recovery_target"]
-            wanted = [math.floor(peer.x), int(Decimal(high) - Decimal(owner["origin_y"])), 0]
+            death_y = (
+                -peer.snapshot()["origin_offset"]
+                if powers
+                else int(Decimal(high) - Decimal(owner["origin_y"]))
+            )
+            wanted = [math.floor(peer.x), death_y, 0]
             check(actual == wanted, f"Expected owner marker {wanted}, received {actual}")
             check(
                 host.call("status")["player"]["recovery_target"] is None,
@@ -1589,12 +1644,12 @@ def wide_anchors(report):
             reached(pair, (low, high), "opposite-swapped")
             for game, mark in zip(pair, reversed(marks)):
                 probe(game, mark)
-            report.data["stages"]["wide-anchors"] = "passed"
+            report.data["stages"][report.args.scenario] = "passed"
 
 
 def exercise(report):
     chosen = report.args.scenario
-    if chosen == "wide-anchors":
+    if chosen in ("wide-anchors", "power-anchors"):
         return wide_anchors(report)
     if chosen == "far-terrain":
         return far_terrain(report)
@@ -1681,6 +1736,7 @@ def main():
             "redirects",
             "far-terrain",
             "wide-anchors",
+            "power-anchors",
             "visibility",
         ),
         default="all",
@@ -1689,6 +1745,7 @@ def main():
         "Lighting tests a roof in a separate vertical frame. Tower runs four headless players. "
         "Stability checks a shared inventory at a placement tie. Redirects checks execute targets. "
         "Far-terrain checks mainland, void, cave and slot reuse across two heights. "
+        "Power-anchors tests opposite one MiB signed positions with two clients and a restart. "
         "Visibility records solo flights across a saved platform at distance 8 or 12 (requires Pillow).",
     )
     parser.add_argument("--seed", type=int, default=671233)

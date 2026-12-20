@@ -244,17 +244,31 @@ def server(report, run):
 def check_permissions(peer):
     # The ctl command returns when queued. Wait for the remote server's actual
     # unknown-command reply to the non-operator before judging the position.
-    def denied():
-        return any(
+    def denials():
+        return sum(
             "Unknown or incomplete command" in line or "command.unknown.command" in line
             for line in peer.call("chat-log", 10).get("chat", [])
             if isinstance(line, str)
         )
 
     before = wait_for("initial frame", peer.snapshot, ready, peer.args.timeout)
-    check(not denied(), "Unexpected command denial before the peer's request")
+    check(not denials(), "Unexpected command denial before the peer's request")
     peer.teleport(FAR[1])
-    wait_for("non-operator teleport denial", denied, bool, peer.args.timeout)
+    wait_for("non-operator teleport denial", denials, bool, peer.args.timeout)
+    for count, line in enumerate(
+        [
+            "tp @s 0.5 #2^8388606 0.5",
+            "execute in minecraft:overworld run tp @s 0.5 #-2^8388606 0.5",
+        ],
+        start=2,
+    ):
+        peer.call("command", line)
+        wait_for(
+            "non-operator power denial",
+            denials,
+            lambda n, expected=count: n >= expected,
+            peer.args.timeout,
+        )
     peer.call("wait", 4)
     after = peer.snapshot()
     origin = before["origin_y"]
@@ -264,6 +278,7 @@ def check_permissions(peer):
     )
     peer.report.record(
         "non-operator-teleport-denied",
+        denied_commands=denials(),
         origin_y=origin,
         before_y=before["global_y"],
         after_y=after["global_y"],

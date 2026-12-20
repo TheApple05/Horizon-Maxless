@@ -1183,6 +1183,11 @@ def powers(launch, settle, record, capture):
         for case in locations:
             enter(f"/tp @s 0.5 {case[0]} 0.5")
             here = confirm(case, "arrived")
+            call("key", "f3", "tap")
+            call("wait", 12)
+            capture(call, "height-" + case[-1])
+            call("key", "f3", "tap")
+            call("wait", 6)
             call("command", f"setblock ~2 ~ ~ {case[-1]}")
             call("wait", 12)
             assert call("block", 2, here, 0)["block"] == "minecraft:" + case[-1]
@@ -1208,7 +1213,81 @@ def powers(launch, settle, record, capture):
         call("save")
 
 
+def crosshair(launch, settle, record, capture):
+    """Complete both corners of a fill on a real target across a 16-bit carry."""
+    import hashlib
+
+    def marker(y):
+        if abs(y).bit_length() < 240:
+            return str(y)
+        n = ((y if y >= 0 else ~y).bit_length() + 8) // 8
+        prefix = y.to_bytes(n, "big", signed=True)[:-2]
+        return "#" + hashlib.sha256(prefix).hexdigest() + ":" + str(y % 65536)
+
+    def cmd(t, ticks=6):
+        call("command", t)
+        call("wait", ticks)
+
+    def key(name):
+        call("key", name, "tap")
+        call("wait", 4)
+
+    def complete(target, position):
+        samples = []
+        for _ in range(6):
+            current = call("screen")
+            samples.append(current.get("chat_input", ""))
+            if samples[-1].strip() == target:
+                record(position, cycle=samples)
+                return
+            key("tab")
+        record(position + "-failure", cycle=samples)
+        capture(call, position + "-failure")
+        raise AssertionError(target)
+
+    with launch("chat", "--maxless") as (call, _, _):
+        for labid, start in [
+            ("ordinary", 105),
+            ("high", 1 << 380),
+            ("low", -(1 << 380)),
+            ("wide", 1 << 33008),
+        ]:
+            cmd("gamemode spectator")
+            cmd(f"tp @s 0.5 {Decimal(start)} 0.5 -90 0", 32)
+            p = settle(call)["player"]
+            assert Decimal(p["global_y"]) == Decimal(start)
+            local = int(p["position"][1])
+            cmd("fill ~-2 ~-2 ~-2 ~6 ~4 ~2 air")
+            cmd("fill ~-2 ~-1 ~-2 ~6 ~-1 ~2 stone")
+            cmd("gamemode creative", 9)
+            call("look", -90, 90)
+            call("wait", 9)
+            assert call("block", 0, local - 1, 0)["block"] == "minecraft:stone"
+            target = "0 " + marker(start - 1) + " 0"
+            key("t")
+            call("type", "/fill ")
+            call("wait", 6)
+            if labid in ("ordinary", "high"):
+                capture(call, labid + "-first")
+            first = "/fill " + target
+            complete(first, labid + "-first")
+            call("type", " ")
+            call("wait", 6)
+            full = first + " " + target
+            complete(full, labid + "-second")
+            call("type", " gold_block")
+            call("wait", 4)
+            assert call("screen")["chat_input"] == full + " gold_block"
+            capture(call, labid + "-accepted")
+            key("enter")
+            call("wait", 10)
+            assert call("block", 0, local - 1, 0)["block"] == "minecraft:gold_block"
+            record(labid + "-placed", block_y=local - 1, origin_bits=abs(start).bit_length())
+        call("save")
+
+
 CHECKS = {
+    "crosshair": crosshair,
     "powers": powers,
     "weather": weather,
     "weather-belts": weather_belts,
