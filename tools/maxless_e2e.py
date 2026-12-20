@@ -446,6 +446,144 @@ def check_checkpoint(launch, settle, interrupt, record):
         assert (carried, stored) == (0, 7), (carried, stored)
 
 
+def check_construction(launch, settle, capture, record):
+    """Build beyond a resident window in both directions, then inspect every cell after restart."""
+    height = 2048
+    sites = [(2**207, "cyan_stained_glass"), (-(2**207), "orange_stained_glass")]
+
+    def visit(call, y):
+        call("command", f"tp @s 0.5 {y} 0.5 0 -85")
+        call("wait", 15)
+        player = settle(call)["player"]
+        assert Decimal(player["global_y"]) == y, player
+        return int(player["origin_y"])
+
+    def inspect(call, bottom, offset, length, origin, material, phase):
+        lo = bottom + offset - origin
+        hi = lo + length - 1
+        assert -192 <= lo <= hi < 448, (lo, hi)
+        # One non-air wall all the way round. The hollow 3x3 and lamp
+        # pairs at every actual slab boundary are part of the oracle.
+        got = call("blocks", -2, lo, -2, 2, hi, 2)
+        found = {(x, y, z): block for x, y, z, block in got["blocks"]}
+        for y in range(lo, hi + 1):
+            layer = y + origin - bottom
+            for z in range(-2, 3):
+                for x in range(-2, 3):
+                    if x == 0 and z == -2 and layer % 128 in (63, 64):
+                        target = "minecraft:sea_lantern"
+                    elif abs(x) == 2 or abs(z) == 2:
+                        target = "minecraft:" + material
+                    else:
+                        target = None
+                    actual = found.get((x, y, z))
+                    assert actual == target, (phase, x, y + origin, z, actual, target)
+        record(
+            phase,
+            base=str(bottom),
+            offset=offset,
+            origin=str(origin),
+            length=length,
+            checked=25 * length,
+            blocks=got["counts"],
+        )
+
+    def check_excavation(call, start, origin):
+        # An unvisited deep slab would contain rock. Air must win after
+        # unloading the whole column, even when every section was emptied.
+        for part in range(0, 128, 32):
+            local = start + part - origin
+            assert call("block", 16, local, 0)["loaded"]
+            assert not call("blocks", 16, local, 0, 31, local + 31, 15)["blocks"]
+        record("excavated-air", start=str(start), origin=str(origin), checked=32768)
+
+    with launch("build", "--maxless", "--maxless-spacing", "512") as (call, _, _sample):
+        call("command", "gamemode spectator")
+        call("command", "time set noon")
+        call("command", "weather clear")
+        call("command", "effect give @s minecraft:night_vision 1200 0 true")
+        call("wait", 10)
+        for base, material in sites:
+            for offset in range(0, height, 512):
+                start = base + offset
+                end = start + 511
+                origin = visit(call, start + 256)
+                call("command", f"fill -2 {start} -2 2 {end} 2 {material}")
+                call("command", f"fill -1 {start} -1 1 {end} 1 air")
+                for y in range(start + 63, end, 128):
+                    call("command", f"fill 0 {y} -2 0 {y + 1} -2 sea_lantern")
+                call("wait", 18)
+                inspect(call, base, offset, 512, origin, material, "built")
+                if base < 0 and offset == 0:
+                    low = start + 64
+                    local = low - origin
+                    before = call("blocks", 16, local, 0, 31, local + 15, 15)
+                    assert len(before["blocks"]) > 512, before["counts"]
+                    record("before-excavation", first_section=before["counts"])
+                    call("command", f"fill 16 {low} 0 31 {low + 127} 15 air")
+                    call("wait", 20)
+                    check_excavation(call, low, origin)
+            call("key", "f1", "tap")
+            call("wait", 8)
+            capture(call, "shaft-high" if base > 0 else "shaft-deep")
+            call("key", "f1", "tap")
+        call("save", timeout=90)
+    with launch("inspect") as (call, _, _sample):
+        # 384 does not divide 512. Several reads straddle different build
+        # batches and have a different local origin from both writers.
+        call("command", "gamemode spectator")
+        for base, material in sites:
+            for offset in reversed(range(0, height, 384)):
+                length = min(384, height - offset)
+                origin = visit(call, base + offset + length // 2)
+                inspect(call, base, offset, length, origin, material, "reloaded")
+                if base < 0 and offset == 0:
+                    check_excavation(call, base + 64, origin)
+        record(
+            "construction-complete",
+            columns=len(sites),
+            height=height,
+            checked_after_reload=2 * height * 25 + 32768,
+        )
+
+
+def check_standard(call, record):
+    """Capture a reference under the stock build and compare the same standard seed on the fork."""
+    from hashlib import sha256
+
+    rows = []
+    for x, z in [(-16, -16), (-16, 0), (0, -16), (0, 0)]:
+        for y in range(-64, 320, 32):
+            bounds = [x, y, z, x + 15, y + 31, z + 15]
+            data = call("blocks", *bounds)
+            light = call("light", *bounds)
+            for channel in ("sky", "block"):
+                assert len(light[channel]) == 8192 and "." not in light[channel]
+            states = json.dumps(data["blocks"], separators=(",", ":")).encode()
+            rows.append(
+                {
+                    "min": bounds[:3],
+                    "non_air": len(data["blocks"]),
+                    "states": sha256(states).hexdigest(),
+                    "sky": sha256(light["sky"].encode()).hexdigest(),
+                    "block": sha256(light["block"].encode()).hexdigest(),
+                }
+            )
+    record("standard-terrain", cells=8192 * len(rows), samples=rows)
+    # Commands in regular worlds keep their public dimension and height.
+    for y in (-64, 319):
+        call("command", f"execute in minecraft:overworld run setblock 2 {y} 2 gold_block")
+        call("wait", 6)
+        block = call("block", 2, y, 2)
+        assert block["loaded"] and block["block"] == "minecraft:gold_block", block
+    call("command", "fill 2 319 2 2 320 2 diamond_block")
+    call("command", "fill 2 -65 2 2 -64 2 diamond_block")
+    call("wait", 10)
+    for y in (-64, 319):
+        assert call("block", 2, y, 2)["block"] == "minecraft:gold_block"
+    record("standard-bounds", unchanged=[-64, 319])
+
+
 def run(args):
     exe = ".exe" if os.name == "nt" else ""
     client, ctl = [args.bins.resolve() / (name + exe) for name in ("horizon-client", "horizon-ctl")]
@@ -456,7 +594,8 @@ def run(args):
     game.mkdir()
     fps = (
         "maxFps:30\n"
-        if args.mode in ("motion", "bounded", "cruise", "checkpoint", "stall", "survival")
+        if args.mode
+        in ("motion", "bounded", "cruise", "checkpoint", "stall", "survival", "construction")
         else ""
     )
     (game / "options.txt").write_text(f"version:5023\ntutorialStep:none\n{fps}", encoding="utf8")
@@ -583,6 +722,7 @@ def run(args):
                     "checkpoint",
                     "stall",
                     "survival",
+                    "construction",
                 ):
                     assert "global_y" not in status["player"]
                 else:
@@ -694,6 +834,8 @@ def run(args):
             stats=bench,
         )
 
+    if args.mode == "construction":
+        return check_construction(launch, settle, capture, record)
     if args.mode == "checkpoint":
         return check_checkpoint(launch, settle, interrupt, record)
     options = (
@@ -709,6 +851,8 @@ def run(args):
             ["--maxless-floor", "-512", "--maxless-ceiling", "512", "--maxless-spacing", "512"]
         )
     with launch("first", *options) as (call, process, sample):
+        if args.mode in ("baseline", "vanilla"):
+            call("command", "gamerule random_tick_speed 0")
         call("command", "time set noon")
         call("command", "weather clear")
         call("look", -38, 15)
@@ -731,6 +875,7 @@ def run(args):
         measure(call, process, "spawn")
         capture(call, "spawn")
         if args.mode != "maxless":
+            check_standard(call, record)
             return
         call("command", "gamemode spectator")
         call("wait", 10)
@@ -965,6 +1110,7 @@ def main():
             "checkpoint",
             "stall",
             "survival",
+            "construction",
         ],
         help="checkpoint abruptly stops its own isolated child after two vertical handoffs",
         required=True,

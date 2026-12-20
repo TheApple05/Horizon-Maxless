@@ -1131,6 +1131,22 @@ def redirects(report):
         report.record("callback", diamond_counts=counts)
         if counts != [1, 9]:
             wrong.append("store success before at")
+        # A command block has no player entity. Its local position still
+        # belongs to the active upper writer, even for a relative teleport.
+        peer.command("gamemode spectator")
+        host.command("gamerule command_blocks_work true")
+        peer.call("wait", 6)
+        peer.command(f"setblock 4 {high} 0 air")
+        peer.command(
+            f'setblock 3 {high} 0 minecraft:command_block{{Command:"tp {peer.name} ~ ~2 ~"}}'
+        )
+        peer.call("wait", 6)
+        peer.command(f"setblock 4 {high} 0 redstone_block")
+        peer.call("wait", 32)
+        actor = peer.snapshot()
+        report.record("block-source", player=actor)
+        if Decimal(actor["global_y"]) != Decimal(f"{high + 2}.5"):
+            wrong.append("command block relative teleport")
         check(not wrong, f"Incorrect cross-window block edits for {wrong}")
         report.data["stages"]["command-origins"] = "passed"
 

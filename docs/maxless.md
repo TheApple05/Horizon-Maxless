@@ -130,4 +130,42 @@ Let C be the number of requested horizontal columns, S = 40 the active section c
 
 Command input accepts up to 4,096 digits in the whole part and 12 fractional digits. The play-channel decoder and save reader accept signed origins with at most 8,192 digits. The extra room lets ordinary movement carry into another digit. Chat, command blocks and individual transports have their own input lengths. The control interface returns `player.origin_y` and `player.global_y` as decimal strings, while `player.position`, block probes and low-level mod APIs remain local to the currently resident world. Use absolute integer Y in player commands such as `/setblock` and `/fill`. The control fields `player.window_min_y` and `player.window_height` describe the active local interval. The `player.recovery_target` value is the local block of the last reachable Overworld death, or null. The destination of a block edit must be in the loaded volume. Travel to a more distant location first with `/tp`.
 
+For a one-stride change at constant X/Z, the intersection of the old and new columns contains 32 of the 40 section addresses. No algorithm that knows only the previous column can retrieve the other eight from it. Two saves can disagree arbitrarily in any newly exposed section while matching the previous 40. All eight new addresses therefore need a source of information, such as generation rules, storage or a cache. When a full overlap is available, the generator reuses those 32 and requests just the entering eight. A retained, edited slab still comes from storage. This proves the bound on address reuse for this layout, without claiming that every implementation must run eight dense generation passes.
+
+For the address interval from −H through H there are 2H+1 choices. A fixed-size representation that can distinguish them all needs at least ⌈log₂(2H+1)⌉ bits. The database uses minimal signed two's-complement byte strings for the absolute slab key. Over that interval the largest such key is within one byte of the counting bound. The 128 possible offsets within a slab are already implicit in the block layout. This bound concerns distinguishing addresses, excluding database pages, indexing and record contents. It does not suggest that one finite computer can store infinitely many edits.
+
 These are bounds for the stated operations. They do not prove an optimal generator, an optimal frame width or a globally optimal renderer. The finite command, packet, NBT and memory budgets still apply. Horizontal world borders, server permissions and native simulation limits remain in force.
+
+## Reproducing the checks
+
+From the source root, use the workspace toolchain, prepared resources for the same 26.3 build and a fresh folder for test artifacts. The game tests create private profiles and control sockets. They need a working graphics driver for offscreen rendering. The visibility scenario reads the exported PNGs with Pillow.
+
+```powershell
+cargo build --locked --profile fast -p horizon-game -p horizon-ctl
+$bins = 'target/fast'
+$res = $env:HORIZON_TEST_RESOURCES
+$out = Join-Path $env:TEMP ('maxless-' + [guid]::NewGuid())
+cargo run --locked --profile fast -p horizon-client-lib --example maxless_bench -- $res 128
+python tools/maxless_e2e.py --bins $bins --resources $res --out "$out/main" --mode maxless --gameplay
+python tools/maxless_e2e.py --bins $bins --resources $res --out "$out/standard" --mode vanilla
+python tools/maxless_recovery_e2e.py --bins $bins --resources $res --out "$out/recovery" --world "$out/main/game/saves/Test" --ordinary "$out/standard/game/saves/Test"
+python tools/maxless_lan_e2e.py --bins $bins --resources $res --out "$out/lan" --scenario all --command-travel
+python tools/maxless_lan_e2e.py --bins $bins --resources $res --out "$out/view" --scenario visibility --distance 12
+```
+
+When `CARGO_TARGET_DIR` is set, point `$bins` at its `fast` subdirectory. For command tests with multiple players, relative positions follow the executing source. Absolute coordinates are revalidated for that source after an `execute` redirect. A block argument outside the original parser's active window can fail before a redirect runs. Use a relative offset after `execute at` or travel to the destination first.
+
+Use a new output directory for each additional scenario.
+
+| Test driver | Option | What it exercises |
+| --- | --- | --- |
+| [Singleplayer](../tools/maxless_e2e.py) | `--mode construction` | Two 2,048-block shafts at opposite extremes, including a complete excavated slab after a restart |
+| Singleplayer | `--mode motion` or `--mode survival` | Continuous fall, mounted flight, survival mining, fall damage and ladder movement |
+| Singleplayer | `--mode bounded` | Optional bedrock, collision, direct and relative edits |
+| Singleplayer | `--mode cruise` or `--mode stall` | Continuous keyboard travel or movement during a temporary writer lock |
+| Singleplayer | `--mode checkpoint` | Stops only disposable child processes after an inventory handoff and verifies both sides on restart |
+| [Multiplayer](../tools/maxless_lan_e2e.py) | `--scenario tower` or `--scenario stability` | Four writers, a shared inventory, split and rejoin |
+| Multiplayer | `--scenario lighting`, `portals` or `redirects` | Live overhead edits, dimension travel or command ownership |
+| [Dedicated](../tools/maxless_server_e2e.py) | `--address-digits 4096` | Loopback permission checks, natural decimal carry and full process restart |
+
+The dedicated test additionally requires the owner to accept the Minecraft EULA and explicitly pass `--agree-eula`. It records that agreement only in the test server's temporary folder. Use test worlds only with the recovery and interruption scenarios. The main game does not enable the control socket by default.
