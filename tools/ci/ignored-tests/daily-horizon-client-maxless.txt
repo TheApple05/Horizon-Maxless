@@ -5,6 +5,7 @@ horizon-client game::first_tick_registration_tests::maxless_water_and_lava_resum
 horizon-client game::frames::lodestone_compass_tests::maxless_rolling_window_checks_only_the_bound_lodestone lib daily resources
 horizon-client game::item_void_tests::maxless_drops_pause_at_both_faces_survive_restart_and_land_once lib daily resources
 horizon-client game::item_void_tests::maxless_stand_orb_pig_and_falling_sand_wait_for_the_adjacent_platform lib daily resources
+horizon-client game::lan::world_spawn_sync_tests::maxless_host_view_follows_protection_even_in_a_private_slot lib daily resources
 horizon-client game::lan::world_spawn_sync_tests::maxless_spawn_updates_follow_the_receivers_frame_even_at_identical_local_xyz lib daily resources
 horizon-client game::lan_actions::crack_feedback_tests::maxless_rebase_forgets_dig_targets_and_clocks_but_keeps_player_time lib daily resources
 horizon-client game::lan_actions::sleep::sleep_level_tests::maxless_sleep_follows_a_moving_bed_and_waits_for_its_column lib daily resources

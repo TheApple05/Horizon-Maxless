@@ -6991,6 +6991,56 @@ pub(crate) mod world_spawn_sync_tests {
 
     #[test]
     #[ignore = "daily"]
+    fn maxless_host_view_follows_protection_even_in_a_private_slot() {
+        use mod_api::__private::parts_installation::{block_key, block_key_slot};
+        use mod_api::{BlockState, BlockStateRecord, TerrainBand, TerrainPattern, TerrainView};
+        crate::game::native_entity_refs::tests::with_game(|game| {
+            game.level.maxless =
+                Some(horizon_client::maxless::Window::new(Default::default()).unwrap());
+            let _rx = host(game);
+            let client = crate::game::integrated::serve_in_place(game);
+            game.serving.as_mut().unwrap().owner = 1;
+            let hub = &mut game.lan.as_mut().unwrap().hub;
+            hub.guests.update(0, |g| {
+                g.dimension = "test:secondary".into();
+                g.maxless_origin = Some(640.into());
+            });
+            let state = |id| BlockState::from(BlockStateRecord::new(block_key(id), 0));
+            hub.define_terrain_view(
+                "test",
+                1,
+                &TerrainView::new(
+                    vec![TerrainBand::new(
+                        0,
+                        80,
+                        vec![state(2)],
+                        vec![state(1)],
+                        TerrainPattern::Block(0),
+                    )],
+                    vec![state(1)],
+                    true,
+                    0,
+                ),
+                |state| Some(block_key_slot(state.block())),
+            )
+            .unwrap();
+            for dimension in ["minecraft:overworld", "test:secondary"] {
+                for view in [Some(1), None] {
+                    game.lan
+                        .as_mut()
+                        .unwrap()
+                        .hub
+                        .set_terrain_view(1, dimension, "test", view)
+                        .unwrap();
+                    game.settle_far_terrain();
+                    assert_eq!(client.maxless_view_blocked(), view.is_some());
+                }
+            }
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
     fn maxless_spawn_updates_follow_the_receivers_frame_even_at_identical_local_xyz() {
         use horizon_client::maxless::{BigInt, Window};
 

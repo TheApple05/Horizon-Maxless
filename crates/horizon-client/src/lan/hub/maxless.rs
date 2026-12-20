@@ -17,6 +17,17 @@ mod parts;
 pub use death::decode_death;
 pub use parts::Assembly;
 
+impl Hub {
+    /// A private simulation slot is still part of the logical Overworld.
+    /// Never disclose the raw sampler under a protected terrain view.
+    pub fn far_terrain_protected(&self, guest: &Guest) -> bool {
+        self.terrain_protected(guest.conn, &guest.dimension)
+            || (guest.maxless_origin.is_some()
+                && guest.dimension.as_str() != "minecraft:overworld"
+                && self.terrain_protected(guest.conn, "minecraft:overworld"))
+    }
+}
+
 /// Version 8 of the optional, clientbound play channel. A rebase is continuous
 /// travel; a jump can be any distance, including within the current window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

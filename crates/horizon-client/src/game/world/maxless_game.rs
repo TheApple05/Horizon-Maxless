@@ -345,6 +345,21 @@ impl Game<'_> {
             )
     }
 
+    /// Recheck on mod selection changes and after placement. A stationary
+    /// viewer can lose access without receiving a new position packet.
+    pub(super) fn refresh_maxless_view_policy(&self) {
+        if self.level.maxless.is_some()
+            && let (Some(server), Some(host)) = (&self.serving, &self.lan)
+        {
+            let blocked = host
+                .hub
+                .online_players()
+                .find(|g| g.uuid == server.owner)
+                .is_some_and(|g| host.hub.far_terrain_protected(g));
+            server.set_maxless_view_blocked(blocked);
+        }
+    }
+
     /// Resolve the frame and clone its source on the same server tick.
     /// The display client never learns the recyclable private slot name.
     pub(super) fn viewer_lod_source(
@@ -361,6 +376,7 @@ impl Game<'_> {
             if !guest.placed
                 || guest.maxless_origin.as_ref() != origin
                 || guest.dimension != owner.id()
+                || host.hub.far_terrain_protected(guest)
             {
                 return None;
             }

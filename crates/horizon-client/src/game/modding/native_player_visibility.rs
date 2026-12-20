@@ -52,7 +52,16 @@ impl Game<'_> {
             .map(|g| g.conn)
             .or_else(|| host.hub.far_player(player).map(|f| f.conn))
             .ok_or(TerrainViewError::Unavailable)?;
-        host.hub.set_terrain_view(conn, dimension, owner, view)
+        if self.level.maxless.is_some()
+            && let Some(server) = &self.serving
+            && player == server.owner
+            && view.is_some()
+        {
+            server.set_maxless_view_blocked(true);
+        }
+        let result = host.hub.set_terrain_view(conn, dimension, owner, view);
+        self.refresh_maxless_view_policy();
+        result
     }
 
     /// Whether a mod's terrain view (`player_set_terrain_view`) hides blocks from this player in

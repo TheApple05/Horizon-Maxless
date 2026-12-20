@@ -11,6 +11,7 @@ use super::{Dim, Game};
 impl Game<'_> {
     /// Where each Horizon player is, for the requests and tiles of its seat.
     pub(super) fn settle_far_terrain(&mut self) {
+        self.refresh_maxless_view_policy();
         let Some(host) = self.lan.as_ref() else {
             return;
         };
@@ -26,7 +27,7 @@ impl Game<'_> {
                 let dim = Dim::from_name(g.dimension);
                 // A pending login can name the primary slot before its
                 // actual frame opens. Wait for the matching placement.
-                let blocked = hub.terrain_protected(g.conn, &g.dimension)
+                let blocked = hub.far_terrain_protected(g)
                     || self
                         .maxless_frame(dim)
                         .is_some_and(|window| !g.can_receive_maxless_lod(dim.id(), &window.origin));

@@ -104,6 +104,9 @@ struct Flags {
     /// `IntegratedServer.getPort`: the port it is open to the LAN on, 0
     /// while it is not.
     published: AtomicU16,
+    /// The owner reads local terrain directly and has no network seat
+    /// that a protected terrain selection can unsettle.
+    maxless_view_blocked: AtomicBool,
     smoothed_tick_ms: AtomicU32,
     /// `options.renderDistance` and `options.simulationDistance`, which the
     /// server follows while it runs (IntegratedServer.tickServer).
@@ -198,6 +201,10 @@ pub(super) struct Integrated {
     pub rule_registry: Arc<horizon_client::gamerules::RuleRegistry>,
 }
 impl Integrated {
+    pub(super) fn maxless_view_blocked(&self) -> bool {
+        self.flags.maxless_view_blocked.load(Ordering::Acquire)
+    }
+
     /// Queue every change, even if the currently published tree still has the requested state:
     /// an earlier update may be waiting for a busy server thread.
     fn queue_pregen_option(&self, enabled: bool) {
@@ -445,6 +452,12 @@ struct LoadPhase {
     done: bool,
 }
 impl Serving {
+    pub(super) fn set_maxless_view_blocked(&self, blocked: bool) {
+        self.flags
+            .maxless_view_blocked
+            .store(blocked, Ordering::Release);
+    }
+
     /// The window reads this as `MinecraftServer.isCurrentlySaving`.
     pub(super) fn set_saving(&self, saving: bool) {
         self.flags.saving.store(saving, Ordering::Relaxed);

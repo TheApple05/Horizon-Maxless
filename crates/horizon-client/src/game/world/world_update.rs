@@ -188,7 +188,10 @@ impl Game<'_> {
         // remote cache (including Bobby) is keyed only by level and X/Z.
         let enabled = in_world
             && (self.remote_y_origin().is_none()
-                || self.integrated.is_some()
+                || self
+                    .integrated
+                    .as_ref()
+                    .is_some_and(|s| !s.maxless_view_blocked())
                 || self.server_far_terrain().is_some())
             && self.far_terrain_choice().0 > 0;
         if !enabled {
