@@ -16,6 +16,7 @@ mod mesh;
 pub(crate) use mesh::{far_look, far_top_vertex};
 pub mod packed;
 mod samples;
+mod vertical;
 use horizon_world::registry::BlockStateId;
 use std::{
     collections::VecDeque,
@@ -26,6 +27,7 @@ use std::{
     },
     thread,
 };
+pub use vertical::VerticalSource;
 
 const CELLS: usize = 16;
 const MAX_SAVED: usize = 1024;
@@ -3055,6 +3057,7 @@ fn summarize_observed(
 pub struct Lod {
     /// An opt-in sliding frame may contain many overlapping surfaces.
     window_top: Option<i32>,
+    vertical: Option<Box<vertical::Vertical>>,
     shared: Arc<Shared>,
     thread: Option<thread::JoinHandle<()>>,
     mesh_threads: Vec<thread::JoinHandle<()>>,
@@ -3193,9 +3196,13 @@ impl Lod {
     pub fn for_vertical_window(
         source: Arc<dyn LodSource>,
         context: Arc<WorkerContext>,
-        top: i32,
+        shape: crate::chunk::LevelShape,
+        adjacent: Option<VerticalSource>,
     ) -> Self {
-        Self::assemble(Some(source), Some(context), true, Some(top))
+        let top = shape.min_y + shape.height;
+        let mut lod = Self::assemble(Some(source), Some(context.clone()), true, Some(top));
+        lod.vertical = adjacent.map(|open| Box::new(vertical::Vertical::new(shape, open, context)));
+        lod
     }
     /// Scheduler-only instance for tests: no worker threads, so a test can
     /// pop the jobs it queued and finish samples itself.
@@ -3520,6 +3527,7 @@ impl Lod {
             returned_at: std::time::Instant::now(),
             keeps_observed,
             window_top,
+            vertical: None,
         }
     }
     /// The solid ground at block column (x, z): its top face's height and

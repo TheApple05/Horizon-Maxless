@@ -7,7 +7,12 @@ use horizon_client::{
 };
 use horizon_core::nbt::Tag;
 use horizon_world::dimension_type::DimensionFacts;
-use std::path::Path;
+use std::{path::Path, sync::Arc};
+
+type ViewerLod = (
+    Arc<dyn horizon_client::streaming::LodSource>,
+    Option<horizon_client::lod::VerticalSource>,
+);
 
 /// Refuse a change of storage type before any legacy migration, data fixer
 /// or fallback of level.dat can modify a pre-existing world.
@@ -291,8 +296,10 @@ impl Game<'_> {
         &self,
         level: Dim,
         origin: Option<&BigInt>,
-    ) -> Option<std::sync::Arc<dyn horizon_client::streaming::LodSource>> {
+        solo: bool,
+    ) -> Option<ViewerLod> {
         let owner = viewer_level(level, origin, self.maxless_origins())?;
+        let mut adjacent = None;
         if origin.is_some() {
             let host = self.lan.as_ref()?;
             let uuid = host.owner.as_ref()?.uuid;
@@ -303,8 +310,38 @@ impl Game<'_> {
             {
                 return None;
             }
+            // Only a solo, unpublished view may sample saved bands without
+            // consulting another simulation. Retire it as soon as we share.
+            if solo
+                && self.levels.maxless_windows.is_empty()
+                && host.hub.online_players().count() == 1
+            {
+                adjacent = self.adjacent_lod_source(owner);
+            }
         }
-        self.lod_source_in(owner)
+        Some((self.lod_source_in(owner)?, adjacent))
+    }
+
+    fn adjacent_lod_source(&self, owner: Dim) -> Option<horizon_client::lod::VerticalSource> {
+        let save = Arc::downgrade(&self.save_in(owner)?);
+        let frame = self.maxless_frame(owner)?.clone();
+        let seed = self.level.seed;
+        let assets = self.pack.assets.clone();
+        let biomes = Arc::clone(self.world_biomes.as_ref().unwrap_or(self.res.biomes()));
+        Some(Arc::new(move |dy| {
+            if maxless::check_frame(&(&frame.origin + dy)).is_err() {
+                // No other band at the very edge of the storage format.
+                return None;
+            }
+            let save = save.upgrade()?;
+            match save.adjacent_lod(&frame, seed, dy, assets.clone(), biomes.clone()) {
+                Ok(source) => Some(source),
+                Err(e) => {
+                    log::warn!("Maxless: could not open the adjacent terrain at offset {dy}: {e}");
+                    None
+                }
+            }
+        }))
     }
 
     /// Resolve server play, command and streaming against the same signed

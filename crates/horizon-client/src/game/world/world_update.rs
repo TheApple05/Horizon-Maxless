@@ -182,13 +182,19 @@ impl Game<'_> {
         let arm_first_load = std::mem::take(&mut self.lod_first_load);
         self.lod_level = None;
         let dim = self.dim;
+        let mut adjacent = None;
         let source = match (&self.integrated, self.server_far_terrain(), &self.remote) {
             (Some(server), ..) => {
                 let frame = self.remote_y_origin().cloned();
                 let waiting_for_frame = frame.is_some();
+                let solo = server.published().is_none() && !server.has_split_players();
                 let found = server
-                    .call(move |game| game.viewer_lod_source(dim, frame.as_ref()))
-                    .flatten();
+                    .call(move |game| game.viewer_lod_source(dim, frame.as_ref(), solo))
+                    .flatten()
+                    .map(|(source, more)| {
+                        adjacent = more;
+                        source
+                    });
                 if found.is_none() && waiting_for_frame {
                     // A split or merge is ahead of this client's position.
                     // Let the next packet catch up instead of latching off.
@@ -258,8 +264,7 @@ impl Game<'_> {
         if let Some(source) = source {
             use horizon_client::lod::Lod;
             let mut lod = if self.remote_y_origin().is_some() {
-                let top = self.world.shape.min_y + self.world.shape.height;
-                Lod::for_vertical_window(source, self.worker_context(), top)
+                Lod::for_vertical_window(source, self.worker_context(), self.world.shape, adjacent)
             } else {
                 Lod::new(source, self.worker_context())
             };
@@ -769,6 +774,11 @@ impl Game<'_> {
             .as_ref()
             .map(|p| [p.position.x, p.position.y, p.position.z])
             .and_then(|camera| self.lod_aim(camera));
+        let solo = self.lod.is_some()
+            && self
+                .integrated
+                .as_ref()
+                .is_some_and(|s| s.published().is_none() && !s.has_split_players());
         if let Some(renderer) = self.renderer.as_mut() {
             let g = &self.settings.horizon;
             let budgeted = g.chunk_updates > 0 || g.upload_budget_kib > 0;
@@ -917,6 +927,7 @@ impl Game<'_> {
                     now,
                 );
                 renderer.queue_lods(meshes, removed, lod.take_cutout());
+                lod.update_vertical(renderer, camera, lod_distance, solo);
                 // A finished job can hold hundreds of tiles: spread them
                 // over frames rather than stall one.
                 horizon_client::spans::time("lod_upload", || {

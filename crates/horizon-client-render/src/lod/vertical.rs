@@ -1,0 +1,501 @@
+//! Optional views above and below a sliding simulation window. These tiles
+//! remain separate from the horizontal quadtree: a near column covers only
+//! the central 640 blocks and an observed chunk can replace only that part.
+//! One job samples a horizontal tile from a read-only neighboring slice.
+use super::{
+    CELLS, Column, FxHashMap, FxHashSet, Lod, LodSampler, LodSource, SectionMesh, TileKey,
+    WorkerContext, mesh,
+};
+use crate::{chunk::LevelShape, gfx::Renderer};
+use std::{
+    collections::VecDeque,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+/// Invoked on the worker, never on the simulation or render thread. Offsets
+/// are relative to one immutable signed origin. No global height enters a GPU
+/// coordinate or a cache key shared with another slice.
+pub type VerticalSource = Arc<dyn Fn(i32) -> Option<Arc<dyn LodSource>> + Send + Sync>;
+
+const AHEAD: usize = 4;
+const MAX_CHUNKS: u32 = 64;
+const MAX_QUADS: usize = 4096;
+const CAMERA_STEP: [i32; 3] = [64, 32, 64];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct Piece {
+    key: TileKey,
+    dy: i32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct View {
+    at: [i32; 3],
+    radius: i32,
+    reduced: bool,
+}
+
+impl View {
+    fn new(camera: [f64; 3], distance: u32, reduced: bool) -> Self {
+        let at = std::array::from_fn(|i| {
+            let step = CAMERA_STEP[i];
+            (camera[i].floor() as i32).div_euclid(step) * step
+        });
+        Self {
+            at,
+            radius: distance.min(MAX_CHUNKS) as i32 * 16,
+            reduced,
+        }
+    }
+
+    /// Minimum distance from this camera cell to an interval of blocks. The
+    /// cell, not just its middle, is covered until we plan again.
+    fn gap(&self, axis: usize, start: i32, length: i32) -> i64 {
+        let a = i64::from(self.at[axis]);
+        let b = i64::from(start);
+        (b - a - i64::from(CAMERA_STEP[axis]))
+            .max(a - b - i64::from(length))
+            .max(0)
+    }
+
+    fn plan(&self, shape: LevelShape) -> Vec<Piece> {
+        let mut targets = Vec::new();
+        let rr = i64::from(self.radius).pow(2);
+        for band in [-2_i32, -1, 1, 2] {
+            let dy = band * shape.height;
+            let yy = self.gap(1, shape.min_y + dy, shape.height).pow(2);
+            if yy >= rr {
+                continue;
+            }
+            // At most sixteen tile widths across the diameter. The second
+            // layer is already at least a full slice away.
+            let level = if band.abs() == 2 || self.reduced {
+                4
+            } else if self.radius > 512 {
+                3
+            } else {
+                2
+            };
+            let width = 16 << level;
+            let range = |i: usize| {
+                let start = self.at[i].saturating_sub(self.radius);
+                let end = self.at[i]
+                    .saturating_add(CAMERA_STEP[i] - 1)
+                    .saturating_add(self.radius);
+                start.div_euclid(width)..=end.div_euclid(width)
+            };
+            for x in range(0) {
+                let xx = self.gap(0, x * width, width).pow(2);
+                for z in range(2) {
+                    let dd = xx + yy + self.gap(2, z * width, width).pow(2);
+                    if dd < rr {
+                        targets.push((
+                            dd,
+                            Piece {
+                                key: TileKey { x, z, level },
+                                dy,
+                            },
+                        ));
+                    }
+                }
+            }
+        }
+        targets.sort_unstable_by_key(|(dist, p)| (*dist, p.dy, p.key.x, p.key.z));
+        targets.into_iter().map(|(_, p)| p).collect()
+    }
+}
+
+struct Request {
+    piece: Piece,
+    looks: u8,
+    shader_pack: bool,
+}
+
+struct ResultTile {
+    piece: Piece,
+    mesh: Option<SectionMesh>,
+}
+
+/// Retire the channel before joining. A worker is never more than one
+/// in-progress grid away from stopping, even after a large teleport.
+struct Worker {
+    jobs: Option<mpsc::SyncSender<Request>>,
+    finished: mpsc::Receiver<ResultTile>,
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl Worker {
+    fn start(source: VerticalSource, context: Arc<WorkerContext>) -> std::io::Result<Self> {
+        let (tx, rx) = mpsc::sync_channel::<Request>(AHEAD);
+        let (done, finished) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let quit = stop.clone();
+        let handle = thread::Builder::new()
+            .name("Vertical terrain".into())
+            .spawn(move || {
+                horizon_threads::far_terrain_current();
+                let mut samplers: FxHashMap<i32, Option<Box<dyn LodSampler>>> =
+                    FxHashMap::default();
+                let mut mesher = mesh::Mesher::new(true);
+                while !quit.load(Ordering::Acquire) {
+                    let request = match rx.recv_timeout(horizon_threads::RELEASE_POLL) {
+                        Ok(job) => job,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            horizon_threads::release_if_asked();
+                            continue;
+                        }
+                    };
+                    let piece = request.piece;
+                    let sampler = samplers
+                        .entry(piece.dy)
+                        .or_insert_with(|| source(piece.dy).map(|owner| owner.sampler()));
+                    mesher.looks = request.looks;
+                    mesher.shader_pack = request.shader_pack;
+                    let mesh = sampler.as_deref_mut().and_then(|sampler| {
+                        build(piece.key, sampler, &mut mesher, &context, &quit)
+                    });
+                    if done.send(ResultTile { piece, mesh }).is_err() {
+                        break;
+                    }
+                    horizon_threads::release_if_asked();
+                }
+            })?;
+        Ok(Self {
+            jobs: Some(tx),
+            finished,
+            stop,
+            handle: Some(handle),
+        })
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        self.jobs.take();
+        if let Some(thread) = self.handle.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// In an unusually dense tile, merge adjacent columns with the same
+/// volume reduction used for saved terrain. Retain vertical layers.
+fn coarser(columns: &[Column; CELLS * CELLS], width: usize) -> Vec<Column> {
+    let mut result = vec![Column::default(); CELLS * CELLS];
+    for z in (0..CELLS).step_by(width) {
+        for x in (0..CELLS).step_by(width) {
+            let reduced = Column::reduced(columns, x, z, width);
+            for dz in z..z + width {
+                result[dz * CELLS + x..dz * CELLS + x + width].fill(reduced.clone());
+            }
+        }
+    }
+    result
+}
+
+fn build(
+    key: TileKey,
+    sampler: &mut dyn LodSampler,
+    mesher: &mut mesh::Mesher,
+    context: &WorkerContext,
+    quit: &AtomicBool,
+) -> Option<SectionMesh> {
+    let [x, _, z] = key.origin();
+    let grid = sampler.grid(x, z, key.size() / CELLS as i32, CELLS);
+    let original: &[Column; CELLS * CELLS] = grid.as_slice().try_into().ok()?;
+    if original.iter().all(|column| column.spans.is_empty()) {
+        return Some(SectionMesh::default());
+    }
+    for width in [1, 2, 4, 8, 16] {
+        if quit.load(Ordering::Acquire) {
+            return None;
+        }
+        let coarse;
+        let columns = if width == 1 {
+            grid.as_slice()
+        } else {
+            coarse = coarser(original, width);
+            coarse.as_slice()
+        };
+        let refs: [&[super::Span]; CELLS * CELLS] =
+            std::array::from_fn(|i| columns[i].spans.as_slice());
+        let mut mesh = mesher.mesh(
+            key,
+            &refs,
+            &FxHashSet::default(),
+            None,
+            context,
+            &Default::default(),
+            &[],
+        );
+        if (mesh.solid.len() + mesh.translucent.len()) / 4 <= MAX_QUADS {
+            mesh.sort_solid_for_lod();
+            super::packed::lay_out(&mut mesh);
+            return Some(mesh);
+        }
+    }
+    None
+}
+
+pub(super) struct Vertical {
+    shape: LevelShape,
+    source: VerticalSource,
+    context: Arc<WorkerContext>,
+    worker: Option<Worker>,
+    view: Option<View>,
+    wanted: FxHashSet<Piece>,
+    loaded: FxHashSet<Piece>,
+    failed: FxHashSet<Piece>,
+    queue: VecDeque<Piece>,
+    pending: FxHashSet<Piece>,
+}
+
+impl Vertical {
+    pub(super) fn new(
+        shape: LevelShape,
+        source: VerticalSource,
+        context: Arc<WorkerContext>,
+    ) -> Self {
+        Self {
+            shape,
+            source,
+            context,
+            worker: None,
+            view: None,
+            wanted: FxHashSet::default(),
+            loaded: FxHashSet::default(),
+            failed: FxHashSet::default(),
+            queue: VecDeque::new(),
+            pending: FxHashSet::default(),
+        }
+    }
+
+    fn replan(&mut self, view: View, renderer: &mut Renderer) {
+        if self.view == Some(view) {
+            return;
+        }
+        self.view = Some(view);
+        let plan = view.plan(self.shape);
+        self.wanted = plan.iter().copied().collect();
+        self.loaded.retain(|piece| {
+            if self.wanted.contains(piece) {
+                return true;
+            }
+            renderer.remove_vertical_lod(piece.key, piece.dy);
+            false
+        });
+        self.failed.clear();
+        self.queue = plan
+            .into_iter()
+            .filter(|p| !self.pending.contains(p) && !self.loaded.contains(p))
+            .collect();
+    }
+
+    fn advance(
+        &mut self,
+        renderer: &mut Renderer,
+        looks: u8,
+        shader_pack: bool,
+        loading: bool,
+    ) -> bool {
+        if self.worker.is_none() {
+            if self.queue.is_empty() || loading {
+                return true;
+            }
+            self.worker = match Worker::start(self.source.clone(), self.context.clone()) {
+                Ok(worker) => Some(worker),
+                Err(e) => {
+                    log::warn!("Cannot start vertical terrain worker: {e}");
+                    return false;
+                }
+            };
+        }
+        let worker = self.worker.as_ref().unwrap();
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(1) {
+            let ResultTile { piece, mesh } = match worker.finished.try_recv() {
+                Ok(item) => item,
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => return false,
+            };
+            self.pending.remove(&piece);
+            if !self.wanted.contains(&piece) {
+                continue;
+            }
+            if let Some(mesh) = mesh {
+                if !mesh.solid.is_empty() || !mesh.translucent.is_empty() {
+                    renderer.upload_vertical_lod(piece.key, piece.dy, &mesh);
+                }
+                self.loaded.insert(piece);
+            } else {
+                // No guessed replacement for a failed read. A new plan
+                // retries the tile. Empty but valid grids count as loaded.
+                self.failed.insert(piece);
+            }
+        }
+        // A job stays pending through sampling, meshing AND the reply queue.
+        // The bound holds even when the render thread stalls or turns away.
+        while !loading && self.pending.len() < AHEAD {
+            let Some(piece) = self.queue.pop_front() else {
+                break;
+            };
+            let request = Request {
+                piece,
+                looks,
+                shader_pack,
+            };
+            if worker.jobs.as_ref().unwrap().try_send(request).is_err() {
+                return false;
+            }
+            self.pending.insert(piece);
+        }
+        true
+    }
+}
+
+impl Lod {
+    /// Called on the render thread with the same camera as the horizontal
+    /// plan. Sharing an integrated world immediately retires solo snapshots.
+    pub fn update_vertical(
+        &mut self,
+        renderer: &mut Renderer,
+        camera: [f64; 3],
+        distance: u32,
+        solo: bool,
+    ) {
+        let Some(outer) = self.vertical.as_mut() else {
+            return;
+        };
+        if solo {
+            outer.replan(View::new(camera, distance, self.reduced_detail), renderer);
+            if outer.advance(
+                renderer,
+                self.shared.looks.load(Ordering::Relaxed),
+                self.shared.shader_pack.load(Ordering::Relaxed),
+                self.near_loading,
+            ) {
+                return;
+            }
+        }
+        renderer.clear_vertical_lods();
+        self.vertical = None;
+    }
+
+    /// Target tiles, finished (including empty), pending and failed.
+    pub fn vertical_progress(&self) -> Option<(usize, usize, usize, usize)> {
+        self.vertical.as_ref().map(|v| {
+            (
+                v.wanted.len(),
+                v.loaded.len(),
+                v.pending.len(),
+                v.failed.len(),
+            )
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lod::Span;
+    use horizon_world::registry::BlockStateId;
+
+    const SHAPE: LevelShape = LevelShape {
+        min_y: -192,
+        height: 640,
+        logical_height: 640,
+        ..LevelShape::OVERWORLD
+    };
+
+    #[test]
+    fn maxless_vertical_plans_cover_near_and_far_positions_once_in_both_directions() {
+        let at = [-70., 128., 3.];
+        assert!(View::new(at, 12, false).plan(SHAPE).is_empty());
+        for reduced in [false, true] {
+            for distance in [16, 24, 32, 33, 40, 64, 1024] {
+                for y in [-191, 32, 223, 447] {
+                    let view = View::new([at[0], y as f64, at[2]], distance, reduced);
+                    let plan = view.plan(SHAPE);
+                    let actual: FxHashSet<_> = plan.iter().copied().collect();
+                    assert_eq!(actual.len(), plan.len());
+                    assert!(plan.len() <= 502);
+                    assert!(
+                        plan.iter()
+                            .all(|p| p.dy != 0 && (2..=4).contains(&p.key.level))
+                    );
+                    for delta in [-1023_i32, -841, -391, -226, 226, 391, 841, 1023] {
+                        let block = y + delta;
+                        let dy = (block - SHAPE.min_y).div_euclid(SHAPE.height) * SHAPE.height;
+                        if dy == 0 || delta.abs() >= view.radius {
+                            continue;
+                        }
+                        let matches = plan
+                            .iter()
+                            .filter(|p| {
+                                let [x, _, z] = p.key.origin();
+                                p.dy == dy
+                                    && (x..x + p.key.size()).contains(&-70)
+                                    && (z..z + p.key.size()).contains(&3)
+                            })
+                            .count();
+                        assert_eq!(matches, 1, "{view:?} at {block}");
+                    }
+                }
+            }
+        }
+        assert_eq!(View::new(at, 64, false), View::new(at, u32::MAX, false));
+    }
+
+    #[test]
+    fn maxless_tight_tile_bound_over_all_camera_phases() {
+        // The count is monotone between resolution changes. Test each
+        // regime at its maximum radius. The widest tiling repeats every
+        // 256 blocks, the camera cell every 64 horizontally and 32 upward.
+        let mut biggest = 0;
+        for (distance, reduced) in [(32, false), (64, false), (64, true)] {
+            for x in (0..256).step_by(64) {
+                for z in (0..256).step_by(64) {
+                    for y in (SHAPE.min_y..SHAPE.max_y()).step_by(32) {
+                        let camera = [x as f64, y as f64, z as f64];
+                        let n = View::new(camera, distance, reduced).plan(SHAPE).len();
+                        biggest = biggest.max(n);
+                    }
+                }
+            }
+        }
+        assert_eq!(biggest, 502);
+    }
+
+    #[test]
+    fn maxless_vertical_tile_edge_and_reduction_keep_both_layers() {
+        let span = |y| Span {
+            min: y,
+            max: y + 1,
+            state: BlockStateId(1),
+            biome: 0,
+            light: 240,
+        };
+        let columns = std::array::from_fn(|i| {
+            let mut column = Column::default();
+            if i % CELLS >= 8 {
+                column.spans.extend([span(-183), span(433)]);
+            }
+            column
+        });
+        for width in [2, 4, 8] {
+            let reduced = coarser(&columns, width);
+            for (before, after) in columns.iter().zip(reduced) {
+                assert_eq!(before.spans, after.spans);
+            }
+        }
+    }
+}
