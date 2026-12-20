@@ -128,7 +128,7 @@ pub fn check_frame(origin: &BigInt) -> Result<()> {
     {
         return Err("Maxless position exceeds the address allocation budget".into());
     }
-    if origin % SLAB_HEIGHT != BigInt::ZERO {
+    if i32::from(compact::low16(origin)) % SLAB_HEIGHT != 0 {
         return Err("Misaligned Maxless origin".into());
     }
     Ok(())
@@ -400,7 +400,27 @@ impl Window {
         None
     }
 
-    /// Every point in the center band is at least 256 blocks from a window
+    /// At either encoding endpoint the last valid window already gives
+    /// a solo player the largest possible margin on the constrained side.
+    /// Skip replanning every tick there, but never skip a position correction.
+    pub fn needs_shift(&self, local: f64, alone: bool) -> bool {
+        if (32.0..224.0).contains(&local) {
+            return false;
+        }
+        if alone
+            && covers(local)
+            && let Some((first, last)) = storage_edges(&self.origin)
+        {
+            return if local < 32.0 {
+                self.origin != *first
+            } else {
+                self.origin != *last
+            };
+        }
+        true
+    }
+
+    /// Every point in the center band is at least 224 blocks from a window
     /// edge. Hysteresis lets the player reverse direction without thrashing.
     pub fn recenter(&self, local: f64) -> Option<(BigInt, f64)> {
         if (32.0..224.0).contains(&local) || !local.is_finite() {
@@ -572,7 +592,7 @@ pub fn cloud_deck(origin: &BigInt, local: f64, base: f32) -> (f32, f32) {
     }
     // The window need only be section aligned. Query the low bits without
     // converting (or copying) an entire high-altitude coordinate.
-    let phase = (4..8).fold(0u8, |p, bit| p | (u8::from(origin.bit(bit)) << bit)) as f64;
+    let phase = f64::from(compact::low16(origin) & 0xf0);
     let delta = (base - phase - local + 128.0).rem_euclid(256.0) - 128.0;
     (
         (local + delta) as f32,

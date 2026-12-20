@@ -75,6 +75,7 @@ struct Fragment {
 pub struct Store {
     /// Physical page addresses covering the window and its overhead light probes.
     keys: Vec<address::Key>,
+    owner: BigInt,
     phase: usize,
     sky_end: i32,
     reader: Mutex<Connection>,
@@ -329,20 +330,24 @@ impl Store {
         // Bind these BigInts once per window. The reader needs only the
         // active slots and the short interval to the next daylight plane.
         // This temporary table has no rows for old windows or distant worlds.
-        let key = |y: i32| (origin + y).to_signed_bytes_be();
         // A normal stride starts at bit 0. Section-aligned windows
         // shifted by 16..112 start at bits 1..7, also at negative Y.
-        let phase = (4..7).fold(0usize, |p, bit| {
-            p | (usize::from(origin.bit(bit)) << (bit - 4))
-        });
+        let phase = usize::from((super::compact::low16(origin) >> 4) & 7);
         let base = BOTTOM - phase as i32 * HEIGHT;
-        let heights = (base..=sky_end.max(TOP - 1)).step_by(page::SPAN).map(key);
-        let keys = address::index(&mut writer, heights)?;
-        // A page bottom can be 64 blocks below a prefix boundary. The
-        // last half-page may therefore need a return prefix of its own.
-        if origin.bits() >= (super::compact::INLINE_BYTES * 8 - 1) as u64 {
-            let _ = address::index(&mut writer, [key(BOTTOM), key(TOP - 1)].into_iter())?;
-        }
+        let keys = {
+            let mut bind = address::writer(&mut writer, origin);
+            let pages = (base..=sky_end.max(TOP - 1))
+                .step_by(page::SPAN)
+                .map(&mut bind)
+                .collect::<Result<Vec<_>>>()?;
+            // A page bottom can be 64 blocks below a prefix boundary.
+            // The next physical page covers any first-page carry. Bind
+            // the final partial interval for copied return addresses.
+            if origin.bits() >= (super::compact::INLINE_BYTES * 8 - 1) as u64 {
+                bind(TOP - 1)?;
+            }
+            pages
+        };
         let reader = verified_connection(&path, seed, window)?;
         reader.execute_batch(
             "CREATE TEMP TABLE frame (slot INTEGER PRIMARY KEY, bottom BLOB NOT NULL, live INTEGER NOT NULL)",
@@ -357,6 +362,7 @@ impl Store {
         reader.execute_batch("PRAGMA query_only = ON")?;
         Ok(Self {
             keys,
+            owner: origin.clone(),
             phase,
             sky_end,
             reader: Mutex::new(reader),
@@ -490,7 +496,7 @@ impl Store {
         }
         let mut decode = |slot: usize, data: &[u8]| -> Result<()> {
             let bottom = self.keys.get(slot).ok_or("invalid Maxless page index")?;
-            page::visit(folder, key, &bottom.absolute, data, |n, source, raw| {
+            page::visit(folder, key, bottom, data, |n, source, raw| {
                 let index = self.first(slot) + n as i32;
                 if include_live && (0..COUNT as i32).contains(&index) {
                     parts[index as usize] = Some(page::decode_record(source, raw)?);

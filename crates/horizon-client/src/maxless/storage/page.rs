@@ -29,13 +29,19 @@ pub(super) fn mask(first: i32) -> u8 {
     })
 }
 
-fn checksum(folder: &str, (x, z): Coord, bottom: &[u8], mask: u8, bytes: &[u8]) -> u32 {
+fn checksum(
+    folder: &str,
+    (x, z): Coord,
+    bottom: &super::address::Key,
+    mask: u8,
+    bytes: &[u8],
+) -> u32 {
     let mut crc = crc32fast::Hasher::new();
     crc.update(&PAGE_FORMAT.to_le_bytes());
     crc.update(folder.as_bytes());
     crc.update(&x.to_le_bytes());
     crc.update(&z.to_le_bytes());
-    crc.update(bottom);
+    bottom.update_crc(&mut crc);
     crc.update(&[mask]);
     crc.update(bytes);
     crc.finalize()
@@ -52,7 +58,7 @@ pub(super) fn decode_record(source: usize, bytes: &[u8]) -> Result<Fragment> {
 pub(super) fn visit(
     folder: &str,
     key: Coord,
-    bottom: &[u8],
+    bottom: &super::address::Key,
     data: &[u8],
     mut entry: impl FnMut(usize, usize, &[u8]) -> Result<()>,
 ) -> Result<()> {
@@ -122,7 +128,7 @@ pub(super) fn merge(
             )
             .optional()?;
         if let Some(data) = old {
-            visit(folder, key, &bottom.absolute, &data, |n, source, raw| {
+            visit(folder, key, bottom, &data, |n, source, raw| {
                 if live & (1 << n) == 0 {
                     kept[n] = Some((source, raw.to_vec()));
                 }
@@ -152,7 +158,7 @@ pub(super) fn merge(
     let mut out = vec![0; HEADER + block::get_maximum_output_size(bytes.len())];
     out[0] = mask;
     out[1..5].copy_from_slice(&u32::try_from(bytes.len())?.to_le_bytes());
-    out[5..9].copy_from_slice(&checksum(folder, key, &bottom.absolute, mask, &bytes).to_le_bytes());
+    out[5..9].copy_from_slice(&checksum(folder, key, bottom, mask, &bytes).to_le_bytes());
     let len = block::compress_into(&bytes, &mut out[HEADER..])?;
     out.truncate(HEADER + len);
     Ok(Some(out))

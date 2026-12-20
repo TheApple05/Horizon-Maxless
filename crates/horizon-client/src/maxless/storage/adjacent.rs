@@ -70,7 +70,7 @@ impl Store {
         }
         // Moving by whole windows preserves the phase, including below zero.
         let base = BOTTOM - self.phase as i32 * HEIGHT;
-        if (&owner.origin + base).to_signed_bytes_be() != self.keys[0].absolute {
+        if owner.origin != self.owner {
             return Err("wrong adjacent Maxless owner".into());
         }
         let origin = &owner.origin + dy;
@@ -78,9 +78,11 @@ impl Store {
         let db = self.reader.lock().map_err(|_| "Maxless reader poisoned")?;
         verify_identity(&db, seed, owner)?;
         let mut pages: Pages = Default::default();
-        for (i, key) in pages.iter_mut().enumerate().take(self.page_count()) {
-            let bottom = &origin + base + (i * page::SPAN) as i32;
-            *key = address::lookup(&db, bottom.to_signed_bytes_be())?;
+        {
+            let mut bind = address::reader(&db, &origin);
+            for (i, key) in pages.iter_mut().enumerate().take(self.page_count()) {
+                *key = bind(base + (i * page::SPAN) as i32)?;
+            }
         }
         Ok((origin, pages))
     }
@@ -208,7 +210,7 @@ impl Source {
         let mut sections = Vec::new();
         for (slot, blob) in blobs {
             let bottom = self.pages[slot].as_ref().ok_or("missing far page key")?;
-            page::visit("region", key, &bottom.absolute, &blob, |n, source, raw| {
+            page::visit("region", key, bottom, &blob, |n, source, raw| {
                 remaining = remaining
                     .checked_sub(raw.len())
                     .ok_or("oversized far tile")?;

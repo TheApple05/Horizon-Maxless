@@ -7,22 +7,82 @@ use crate::{
     maxless::{ADDRESS_BYTES, BigInt, compact::Prefix, signed_value},
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use std::sync::Arc;
 
 const INLINE: usize = 32;
 const SUFFIX: usize = 2;
 const PACKED: usize = 2 + size_of::<i64>() + SUFFIX;
 
+/// CRC(A || B) = shift(len(B), CRC(A)) XOR CRC(B). The shift for a
+/// fixed byte count is linear over XOR. Ask crc32fast for the contribution
+/// of each input bit once, then tabulate the four bytes independently.
+/// One 4 KiB table serves every column and physical page on this prefix.
 #[derive(Debug, PartialEq, Eq)]
-pub(super) struct Key {
-    pub(super) absolute: Vec<u8>,
-    short: Option<[u8; PACKED]>,
+pub(super) struct Shift {
+    len: u64,
+    table: [[u32; 256]; 4],
+}
+
+impl Shift {
+    fn new(len: u64) -> Self {
+        let suffix = crc32fast::Hasher::new_with_initial_len(0, len);
+        let mut table = [[0; 256]; 4];
+        for (byte, row) in table.iter_mut().enumerate() {
+            for bit in 0..8 {
+                let mut single = crc32fast::Hasher::new_with_initial(1 << (8 * byte + bit));
+                single.combine(&suffix);
+                let contribution = single.finalize();
+                let half = 1 << bit;
+                for i in 0..half {
+                    row[half + i] = row[i] ^ contribution;
+                }
+            }
+        }
+        Self { len, table }
+    }
+
+    fn append(&self, state: &mut crc32fast::Hasher, address_crc: u32) {
+        let [a, b, c, d] = state.clone().finalize().to_le_bytes();
+        let shifted = self.table[0][a as usize]
+            ^ self.table[1][b as usize]
+            ^ self.table[2][c as usize]
+            ^ self.table[3][d as usize];
+        *state = crc32fast::Hasher::new_with_initial_len(
+            shifted ^ address_crc,
+            state.total_len() + self.len,
+        );
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Key {
+    Inline(Vec<u8>),
+    Packed {
+        bytes: [u8; PACKED],
+        absolute_crc: u32,
+        shift: Arc<Shift>,
+    },
 }
 
 impl Key {
     pub(super) fn stored(&self) -> &[u8] {
-        self.short
-            .as_ref()
-            .map_or(self.absolute.as_slice(), |key| key.as_slice())
+        match self {
+            Self::Inline(b) => b,
+            Self::Packed { bytes, .. } => bytes,
+        }
+    }
+
+    /// Equivalent to updating with the canonical signed address, including
+    /// its full high bytes. The database's prefix id never enters a page CRC.
+    pub(super) fn update_crc(&self, crc: &mut crc32fast::Hasher) {
+        match self {
+            Self::Inline(b) => crc.update(b),
+            Self::Packed {
+                absolute_crc,
+                shift,
+                ..
+            } => shift.append(crc, *absolute_crc),
+        }
     }
 }
 
@@ -78,20 +138,6 @@ fn pack(id: i64, suffix: &[u8]) -> [u8; PACKED] {
     key
 }
 
-/// A view outside the current simulation must never intern new prefixes.
-pub(super) fn lookup(db: &Connection, absolute: Vec<u8>) -> Result<Option<Key>> {
-    let short = if absolute.len() <= INLINE {
-        None
-    } else {
-        let (high, low) = absolute.split_at(absolute.len() - SUFFIX);
-        let Some(id) = find(db, high)? else {
-            return Ok(None);
-        };
-        Some(pack(id, low))
-    };
-    Ok(Some(Key { absolute, short }))
-}
-
 /// Multiple live windows at a distant height can share the same prefix.
 /// Query again inside the write transaction after a concurrent insertion.
 fn intern(db: &mut Connection, prefix: &[u8]) -> Result<i64> {
@@ -118,29 +164,69 @@ fn intern(db: &mut Connection, prefix: &[u8]) -> Result<i64> {
     Ok(id)
 }
 
-/// The keys are consecutive. Even the largest daylight probe interval is
-/// shorter than 2^16, so there are at most two distinct long prefixes.
-pub(super) fn index(
-    db: &mut Connection,
-    heights: impl Iterator<Item = Vec<u8>>,
-) -> Result<Vec<Key>> {
-    let mut keys: Vec<Key> = Vec::new();
-    for absolute in heights {
-        let short = if absolute.len() <= INLINE {
-            None
-        } else {
-            let (high, low) = absolute.split_at(absolute.len() - SUFFIX);
-            if let Some(previous) = keys.last()
-                && let Some(mut key) = previous.short
-                && previous.absolute[..previous.absolute.len() - SUFFIX] == *high
-            {
-                key[PACKED - SUFFIX..].copy_from_slice(low);
-                Some(key)
-            } else {
-                Some(pack(intern(db, high)?, low))
+/// A view outside the current simulation must never intern new prefixes.
+pub(super) fn reader<'a>(
+    db: &'a Connection,
+    origin: &'a BigInt,
+) -> impl FnMut(i32) -> Result<Option<Key>> + 'a {
+    sequence(origin, |prefix| find(db, prefix))
+}
+
+pub(super) fn writer<'a>(
+    db: &'a mut Connection,
+    origin: &'a BigInt,
+) -> impl FnMut(i32) -> Result<Key> + 'a {
+    let mut bind = sequence(origin, |prefix| intern(db, prefix).map(Some));
+    move |offset| bind(offset)?.ok_or_else(|| "missing Maxless prefix after insertion".into())
+}
+
+struct Binding {
+    carry: i64,
+    found: Option<(i64, crc32fast::Hasher, Arc<Shift>)>,
+}
+
+/// Within one 65,536-block interval, all addresses above the inline
+/// threshold share the same canonical high bytes. Account for negative
+/// positions and carries with Euclidean division. Cache a missing lookup
+/// too. The cache belongs to this connection and this frame only.
+fn sequence<'a>(
+    origin: &'a BigInt,
+    mut resolve: impl FnMut(&[u8]) -> Result<Option<i64>> + 'a,
+) -> impl FnMut(i32) -> Result<Option<Key>> + 'a {
+    let residue = i64::from(crate::maxless::compact::low16(origin));
+    let mut previous: Option<Binding> = None;
+    move |offset| {
+        let inline = || Some(Key::Inline((origin + offset).to_signed_bytes_be()));
+        // Even an i32 offset cannot carry a value of at most 254 bits
+        // outside the inline range.
+        if origin.bits() <= (8 * INLINE - 2) as u64 {
+            return Ok(inline());
+        }
+        let sum = residue + i64::from(offset);
+        let carry = sum.div_euclid(1 << 16);
+        if previous.as_ref().is_none_or(|b| b.carry != carry) {
+            let high = ((origin >> 16usize) + carry).to_signed_bytes_be();
+            if high.len() <= INLINE - SUFFIX {
+                return Ok(inline());
             }
+            let found = resolve(&high)?.map(|id| {
+                let mut crc = crc32fast::Hasher::new();
+                crc.update(&high);
+                let shift = Arc::new(Shift::new(crc.total_len() + SUFFIX as u64));
+                (id, crc, shift)
+            });
+            previous = Some(Binding { carry, found });
+        }
+        let Some((id, prefix, shift)) = previous.as_ref().and_then(|b| b.found.as_ref()) else {
+            return Ok(None);
         };
-        keys.push(Key { absolute, short });
+        let low = (sum as u16).to_be_bytes();
+        let mut crc = prefix.clone();
+        crc.update(&low);
+        Ok(Some(Key::Packed {
+            bytes: pack(*id, &low),
+            shift: Arc::clone(shift),
+            absolute_crc: crc.finalize(),
+        }))
     }
-    Ok(keys)
 }

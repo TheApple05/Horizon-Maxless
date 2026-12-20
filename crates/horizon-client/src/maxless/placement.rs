@@ -145,18 +145,24 @@ fn search(positions: &[(BigInt, BigInt)], writable: bool) -> Option<Plan> {
     let bits = SLAB_HEIGHT.trailing_zeros() as usize;
     for index in order {
         let (y, preference) = &positions[index];
-        let top: BigInt = ((y - SHAPE.min_y) >> bits) << bits;
-        let first = i32::try_from(y - &top).expect("inside the first slab");
+        let residue = i32::from(super::compact::low16(y)) - SHAPE.min_y;
+        let first = SHAPE.min_y + residue.rem_euclid(SLAB_HEIGHT);
+        let top = y - first;
         // Any larger gap already permits every pair of choices.
         let gap = players.last().map_or(0, |prev| {
             usize::try_from((&top - &prev.top) >> bits).unwrap_or(2 * SLABS)
         });
         let preferred = i32::try_from(&top - preference).ok();
         let admitted = if writable && let Some((low, high)) = super::storage_edges(&top) {
-            std::array::from_fn(|k| {
-                let candidate = &top - k as i32 * SLAB_HEIGHT;
-                *low <= candidate && candidate <= *high
-            })
+            // Invert low <= top - offset <= high once. Saturating a
+            // difference outside i32 cannot change the membership of
+            // any local offset, and avoids forty large temporaries.
+            let shift = |end: &BigInt| {
+                i32::try_from(&top - end)
+                    .unwrap_or_else(|_| if top < *end { i32::MIN } else { i32::MAX })
+            };
+            let allowed = shift(high)..=shift(low);
+            std::array::from_fn(|k| allowed.contains(&(k as i32 * SLAB_HEIGHT)))
         } else {
             [true; SLABS]
         };

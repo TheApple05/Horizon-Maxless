@@ -17,6 +17,17 @@ pub struct Prefix {
     pub low: u16,
 }
 
+/// Low two's-complement bits in constant time, even for a negative
+/// power of two with millions of trailing zero bits.
+pub(crate) fn low16(y: &BigInt) -> u16 {
+    let lo = y.iter_u32_digits().next().unwrap_or_default() as u16;
+    if y.sign() == num_bigint::Sign::Minus {
+        lo.wrapping_neg()
+    } else {
+        lo
+    }
+}
+
 impl Prefix {
     pub(crate) fn digest(high: &[u8]) -> Option<[u8; 32]> {
         (high.len() > INLINE_BYTES - 2).then(|| Sha256::digest(high).into())
@@ -38,12 +49,7 @@ impl Prefix {
     /// most one local signed difference with this residue. Verify its high
     /// bytes as well before treating the target as reachable.
     pub fn project(self, origin: &BigInt) -> Option<i32> {
-        let here = origin.iter_u32_digits().next().unwrap_or_default() as u16;
-        let here = if origin.sign() == num_bigint::Sign::Minus {
-            here.wrapping_neg()
-        } else {
-            here
-        };
+        let here = low16(origin);
         let dy = i32::from(self.low.wrapping_sub(here) as i16);
         (Self::for_block(&(origin + dy))? == self).then_some(dy)
     }
@@ -101,6 +107,22 @@ impl std::fmt::Display for Prefix {
     }
 }
 
+/// A log line never needs the entire base-10 expansion. Keep the sign,
+/// magnitude bit count and low 64 bits to distinguish adjacent windows.
+/// Exact values remain available through the control interface.
+pub fn log_y(y: &BigInt) -> String {
+    if y.bits() <= 224 {
+        return y.to_string();
+    }
+    let sign = if y.sign() == num_bigint::Sign::Minus {
+        "-"
+    } else {
+        "+"
+    };
+    let low = y.iter_u64_digits().next().unwrap_or_default();
+    format!("{sign}{}bits..{low:016x}", y.bits())
+}
+
 pub fn block(y: &BigInt) -> String {
     if y.bits() > COPY_BITS
         && let Some(prefix) = Prefix::for_block(y)
@@ -141,6 +163,23 @@ pub fn status(row: &mut serde_json::Value, origin: &BigInt) {
 mod tests {
     use super::*;
     use crate::maxless::{SHAPE, position_y};
+
+    #[test]
+    fn maxless_log_identifies_neighboring_frames_without_decimal_expansion() {
+        assert_eq!(super::log_y(&(-128).into()), "-128");
+        let high = BigInt::from(1) << (crate::maxless::ADDRESS_BYTES * 8 - 1);
+        assert_eq!(
+            super::log_y(&(-&high)),
+            format!(
+                "-{}bits..0000000000000000",
+                crate::maxless::ADDRESS_BYTES * 8
+            )
+        );
+        let a = &high - 448;
+        let b = &a - 128;
+        assert!(super::log_y(&a).len() < 40);
+        assert_ne!(super::log_y(&a), super::log_y(&b));
+    }
 
     #[test]
     fn compact_projection_round_trips_signs_carries_and_local_fractions() {

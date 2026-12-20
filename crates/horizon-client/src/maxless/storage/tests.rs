@@ -935,21 +935,31 @@ fn signed_prefixes_are_injective_at_the_inline_and_former_storage_boundaries() {
             if crate::maxless::check_frame(&at).is_err() {
                 continue;
             }
+            let first: BigInt = ((&at >> 7usize) << 7usize) + BOTTOM;
             let store = open(&dir, at);
-            for key in &store.keys {
-                if key.absolute.len() > 32 {
+            for (index, key) in store.keys.iter().enumerate() {
+                let absolute = (&first + (index * page::SPAN) as i32).to_signed_bytes_be();
+                // Compare against the pre-v7 page checksum input, including
+                // data on both sides of the canonical signed bytes.
+                let mut expected = crc32fast::Hasher::new();
+                expected.update(b"before-key");
+                let mut actual = expected.clone();
+                expected.update(&absolute);
+                key.update_crc(&mut actual);
+                expected.update(b"after-key");
+                actual.update(b"after-key");
+                assert_eq!(actual.finalize(), expected.finalize());
+                if absolute.len() > 32 {
                     assert_eq!(key.stored().len(), 12);
                     assert!(key.stored().starts_with(&[0, 0]));
                 } else {
-                    assert_eq!(key.stored(), key.absolute.as_slice());
+                    assert_eq!(key.stored(), absolute.as_slice());
                     assert!(!key.stored().starts_with(&[0, 0]));
                 }
-                if let Some(previous) = by_key.insert(key.stored().to_owned(), key.absolute.clone())
-                {
-                    assert_eq!(previous, key.absolute, "different addresses share a key");
+                if let Some(previous) = by_key.insert(key.stored().to_owned(), absolute.clone()) {
+                    assert_eq!(previous, absolute, "different addresses share a key");
                 }
-                if let Some(previous) =
-                    by_height.insert(key.absolute.clone(), key.stored().to_owned())
+                if let Some(previous) = by_height.insert(absolute.clone(), key.stored().to_owned())
                 {
                     assert_eq!(
                         previous,
@@ -958,6 +968,34 @@ fn signed_prefixes_are_injective_at_the_inline_and_former_storage_boundaries() {
                     );
                 }
             }
+        }
+    }
+}
+
+#[test]
+fn maxless_wide_page_crc_matches_canonical_bytes_across_suffix_carries() {
+    use crc32fast::Hasher;
+    let dir = create();
+    let mut db = connect(&dir.path().join(DIRECTORY).join(FILE)).unwrap();
+    let huge = BigInt::from(1u8) << (crate::maxless::ADDRESS_BYTES * 8 - 2);
+    for origin in [huge.clone(), -huge] {
+        let offsets = [-65537_i32, -65536, -1, 0, 1, 64, 65535, 65536, 65537];
+        let issued = offsets
+            .into_iter()
+            .map(address::writer(&mut db, &origin))
+            .collect::<Result<Vec<_>>>()
+            .unwrap();
+        let mut read = address::reader(&db, &origin);
+        for (key, dy) in issued.iter().zip(offsets) {
+            assert_eq!(&read(dy).unwrap().unwrap(), key);
+            let mut naive = Hasher::new();
+            naive.update(&dy.to_le_bytes());
+            let mut got = naive.clone();
+            naive.update(&(&origin + dy).to_signed_bytes_be());
+            key.update_crc(&mut got);
+            naive.update(&[3, 1, 4]);
+            got.update(&[3, 1, 4]);
+            assert_eq!(got.finalize(), naive.finalize());
         }
     }
 }

@@ -569,6 +569,8 @@ pub fn import_player(
         return Err("that player's record of another hand-over was imported".into());
     }
     check_raw_position(&tag)?;
+    crate::save::validate_maxless_player(&tag)
+        .map_err(|key| format!("the player has an invalid {key}"))?;
     let mut level = Level::default();
     level.read_player(&tag);
     check_values(&level, attributes)?;
@@ -590,7 +592,22 @@ pub fn import_player(
     // would have to change its world, and only a login does that.
     if request.parts.contains(&"position") {
         let theirs = playerdata_dimension(&level);
-        if theirs != hub.guests[i].dimension {
+        let held = &hub.guests[i];
+        // Login has already announced the owner's origin. A local teleport
+        // cannot change it, even if both records name the same Overworld.
+        if level.maxless_player_origin != held.maxless_origin {
+            return Err("the position belongs to another Maxless frame".into());
+        }
+        if held.maxless_origin.is_some()
+            && let Some(pos) = request.arrival.position.or(level.position)
+            && !crate::maxless::covers(pos[1])
+        {
+            return Err("the position is outside the held Maxless frame".into());
+        }
+        let same_overworld = held.maxless_origin.is_some()
+            && crate::maxless::slot_name(&held.dimension)
+            && theirs == "minecraft:overworld";
+        if !same_overworld && theirs != held.dimension {
             return Err(format!(
                 "the record is in {theirs}, the held player in {}: the position cannot be taken",
                 hub.guests[i].dimension

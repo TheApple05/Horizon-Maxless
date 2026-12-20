@@ -60,14 +60,20 @@ fn last_writable_windows_accept_the_whole_interval_and_allow_turning_back() {
         }
         let direction = if end == &first { -1 } else { 1 };
         let outside = if direction < 0 { -193 } else { 448 };
+        let idle = if direction < 0 { -191.5 } else { 447.75 };
+        assert!(!frame.needs_shift(idle, true));
+        assert!(frame.needs_shift(idle, false));
+        assert!(frame.needs_shift(f64::from(outside), true));
         assert!(frame.locate(&(end + outside)).is_err());
         let staying = frame.clamped_y(f64::from(outside)).unwrap();
         assert!(covers(staying));
         let back = if direction < 0 { 224.5 } else { 31.5 };
+        assert!(frame.needs_shift(back, true));
         let (other, pos) = frame.recenter(back).unwrap();
         assert_eq!(other, end - direction * STRIDE);
         assert_eq!(pos.fract(), 0.5);
         frame.origin = other;
+        assert!(frame.needs_shift(idle, true));
         assert_eq!(frame.clamped_y(f64::from(outside)), None);
     }
 

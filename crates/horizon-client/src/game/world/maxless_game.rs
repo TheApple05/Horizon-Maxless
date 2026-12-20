@@ -461,7 +461,7 @@ impl Game<'_> {
                 g.health > 0.0
                     && g.client_loaded()
                     && !self.on_server_trip(g.conn)
-                    && (!(32.0..224.0).contains(&g.position[1])
+                    && (frame.needs_shift(g.position[1], host.hub.guests.len() == 1)
                         || frame.clamped_y(g.position[1]).is_some())
             })
             || self
@@ -971,7 +971,7 @@ impl Game<'_> {
         let total = elapsed_ms();
         log::info!(
             "Maxless: frame origin {} after {} columns in {total:.2} ms ({reused} overlapping columns retained, save {saved:.2}, capture {:.2}, open {:.2}, retire {:.2}, resume {:.2} ms)",
-            origin,
+            maxless::compact::log_y(origin),
             column_count,
             captured - saved,
             opened - captured,

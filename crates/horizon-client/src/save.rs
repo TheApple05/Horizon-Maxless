@@ -5203,7 +5203,7 @@ fn is_maxless_player_path(path: &Path) -> bool {
 // A missing anchor can be legitimate, e.g. the player is in the Nether.
 // A malformed one must never pair a local position with a different frame.
 // The optional death marker is handled separately by Level::read_player.
-fn validate_maxless_player(tag: &Tag) -> std::result::Result<(), &'static str> {
+pub(crate) fn validate_maxless_player(tag: &Tag) -> std::result::Result<(), &'static str> {
     if !matches!(tag, Tag::Compound(_)) {
         return Err("player compound");
     }

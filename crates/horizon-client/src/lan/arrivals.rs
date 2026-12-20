@@ -2555,6 +2555,68 @@ mod hub_tests {
         assert_eq!(ids(&mine), Vec::<i32>::new());
     }
 
+    #[test]
+    fn maxless_import_validates_anchors_before_applying_or_notifying() {
+        use crate::maxless::BigInt;
+        let record = |origin: Option<i32>, spawn: Option<i32>| {
+            let (mut source, i) = exported_guest();
+            source.guests.update(i, |g| {
+                g.maxless_origin = origin.map(BigInt::from);
+                g.maxless_respawn_origin = spawn.map(BigInt::from);
+            });
+            super::export_record(&mut source, i, true, Default::default()).unwrap()
+        };
+        let (_, mut hub, seen, mine) = held_in_a_second_hub();
+        hub.guests
+            .update(1, |g| g.maxless_origin = Some(128.into()));
+        let before = crate::lan::playerdata::player_tag(&hub.guests[1]);
+        for (request, reason) in [
+            (
+                serde_json::json!({"record": record(Some(1), None)}),
+                "MaxlessOrigin",
+            ),
+            (
+                serde_json::json!({"record": record(Some(128), Some(31))}),
+                "MaxlessRespawnOrigin",
+            ),
+            (serde_json::json!({"record": record(None, None)}), "frame"),
+            (
+                serde_json::json!({"record": record(Some(-128), None)}),
+                "frame",
+            ),
+            (
+                serde_json::json!({"record": record(Some(128), None), "position": [0,448,0]}),
+                "outside",
+            ),
+        ] {
+            let error = import_player(&mut hub, UUID_N, &request).unwrap_err();
+            assert!(error.contains(reason), "{error}");
+            assert_eq!(crate::lan::playerdata::player_tag(&hub.guests[1]), before);
+            assert!(hub.guests[1].held && !hub.guests[1].placed);
+        }
+        assert!(ids(&seen).is_empty() && ids(&mine).is_empty());
+
+        // Parts without a position never switch the receiving frame.
+        let request =
+            serde_json::json!({"record": record(Some(-128), None), "parts": ["inventory"]});
+        import_player(&mut hub, UUID_N, &request).unwrap();
+        let held = &hub.guests[1];
+        assert_eq!(held.maxless_origin, Some(128.into()));
+        assert_eq!(held.inventory[0].as_ref().unwrap().count, 5);
+
+        // A transient slot represents the same Overworld in the saved record.
+        let (_, mut hub, _seen, _mine) = held_in_a_second_hub();
+        hub.guests.update(1, |g| {
+            g.maxless_origin = Some(128.into());
+            g.dimension = "maxless:frame/2".into();
+        });
+        let request = serde_json::json!({"record": record(Some(128), None), "place": false});
+        import_player(&mut hub, UUID_N, &request).unwrap();
+        assert_eq!(hub.guests[1].position, [10.5, 70.0, -3.25]);
+        assert_eq!(hub.guests[1].dimension, "maxless:frame/2");
+        assert_eq!(hub.guests[1].maxless_origin, Some(128.into()));
+    }
+
     /// A record's level is compared as it is named: a pocket level is not the Overworld.
     #[test]
     fn a_record_from_a_mod_level_takes_its_position_only_into_that_level() {
