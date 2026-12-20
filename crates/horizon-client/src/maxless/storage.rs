@@ -28,6 +28,7 @@ use std::{
 mod native_tests;
 mod raids;
 mod slabs;
+pub use slabs::rebase_vehicle;
 #[cfg(test)]
 mod tests;
 

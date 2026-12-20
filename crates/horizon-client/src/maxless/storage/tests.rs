@@ -281,6 +281,46 @@ fn vector(y: f64) -> Tag {
 }
 
 #[test]
+fn pending_vehicle_and_nested_riders_rejoin_at_their_absolute_heights() {
+    let file = |vehicle, rider| {
+        let chest_boat = Tag::compound([
+            ("id", named("minecraft:oak_chest_boat")),
+            ("Pos", vector(vehicle)),
+            ("Motion", vector(-0.25)),
+            (
+                "Items",
+                Tag::List(vec![Tag::compound([("count", Tag::Int(17))])]),
+            ),
+            (
+                "Passengers",
+                Tag::List(vec![Tag::compound([("Pos", vector(rider))])]),
+            ),
+        ]);
+        Tag::compound([
+            ("Pos", vector(77.25)),
+            (
+                "RootVehicle",
+                Tag::compound([
+                    ("Attach", Tag::IntArray(vec![2, 4, 6, 8])),
+                    ("Entity", chest_boat),
+                ]),
+            ),
+        ])
+    };
+    let old = -(BigInt::from(1) << 317usize);
+    let new = &old + 128;
+    let mut raw = file(76.625, 77.125);
+    rebase_vehicle(&mut raw, &old, &new).unwrap();
+    assert_eq!(raw, file(-51.375, -50.875));
+    rebase_vehicle(&mut raw, &new, &old).unwrap();
+    assert_eq!(raw, file(76.625, 77.125));
+    let mut invalid = file(76.625, f64::NAN);
+    let original = invalid.clone();
+    assert!(rebase_vehicle(&mut invalid, &old, &new).is_err());
+    assert_eq!(invalid, original);
+}
+
+#[test]
 fn spawners_shift_explicit_world_positions_without_adding_one_to_default_templates() {
     let dir = create();
     let spawn = |pos: Option<f64>| {
