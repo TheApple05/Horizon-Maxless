@@ -929,19 +929,28 @@ impl Terrain {
             }
             let state = BlockStateId(self.mat.id(block));
             let biome = self.biomes.id(biome);
-            out.spans.push(Span {
-                min: low as i16,
-                max: (high + 1) as i16,
-                state,
-                biome,
-                light: if block == Block::Lava {
-                    0xff
-                } else if high < ground.top - 2 {
-                    0
-                } else {
-                    0xf0
-                },
-            });
+            // Light belongs to an altitude, independent of where the current
+            // window clips the top of a long span such as a spring bank.
+            let mut emit = |low: i32, high: i32, light| {
+                out.spans.push(Span {
+                    min: low as i16,
+                    max: (high + 1) as i16,
+                    state,
+                    biome,
+                    light,
+                });
+            };
+            let lit = ground.top - 2;
+            if block == Block::Lava {
+                emit(low, high, 0xff);
+            } else {
+                if low < lit {
+                    emit(low, high.min(lit - 1), 0);
+                }
+                if high >= lit {
+                    emit(low.max(lit), high, 0xf0);
+                }
+            }
             if block == Block::Water {
                 if let Some(surface) = &mut out.surface {
                     surface.water = Some((high + 1, state));

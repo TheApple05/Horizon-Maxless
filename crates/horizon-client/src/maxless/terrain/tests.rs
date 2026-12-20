@@ -245,6 +245,33 @@ fn distant_mesh_shows_the_exposed_surface_spring() {
 }
 
 #[test]
+fn distant_spring_keeps_the_same_light_when_the_top_is_clipped() {
+    let config = crate::maxless::Settings {
+        spacing: 4096,
+        ..settings()
+    };
+    let seed = 671233;
+    let [x, y, z] = lava_spring(seed);
+    assert_eq!((x, y, z), (88, 68, 184));
+    let sample = |origin: i32| {
+        let t = terrain(seed, &origin.into(), &config);
+        let column = t.far_column(x, z + 2);
+        let at = y - 5 - origin;
+        let span = column
+            .spans
+            .iter()
+            .find(|s| i32::from(s.min) <= at && at < i32::from(s.max))
+            .expect("rim substrate");
+        (span.state, span.biome, span.light)
+    };
+    let clipped = y - 5 - MAX;
+    let low = sample(clipped);
+    assert_eq!(low.2, 0, "the base is below the surface");
+    assert_eq!(low, sample(clipped + 16));
+    assert_eq!(low, sample(0));
+}
+
+#[test]
 fn generated_sections_match_native_palette_order_width_and_words() {
     let mat = Materials::for_test();
     for colors in [1, 2, 15, 16, 17, 31] {
