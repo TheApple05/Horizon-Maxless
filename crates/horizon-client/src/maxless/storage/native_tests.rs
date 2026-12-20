@@ -40,6 +40,94 @@ fn resources() -> (&'static BlockRegistry, Arc<Biomes>) {
 }
 
 #[test]
+fn native_slab_bytes_match_a_full_save_with_light_heights_and_scheduled_ticks() {
+    use crate::assets::{Assets, Properties};
+    use horizon_core::{
+        position::BlockPos,
+        ticks::{SavedTick, TickPriority, TickTypeId},
+    };
+    use horizon_world::{fluid::FluidKind, registry::BlockStateId};
+
+    let (registry, biomes) = resources();
+    let tables = save::SaveTables::new(&Assets {
+        registry,
+        properties: Properties::for_tests(&[
+            (true, false, false, false),
+            (false, false, true, true),
+        ]),
+        material_states: [BlockStateId(1); 6],
+        blocks_fluid_flow: Default::default(),
+    });
+    let context = BackendContext {
+        registry,
+        biomes: &biomes,
+        tables: Some(&tables),
+        shape: SHAPE,
+    };
+    let mut chunk = empty_column(0, 0);
+    chunk.lit = true;
+    Arc::make_mut(&mut chunk.sections[10]).light = Light::Uniform(0x37);
+    chunk.set(3, 60, 7, 1);
+    chunk.set(3, 60, 7, 0);
+    chunk.set(6, 77, 4, 1);
+    let mut extras = save::ChunkExtras {
+        last_update: 27,
+        ..Default::default()
+    };
+    extras.root.insert("InhabitedTime".into(), Tag::Long(13));
+    extras.root.insert("example:mod".into(), Tag::Int(41));
+    extras.block_entities.push(Tag::compound([
+        ("id", Tag::String("example:custom".into())),
+        ("x", Tag::Int(6)),
+        ("y", Tag::Int(77)),
+        ("z", Tag::Int(4)),
+        ("payload", Tag::IntArray(vec![1, 2, 3])),
+    ]));
+    for y in [447, -192, 320, 191, 63] {
+        let tick = SavedTick {
+            kind: TickTypeId(1),
+            pos: BlockPos::new(2, y, 7),
+            delay: 9,
+            priority: TickPriority::High,
+        };
+        extras.fluid_ticks.push(SavedTick {
+            kind: TickTypeId(FluidKind::Water.tick_id()),
+            ..tick
+        });
+        extras.block_ticks.push(tick);
+    }
+    chunk.saved = Some(Arc::new(extras));
+    let full = save::encode_with(&chunk, registry, &biomes, Some(&tables), SHAPE);
+    let native = save::encode_maxless(&chunk, &context);
+    assert!(full.tag.get("Heightmaps").is_some());
+    assert!(native.tag.get("Heightmaps").is_none());
+    let lit = |tag: &NamedTag| {
+        matches!(tag.tag.get("sections"), Some(Tag::List(list))
+            if list.iter().any(|s| s.get("SkyLight").is_some() && s.get("BlockLight").is_some()))
+    };
+    assert!(lit(&full));
+    assert!(!lit(&native));
+    for key in ["block_ticks", "fluid_ticks"] {
+        assert!(matches!(native.tag.get(key), Some(Tag::List(list)) if list.len() == 5));
+    }
+    let dir = tempfile::tempdir().unwrap();
+    create_test_store(dir.path()).unwrap();
+    let store = Store::with_generator(dir.path(), BigInt::ZERO, empty_column).unwrap();
+    let baseline = store
+        .encode("region", (0, 0), &BackendRecord::Tag(&full))
+        .unwrap();
+    let actual = store
+        .encode(
+            "region",
+            (0, 0),
+            &BackendRecord::Chunk(&chunk, context, None),
+        )
+        .unwrap();
+    assert!(actual.iter().all(Option::is_some));
+    assert!(actual == baseline, "the encoded v3 payloads changed");
+}
+
+#[test]
 fn a_mined_out_section_stays_air_and_missing_sections_get_their_new_terrain() {
     let (registry, biomes) = resources();
     let dir = tempfile::tempdir().unwrap();

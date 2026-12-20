@@ -456,7 +456,7 @@ impl Store {
                 {
                     return Err("invalid Maxless column layout".into());
                 }
-                save::encode_with(chunk, ctx.registry, ctx.biomes, ctx.tables, ctx.shape)
+                save::encode_maxless(chunk, ctx)
             }
         };
         let fragments = if folder == "raids" {
