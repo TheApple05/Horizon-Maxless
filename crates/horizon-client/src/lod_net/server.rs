@@ -22,6 +22,9 @@
 //! the old level is either sent before the `Respawn` is queued (it precedes
 //! it on the connection), or meets a view of the new level and is refused,
 //! and no request of the new level is judged against the old one.
+//! A Maxless shift unsettles the seat in the same way. Each new window
+//! can reuse a level name, so queued work and ready replies also have to
+//! match the terrain source that owns the player's current view.
 use super::{
     Bucket, MAX_DISTANCE, Offer, Request, SIDE,
     cache::TileCache,
@@ -127,7 +130,7 @@ struct View {
 struct Where {
     position: [f64; 3],
     level: Arc<str>,
-    serving: bool,
+    source: Option<Weak<dyn LodSource>>,
 }
 
 /// One player's limits at the server, and what waits for the tick.
@@ -240,19 +243,12 @@ impl Player {
         }
     }
 
-    /// Send the replies ready, in order, while there is a view and the
-    /// connection has room. A reply of the view's level (whose terrain is
-    /// not protected) is sent as it is; any other is a refusal (the player
-    /// is elsewhere now, or its terrain is protected), and a refusal is
-    /// never held for the connection's backlog: a reply that becomes
-    /// ineligible when the seat settles in another level is refused then,
-    /// so it is not sent if the seat later returns to its level. The whole
-    /// queue is swept for those, including ineligible replies standing
-    /// behind an eligible one the backlog is holding: they are refused at
-    /// once (freeing their slots), while the held eligible replies keep
-    /// their order for when the backlog drains. One sent frees its slot.
-    /// True when the connection's backlog stopped it: replies wait for it
-    /// to drain.
+    /// Send the ready tiles of the level and terrain source still serving
+    /// the player. Refuse obsolete replies immediately, even those behind
+    /// a tile waiting for the connection's backlog to drain. They must
+    /// never reach the player on a later return to the same level.
+    /// Each answer frees its slot. Held tiles keep their order.
+    /// Returns true when the connection's backlog held up a tile.
     ///
     /// The shared timing report is merged only after the sends, in one
     /// short lock: holding it through `wire.send` (encoding and queueing)
@@ -265,8 +261,6 @@ impl Player {
         let Some(view) = &self.view else {
             return false;
         };
-        let level = view.level.clone();
-        let has_source = view.source.is_some();
         let now = Instant::now();
         let mut tick = timing::Span::default();
         let mut total = timing::Span::default();
@@ -275,7 +269,11 @@ impl Player {
         let mut held = VecDeque::new();
         let mut busy = false;
         for mut done in std::mem::take(&mut self.ready) {
-            let tile = done.level == level && has_source;
+            let tile = done.level == view.level
+                && view
+                    .source
+                    .as_ref()
+                    .is_some_and(|source| matches_source(&done.source, source));
             if tile && done.sampled && (busy || wire.backlog() > BACKLOG) {
                 busy = true;
                 held.push_back(done);
@@ -414,16 +412,17 @@ impl Seat {
         }
         if let Some(view) = &player.view {
             let mut at = lock(&self.at);
+            let source = view.source.as_ref().map(Arc::downgrade);
             match &mut *at {
                 Some(at) if *at.level == *level => {
                     at.position = position;
-                    at.serving = view.source.is_some();
+                    at.source = source;
                 }
                 at => {
                     *at = Some(Where {
                         position,
                         level: level.into(),
-                        serving: view.source.is_some(),
+                        source,
                     });
                 }
             }
@@ -547,6 +546,9 @@ pub struct Job {
 
 struct Completed {
     level: String,
+    /// Keep the identity unique without retaining an old generator or save
+    /// while this connection waits for room.
+    source: Weak<dyn LodSource>,
     data: Vec<u8>,
     /// When the job was pushed, and when its reply was ready.
     queued: Instant,
@@ -738,7 +740,7 @@ impl WorkerShared {
             let tile = catch_unwind(AssertUnwindSafe(|| {
                 let same = samplers
                     .get(&job.level)
-                    .is_some_and(|(source, _)| same_source(source, &job.source));
+                    .is_some_and(|(source, _)| Arc::ptr_eq(source, &job.source));
                 if !same {
                     let main = job.source.clone().sampler();
                     // A fork leaves out the client's chunk decoration threads.
@@ -902,9 +904,9 @@ impl WorkerShared {
         let at = jobs.front().and_then(|(job, _)| {
             lock(&job.seat.at)
                 .as_ref()
-                .map(|at| (at.position, at.level.clone(), at.serving))
+                .map(|at| (at.position, at.level.clone(), at.source.clone()))
         });
-        let Some((position, level, serving)) = at else {
+        let Some((position, level, source)) = at else {
             // Not judged (changing level), but a player who left is not sampled for.
             while jobs
                 .front()
@@ -919,7 +921,12 @@ impl WorkerShared {
             if job.seat.gone.load(Ordering::Acquire) {
                 continue;
             }
-            if serving && *job.level == *level && job.request.allowed(self.distance, position) {
+            if *job.level == *level
+                && source
+                    .as_ref()
+                    .is_some_and(|owner| matches_source(owner, &job.source))
+                && job.request.allowed(self.distance, position)
+            {
                 kept.push_back((job, queued));
             } else {
                 dropped.push((job, queued));
@@ -956,6 +963,7 @@ impl WorkerShared {
                 self,
                 Completed {
                     level: job.level,
+                    source: Arc::downgrade(&job.source),
                     data: refusal(job.request.id),
                     queued,
                     finished: now,
@@ -976,6 +984,7 @@ impl WorkerShared {
                 self,
                 Completed {
                     level: job.level,
+                    source: Arc::downgrade(&job.source),
                     data: reply(job.request.id, tile),
                     queued,
                     finished,
@@ -994,8 +1003,11 @@ impl WorkerShared {
         }
     }
 }
-fn same_source(a: &Arc<dyn LodSource>, b: &Arc<dyn LodSource>) -> bool {
-    std::ptr::addr_eq(Arc::as_ptr(a), Arc::as_ptr(b))
+
+// The weak reference keeps this address from being reused until the
+// queued work or reply has been judged, without keeping the source alive.
+fn matches_source(owner: &Weak<dyn LodSource>, source: &Arc<dyn LodSource>) -> bool {
+    std::ptr::addr_eq(owner.as_ptr(), Arc::as_ptr(source))
 }
 
 #[cfg(test)]
@@ -1864,6 +1876,55 @@ mod tests {
     }
 
     #[test]
+    fn maxless_rebase_refuses_running_and_queued_tiles_of_the_old_overworld() {
+        let (gate, old_samples, old) = gated(usize::MAX);
+        let (new_samples, new) = counted();
+        let service = Service::with_workers(64, Vec::new(), 1);
+        let (seat, tap) = seat(&service, 1, OVERWORLD, &old);
+        seat.request(&request(1, 0), Instant::now());
+        wait_for("sampling the old window", || gate.arrived() == 1);
+        seat.request(&request(2, 16), Instant::now());
+        seat.unsettle();
+        // The first request after the shift can arrive before the new
+        // placement settles. The coordinates repeat in the new window.
+        seat.request(&request(3, 0), Instant::now());
+        seat.settle([0.0; 3], OVERWORLD, Some(new), None);
+        gate.open();
+        wait_for("every slot answered", || tap.count() == 3);
+        let replies = tap.replies();
+        assert_eq!(replies[0], refusal(1));
+        assert_eq!(replies[1], refusal(2));
+        assert_eq!(reply_id(&replies[2]), Some(3));
+        assert!(!refused(&replies[2]));
+        assert_eq!(old_samples.load(Ordering::Relaxed), SIDE * SIDE);
+        assert_eq!(new_samples.load(Ordering::Relaxed), SIDE * SIDE);
+        assert_eq!(lock(&seat.player).in_flight, 0);
+    }
+
+    #[test]
+    fn maxless_reused_private_slot_drops_backlogged_tiles_without_pinning_the_source() {
+        let slot = "maxless:frame/1";
+        let worker = Arc::new(WorkerShared::new(64, 1));
+        let tap = Arc::new(Tap::default());
+        let seat = Front(Arc::downgrade(&worker)).seat(1, tap.clone());
+        let (_, old) = counted();
+        let retired = Arc::downgrade(&old);
+        seat.settle([0.0; 3], slot, Some(old), None);
+        let now = Instant::now();
+        seat.request(&request(7, 0), now);
+        let (job, queued, key) = worker.take(0, now).unwrap();
+        let columns = job.source.clone().sampler().grid(0, 0, 1, SIDE);
+        tap.backlog.store(BACKLOG + 1, Ordering::Relaxed);
+        worker.finish(key, &encode_tile(Some(&columns), &[]), job, queued);
+        assert_eq!(lock(&seat.player).ready.len(), 1);
+        seat.unsettle();
+        assert!(retired.upgrade().is_none());
+        seat.settle([0.0; 3], slot, Some(counted().1), None);
+        assert_eq!(tap.replies(), [refusal(7)]);
+        assert_eq!(lock(&seat.player).in_flight, 0);
+    }
+
+    #[test]
     fn a_tile_that_waited_for_the_tick_is_sent_when_the_player_stayed() {
         let (gate, _, source) = gated(usize::MAX);
         let service = Service::with_workers(64, Vec::new(), 1);
@@ -1963,6 +2024,7 @@ mod tests {
             for (id, level) in [(1, OVERWORLD), (2, NETHER), (3, OVERWORLD)] {
                 player.ready.push_back(Completed {
                     level: level.into(),
+                    source: Arc::downgrade(&source),
                     data: reply(id, b"tile"),
                     queued: now,
                     finished: now,
