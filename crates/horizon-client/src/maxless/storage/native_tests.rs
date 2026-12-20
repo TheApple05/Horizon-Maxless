@@ -47,11 +47,11 @@ fn a_mined_out_section_stays_air_and_missing_sections_get_their_new_terrain() {
         registry,
         biomes: &biomes,
         tables: None,
-        shape: LevelShape::OVERWORLD,
+        shape: SHAPE,
     };
     let generate = |x, z| {
-        let mut chunk = Chunk::empty(x, z);
-        for y in [-64, 64, 192] {
+        let mut chunk = empty_column(x, z);
+        for y in [-192, -64, 64, 192, 320] {
             chunk.set(2, y, 3, 1);
         }
         chunk
@@ -61,7 +61,7 @@ fn a_mined_out_section_stays_air_and_missing_sections_get_their_new_terrain() {
     assert!(write.load_chunk(0, 0, &context()).unwrap().is_none());
     let mut column = generate(0, 0);
     column.set(2, 64, 3, 0);
-    column.set(4, 319, 5, 1);
+    column.set(4, 447, 5, 1);
     column.lit = true;
     write
         .write(
@@ -77,12 +77,15 @@ fn a_mined_out_section_stays_air_and_missing_sections_get_their_new_terrain() {
         panic!("expected a native column")
     };
     assert!(!restored.light_loaded);
+    assert_eq!(restored.sections.len(), 40);
+    assert_eq!(restored.get(2, -192, 3), 1);
     assert_eq!(restored.get(2, -64, 3), 0);
     assert_eq!(restored.get(2, 64, 3), 1);
     assert_eq!(restored.get(2, 192, 3), 1);
-    assert_eq!(restored.world_surface(4, 5, |v| v == 0), 192);
-    assert_eq!(restored.world_surface(2, 3, |v| v == 0), 193);
-    restored.set(4, 191, 5, 0);
+    assert_eq!(restored.get(2, 320, 3), 1);
+    assert_eq!(restored.world_surface(4, 5, |v| v == 0), 320);
+    assert_eq!(restored.world_surface(2, 3, |v| v == 0), 321);
+    restored.set(4, 319, 5, 0);
     shifted
         .write(
             "region",
@@ -100,8 +103,42 @@ fn a_mined_out_section_stays_air_and_missing_sections_get_their_new_terrain() {
     };
     assert_eq!(back.get(2, -64, 3), 1);
     assert_eq!(back.get(2, 64, 3), 0);
-    assert_eq!(back.get(4, 319, 5), 0);
-    assert_eq!(back.world_surface(2, 3, |v| v == 0), 193);
+    assert_eq!(back.get(2, -192, 3), 1);
+    assert_eq!(back.get(4, 447, 5), 0);
+    assert_eq!(back.world_surface(2, 3, |v| v == 0), 321);
+}
+
+#[test]
+fn a_narrow_chunk_cannot_overwrite_a_wide_columns_outer_slabs() {
+    let (registry, biomes) = resources();
+    let dir = tempfile::tempdir().unwrap();
+    create_test_store(dir.path()).unwrap();
+    let context = |shape| BackendContext {
+        registry,
+        biomes: &biomes,
+        tables: None,
+        shape,
+    };
+    let store = Store::with_generator(dir.path(), 0.into(), empty_column).unwrap();
+    let mut wide = empty_column(1, 2);
+    wide.set(4, -192, 5, 1);
+    wide.set(4, 447, 5, 1);
+    let write = |chunk, shape| {
+        store.write(
+            "region",
+            &[((1, 2), BackendRecord::Chunk(chunk, context(shape), None))],
+        )
+    };
+    write(&wide, SHAPE).unwrap();
+    let narrow = Chunk::empty(1, 2);
+    assert!(write(&narrow, SHAPE).is_err());
+    assert!(write(&narrow, crate::chunk::LevelShape::OVERWORLD).is_err());
+    let BackendChunk::Chunk(restored) = store.load_chunk(1, 2, &context(SHAPE)).unwrap().unwrap()
+    else {
+        panic!("expected a native column")
+    };
+    assert_eq!(restored.get(4, -192, 5), 1);
+    assert_eq!(restored.get(4, 447, 5), 1);
 }
 
 #[test]
@@ -110,12 +147,8 @@ fn queued_edits_and_entity_movement_survive_retiring_the_originating_save() {
     create_test_store(dir.path()).unwrap();
     let (registry, biomes) = resources();
     let view = |origin: i32| {
-        let store = Store::with_generator(dir.path(), origin.into(), Chunk::empty).unwrap();
-        save::SaveDir::with_backend(
-            dir.path().to_owned(),
-            LevelShape::OVERWORLD,
-            Arc::new(store),
-        )
+        let store = Store::with_generator(dir.path(), origin.into(), empty_column).unwrap();
+        save::SaveDir::with_backend(dir.path().to_owned(), SHAPE, Arc::new(store))
     };
     let entity = |n, y: f64| {
         Tag::compound([
@@ -133,14 +166,14 @@ fn queued_edits_and_entity_movement_survive_retiring_the_originating_save() {
         ])
     };
     let here = view(0);
-    let mut blocks = Chunk::empty(0, 0);
-    blocks.set(2, -31, 3, 1);
+    let mut blocks = empty_column(0, 0);
+    blocks.set(2, -159, 3, 1);
     blocks.set(2, 112, 3, 1);
     here.save_later(&[Arc::new(blocks)], registry, &biomes)
         .unwrap();
     here.save_entities_later(vec![(
         (0, 0),
-        vec![entity(1, -30.875), entity(2, 113.25), entity(3, 200.5)],
+        vec![entity(1, -158.875), entity(2, 113.25), entity(3, 200.5)],
     )])
     .unwrap();
     assert_eq!(
@@ -163,18 +196,18 @@ fn queued_edits_and_entity_movement_survive_retiring_the_originating_save() {
         .unwrap();
     // Remove entity 2 and move entity 3 up into a previously absent slab.
     higher
-        .save_entities_later(vec![((0, 0), vec![entity(3, 205.25)])])
+        .save_entities_later(vec![((0, 0), vec![entity(3, 333.25)])])
         .unwrap();
     higher.flush_durable().unwrap();
     drop(higher);
 
     let back = view(0);
     let blocks = back.load(0, 0, registry, &biomes).unwrap();
-    assert_eq!(blocks.get(2, -31, 3), 1);
+    assert_eq!(blocks.get(2, -159, 3), 1);
     assert_eq!(blocks.get(2, 112, 3), 0);
-    assert_eq!(back.try_load_entities(0, 0).unwrap(), [entity(1, -30.875)]);
+    assert_eq!(back.try_load_entities(0, 0).unwrap(), [entity(1, -158.875)]);
     let above = view(256);
-    assert_eq!(above.try_load_entities(0, 0).unwrap(), [entity(3, 77.25)]);
+    assert_eq!(above.try_load_entities(0, 0).unwrap(), [entity(3, 205.25)]);
 }
 
 #[test]
@@ -182,10 +215,9 @@ fn native_fallback_after_a_bad_read_cannot_replace_the_corrupt_column() {
     let dir = tempfile::tempdir().unwrap();
     create_test_store(dir.path()).unwrap();
     let (registry, biomes) = resources();
-    let store = Arc::new(Store::with_generator(dir.path(), 0.into(), Chunk::empty).unwrap());
-    let save =
-        save::SaveDir::with_backend(dir.path().to_owned(), LevelShape::OVERWORLD, store.clone());
-    let mut original = Chunk::empty(0, 0);
+    let store = Arc::new(Store::with_generator(dir.path(), 0.into(), empty_column).unwrap());
+    let save = save::SaveDir::with_backend(dir.path().to_owned(), SHAPE, store.clone());
+    let mut original = empty_column(0, 0);
     original.set(3, 71, 4, 1);
     save.save(&[Arc::new(original)], registry, &biomes).unwrap();
     save.flush_durable().unwrap();
@@ -201,7 +233,7 @@ fn native_fallback_after_a_bad_read_cannot_replace_the_corrupt_column() {
     assert!(save.load(0, 0, registry, &biomes).is_none());
     assert!(save.storage_failure().is_some());
     assert!(
-        save.save_later(&[Arc::new(Chunk::empty(0, 0))], registry, &biomes)
+        save.save_later(&[Arc::new(empty_column(0, 0))], registry, &biomes)
             .is_err()
     );
     assert!(save.flush_durable().is_err());
@@ -227,20 +259,20 @@ fn a_roof_alone_can_affect_an_unvisited_column_and_mined_air_replaces_it() {
         registry,
         biomes: &biomes,
         tables: None,
-        shape: LevelShape::OVERWORLD,
+        shape: SHAPE,
     };
     let origin = -(BigInt::from(1u8) << 612usize);
-    let above = Store::with_generator(dir.path(), &origin + 384, Chunk::empty).unwrap();
+    let above = Store::with_generator(dir.path(), &origin + 640, empty_column).unwrap();
     let boundary: Arc<Mutex<Overrides>> = Arc::default();
     let observed = boundary.clone();
     let below = Store::with_loader(
         dir.path(),
         0,
         &test_window(origin.clone()),
-        448,
+        576,
         move |chunk, missing, intervals| {
             fill_missing(chunk, missing, |x, z| {
-                let mut c = Chunk::empty(x, z);
+                let mut c = empty_column(x, z);
                 c.set(7, 95, 1, 1);
                 c
             })?;
@@ -250,8 +282,8 @@ fn a_roof_alone_can_affect_an_unvisited_column_and_mined_air_replaces_it() {
     )
     .unwrap();
     assert!(below.load_chunk(0, 0, &context()).unwrap().is_none());
-    let mut roof = Chunk::empty(0, 0);
-    for y in [-64, 63, 64, 80] {
+    let mut roof = empty_column(0, 0);
+    for y in [-192, -65, -64, -48] {
         roof.set(3, y, 5, 1);
     }
     let save = |c: &Chunk| {
@@ -271,25 +303,25 @@ fn a_roof_alone_can_affect_an_unvisited_column_and_mined_air_replaces_it() {
         panic!()
     };
     assert_eq!(here.get(7, 95, 1), 1);
-    assert_eq!(here.get(3, -64, 5), 0);
+    assert_eq!(here.get(3, -192, 5), 0);
     {
         let rows = boundary.lock().unwrap();
         assert_eq!(
             rows.iter().map(|(y, _)| *y).collect::<Vec<_>>(),
-            (20..=28).collect::<Vec<_>>()
+            (28..=36).collect::<Vec<_>>()
         );
         assert_eq!(rows[0].1.get(crate::chunk::index(3, 0, 5)), 1);
         assert_eq!(rows[7].1.get(crate::chunk::index(3, 15, 5)), 1);
         assert_eq!(rows[8].1.get(crate::chunk::index(3, 0, 5)), 1);
     }
-    save(&Chunk::empty(0, 0));
+    save(&empty_column(0, 0));
     assert!(below.load_chunk(0, 0, &context()).unwrap().is_some());
     let air = boundary.lock().unwrap();
     assert_eq!(air.len(), 9);
     assert!(air.iter().all(|(_, s)| s.is_uniform(0)));
 
     // No probe needed at this depth. The same upper window is invisible.
-    let at_night = Store::with_generator(dir.path(), origin, Chunk::empty).unwrap();
+    let at_night = Store::with_generator(dir.path(), origin, empty_column).unwrap();
     assert!(at_night.load_chunk(0, 0, &context()).unwrap().is_none());
 }
 
@@ -302,12 +334,12 @@ fn sparsely_edited_sky_uses_the_exact_upper_slab_and_rejects_corrupt_geometry() 
         registry,
         biomes: &biomes,
         tables: None,
-        shape: LevelShape::OVERWORLD,
+        shape: SHAPE,
     };
     let origin = BigInt::from(1u8) << 512usize;
-    let above = Store::with_generator(dir.path(), &origin + 4096, Chunk::empty).unwrap();
-    let mut roof = Chunk::empty(-7, 23);
-    roof.set(3, 319, 2, 1);
+    let above = Store::with_generator(dir.path(), &origin + 4096, empty_column).unwrap();
+    let mut roof = empty_column(-7, 23);
+    roof.set(3, 447, 2, 1);
     above
         .write(
             "region",
@@ -318,13 +350,13 @@ fn sparsely_edited_sky_uses_the_exact_upper_slab_and_rejects_corrupt_geometry() 
         dir.path(),
         0,
         &test_window(origin),
-        4415,
+        4543,
         |chunk, missing, overrides| {
-            assert_eq!(overrides.len(), 24);
-            assert_eq!(overrides[0].0, 252);
-            assert_eq!(overrides[23].0, 275);
-            assert_eq!(overrides[23].1.get(crate::chunk::index(3, 15, 2)), 1);
-            fill_missing(chunk, missing, Chunk::empty)
+            assert_eq!(overrides.len(), 40);
+            assert_eq!(overrides[0].0, 244);
+            assert_eq!(overrides[39].0, 283);
+            assert_eq!(overrides[39].1.get(crate::chunk::index(3, 15, 2)), 1);
+            fill_missing(chunk, missing, empty_column)
         },
     )
     .unwrap();
@@ -336,7 +368,7 @@ fn sparsely_edited_sky_uses_the_exact_upper_slab_and_rejects_corrupt_geometry() 
         .unwrap()
         .execute(
             "UPDATE slabs SET payload=x'00' WHERE bottom=?1",
-            [&above.keys[2]],
+            [&above.keys[4]],
         )
         .unwrap();
     assert!(below.load_chunk(-7, 23, &context()).is_err());
@@ -352,11 +384,11 @@ fn a_pending_snapshot_keeps_its_own_edits_but_loads_the_roof_from_disk() {
         registry,
         biomes: &biomes,
         tables: None,
-        shape: LevelShape::OVERWORLD,
+        shape: SHAPE,
     };
-    let above = Store::with_generator(dir.path(), 384.into(), Chunk::empty).unwrap();
-    let mut roof = Chunk::empty(2, 3);
-    roof.set(7, -64, 5, 1);
+    let above = Store::with_generator(dir.path(), 640.into(), empty_column).unwrap();
+    let mut roof = empty_column(2, 3);
+    roof.set(7, -192, 5, 1);
     above
         .write(
             "region",
@@ -367,19 +399,19 @@ fn a_pending_snapshot_keeps_its_own_edits_but_loads_the_roof_from_disk() {
         dir.path(),
         0,
         &test_window(0.into()),
-        320,
+        448,
         |chunk, missing, overrides| {
             fill_missing(chunk, missing, |_, _| {
                 panic!("pending blocks supersede the database")
             })?;
             assert_eq!(overrides.len(), 1);
-            assert_eq!(overrides[0].0, 20);
+            assert_eq!(overrides[0].0, 28);
             assert_eq!(overrides[0].1.get(crate::chunk::index(7, 0, 5)), 1);
             Ok(())
         },
     )
     .unwrap();
-    let mut earlier = Chunk::empty(2, 3);
+    let mut earlier = empty_column(2, 3);
     earlier.set(1, 74, 2, 1);
     store
         .write(
@@ -387,12 +419,13 @@ fn a_pending_snapshot_keeps_its_own_edits_but_loads_the_roof_from_disk() {
             &[((2, 3), BackendRecord::Chunk(&earlier, context(), None))],
         )
         .unwrap();
-    let mut pending = Chunk::empty(2, 3);
+    let mut pending = empty_column(2, 3);
     pending.set(4, 74, 2, 1);
     pending.light_loaded = true;
     pending.lit = true;
-    Arc::make_mut(&mut pending.sections[8]).light = Light::Uniform(7);
-    let raw = save::encode(&pending, registry, &biomes);
+    let layer = pending.section_index(74).unwrap();
+    Arc::make_mut(&mut pending.sections[layer]).light = Light::Uniform(7);
+    let raw = save::encode_with(&pending, registry, &biomes, None, SHAPE);
     let mut snapshot = save::decode_saved_full(&raw, &context()).unwrap();
     assert!(snapshot.light_loaded);
     store.attach_to_pending(&mut snapshot, &context()).unwrap();
@@ -400,7 +433,7 @@ fn a_pending_snapshot_keeps_its_own_edits_but_loads_the_roof_from_disk() {
     assert_eq!(snapshot.get(4, 74, 2), 1);
     assert!(!snapshot.light_loaded);
     assert!(!snapshot.lit);
-    assert_eq!(snapshot.sections[8].light(0), 0xf0);
+    assert_eq!(snapshot.sections[layer].light(0), 0xf0);
 }
 
 /// This exercises the same receiver twice: first while the upper owns newer
@@ -417,7 +450,7 @@ fn live_upper_roof_overrides_saved_sky_until_removal_is_durable() {
     let mut lower = test_window(256.into());
     lower.settings.spacing = 4096;
     let upper = Window {
-        origin: 768.into(),
+        origin: 896.into(),
         ..lower.clone()
     };
     let root = tempfile::tempdir().unwrap();
@@ -437,16 +470,28 @@ fn live_upper_roof_overrides_saved_sky_until_removal_is_durable() {
         registry: &registry,
         biomes: &biomes,
         tables: None,
-        shape: LevelShape::OVERWORLD,
+        shape: SHAPE,
     };
     let receiver = open(&lower);
     let owner = open(&upper);
-    let section = (896 - 256) / 16;
-    let mut column = Chunk::empty(0, 0);
+    // The receiver ends at global Y=703. The upper owner's first block
+    // at Y=704 must affect its light without becoming receiver geometry.
+    let roof_y = 704 - 896;
+    let section = (704 - 256) / 16;
+    let top_sky = |boundary: &Arc<crate::chunk::sky_frame::SkyFrame>| {
+        let mut received = empty_column(0, 0);
+        received.sky_frame = Some(boundary.clone());
+        let mut region = [[None; 3]; 3];
+        region[1][1] = Some(&received);
+        let lights = crate::light::light_chunk(&region, &tables, true);
+        crate::light::apply_lighting(&mut received, lights);
+        received.light(8, 703 - 256, 8) >> 4
+    };
+    let mut column = empty_column(0, 0);
     let stone = registry.default_state("minecraft:stone").unwrap().0;
     for x in 0..16 {
         for z in 0..16 {
-            column.set(x, 128, z, stone);
+            column.set(x, roof_y, z, stone);
         }
     }
     let write = |store: &Store, column: &Chunk| {
@@ -458,16 +503,12 @@ fn live_upper_roof_overrides_saved_sky_until_removal_is_durable() {
             .unwrap();
     };
     // The lower disk had an open sky before the upper change.
-    assert_eq!(
-        receiver
-            .project_sky((0, 0), &registry, vec![])
-            .unwrap()
-            .above(0, 0),
-        Some(0)
-    );
-    let index = column.section_index(128).unwrap();
+    let initial = receiver.project_sky((0, 0), &registry, vec![]).unwrap();
+    assert_eq!(initial.above(8, 8), Some(0));
+    assert_eq!(top_sky(&initial), 15);
+    let index = column.section_index(roof_y).unwrap();
     let mut live = |state: u32, open: bool| {
-        column.set(0, 128, 0, state);
+        column.set(8, roof_y, 8, state);
         let boundary = receiver
             .project_sky(
                 (0, 0),
@@ -475,8 +516,9 @@ fn live_upper_roof_overrides_saved_sky_until_removal_is_durable() {
                 vec![(section, column.sections[index].clone())],
             )
             .unwrap();
-        assert_eq!(boundary.above(0, 0).is_some(), open);
-        assert_eq!(boundary.above(1, 0), None);
+        assert_eq!(boundary.above(8, 8).is_some(), open);
+        assert_eq!(boundary.above(9, 8), None);
+        assert_eq!(top_sky(&boundary) == 15, open);
     };
     live(stone, false);
     live(registry.default_state("minecraft:glass").unwrap().0, true);
@@ -496,10 +538,11 @@ fn live_upper_roof_overrides_saved_sky_until_removal_is_durable() {
     write(&owner, &column);
     drop(owner);
     let stored = receiver.project_sky((0, 0), &registry, vec![]).unwrap();
-    assert_eq!(stored.above(0, 0), None);
+    assert_eq!(stored.above(8, 8), None);
+    assert!(top_sky(&stored) < 15);
 
     // Mining the saved upper section down to air immediately opens the lane.
-    let cleared = Chunk::empty(0, 0);
+    let cleared = empty_column(0, 0);
     let live_clear = receiver
         .project_sky(
             (0, 0),
@@ -507,13 +550,17 @@ fn live_upper_roof_overrides_saved_sky_until_removal_is_durable() {
             vec![(section, cleared.sections[index].clone())],
         )
         .unwrap();
-    assert_eq!(live_clear.above(0, 0), Some(0));
-    assert_eq!(stored.above(0, 0), None); // an in-flight snapshot remains immutable
+    assert_eq!(live_clear.above(8, 8), Some(0));
+    assert_eq!(top_sky(&live_clear), 15);
+    assert_eq!(stored.above(8, 8), None); // an in-flight snapshot remains immutable
     write(&open(&upper), &cleared);
     drop(receiver);
     let fresh = open(&lower);
     let BackendChunk::Chunk(chunk) = fresh.load_chunk(0, 0, &context()).unwrap().unwrap() else {
         panic!("expected native terrain")
     };
-    assert_eq!(chunk.sky_frame.unwrap().above(0, 0), Some(0));
+    assert_eq!(chunk.max_y(), 448);
+    let boundary = chunk.sky_frame.unwrap();
+    assert_eq!(boundary.above(8, 8), Some(0));
+    assert_eq!(top_sky(&boundary), 15);
 }

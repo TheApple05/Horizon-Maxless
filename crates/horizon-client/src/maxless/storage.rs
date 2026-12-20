@@ -1,16 +1,16 @@
 //! Disk records for an active Maxless window.
 //!
-//! A window owns exactly three adjacent 128-block slabs. Only their absolute
+//! A window owns five adjacent 128-block slabs. Only their absolute
 //! bottoms reach SQLite, as signed big-endian integers. Moving a window one
-//! step therefore reuses two slabs without a scan, a copy, or any renaming.
+//! step therefore reuses four slabs without a scan, a copy, or any renaming.
 //! SaveDir is still responsible for pending writes and the lifetime of its
 //! snapshots. Flush the old window before admitting another writer to its slabs.
-use super::{Window, terrain::Terrain};
+use super::{SHAPE, SLABS as COUNT, STRIDE as HEIGHT, Window, terrain::Terrain};
 use crate::{
     Result,
     chunk::{Chunk, Light, Section},
     light::LightTables,
-    save::{self, Backend, BackendChunk, BackendContext, BackendRecord, LevelShape},
+    save::{self, Backend, BackendChunk, BackendContext, BackendRecord},
 };
 use horizon_core::nbt::{self, Limits, NamedTag};
 use horizon_world::registry::BlockRegistry;
@@ -32,19 +32,27 @@ pub use slabs::rebase_vehicle;
 #[cfg(test)]
 mod tests;
 
-const FORMAT: i32 = 2;
+// Source slots are relative to the layout which wrote the record. Even an
+// entity-only row from the three-slab format has a different Y projection.
+const FORMAT: i32 = 3;
 const APPLICATION: i32 = i32::from_be_bytes(*b"HMX1");
 const DIRECTORY: &str = "maxless";
 const FILE: &str = "terrain.sqlite3";
-const HEIGHT: i32 = 128;
-const BOTTOM: i32 = LevelShape::OVERWORLD.min_y;
-const TOP: i32 = BOTTOM + LevelShape::OVERWORLD.height;
-const COUNT: usize = (LevelShape::OVERWORLD.height / HEIGHT) as usize;
+const BOTTOM: i32 = SHAPE.min_y;
+const TOP: i32 = BOTTOM + SHAPE.height;
+const _: () = {
+    assert!(BOTTOM % 16 == 0 && HEIGHT > 0 && HEIGHT % 16 == 0);
+    assert!(COUNT <= 256 && SHAPE.height == HEIGHT * COUNT as i32);
+};
 const SECTIONS: usize = (HEIGHT / 16) as usize;
 type Parts<T> = [Option<T>; COUNT];
 type Coord = (i32, i32);
 type Overrides = Vec<(i32, Arc<Section>)>;
 type Restore = dyn Fn(&mut Chunk, [bool; COUNT], Overrides) -> Result<()> + Send + Sync;
+
+fn empty_column(x: i32, z: i32) -> Chunk {
+    Chunk::with_layout(x, z, SHAPE.column())
+}
 
 enum Projection<'a> {
     Records,
@@ -121,6 +129,9 @@ fn identity(seed: i64, window: &Window) -> Result<Vec<u8>> {
     };
     let tag = nbt::Tag::compound([
         ("DataVersion", nbt::Tag::Int(horizon_world::DATA_VERSION)),
+        ("MinY", nbt::Tag::Int(BOTTOM)),
+        ("Height", nbt::Tag::Int(SHAPE.height)),
+        ("SlabHeight", nbt::Tag::Int(HEIGHT)),
         ("Seed", nbt::Tag::Long(seed)),
         ("Recipe", recipe.to_tag()),
     ]);
@@ -137,6 +148,9 @@ fn verified_connection(path: &Path, seed: i64, window: &Window) -> Result<Connec
     let db = connect(path)?;
     let application: i32 = db.query_row("PRAGMA application_id", [], |r| r.get(0))?;
     let version: i32 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if application == APPLICATION && version == 2 {
+        return Err("Maxless storage v2 cannot open in the 640-block build. Use the matching build or create a new world.".into());
+    }
     let mode: String = db.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
     if (application, version) != (APPLICATION, FORMAT) || mode != "wal" {
         return Err(format!("unsupported or damaged Maxless store at {}", path.display()).into());
@@ -300,7 +314,7 @@ impl Store {
         self.guard(|| {
             let (_, mut sections) = self.read("region", key, Projection::Sky(registry))?;
             sections.extend(live);
-            let mut scratch = Chunk::empty(key.0, key.1);
+            let mut scratch = empty_column(key.0, key.1);
             (self.restore)(&mut scratch, [false; COUNT], sections)?;
             scratch
                 .sky_frame
@@ -312,7 +326,7 @@ impl Store {
     /// Only the daylight boundary must come from the surrounding world.
     pub fn attach_to_pending(&self, chunk: &mut Chunk, ctx: &BackendContext<'_>) -> Result<()> {
         self.guard(|| {
-            if ctx.shape != LevelShape::OVERWORLD || chunk.layout() != ctx.shape.column() {
+            if ctx.shape != SHAPE || chunk.layout() != SHAPE.column() {
                 return Err("invalid pending Maxless layout".into());
             }
             let (_, above) =
@@ -435,7 +449,11 @@ impl Store {
             BackendRecord::Delete => return Ok(Default::default()),
             BackendRecord::Tag(tag) => (*tag).clone(),
             BackendRecord::Chunk(chunk, ctx, _) => {
-                if folder != "region" || ctx.shape != LevelShape::OVERWORLD {
+                if folder != "region"
+                    || ctx.shape != SHAPE
+                    || chunk.layout() != SHAPE.column()
+                    || (chunk.x, chunk.z) != key
+                {
                     return Err("invalid Maxless column layout".into());
                 }
                 save::encode_with(chunk, ctx.registry, ctx.biomes, ctx.tables, ctx.shape)
@@ -458,15 +476,17 @@ impl Store {
     fn positions(&self, low: Coord, high: Coord) -> Result<Vec<Coord>> {
         self.guard(|| {
             let db = self.reader.lock().map_err(|_| "Maxless reader poisoned")?;
+            // Use just this window's terrain slots. Sky probes in the same
+            // temporary table never make a column part of this simulation.
             let mut query = db.prepare_cached(
-                "SELECT DISTINCT x, z FROM slabs
-                 WHERE kind='region' AND bottom IN (?1,?2,?3)
-                 AND x BETWEEN ?4 AND ?5 AND z BETWEEN ?6 AND ?7 ORDER BY x,z",
+                "SELECT DISTINCT s.x, s.z FROM frame AS f CROSS JOIN slabs AS s
+                 WHERE f.slot < ?1 AND s.kind='region' AND s.bottom=f.bottom
+                 AND s.x BETWEEN ?2 AND ?3 AND s.z BETWEEN ?4 AND ?5 ORDER BY s.x,s.z",
             )?;
-            let [a, b, c] = &self.keys;
-            let rows = query.query_map(params![a, b, c, low.0, high.0, low.1, high.1], |row| {
-                Ok((row.get(0)?, row.get(1)?))
-            })?;
+            let rows = query
+                .query_map(params![COUNT as i64, low.0, high.0, low.1, high.1], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })?;
             Ok(rows.collect::<rusqlite::Result<_>>()?)
         })
     }
@@ -500,7 +520,7 @@ impl Backend for Store {
 
     fn load_chunk(&self, x: i32, z: i32, ctx: &BackendContext<'_>) -> Result<Option<BackendChunk>> {
         self.guard(|| {
-            if ctx.shape != LevelShape::OVERWORLD {
+            if ctx.shape != SHAPE {
                 return Err("invalid Maxless load layout".into());
             }
             let (parts, above) = self.read("region", (x, z), Projection::Terrain(ctx.registry))?;
@@ -510,7 +530,7 @@ impl Backend for Store {
                     save::decode_saved_full(&root, ctx).ok_or("invalid Maxless terrain")?
                 }
                 // A roof alone changes the boundary of an unvisited column.
-                None if !above.is_empty() => Chunk::empty(x, z),
+                None if !above.is_empty() => empty_column(x, z),
                 None => return Ok(None),
             };
             (self.restore)(&mut chunk, missing, above)?;
@@ -589,6 +609,7 @@ const HEADER: usize = 9;
 
 fn checksum(folder: &str, (x, z): Coord, bottom: &[u8], slot: u8, bytes: &[u8]) -> u32 {
     let mut crc = crc32fast::Hasher::new();
+    crc.update(&FORMAT.to_le_bytes());
     crc.update(folder.as_bytes());
     crc.update(&x.to_le_bytes());
     crc.update(&z.to_le_bytes());

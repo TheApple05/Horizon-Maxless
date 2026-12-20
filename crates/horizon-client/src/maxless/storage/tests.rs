@@ -10,7 +10,7 @@ fn create() -> TempDir {
 }
 
 fn open(dir: &TempDir, origin: impl Into<BigInt>) -> Store {
-    Store::with_generator(dir.path(), origin.into(), Chunk::empty).unwrap()
+    Store::with_generator(dir.path(), origin.into(), empty_column).unwrap()
 }
 
 fn root(entries: impl IntoIterator<Item = (&'static str, Tag)>) -> NamedTag {
@@ -33,7 +33,7 @@ fn put(record: &mut NamedTag, key: &str, tag: Tag) {
 
 fn column(x: i32, z: i32) -> NamedTag {
     let uniform = |id| Tag::compound([("palette", Tag::List(vec![named(id)]))]);
-    let sections = (-4..20)
+    let sections = (-12..28)
         .map(|sy| {
             Tag::compound([
                 ("Y", Tag::Byte(sy)),
@@ -46,7 +46,7 @@ fn column(x: i32, z: i32) -> NamedTag {
     root([
         ("xPos", Tag::Int(x)),
         ("zPos", Tag::Int(z)),
-        ("yPos", Tag::Int(-4)),
+        ("yPos", Tag::Int(-12)),
         ("Status", named("minecraft:full")),
         (
             "structures",
@@ -86,13 +86,29 @@ fn edit(y: i32) -> Tag {
 #[test]
 fn loading_requires_the_original_database_and_supported_format() {
     let dir = tempfile::tempdir().unwrap();
-    let attempt = || Store::with_generator(dir.path(), BigInt::ZERO, Chunk::empty);
+    let attempt = || Store::with_generator(dir.path(), BigInt::ZERO, empty_column);
     assert!(attempt().is_err());
     assert!(!dir.path().join("maxless/terrain.sqlite3").exists());
     create_test_store(dir.path()).unwrap();
     assert!(create_test_store(dir.path()).is_err());
-    assert!(Store::with_generator(dir.path(), 1.into(), Chunk::empty).is_err());
+    assert!(Store::with_generator(dir.path(), 1.into(), empty_column).is_err());
     let db = connect(&dir.path().join("maxless/terrain.sqlite3")).unwrap();
+    let version = || {
+        db.query_row("PRAGMA user_version", [], |r| r.get::<_, i32>(0))
+            .unwrap()
+    };
+    assert_eq!(version(), 3);
+    db.execute_batch("PRAGMA user_version = 2").unwrap();
+    db.execute_batch("INSERT INTO slabs VALUES ('entities',x'40',0,0,x'012345')")
+        .unwrap();
+    assert!(attempt().is_err());
+    assert!(Store::verify_world(dir.path(), 0, &test_window(BigInt::ZERO)).is_err());
+    assert!(create_test_store(dir.path()).is_err());
+    assert_eq!(version(), 2);
+    let original: Vec<u8> = db
+        .query_row("SELECT payload FROM slabs", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(original, [0x01, 0x23, 0x45]);
     db.execute_batch("PRAGMA user_version = 1").unwrap();
     assert!(attempt().is_err());
 }
@@ -133,7 +149,7 @@ fn substituting_another_database_with_the_same_seed_is_rejected_before_writing()
     Store::create(second.path(), 0, &other).unwrap();
     let database = |dir: &TempDir| dir.path().join(DIRECTORY).join(FILE);
     fs::copy(database(&second), database(&first)).unwrap();
-    assert!(Store::with_generator(first.path(), 0.into(), Chunk::empty).is_err());
+    assert!(Store::with_generator(first.path(), 0.into(), empty_column).is_err());
     Store::verify_world(first.path(), 0, &other).unwrap();
 }
 
@@ -146,7 +162,7 @@ fn missing_or_corrupt_identity_is_never_reinitialized() {
         .unwrap();
     assert!(Store::verify_world(dir.path(), 0, &frame).is_err());
     db.execute("DELETE FROM world", []).unwrap();
-    assert!(Store::with_generator(dir.path(), 0.into(), Chunk::empty).is_err());
+    assert!(Store::with_generator(dir.path(), 0.into(), empty_column).is_err());
     assert!(Store::create(dir.path(), 0, &frame).is_err());
     let count: i64 = db
         .query_row("SELECT count(*) FROM world", [], |row| row.get(0))
@@ -161,10 +177,10 @@ fn reopened_window_keeps_tick_order_and_postprocessing_but_invalidates_light_and
     put(
         &mut terrain,
         "block_ticks",
-        Tag::List(vec![edit(196), edit(64), edit(63), edit(191)]),
+        Tag::List(vec![edit(447), edit(-64), edit(-65), edit(191)]),
     );
-    put(&mut terrain, "fluid_ticks", Tag::List(vec![edit(192)]));
-    let mut marks = vec![Tag::List(Vec::new()); 24];
+    put(&mut terrain, "fluid_ticks", Tag::List(vec![edit(320)]));
+    let mut marks = vec![Tag::List(Vec::new()); 40];
     marks[8] = Tag::List(vec![Tag::Short(0x152)]);
     put(&mut terrain, "PostProcessing", Tag::List(marks));
     put(
@@ -206,9 +222,9 @@ fn reopened_window_keeps_tick_order_and_postprocessing_but_invalidates_light_and
     let shifted = read(&open(&dir, 128), "region");
     assert_eq!(
         items(&shifted.tag, "block_ticks"),
-        &[edit(68), edit(-64), edit(63)]
+        &[edit(319), edit(-192), edit(63)]
     );
-    assert_eq!(items(&shifted.tag, "fluid_ticks"), &[edit(64)]);
+    assert_eq!(items(&shifted.tag, "fluid_ticks"), &[edit(192)]);
     let chest = &items(&shifted.tag, "block_entities")[0];
     assert_eq!(chest.get("y"), Some(&Tag::Int(-62)));
     assert_eq!(items(chest, "Items")[0].get("count"), Some(&Tag::Int(7)));
@@ -248,14 +264,14 @@ fn signed_keys_do_not_alias_and_only_this_windows_rows_are_listed() {
     let below = open(&dir, &far - 128);
     assert_eq!(below.saved_chunk_positions().unwrap(), coords);
     assert_eq!(below.region_chunks(-1, -1).unwrap(), [(-32, -1), (-1, -1)]);
-    let lowest = read(&open(&dir, &far - 256), "region");
+    let lowest = read(&open(&dir, &far - 512), "region");
     assert_eq!(items(&lowest.tag, "sections").len(), 8);
     assert_eq!(
         items(&lowest.tag, "sections")[0].get("Y"),
-        Some(&Tag::Byte(12))
+        Some(&Tag::Byte(20))
     );
     assert!(
-        open(&dir, &far - 384)
+        open(&dir, &far - 640)
             .read_tag("region", 0, 0)
             .unwrap()
             .is_none()
@@ -267,7 +283,7 @@ fn signed_keys_do_not_alias_and_only_this_windows_rows_are_listed() {
     let retained = read(&open(&dir, far), "region");
     assert_eq!(
         items(&retained.tag, "sections")[0].get("Y"),
-        Some(&Tag::Byte(12))
+        Some(&Tag::Byte(20))
     );
 }
 
@@ -435,7 +451,14 @@ fn passenger_trees_follow_the_root_and_absolute_anchors_move_without_changing_ve
     open(&dir, -128)
         .write("entities", &[((0, 0), BackendRecord::Tag(&entities))])
         .unwrap();
-    assert!(open(&dir, 0).read_tag("entities", 0, 0).unwrap().is_none());
+    // The rider's head reaches the next window, but the boat's feet
+    // remain just below its lower edge. The tree stays with the boat.
+    assert!(
+        open(&dir, 128)
+            .read_tag("entities", 0, 0)
+            .unwrap()
+            .is_none()
+    );
     let next = open(&dir, -256);
     let stored = read(&next, "entities");
     let boat = &items(&stored.tag, "Entities")[0];
@@ -487,6 +510,64 @@ fn point_of_interest_section_and_ticket_position_stay_together() {
 }
 
 #[test]
+fn all_five_slabs_keep_entity_ids_and_poi_claims_across_every_overlap() {
+    let dir = create();
+    let base = -BigInt::from(10u8).pow(4096);
+    let store = open(&dir, base.clone());
+    // Both faces of every slab. The same world-space endpoints must survive
+    // even when the active window shares only its first or its last slab.
+    let heights = [-192, -65, -64, 63, 64, 191, 192, 319, 320, 447];
+    let records = |offset: i32| {
+        let mut entities = Vec::new();
+        let mut sections = Compound::new();
+        for (index, y) in heights.into_iter().enumerate() {
+            let local = y - offset;
+            if !(-192..448).contains(&local) {
+                continue;
+            }
+            let id = index as i32 + 1;
+            entities.push(Tag::compound([
+                ("Pos", vector(f64::from(local) + 0.375)),
+                ("UUID", Tag::IntArray(vec![0, 3, 2, id])),
+            ]));
+            let poi = Tag::compound([
+                ("pos", Tag::IntArray(vec![3, local, 4])),
+                ("type", named("minecraft:meeting")),
+                ("free_tickets", Tag::Int(id)),
+            ]);
+            sections.insert(
+                local.div_euclid(16).to_string().as_str().into(),
+                Tag::compound([("Records", Tag::List(vec![poi]))]),
+            );
+        }
+        [
+            root([
+                ("Position", Tag::IntArray(vec![0, 0])),
+                ("Entities", Tag::List(entities)),
+            ]),
+            root([("Sections", Tag::Compound(sections))]),
+        ]
+    };
+    for (folder, data) in ["entities", "poi"].into_iter().zip(records(0)) {
+        store
+            .write(folder, &[((0, 0), BackendRecord::Tag(&data))])
+            .unwrap();
+    }
+    for step in -5..=5 {
+        let offset = step * 128;
+        let view = open(&dir, &base + offset);
+        for (folder, expected) in ["entities", "poi"].into_iter().zip(records(offset)) {
+            let actual = view.read_tag(folder, 0, 0).unwrap();
+            assert_eq!(
+                actual,
+                (offset.abs() < 640).then_some(expected),
+                "{folder} at {offset}"
+            );
+        }
+    }
+}
+
+#[test]
 fn encoding_rejects_one_bad_column_without_overwriting_its_previous_slabs() {
     let dir = create();
     let store = open(&dir, 0);
@@ -495,7 +576,7 @@ fn encoding_rejects_one_bad_column_without_overwriting_its_previous_slabs() {
         .write("region", &[((0, 0), BackendRecord::Tag(&earlier))])
         .unwrap();
     let mut invalid = earlier.clone();
-    put(&mut invalid, "fluid_ticks", Tag::List(vec![edit(320)]));
+    put(&mut invalid, "fluid_ticks", Tag::List(vec![edit(448)]));
     let mut rejected = Vec::new();
     store
         .write_batch(
@@ -574,7 +655,7 @@ fn moving_a_valid_blob_to_another_altitude_fails_the_checksum() {
         .unwrap()
         .execute(
             "UPDATE slabs SET payload=(SELECT payload FROM slabs WHERE bottom=?1) WHERE bottom=?2",
-            params![&store.keys[0], &store.keys[1]],
+            params![&store.keys[0], &store.keys[4]],
         )
         .unwrap();
     let error = store.read_tag("region", 0, 0).unwrap_err();
@@ -597,12 +678,12 @@ fn retiring_a_window_does_not_duplicate_records_in_an_unloaded_neighbor() {
     put(
         &mut terrain,
         "block_entities",
-        Tag::List(vec![holder(63), holder(64), holder(192)]),
+        Tag::List(vec![holder(-65), holder(64), holder(192)]),
     );
     put(
         &mut terrain,
         "block_ticks",
-        Tag::List(vec![edit(63), edit(64), edit(192)]),
+        Tag::List(vec![edit(-65), edit(64), edit(192)]),
     );
     original
         .write("region", &[((0, 0), BackendRecord::Tag(&terrain))])
@@ -621,23 +702,23 @@ fn retiring_a_window_does_not_duplicate_records_in_an_unloaded_neighbor() {
     put(
         &mut edited,
         "block_entities",
-        Tag::List(vec![holder(64), holder(192)]),
+        Tag::List(vec![holder(64), holder(320)]),
     );
-    put(&mut edited, "block_ticks", Tag::List(vec![edit(192)]));
+    put(&mut edited, "block_ticks", Tag::List(vec![edit(320)]));
     next.write("region", &[((0, 0), BackendRecord::Tag(&edited))])
         .unwrap();
     let back = read(&original, "region");
     assert_eq!(
         items(&back.tag, "block_entities"),
-        &[holder(63), holder(192)]
+        &[holder(-65), holder(192)]
     );
-    assert_eq!(items(&back.tag, "block_ticks"), &[edit(63)]);
+    assert_eq!(items(&back.tag, "block_ticks"), &[edit(-65)]);
     let above = read(&open(&dir, 256), "region");
     assert_eq!(
         items(&above.tag, "block_entities"),
-        &[holder(-64), holder(64)]
+        &[holder(-64), holder(192)]
     );
-    assert_eq!(items(&above.tag, "block_ticks"), &[edit(64)]);
+    assert_eq!(items(&above.tag, "block_ticks"), &[edit(192)]);
 }
 
 #[test]

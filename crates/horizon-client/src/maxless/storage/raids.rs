@@ -93,7 +93,7 @@ mod tests {
     #[test]
     fn promote_only_the_raids_in_the_shared_slabs() {
         let mut records = vec![];
-        for (id, y) in [(2, 63), (3, 64), (4, 191), (5, 192)] {
+        for (id, y) in [(2, -65), (3, -64), (4, 191), (5, 192), (6, 447)] {
             let mut data = Raid::new([1, y, -8], 2, 3).to_nbt();
             let Tag::Compound(fields) = &mut data else {
                 panic!()
@@ -109,7 +109,7 @@ mod tests {
                     "data",
                     Tag::compound([
                         ("tick", Tag::Int(300)),
-                        ("next_id", Tag::Int(5)),
+                        ("next_id", Tag::Int(6)),
                         ("raids", Tag::List(records)),
                     ]),
                 ),
@@ -125,9 +125,10 @@ mod tests {
         }
         let shifted = decode(&join(read).unwrap().unwrap()).unwrap();
         assert_eq!(shifted.tick, 300);
-        assert_eq!(shifted.map.len(), 3);
-        assert_eq!(shifted.map[&3].center, [1, -64, -8]);
+        assert_eq!(shifted.map.len(), 4);
+        assert_eq!(shifted.map[&3].center, [1, -192, -8]);
         assert_eq!(shifted.map[&4].center, [1, 63, -8]);
         assert_eq!(shifted.map[&5].center, [1, 64, -8]);
+        assert_eq!(shifted.map[&6].center, [1, 319, -8]);
     }
 }
