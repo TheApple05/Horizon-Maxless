@@ -1,4 +1,4 @@
-use super::noise::{altitude_seed, at, blend, noise, smooth, split, unit};
+use super::noise::{altitude_rows, at, blend, noise, smooth, split, unit};
 use num_bigint::BigInt;
 
 /// Extra samples serve the floor immediately below the resident window. The
@@ -25,9 +25,7 @@ impl Axis {
         let (start, rem) = split(&(origin + FIRST), vertical);
         let rows = (rem + LAST - FIRST) / vertical + 2;
         debug_assert!(rows as usize <= MAX_ROWS);
-        let seeds = (0..rows)
-            .map(|i| altitude_seed(seed, &(&start + i)))
-            .collect();
+        let seeds = altitude_rows(seed, &start, rows as usize);
         let row_at = std::array::from_fn(|i| ((rem + i as i32) / vertical) as u8);
         let weights =
             std::array::from_fn(|i| smooth(((rem + i as i32) % vertical) as f32 / vertical as f32));

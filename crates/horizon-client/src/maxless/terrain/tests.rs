@@ -439,7 +439,7 @@ fn sky_layer_filter_keeps_every_reachable_displaced_belt() {
                 let mut expected = Vec::new();
                 while i <= last {
                     if i.sign() != Sign::Minus {
-                        let hash = altitude_seed(seed ^ 857, &i);
+                        let hash = noise::altitude_seed(seed ^ 857, &i);
                         let offset = ((hash >> 17) % (2 * drift + 1) as u64) as i32 - drift;
                         let datum = &i * spacing + FIRST_ISLAND + offset;
                         if &datum + ISLAND_REACH >= bottom && &datum - ISLAND_REACH <= top {

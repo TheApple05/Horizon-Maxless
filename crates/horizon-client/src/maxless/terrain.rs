@@ -27,7 +27,7 @@ use horizon_core::paletted::PalettedContainer;
 use horizon_world::registry::{BlockRegistry, BlockStateId};
 use land::{Land, SEA, SkyLayer, mainland};
 use materials::{Biome, BiomeIds, Block, Materials};
-use noise::{altitude_seed, at, local, mix, split};
+use noise::{altitude_rows, at, local, mix, split};
 use num_bigint::{BigInt, Sign};
 use std::sync::{Arc, OnceLock};
 
@@ -75,21 +75,23 @@ fn sky_layers(seed: u64, origin: &BigInt, zero: i32, spacing: i32) -> Vec<SkyLay
         // In a sky gap even a very large origin needs no belt address or hash.
         return Vec::new();
     }
-    let mut index = (origin + nominal - FIRST_ISLAND) / spacing;
+    let (index, _) = split(&(origin + nominal - FIRST_ISLAND), spacing);
+    let rows = ((high - nominal) / spacing + 1) as usize;
     let mut layers = Vec::new();
-    while nominal <= high {
-        let layer_seed = altitude_seed(seed ^ 857, &index);
+    for (i, layer_seed) in altitude_rows(seed ^ 857, &index, rows)
+        .into_iter()
+        .enumerate()
+    {
         let datum = nominal + ((layer_seed >> 17) % (2 * drift + 1) as u64) as i32 - drift;
         if datum + ISLAND_REACH >= MIN && datum - ISLAND_REACH <= MAX {
             layers.push(SkyLayer {
                 seed: layer_seed,
                 datum,
                 spacing,
-                first: index == BigInt::ZERO,
+                first: i == 0 && index == BigInt::ZERO,
             });
         }
         nominal += spacing;
-        index += 1;
     }
     layers
 }
@@ -124,16 +126,16 @@ struct Deposits {
 impl Deposits {
     fn new(seed: u64, origin: &BigInt) -> Self {
         let (section, _) = split(&(origin + SECTION_GRID), 16);
-        let section_seeds = (0..HEIGHT / 16 + 2)
-            .map(|i| altitude_seed(seed ^ 1543, &(&section + i)))
-            .collect();
+        let section_seeds = altitude_rows(seed ^ 1543, &section, HEIGHT / 16 + 2);
         // The local origin can be any multiple of 16. Align the first
         // candidate cell and its seed to the same absolute 64-block grid.
         let (geode_grid, phase) = split(&(origin + GEODE_GRID), 64);
         let geode_min = GEODE_GRID - phase;
-        let geode_seeds = (0..HEIGHT / 64 + 2 + usize::from(phase != 0))
-            .map(|i| altitude_seed(seed ^ 1619, &(&geode_grid + i)))
-            .collect();
+        let geode_seeds = altitude_rows(
+            seed ^ 1619,
+            &geode_grid,
+            HEIGHT / 64 + 2 + usize::from(phase != 0),
+        );
         Self {
             section_seeds,
             geode_seeds,

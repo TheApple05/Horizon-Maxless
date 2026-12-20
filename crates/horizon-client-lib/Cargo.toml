@@ -95,6 +95,7 @@ horizon-bench = { path = "../horizon-bench" }
 crc32fast = "1"
 # Exact Maxless frame coordinates and the section store. Versions are shared with the workspace.
 num-bigint = "0.4.8"
+num-integer = { version = "0.1.47", default-features = false }
 num-traits = "0.2"
 rusqlite = { version = "0.41", default-features = false, features = ["bundled", "cache"] }
 lz4_flex = { version = "0.14", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }
