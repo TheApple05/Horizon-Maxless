@@ -334,6 +334,9 @@ enum Job {
     /// Meshes the renderer is done with (`Streaming::free`): their memory
     /// is given back here, not in the frame.
     Free(Vec<((i32, i32, i32), SectionMesh)>),
+    /// Final shared references from the preceding terrain window. The old
+    /// chunk map, attachment index and writers have already been retired.
+    ReleaseColumns(Vec<Arc<Chunk>>),
 }
 /// What decoration wrote into the final chunks of its region.
 #[derive(Default)]
@@ -1746,6 +1749,10 @@ impl<G: ChunkGenerator> Jobs<G> {
                 free_meshes(&shared.meshes, meshes);
                 return None;
             }
+            Job::ReleaseColumns(columns) => {
+                drop(columns);
+                return None;
+            }
             Job::Light(x, z, region, seq, sky) => {
                 Done::Lit(x, z, light_chunk(&borrow(&region), light, sky), seq)
             }
@@ -2171,6 +2178,14 @@ impl Streaming {
     pub fn free(&mut self, meshes: Vec<((i32, i32, i32), SectionMesh)>) {
         if !meshes.is_empty() {
             self.submit(None, 0, Job::Free(meshes));
+        }
+    }
+    /// Called once on the arriving streamer. There is at most one batch
+    /// per transition. If another move or shutdown overtakes it the old
+    /// streamer's queue and registration drain it before the next handoff.
+    pub fn release_previous_window(&mut self, columns: Vec<Arc<Chunk>>) {
+        if !columns.is_empty() {
+            self.submit(None, 0, Job::ReleaseColumns(columns));
         }
     }
     /// Remove resident columns before clearing their streaming and level state.

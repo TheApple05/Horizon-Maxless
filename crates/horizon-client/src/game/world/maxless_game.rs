@@ -1134,12 +1134,12 @@ impl Game<'_> {
         let captured = elapsed_ms();
         let mut fresh = self.open_level_in_frame(Dim::Overworld, Some(&next), handoff)?;
         let opened = elapsed_ms();
-        // Release the temporary observer list before the old level retires.
-        let column_count = {
-            let chunks: Vec<_> = self.world.chunks.values().cloned().collect();
-            self.native_chunks_unloaded(&chunks);
-            chunks.len()
-        };
+        // Reuse the unload notification list to keep the column buffers
+        // alive until a worker can release them. No extra snapshots.
+        let columns: Vec<_> = self.world.chunks.values().cloned().collect();
+        let column_count = columns.len();
+        self.native_chunks_unloaded(&columns);
+        let notified = elapsed_ms();
         for id in self.persist.uuids.keys() {
             self.entity_attachments.remove(id);
         }
@@ -1159,10 +1159,12 @@ impl Game<'_> {
         }
         self.swap_level(&mut fresh);
         self.sleep_seen = sleep_seen;
+        let swapped = elapsed_ms();
         // This replaces the data of an already-open dimension. There is no
         // LevelEvent.Load to bind the new lists. Retire the old producers
         // before publishing UUIDs for the arriving entities and their riders.
         drop(fresh);
+        self.streaming.release_previous_window(columns);
         let retired = elapsed_ms();
         let journal = self.resident_entities.table.borrow().producer();
         self.bind_resident_owners(&journal, self.dim.key(), true);
@@ -1178,13 +1180,16 @@ impl Game<'_> {
         self.sync_hub_clocks();
         let total = elapsed_ms();
         log::info!(
-            "Maxless: frame origin {} after {} columns in {total:.2} ms ({reused} overlapping columns retained, save {saved:.2}, capture {:.2}, open {:.2}, retire {:.2}, resume {:.2} ms)",
+            "Maxless: frame origin {} after {} columns in {total:.2} ms ({reused} overlapping columns retained, save {saved:.2}, capture {:.2}, open {:.2}, retire {:.2}, resume {:.2} ms) [notify {:.2}, swap {:.2}, drop {:.2}]",
             maxless::compact::log_y(origin),
             column_count,
             captured - saved,
             opened - captured,
             retired - opened,
-            total - retired
+            total - retired,
+            notified - opened,
+            swapped - notified,
+            retired - swapped,
         );
         Ok(())
     }
