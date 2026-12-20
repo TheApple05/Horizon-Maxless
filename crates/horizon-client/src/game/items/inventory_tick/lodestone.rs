@@ -6,9 +6,9 @@ use horizon_client::{
     items::ItemStack,
     maxless::{
         ADDRESS_BYTES, BigInt,
-        compact::{INLINE_BYTES as MAX_BYTES, Prefix},
+        compact::{INLINE_BYTES as MAX_BYTES, Prefix, Projection},
     },
-    save::Level,
+    save::{Level, SaveDir},
 };
 use horizon_core::nbt::Tag;
 use serde_json::Value;
@@ -31,6 +31,20 @@ pub(in crate::game) fn origin<'a>(
         levels.maxless_windows.get(&dim)
     }
     .map(|window| &window.origin)
+}
+
+/// Prefer the current level's immutable store, which owns its prefix cache.
+pub(in crate::game) fn frame<'a>(
+    dim: Dim,
+    primary: &'a Level,
+    levels: &'a Levels,
+    save: &'a SaveDir,
+) -> Option<Projection<'a>> {
+    let origin = origin(dim, primary, levels)?;
+    Some(save.maxless_store().map_or_else(
+        || Projection::uncached(origin),
+        |store| store.compass_frame(),
+    ))
 }
 
 pub(in crate::game) struct Binding {
@@ -164,22 +178,34 @@ fn set_address(stack: &mut ItemStack, value: Option<Tag>) -> bool {
     true
 }
 
-fn projected(bytes: &[u8], origin: &BigInt) -> Option<BigInt> {
+fn projected(bytes: &[u8], origin: &BigInt) -> Option<i64> {
     if bytes.is_empty() || bytes.len() > MAX_BYTES {
         return None;
     }
-    Some(BigInt::from_signed_bytes_be(bytes) - origin)
+    // The inline target is bounded by its byte count. Far beyond that size
+    // its difference cannot fit i32, which is all either caller can use.
+    if origin.bits() > (MAX_BYTES * 8 + 1) as u64 {
+        return Some(if origin < &BigInt::ZERO {
+            i64::MAX
+        } else {
+            i64::MIN
+        });
+    }
+    let y = BigInt::from_signed_bytes_be(bytes) - origin;
+    Some(i64::try_from(&y).unwrap_or_else(|_| if y < BigInt::ZERO { i64::MIN } else { i64::MAX }))
 }
 
-pub(super) fn local_y(stack: &ItemStack, pos: [i32; 3], origin: &BigInt) -> Option<i32> {
+pub(super) fn local_y(stack: &ItemStack, pos: [i32; 3], frame: Projection<'_>) -> Option<i32> {
     let address = address(stack)?;
     // An item modifier may have replaced the public tracker separately.
     if !matches!(address.get("pos"), Some(Tag::IntArray(p)) if p.as_slice() == pos) {
         return None;
     }
     match (address.get("y"), address.get("ref")) {
-        (Some(Tag::ByteArray(bytes)), None) => i32::try_from(projected(bytes, origin)?).ok(),
-        (None, Some(Tag::String(token))) => reference(&token.to_string_lossy())?.project(origin),
+        (Some(Tag::ByteArray(bytes)), None) => {
+            i32::try_from(projected(bytes, frame.origin())?).ok()
+        }
+        (None, Some(Tag::String(token))) => frame.project(reference(&token.to_string_lossy())?),
         _ => None,
     }
 }
@@ -194,19 +220,19 @@ fn reference(token: &str) -> Option<Prefix> {
 pub(in crate::game) fn render_target(
     mut target: GlobalPos,
     custom: Option<&Value>,
-    origin: Option<&BigInt>,
+    frame: Option<Projection<'_>>,
     dimension: &str,
 ) -> Option<GlobalPos> {
     let marker = custom.and_then(|v| v.get(ADDRESS));
     if target.dimension != OVERWORLD {
         // An old internal slot name can later belong to an unrelated window.
-        return (origin.is_none() || target.dimension != dimension).then_some(target);
+        return (frame.is_none() || target.dimension != dimension).then_some(target);
     }
-    if marker.is_none() && origin.is_none() {
+    if marker.is_none() && frame.is_none() {
         return Some(target);
     }
     let marker = marker?;
-    let origin = origin?;
+    let frame = frame?;
     let pos = marker.get("pos")?.as_array()?;
     if pos.len() != 3
         || !pos
@@ -223,7 +249,7 @@ pub(in crate::game) fn render_target(
         let prefix = reference(token.as_str()?)?;
         // A far compass still supplies the true bearing. Only a target
         // in the same interval can coincide with the user's block.
-        target.pos[1] = prefix.project(origin).unwrap_or(i32::MAX);
+        target.pos[1] = frame.project(prefix).unwrap_or(i32::MAX);
         target.dimension = dimension.to_owned();
         return Some(target);
     }
@@ -235,11 +261,10 @@ pub(in crate::game) fn render_target(
         .iter()
         .map(|v| Some(i8::try_from(v.as_i64()?).ok()? as u8))
         .collect::<Option<Vec<_>>>()?;
-    let y = projected(&bytes, origin)?;
+    let y = projected(&bytes, frame.origin())?;
     // Compass bearing is horizontal. Only coincidence with the exact block
     // center uses Y, so a distant target still points in its known direction.
-    target.pos[1] =
-        i32::try_from(&y).unwrap_or_else(|_| if y < BigInt::ZERO { i32::MIN } else { i32::MAX });
+    target.pos[1] = y.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
     target.dimension = dimension.to_owned();
     Some(target)
 }
@@ -310,7 +335,10 @@ mod tests {
                 Some(&Tag::String(OVERWORLD.into()))
             );
             assert_eq!(target.get("pos"), Some(&Tag::IntArray(pos.to_vec())));
-            assert_eq!(local_y(&stack, pos, &receiver), Some(-48));
+            assert_eq!(
+                local_y(&stack, pos, Projection::uncached(&receiver)),
+                Some(-48)
+            );
             let model = horizon_client::item_render::stack_view_shared(&stack);
             let custom = model.patch.get(CUSTOM).and_then(Option::as_ref);
             let public = GlobalPos {
@@ -318,9 +346,14 @@ mod tests {
                 pos,
             };
             assert_eq!(
-                render_target(public, custom, Some(&receiver), OVERWORLD)
-                    .unwrap()
-                    .pos,
+                render_target(
+                    public,
+                    custom,
+                    Some(Projection::uncached(&receiver)),
+                    OVERWORLD
+                )
+                .unwrap()
+                .pos,
                 [5, -48, 7]
             );
             // Rebinding the transferred item in another dimension removes
@@ -330,6 +363,63 @@ mod tests {
                 .apply(&mut stack);
             assert_eq!(stack.data().unwrap().other(CUSTOM), Some(&other));
             assert!(!has_address(&stack));
+        }
+    }
+
+    #[test]
+    fn maxless_cached_lodestone_keeps_horizontal_bearing_outside_its_window() {
+        let wide = BigInt::from(1u8) << (8 * MAX_BYTES + 64);
+        for (origin, wire_y, distant_y) in
+            [(wide.clone(), 2047, i32::MIN), (-wide, -2048, i32::MAX)]
+        {
+            let shifted = &origin + 65536i32;
+            let cache = std::sync::OnceLock::new();
+            let shifted_cache = std::sync::OnceLock::new();
+            let frame = Projection::cached(&origin, &cache);
+            let shifted_frame = Projection::cached(&shifted, &shifted_cache);
+
+            let mut compass = ItemStack::new("minecraft:compass", 1);
+            Binding::new(OVERWORLD, Some(&origin), [5, -16, 7])
+                .unwrap()
+                .apply(&mut compass);
+            let public = GlobalPos {
+                dimension: OVERWORLD.into(),
+                pos: [5, wire_y, 7],
+            };
+            let model = horizon_client::item_render::stack_view_shared(&compass);
+            let custom = model.patch.get(CUSTOM).and_then(Option::as_ref);
+            assert_eq!(local_y(&compass, public.pos, frame), Some(-16));
+            assert_eq!(local_y(&compass, public.pos, shifted_frame), None);
+            assert_eq!(
+                render_target(public.clone(), custom, Some(frame), OVERWORLD)
+                    .unwrap()
+                    .pos,
+                [5, -16, 7]
+            );
+            assert_eq!(
+                render_target(public, custom, Some(shifted_frame), OVERWORLD)
+                    .unwrap()
+                    .pos,
+                [5, i32::MAX, 7]
+            );
+
+            let mut ground = ItemStack::new("minecraft:compass", 1);
+            Binding::new(OVERWORLD, Some(&BigInt::ZERO), [5, 80, 7])
+                .unwrap()
+                .apply(&mut ground);
+            let public = GlobalPos {
+                dimension: OVERWORLD.into(),
+                pos: [5, 80, 7],
+            };
+            let model = horizon_client::item_render::stack_view_shared(&ground);
+            let custom = model.patch.get(CUSTOM).and_then(Option::as_ref);
+            assert_eq!(local_y(&ground, public.pos, frame), None);
+            assert_eq!(
+                render_target(public, custom, Some(frame), OVERWORLD)
+                    .unwrap()
+                    .pos,
+                [5, distant_y, 7]
+            );
         }
     }
 
@@ -352,7 +442,10 @@ mod tests {
             a.data().unwrap().other(CUSTOM),
             b.data().unwrap().other(CUSTOM)
         );
-        assert_eq!(local_y(&a, [1, 2047, 2], &base), Some(96));
+        assert_eq!(
+            local_y(&a, [1, 2047, 2], Projection::uncached(&base)),
+            Some(96)
+        );
         // The absence of a custom component is restored, as is an explicitly empty one.
         remove_address(&mut a);
         assert!(a.data().unwrap().other(CUSTOM).is_none());
@@ -372,13 +465,19 @@ mod tests {
         Binding::new(OVERWORLD, Some(&origin), [5, 80, 7])
             .unwrap()
             .apply(&mut stack);
-        assert_eq!(local_y(&stack, [5, 336, 8], &origin), None);
+        assert_eq!(
+            local_y(&stack, [5, 336, 8], Projection::uncached(&origin)),
+            None
+        );
         let tag = Tag::compound([
             ("pos", Tag::IntArray(vec![5, 336, 7])),
             ("y", Tag::ByteArray(vec![0; MAX_BYTES + 1])),
         ]);
         set_address(&mut stack, Some(tag));
-        assert_eq!(local_y(&stack, [5, 336, 7], &origin), None);
+        assert_eq!(
+            local_y(&stack, [5, 336, 7], Projection::uncached(&origin)),
+            None
+        );
         let public = GlobalPos {
             dimension: OVERWORLD.into(),
             pos: [5, 336, 7],
@@ -386,7 +485,12 @@ mod tests {
         let custom =
             horizon_client::item_render::tag_json(stack.data().unwrap().other(CUSTOM).unwrap());
         assert_eq!(
-            render_target(public, Some(&custom), Some(&origin), OVERWORLD),
+            render_target(
+                public,
+                Some(&custom),
+                Some(Projection::uncached(&origin)),
+                OVERWORLD
+            ),
             None
         );
         assert!(
@@ -401,8 +505,11 @@ mod tests {
         Binding::new(OVERWORLD, Some(&here), [5, 128, 7])
             .unwrap()
             .apply(&mut stack);
-        assert_eq!(local_y(&stack, [5, 2047, 7], &here), Some(128));
-        assert!(local_y(&stack, [5, 2047, 7], &(&here + 65536)).is_none());
+        assert_eq!(
+            local_y(&stack, [5, 2047, 7], Projection::uncached(&here)),
+            Some(128)
+        );
+        assert!(local_y(&stack, [5, 2047, 7], Projection::uncached(&(&here + 65536))).is_none());
         let tag = address(&stack).unwrap();
         assert!(tag.get("y").is_none());
         assert!(matches!(tag.get("ref"),Some(Tag::String(s)) if s.to_string_lossy().len() < 80));
@@ -463,12 +570,22 @@ mod tests {
             Some(public.clone())
         );
         assert_eq!(
-            render_target(public, None, Some(&128.into()), OVERWORLD),
+            render_target(
+                public,
+                None,
+                Some(Projection::uncached(&128.into())),
+                OVERWORLD
+            ),
             None
         );
         let dimension = slot.dimension.clone();
         assert_eq!(
-            render_target(slot, None, Some(&128.into()), &dimension),
+            render_target(
+                slot,
+                None,
+                Some(Projection::uncached(&128.into())),
+                &dimension
+            ),
             None
         );
     }

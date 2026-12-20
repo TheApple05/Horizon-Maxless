@@ -5,7 +5,7 @@ use super::{Chunk, Game, Result, Vec3, play};
 use horizon_client::{
     chunk::{Light, Section, sky_frame::SkyFrame},
     lan::hub::maxless::{Change, Marker, decode, decode_death},
-    maxless::{ADDRESS_BYTES, BigInt, SLAB_HEIGHT, position_y},
+    maxless::{ADDRESS_BYTES, BigInt, SLAB_HEIGHT, compact::Projection, position_y},
 };
 use std::sync::Arc;
 
@@ -110,12 +110,19 @@ impl super::Remote {
         self.maxless_seen |= origin.is_some();
         if self.maxless_origin != origin {
             self.debug_query.forget_target();
+            self.maxless_compass_prefixes = Default::default();
             self.maxless_origin = origin;
         }
     }
 }
 
 impl Game<'_> {
+    pub(in crate::game) fn remote_compass_frame(&self) -> Option<Projection<'_>> {
+        let remote = self.remote.as_ref()?;
+        let origin = remote.maxless_origin.as_ref()?;
+        Some(Projection::cached(origin, &remote.maxless_compass_prefixes))
+    }
+
     /// Roll back only the denied start. Running the normal release would
     /// send another action and could launch a trident. A key still held
     /// retries through the ordinary click delay.
