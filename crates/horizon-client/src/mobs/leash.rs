@@ -98,6 +98,21 @@ pub fn knot_state(pos: [i32; 3]) -> HolderState {
         velocity: Vec3::ZERO,
     }
 }
+
+/// Resolve a lead already tied to a post. A Maxless handoff can load
+/// the leash before the post's column, or leave the post one slab beyond
+/// the window. Keep the saved endpoint for pulling and snapping, checking
+/// the actual fence again as soon as the block is resident.
+pub fn attached_knot(
+    world: &crate::world::World,
+    pos: [i32; 3],
+    is_fence: impl FnOnce(horizon_world::registry::BlockStateId) -> bool,
+) -> Option<HolderState> {
+    let [x, y, z] = pos;
+    let waiting = world.vertical_window && !world.is_loaded_at(x, y, z);
+    (waiting || is_fence(world.block(x, y, z))).then(|| knot_state(pos))
+}
+
 /// The holder's state, or `None` when it is gone.
 pub fn holder_state(w: &MobWorld, holder: Holder) -> Option<HolderState> {
     match holder {
@@ -135,13 +150,9 @@ pub fn holder_state(w: &MobWorld, holder: Holder) -> Option<HolderState> {
             .iter()
             .find(|(boat, _)| *boat == id)
             .map(|(_, state)| *state),
-        Holder::Knot(pos) => {
-            let fence = w
-                .movement
-                .get(w.world.block(pos[0], pos[1], pos[2]))
-                .is_ok_and(|b| b.fence);
-            fence.then(|| knot_state(pos))
-        }
+        Holder::Knot(pos) => attached_knot(w.world, pos, |state| {
+            w.movement.get(state).is_ok_and(|b| b.fence)
+        }),
     }
 }
 /// The player riding mob `id` in this tick's views, if any: every player a
@@ -1338,6 +1349,61 @@ mod tests {
         assert_eq!(k.position.y, 64.375);
         assert_eq!(k.center.y, 64.625);
     }
+
+    #[test]
+    fn maxless_leash_rechecks_the_post_after_returning_from_either_edge() {
+        use crate::{chunk::Chunk, maxless::storage::rebase_vehicle, world::World};
+        use horizon_world::registry::BlockStateId;
+        use num_bigint::BigInt;
+
+        let post = |player: &Tag| {
+            let boat = player.get("RootVehicle").unwrap().get("Entity").unwrap();
+            let Some(Pending::Knot(p)) = pending_from_nbt(boat.get("leash")) else {
+                panic!("missing post");
+            };
+            p
+        };
+        let air = BlockStateId(0);
+        let fence = BlockStateId(7);
+        let lookup = |world: &World, p| attached_knot(world, p, |state| state == fence);
+        // The boat is two blocks from its post. Only the boat is in the next window.
+        let cases = [(318.0, 320, -128_i32, 448), (-63.0, -65, 128, -193)];
+        for (boat_y, post_y, shift, edge) in cases {
+            let from = BigInt::from(shift) << 4096usize;
+            let to = &from + shift;
+            let at = [2, post_y, 3];
+            let boat = Tag::compound([
+                ("Pos", crate::save::doubles(&[2.5, boat_y, 3.5])),
+                ("leash", to_nbt(Holder::Knot(at), None).unwrap()),
+            ]);
+            let mut player = Tag::compound([("RootVehicle", Tag::compound([("Entity", boat)]))]);
+            let original = player.clone();
+            let mut world = World::new(air, 0);
+            world.shape = crate::maxless::SHAPE;
+            assert!(lookup(&world, [2, edge, 3]).is_none());
+            world.vertical_window = true;
+            // An adjacent column can still be loading at the time of the handoff.
+            assert!(lookup(&world, at).is_some());
+            let column = Chunk::with_layout(0, 0, world.shape.column());
+            world.chunks.insert((0, 0), std::sync::Arc::new(column));
+            world.set(2, post_y, 3, fence).unwrap();
+            for _ in 0..16 {
+                rebase_vehicle(&mut player, &from, &to).unwrap();
+                let endpoint = lookup(&world, post(&player)).unwrap();
+                assert_eq!(endpoint.position.y, f64::from(edge) + 0.375);
+                rebase_vehicle(&mut player, &to, &from).unwrap();
+                assert_eq!(player, original);
+                assert!(lookup(&world, post(&player)).is_some());
+            }
+            // Another player removes the post in the adjacent window.
+            rebase_vehicle(&mut player, &from, &to).unwrap();
+            world.set(2, post_y, 3, air).unwrap();
+            assert!(lookup(&world, post(&player)).is_some());
+            rebase_vehicle(&mut player, &to, &from).unwrap();
+            assert!(lookup(&world, post(&player)).is_none());
+        }
+    }
+
     /// `SulfurCube.canBeLeashed` is `hasBodyItem()`: only a cube with a block
     /// in its body takes a lead. `SulfurCube.getLeashOffset` hangs the rope at
     /// half of `getBbHeight`, on the cube's centre rather than the default
