@@ -401,6 +401,7 @@ Use a new output directory for each additional scenario. For the optional damage
 | [Multiplayer](../tools/maxless_lan_e2e.py) | `--scenario tower` or `--scenario stability` | Four writers, a shared inventory, split and rejoin |
 | Multiplayer | `--scenario vertical-visibility` | Host screenshots before, during and after a guest edits a deck outside the host's frame, partial overlap and restart |
 | Multiplayer | `--scenario gravity` | Five players on a tight layout, a real Survival floor, restart and shared edit |
+| Multiplayer | `--scenario skybox` | Compare skylight with the host and guest cameras on both sides of the last unblocked source near Y = 2³⁰⁰, swap, share a window and reconnect. Requires Pillow. |
 | Multiplayer | `--scenario lighting`, `portals` or `redirects` | Live overhead edits, dimension travel or command ownership |
 | Multiplayer | `--scenario sleep` | Sleep percentages with a player in a different interval, a bed changing frames and wake-up positions |
 | Multiplayer | `--scenario spectators` | Three clients, a watched ascent and descent beyond 64 bits, a deliberate exit and a joint Nether return to a different occupied interval |

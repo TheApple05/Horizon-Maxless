@@ -33,6 +33,7 @@ STACK = (*TOWER, "MaxlessWest")
 NEAR = ("210.25", "210.25")
 FAR = ("18446744073709551616.125", "-18446744073709551616.125")
 HEIGHT = 2**64
+SKY_BASE = 1 << 300
 MARKER = (1, 0)  # identical X/Z in all frames
 EPS = Decimal("0.001")
 
@@ -188,7 +189,7 @@ class Client:
                 "version:5023\nmaxFps:30\ntutorialStep:none\n"
                 + (
                     'renderClouds:"false"\nsimulationDistance:5\n'
-                    if self.args.scenario in ("visibility", "vertical-visibility")
+                    if self.args.scenario in ("visibility", "vertical-visibility", "skybox")
                     else ""
                 ),
                 encoding="utf8",
@@ -414,7 +415,10 @@ def launch(report, run, port=None, peer_index=1):
             cmd += ["--world", "MaxlessLAN", "--seed", str(args.seed), "--creative"]
             if run == "first":
                 cmd += ["--maxless"]
+                if args.scenario == "skybox":
+                    cmd += ["--maxless-ceiling", str(SKY_BASE + 1664)]
                 if args.scenario in (
+                    "skybox",
                     "lighting",
                     "sleep",
                     "spectators",
@@ -1108,6 +1112,59 @@ def sleep_across_windows(report):
         sleep_in(host, 1384)
         dawn("after-move", 1384)
         report.data["stages"]["shared-sleep"] = "passed"
+
+
+def skybox(report):
+    """A saved roof shields both cameras at the same physical heights."""
+    try:
+        from PIL import Image, ImageStat
+    except ImportError as err:
+        raise Failure("The skybox scenario needs Pillow for reading PNGs") from err
+
+    # The last unblocked source plane sits at 2^300 - 1818. Both probes
+    # are in clear air, beyond the fog distance from any surface or cloud.
+    lower, upper = str(SKY_BASE - 2304), str(SKY_BASE + 768)
+    probes = (lower, upper)
+
+    def observe(pair, label, targets):
+        for game, y in zip(pair, targets):
+            game.command(f"tp @s {game.x} {y} 0.5 0 0")
+            game.call("wait", 5)
+        rows = positions(pair, label, targets)
+        for game, y, row in zip(pair, targets, rows):
+            game.call("wait", 25)
+            local = int(y) - int(row["origin_y"])
+            x = int(game.x)
+            light = game.call("light", x, local, 0, x, local + 3, 0)["sky"]
+            path = report.args.out / f"{label}-{game.name}.png"
+            game.call("screenshot", path, timeout=60)
+            with Image.open(path) as image:
+                w, h = image.size
+                sample = image.crop((w // 4, h // 4, 3 * w // 4, h // 2))
+                median = ImageStat.Stat(sample.convert("L")).median[0]
+            report.record(
+                "camera", step=label, player=game.name, light=light, luma=median, file=path.name
+            )
+            lit = y == lower
+            check(set(light) == ({"f"} if lit else {"0"}), f"{path.name}: skylight {light}")
+            check(median > 80 if lit else median < 40, f"{path.name}: sky brightness {median}")
+
+    for run in ("first", "restart"):
+        with connected(report, run) as pair:
+            for game in pair:
+                game.command("gamemode spectator")
+                game.call("wait", 8)
+                game.call("lod-distance", 0)
+            for line in ("time set 6000", "gamerule advance_time false", "weather clear"):
+                pair[0].command(line)
+            if run == "first":
+                observe(pair, "separate", probes)
+                observe(pair, "swapped", probes[::-1])
+                observe(pair, "together", (upper, upper))
+            else:
+                observe(pair, "reopened", (upper, upper))
+                observe(pair, "sunlit", (lower, lower))
+    report.data["stages"]["skybox"] = "passed"
 
 
 def lighting(report):
@@ -2139,6 +2196,8 @@ def exercise(report):
         return spectators(report)
     if chosen == "sleep":
         return sleep_across_windows(report)
+    if chosen == "skybox":
+        return skybox(report)
     if chosen == "lighting":
         return lighting(report)
     if chosen.startswith("portal-"):
@@ -2212,6 +2271,7 @@ def main():
             "portal-stack",
             "portal-boat",
             "portal-empty",
+            "skybox",
             "lighting",
             "sleep",
             "spectators",
@@ -2235,7 +2295,8 @@ def main():
         "Far-terrain checks mainland, void, cave and slot reuse across two heights. "
         "Power-anchors tests opposite one MiB signed positions with two clients and a restart. "
         "Visibility records solo flights across a saved platform at distance 8 or 12. "
-        "Vertical-visibility checks a guest edit to a distant deck and restart. Both require Pillow.",
+        "Vertical-visibility checks a guest edit to a distant deck and restart. "
+        "Skybox checks daylight under a configured roof. All three require Pillow.",
     )
     parser.add_argument("--seed", type=int, default=671233)
     parser.add_argument("--distance", type=int, default=3)
@@ -2252,8 +2313,8 @@ def main():
     getcontext().prec = 128
     if args.scenario == "visibility" and args.distance < 8:
         parser.error("visibility needs --distance 8 or higher")
-    if args.scenario == "vertical-visibility" and args.no_screenshots:
-        parser.error("vertical-visibility needs screenshots")
+    if args.scenario in ("vertical-visibility", "skybox") and args.no_screenshots:
+        parser.error(f"{args.scenario} needs screenshots")
     if min(args.timeout, args.startup_timeout) < 1 or args.distance < 2:
         parser.error("timeouts must be positive and render distance must be at least two")
     args.out = args.out.resolve()
