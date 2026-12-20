@@ -2,6 +2,7 @@
 """Exercise an actual game binary in an isolated home via Horizon's control interface."""
 
 import argparse
+import hashlib
 import itertools
 import json
 import os
@@ -14,6 +15,7 @@ from contextlib import contextmanager
 from decimal import Decimal
 from pathlib import Path
 
+import maxless_endpoints
 import maxless_interactions
 from maxless_lan_e2e import game_env
 
@@ -1414,6 +1416,13 @@ def run(args):
     }
 
     def record(name, **fields):
+        # Preserve evidence of a complete binary address without writing a
+        # fresh pair of megabytes for every status update in the report.
+        if isinstance(player := fields.get("player"), dict) and (raw := player.get("origin_hex")):
+            snapshot = dict(player)
+            snapshot.pop("origin_hex")
+            snapshot["origin_hex_sha256"] = hashlib.sha256(raw.encode()).hexdigest()
+            fields["player"] = snapshot
         report["observations"].append(dict(name=name, **fields))
         (out / "report.json").write_text(json.dumps(report, indent=2), encoding="utf8")
         print(name, json.dumps(fields)[:400], flush=True)
@@ -1433,7 +1442,7 @@ def run(args):
     def launch(name, *options):
         home = Path(tempfile.mkdtemp(prefix=name + "-", dir=out))
         env = game_env(home)
-        if args.mode == "exact-return":
+        if args.mode in ("exact-return", "endpoints"):
             env["HORIZON_TEST_PRIVATE_CLIPBOARD"] = "1"
         endpoint = home / "control.json"
         cmd = [
@@ -1673,6 +1682,8 @@ def run(args):
         return check_edges(launch, settle, record, capture)
     if args.mode == "lodestone":
         return check_lodestone(launch, settle, capture, record)
+    if args.mode == "endpoints":
+        return maxless_endpoints.endpoints(launch, settle, capture, record, game)
     if args.mode in ("carry", "capacity"):
         return check_carry(launch, settle, capture, record, game, args.mode == "capacity")
     if args.mode == "facing":
@@ -1973,6 +1984,7 @@ def main():
             "lodestone",
             "carry",
             "capacity",
+            "endpoints",
             "pillars",
             *maxless_interactions.CHECKS,
             "facing",

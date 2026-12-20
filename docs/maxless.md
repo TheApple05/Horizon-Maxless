@@ -20,6 +20,14 @@ Press **F3** to see your global altitude. Long decimal coordinates show the lead
 
 Open an empty chat box with **T**, then paste the complete command with **Ctrl+V**. If it exceeds the normal text box, Maxless shows the destination, orientation and a shortened height. **Enter** submits it once and **Esc** cancels. The special preview accepts only a literal self-teleport. Unrecognized long pastes cannot execute a clipped prefix. Visit the Maxless Overworld first in that session to enable the preview. Copied Overworld commands can bring you back from the Nether or End. At extreme heights a short address beginning with `#` refers to a location recorded in this save. Keep every character including the colon and digits after it.
 
+### Short notation for large jumps
+
+A literal self-teleport in a Maxless Overworld also accepts a power of two as Y. Try `/gamemode spectator`, then `/tp @s -393.5 #2^207+270.125 -338.5 117 14` on the tour seed. At the other extreme, `/tp @s -143.5 #-2^207-12 167.5 -78 15` uses the negative power and subtracts twelve blocks. Enter `/tp @s 0.5 90 0.5` to return above spawn.
+
+Use `#2^N` or `#-2^N` and optionally add or subtract an offset. N is a whole number from 0 through 8,388,606. Offsets have a whole part from 0 through 65,535 and up to twelve digits after a decimal point. Write each integer without leading zeroes. Use absolute X and Z and the literal form `/tp @s X Y Z` with an optional pair of angles. The Overworld return wrapper shown below is also accepted. Other targets and arbitrary expressions are excluded.
+
+This syntax is independent of the world’s saved return references. The server verifies the complete command, checks permission and applies any creator-selected bounds. Completion checks the short token without expanding it. A single shift constructs the exact integer when the command runs. At the largest exponent it takes one MiB. Gigantic jumps can be slow and add a new interval to the world database. Back up a world before extreme experiments.
+
 For a quick test with commands enabled, enter `/gamemode spectator`, then `/tp @s 0.5 -9223372036854775808.25 0.5` or `/tp @s 0.5 18446744073709551616.125 0.5`. An arbitrary destination may contain rock or open air. Find solid ground before returning to Survival. To see distant terrain in singleplayer, raise **LOD Distance** in Video Settings. Try 32 chunks. This is optional and can take several seconds to fill.
 
 In Survival, look for a natural lava pool within a few hundred blocks of spawn. Fill a bucket or use water to cast obsidian. With structures enabled, Eyes of Ender lead to the nearest of four mainland portal rooms. The rings use the ordinary twelve Eyes. On the tour seed the lava surface is centered at (88, 68, 184) and the nearest stronghold aisle starts at (440, 11, −420). The basin under the opening contains lava. Approach from the side. With commands enabled, `/locate structure minecraft:stronghold` offers a teleport to the aisle inside that room. `/locate biome` samples the live biome at your feet first, then checks loaded columns on a grid. It can miss small, distant or unloaded biomes.
@@ -213,13 +221,13 @@ A legal assignment exists for any list of in-range players that can be represent
 
 There is a stronger statement for fresh worlds. Under the following assumptions **the save runs out of new prefix IDs before travel can reach either signed endpoint**, regardless of how many ticks pass.
 
-1. Start near zero. Absolute decimal commands and optional limits have magnitude at most D = 10^32511. A negative decimal fraction can round down to −D at block precision.
+1. Start near zero. Decimal commands and optional limits have magnitude at most 10^32511, including downward rounding of a negative fraction. With the power shorthand, let D = 2^8388606 + 65,536 instead. The next exponent could not support both signs and both offsets in the allowed representation. In both cases D + 2¹¹⁷ < H.
 2. A new destination is either in that range, a known address or less than 10^16 blocks farther out than an existing position. This covers keyboard travel, the 2⁵³ relative teleport limit and small offsets within a stored interval. The statement concerns positions reached by opening the authoritative simulation. It excludes externally supplied positions, imported records with arbitrary origins, injected data and unvalidated extensions.
 3. The save uses this [append-only prefix table](../crates/horizon-client/src/maxless/storage/address.rs). It never resets, recycles or rewrites prefix IDs. Both a primary and a secondary [window open a store](../crates/horizon-client/src/game/world/world_loading.rs) before becoming active.
 
 Let R start at D. Enlarge R to cover both ends of every registered 65,536-block interval as soon as it is written. The [writer](../crates/horizon-client/src/maxless/storage.rs) binds a page base at or below the first block of a wide window and the last block of that window. They are at most 751 blocks apart, so their intervals cover every intermediate block. Reading or walking inside one of those intervals cannot increase R. The threshold for inline addresses is far below D.
 
-Each increase beyond D needs a new prefix. At first insertion its far edge is less than 10^16 + 2³² + 65,536 blocks beyond the previous R, including placement, page alignment and even an entire signed 32-bit local span. This sum is less than 2⁵⁴. There are at most 2⁶³−1 positive IDs. By induction R < D + 2¹¹⁷, far smaller than H. A failed save or an exhausted disk can stop travel much sooner. No assertion about machine lifetime or speed is needed.
+Each increase beyond D needs a new prefix. At first insertion its far edge is less than 10^16 + 2³² + 65,536 blocks beyond the previous R, including placement, page alignment and even an entire signed 32-bit local span. This sum is less than 2⁵⁴. There are at most 2⁶³−1 positive IDs. By induction R < D + 2¹¹⁷ < H. A failed save or an exhausted disk can stop travel much sooner. No assertion about machine lifetime or speed is needed.
 
 The endpoint tests start from synthetic player records outside the first two assumptions. They check how the game behaves when those assumptions do not apply.
 
@@ -252,11 +260,13 @@ Use a new output directory for each additional scenario. For the optional damage
 | --- | --- | --- |
 | [Singleplayer](../tools/maxless_e2e.py) | `--mode construction` | Two 2,048-block shafts at opposite extremes, including a complete excavated interval after a restart |
 | Singleplayer | `--mode carry` | Synthetic starting origin one stride inside the 8,192-digit text boundary, then keyboard travel, marker reads and real restarts at both signs |
+| Singleplayer | `--mode endpoints` | Disposable player anchors one step inside the actual allocation endpoints, movement, outside refusal, block recovery, return commands, a spawn opposite a distant death marker, and a full restart |
 | Singleplayer | `--mode capacity` | Fly at least 2,048 blocks through each former 4,090-byte endpoint. Inspect a 4,091-byte saved origin, restart, recover a marker and fly back across the old boundary |
 | Singleplayer | `--mode pillars` | Hold jump and use to build a sixteen-block pillar in Survival near each of ±2²⁰⁷, then verify every block after reloading |
 | [Interaction scenarios](../tools/maxless_interactions.py) | `--mode waterfall` or `--mode frame` | Falling water at a loaded edge or an item frame just below an unloaded support, then restart and return |
 | Singleplayer | `--mode eyes` or `--mode progression` | Survival throws from three altitudes or collecting lava, making obsidian, inserting twelve Eyes into a generated ring and entering the End after reopening |
 | Singleplayer | `--mode biomes` or `--mode return-command` | Absolute biome coordinates, waypoints or exact fractional returns from both other dimensions |
+| Singleplayer | `--mode powers` | Chat-entered signed powers and offsets at exponents 207 and 8,388,606, malformed inputs, marker edits and return after a restart |
 | Singleplayer | `--mode exact-return` | In-game paste, cancel, F3+C, 20,400-digit multipart and both 32,511-digit input extremes with a restart and block checks. Uses an isolated test clipboard |
 | Singleplayer | `--mode far-terrain` or `--mode vertical-view` | Distant tiles after flight or saved platforms 390 blocks above and below the player. Checks return visits, edits and opening to LAN |
 | Singleplayer | `--mode far-flight` | Continuous ascent and descent with distant terrain enabled, replacement, a jump and sharing the world |

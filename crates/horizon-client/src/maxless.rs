@@ -314,7 +314,9 @@ impl Window {
         command: Option<&str>,
     ) -> Result<(BigInt, f64)> {
         let (mut y, fraction) = if !relative && let Some(input) = raw {
-            if input.len() > INPUT_DIGITS
+            if input.starts_with('#') {
+                returns::power_y(command, input).ok_or("Invalid Maxless power address")?
+            } else if input.len() > INPUT_DIGITS
                 && let Some(absolute) = returns::exact_y(command, input)
             {
                 absolute

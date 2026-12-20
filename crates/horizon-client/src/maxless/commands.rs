@@ -73,7 +73,7 @@ impl VerticalCoordinates for MaxlessY {
     }
 
     fn is_return_address(&self, token: &str) -> bool {
-        Prefix::parse(token).is_some()
+        Prefix::parse(token).is_some() || super::returns::Power::parse(token).is_some()
     }
 
     fn global_y(&self, local: f64, decimals: usize) -> String {
@@ -145,6 +145,28 @@ mod tests {
         let cmd = format!("tp @s 0 {raw} 0");
         reg.vertical_coordinates = None;
         assert!(!dispatcher().parse(&cmd, &reg).is_valid());
+    }
+
+    #[test]
+    fn maxless_power_syntax_applies_only_to_teleport_destinations() {
+        let reg = registry("0");
+        let d = dispatcher();
+        for raw in ["#2^207+270.125", "#-2^207-12", "#2^8388606"] {
+            let line = format!("tp @s 0.5 {raw} -5.5");
+            assert_eq!(
+                position(&reg, &line, "location"),
+                [0.5, f64::INFINITY, -5.5]
+            );
+            for bad in [
+                format!("execute in the_nether run {line}"),
+                format!("summon pig 0 {raw} 0"),
+                format!("setblock 0 {raw} 0 stone"),
+                format!("tp @s 0 ~{raw} 0"),
+                format!("tp @s {raw} 1 2"),
+            ] {
+                assert!(!d.parse(&bad, &reg).is_valid(), "{bad}");
+            }
+        }
     }
 
     #[test]

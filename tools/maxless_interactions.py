@@ -1147,7 +1147,69 @@ def _weather_station(launch, settle, record, capture, spacing):
     assert not failures, failures
 
 
+def powers(launch, settle, record, capture):
+    """Type exact arithmetic heights in an ordinary chat box in a fresh world."""
+    with launch("power", "--maxless", "--maxless-spacing", "512") as (call, _, _):
+        call("command", "gamemode spectator")
+        call("wait", 20)
+        locations = [
+            ("#2^207+270.125", 207, 1, 270, "gold_block"),
+            ("#-2^207-12.875", 207, -1, -13, "iron_block"),
+            ("#2^8388606+270.125", 8388606, 1, 270, "emerald_block"),
+            ("#-2^8388606-12.875", 8388606, -1, -13, "diamond_block"),
+        ]
+
+        def enter(text):
+            call("key", "t", "tap")
+            call("wait", 3)
+            call("type", text)
+            call("wait", 4)
+            assert call("screen")["chat_input"] == text
+            if text.startswith("/tp @s 0.5 #2^207+"):
+                capture(call, "power-input")
+            call("key", "enter", "tap")
+            call("wait", 35)
+
+        def confirm(case, label):
+            token, shift, sign, offset, _ = case
+            p = settle(call, timeout=130)["player"]
+            origin = int(p["origin_hex"], 16) if p.get("origin_hex") else int(p["origin_y"])
+            local = p["position"][1]
+            correct = origin - (sign << shift) + math.floor(local) == offset
+            record(label, token=token, bits=origin.bit_length(), local=local, correct=correct)
+            assert correct and local % 1 == 0.125
+            return math.floor(local)
+
+        for case in locations:
+            enter(f"/tp @s 0.5 {case[0]} 0.5")
+            here = confirm(case, "arrived")
+            call("command", f"setblock ~2 ~ ~ {case[-1]}")
+            call("wait", 12)
+            assert call("block", 2, here, 0)["block"] == "minecraft:" + case[-1]
+        before = call("status")["player"]["global_y"]
+        for line in (
+            "tp @s 0.5 #2^8388607 0.5",
+            "tp @s 0.5 #2^207+65536 0.5",
+            "tp @a 0.5 #2^207 0.5",
+            "tp @s 0.5 #2^-7 0.5",
+        ):
+            call("command", line)
+            call("wait", 10)
+            assert call("status")["player"]["global_y"] == before
+        record("refused", attempts=4)
+        call("save")
+    with launch("restart") as (call, _, _):
+        confirm(locations[-1], "restored")
+        for case in locations:
+            call("command", f"tp @s 0.5 {case[0]} 0.5")
+            call("wait", 32)
+            here = confirm(case, "revisited")
+            assert call("block", 2, here, 0)["block"] == "minecraft:" + case[-1]
+        call("save")
+
+
 CHECKS = {
+    "powers": powers,
     "weather": weather,
     "weather-belts": weather_belts,
     "pearls": pearls,
