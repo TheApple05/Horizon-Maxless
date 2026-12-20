@@ -410,16 +410,28 @@ impl Text {
     /// Structure and POI results preserve the player's current height (`~`).
     pub fn teleport_link(x: i32, y: Option<i32>, z: i32) -> Self {
         let y = y.map_or_else(|| "~".to_owned(), |y| y.to_string());
-        let coords = Self::tr("chat.coordinates", &[&x, &y, &z]);
+        Self::teleport_link_with_height(x, &y, z, None)
+    }
+    /// Keep the exact destination even if its height needs a shorter label.
+    /// Chat truncates input after 256 UTF-16 units. Copy a longer command
+    /// intact instead of suggesting a partial destination.
+    pub fn teleport_link_with_height(x: i32, y: &str, z: i32, label: Option<&str>) -> Self {
+        let coords = Self::tr("chat.coordinates", &[&x, &label.unwrap_or(y), &z]);
+        let command = format!("/tp @s {x} {y} {z}");
+        let (click, tooltip) = if command.encode_utf16().count() <= 256 {
+            (
+                ClickEvent::SuggestCommand(command),
+                "chat.coordinates.tooltip",
+            )
+        } else {
+            (ClickEvent::CopyToClipboard(command), "chat.copy.click")
+        };
         Self::literal("[")
             .append(coords)
             .append("]")
             .with_style(&Style {
-                click: Some(ClickEvent::SuggestCommand(format!("/tp @s {x} {y} {z}"))),
-                hover: Some(std::sync::Arc::new(Self::translate(
-                    "chat.coordinates.tooltip",
-                    &[],
-                ))),
+                click: Some(click),
+                hover: Some(std::sync::Arc::new(Self::translate(tooltip, &[]))),
                 ..Style::color(GREEN)
             })
     }
