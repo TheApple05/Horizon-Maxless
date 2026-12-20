@@ -65,6 +65,26 @@ pub fn decode(data: &[u8]) -> Option<(Change, BigInt)> {
 }
 
 impl Guest {
+    /// The client can release a held item or predict a drop while a save
+    /// drains. Placement may still be waiting for light after the ack.
+    pub(super) fn maxless_item_hold(&self) -> bool {
+        if self.landing && !self.tp_held {
+            return false;
+        }
+        self.maxless_shift_pending
+            || self.landing
+                && self
+                    .maxless_placement
+                    .is_some_and(|(id, _)| id == self.teleport_counter)
+    }
+
+    /// Stop a stale use on a jump without firing a projectile at the
+    /// new destination. Only the original continuous translation keeps
+    /// normal release, even if a later teleport also preserves motion.
+    pub fn maxless_cancel_release(&self) -> bool {
+        self.maxless_item_hold() && self.maxless_placement != Some((self.teleport_counter, true))
+    }
+
     /// Keep local numeric positions usable by existing controllers. JSON
     /// numbers would lose precision for large global block coordinates.
     pub fn maxless_status(&self, mut row: serde_json::Value) -> serde_json::Value {
@@ -239,6 +259,9 @@ impl Hub {
         } else {
             self.teleport(i, Some(position));
         }
+        self.guests.update_nameless(i, |g| {
+            g.maxless_placement = Some((g.teleport_counter, keep_motion));
+        });
     }
 }
 
