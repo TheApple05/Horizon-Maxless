@@ -92,6 +92,14 @@ pub(super) struct Mesher {
     /// `shader_pack` gives it (`crate::mesher::for_shaders_format`).
     pub(super) shader_pack: bool,
 }
+pub(super) fn fluid_kind(name: &str) -> u8 {
+    match name {
+        "minecraft:water" | "minecraft:bubble_column" => 1,
+        "minecraft:lava" => 2,
+        _ => 0,
+    }
+}
+
 impl Mesher {
     pub(super) fn new(vertical_window: bool) -> Self {
         Self {
@@ -140,11 +148,7 @@ impl Mesher {
                     .registry
                     .state(span.state)
                     .map_or("", |s| s.name.as_str());
-                let fluid = match name {
-                    "minecraft:water" | "minecraft:bubble_column" => 1,
-                    "minecraft:lava" => 2,
-                    _ => 0,
-                };
+                let fluid = fluid_kind(name);
                 if fluid != 0 {
                     let sprite = if fluid == 1 {
                         "block/water_still"
@@ -1400,6 +1404,25 @@ fn emit_quad(mesh: &mut SectionMesh, grouped: (FaceKey, impl Look), rect: Rect, 
 }
 
 #[cfg(test)]
+pub(super) fn vertical_water_fixture(
+    key: TileKey,
+    columns: &[Column],
+    neighbors: &[Vec<EdgeColumn<'_>>; 4],
+) -> SectionMesh {
+    let refs: Vec<_> = columns.iter().map(|c| c.spans.as_slice()).collect();
+    mesh_tile::<()>(
+        key,
+        &refs,
+        &FxHashSet::default(),
+        None,
+        neighbors,
+        &[],
+        true,
+        tests::material,
+    )
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     fn span(min: i16, max: i16, state: u32) -> Span {
@@ -1419,7 +1442,7 @@ mod tests {
             })
             .collect()
     }
-    fn material(span: &Span, _: Direction, _: [i32; 2]) -> Material<()> {
+    pub(super) fn material(span: &Span, _: Direction, _: [i32; 2]) -> Material<()> {
         let water = span.state.0 == 2;
         Material {
             faces: [
