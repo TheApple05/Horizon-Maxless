@@ -1762,8 +1762,14 @@ impl Game<'_> {
                     }
                 }
                 if replace {
-                    for _ in 0..64 {
-                        title.backspace();
+                    // A Maxless coordinate may span thousands of digits. Clear
+                    // the whole field, including the part beyond the caret.
+                    if matches!(title.mode, horizon_client::title::Mode::CreateMaxless { .. }) {
+                        title.edit_focused_text_field(|field| field.set_value(""));
+                    } else {
+                        for _ in 0..64 {
+                            title.backspace();
+                        }
                     }
                 }
                 if text == "\\b" {
