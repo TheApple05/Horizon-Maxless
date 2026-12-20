@@ -604,6 +604,93 @@ fn spawners_shift_explicit_world_positions_without_adding_one_to_default_templat
 }
 
 #[test]
+fn nested_sculk_and_bee_targets_follow_the_host_without_shifting_other_data() {
+    let dir = create();
+    let high = -(BigInt::from(1) << 439usize);
+    let pos = |y| Tag::IntArray(vec![5, y, -3]);
+    let listener = |y: i32| {
+        let event = |y| {
+            Tag::compound([
+                ("pos", vector(y)),
+                ("source", Tag::IntArray(vec![1, 2, 3, 4])),
+                ("distance", Tag::Float(3.75f32.to_bits())),
+            ])
+        };
+        Tag::compound([
+            ("event", event(f64::from(y) + 1.25)),
+            (
+                "selector",
+                Tag::compound([
+                    ("event", event(f64::from(y) - 2.75)),
+                    ("tick", Tag::Long(109)),
+                ]),
+            ),
+        ])
+    };
+    let holders = |y| {
+        let occupant = |id, flower| {
+            Tag::compound([(
+                "entity_data",
+                Tag::compound([("id", named(id)), ("flower_pos", pos(flower))]),
+            )])
+        };
+        vec![
+            Tag::compound([
+                ("id", named("minecraft:sculk_catalyst")),
+                ("y", Tag::Int(y)),
+                (
+                    "cursors",
+                    Tag::List(vec![
+                        Tag::compound([("pos", pos(y - 2)), ("charge", Tag::Int(55))]),
+                        Tag::compound([("pos", pos(y + 1)), ("charge", Tag::Int(8))]),
+                    ]),
+                ),
+            ]),
+            Tag::compound([
+                ("id", named("minecraft:calibrated_sculk_sensor")),
+                ("y", Tag::Int(y + 1)),
+                ("listener", listener(y - 1)),
+            ]),
+            Tag::compound([
+                ("id", named("minecraft:beehive")),
+                ("y", Tag::Int(y + 2)),
+                ("flower_pos", pos(y + 3)),
+                (
+                    "bees",
+                    Tag::List(vec![
+                        occupant("minecraft:bee", y - 1),
+                        occupant("mod:other", 46),
+                    ]),
+                ),
+            ]),
+            Tag::compound([
+                ("id", named("mod:custom")),
+                ("y", Tag::Int(y + 3)),
+                ("listener", listener(60)),
+                (
+                    "cursors",
+                    Tag::List(vec![Tag::compound([("pos", pos(23))])]),
+                ),
+            ]),
+        ]
+    };
+    let mut terrain = column(0, 0);
+    put(&mut terrain, "block_entities", Tag::List(holders(77)));
+    open(&dir, &high + 16)
+        .write("region", &[((0, 0), BackendRecord::Tag(&terrain))])
+        .unwrap();
+    for (delta, expected) in [(144, -51), (-80, 173)] {
+        let shifted = read(&open(&dir, &high + delta), "region");
+        assert_eq!(items(&shifted.tag, "block_entities"), holders(expected));
+    }
+    for id in ["minecraft:allay", "minecraft:warden"] {
+        let mut mob = Tag::compound([("id", named(id)), ("listener", listener(201))]);
+        shift_entity(&mut mob, -128).unwrap();
+        assert_eq!(mob.get("listener"), Some(&listener(73)));
+    }
+}
+
+#[test]
 fn trader_targets_and_brain_memories_only_move_with_their_own_dimension() {
     let dir = create();
     let place = |dim, y| {

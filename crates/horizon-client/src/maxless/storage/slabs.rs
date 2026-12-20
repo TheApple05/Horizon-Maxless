@@ -250,6 +250,17 @@ fn shift_spawn_options(options: Option<&mut Tag>, delta: i32) {
     }
 }
 
+// A vibration in flight stores the emission point, including its
+// sub-block position. The event currently under selection uses the same
+// layout. Distance, delay, source and projectile owner stay unchanged.
+fn shift_vibration(event: Option<&mut Tag>, delta: i32) {
+    if let Some(Tag::List(pos)) = event.and_then(|event| event.get_mut("pos"))
+        && let [_, Tag::Double(y), _] = &mut pos[..]
+    {
+        *y = (f64::from_bits(*y) + f64::from(delta)).to_bits();
+    }
+}
+
 fn shift_anchors(fields: &mut Compound, delta: i32) -> Result<()> {
     for key in [
         "block_pos",
@@ -274,6 +285,43 @@ fn shift_anchors(fields: &mut Compound, delta: i32) -> Result<()> {
         }
     }
     match save::text(fields.get(&"id".into())).as_deref() {
+        Some("minecraft:sculk_catalyst") => {
+            if let Some(Tag::List(cursors)) = fields.get_mut(&"cursors".into()) {
+                for cursor in cursors {
+                    if let Some(Tag::IntArray(pos)) = cursor.get_mut("pos") {
+                        shift_array(pos, delta)?;
+                    }
+                }
+            }
+        }
+        Some(
+            "minecraft:sculk_sensor"
+            | "minecraft:calibrated_sculk_sensor"
+            | "minecraft:sculk_shrieker"
+            | "minecraft:warden"
+            | "minecraft:allay",
+        ) => {
+            if let Some(listener) = fields.get_mut(&"listener".into()) {
+                shift_vibration(listener.get_mut("event"), delta);
+                if let Some(selector) = listener.get_mut("selector") {
+                    shift_vibration(selector.get_mut("event"), delta);
+                }
+            }
+        }
+        Some("minecraft:beehive") => {
+            // The occupant stores its own target in addition to the hive's.
+            // Item data inside a container is not a live bee.
+            if let Some(Tag::List(occupants)) = fields.get_mut(&"bees".into()) {
+                for bee in occupants {
+                    if let Some(data) = bee.get_mut("entity_data")
+                        && matches!(data.get("id"), Some(Tag::String(id)) if id.to_string_lossy() == "minecraft:bee")
+                        && let Some(Tag::IntArray(pos)) = data.get_mut("flower_pos")
+                    {
+                        shift_array(pos, delta)?;
+                    }
+                }
+            }
+        }
         Some("minecraft:mob_spawner" | "minecraft:spawner" | "minecraft:spawner_minecart") => {
             shift_spawn_spot(fields.get_mut(&"SpawnData".into()), delta);
             shift_spawn_options(fields.get_mut(&"SpawnPotentials".into()), delta);
