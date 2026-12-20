@@ -1,9 +1,10 @@
 //! A `tp` inside a level to chunks not lit yet holds the player (their client's moves are ignored,
 //! `Guest::landing`) until the chunks are lit; however the hold ends, the moves are heard again (#15727).
-use crate::game::{Game, lan::LanHost, lan::LanSettings};
+use crate::game::{Dim, Game, lan::LanHost, lan::LanSettings, maxless_game::Trip as Destination};
 use horizon_client::{
     chunk::Chunk,
     lan::{Joined, NetConfig, Out, PlayerSender, guest::Guest, hub::HubConfig},
+    maxless::Window,
 };
 use horizon_core::geometry::Vec3;
 use horizon_protocol::packets::configuration::ClientInformation;
@@ -142,7 +143,6 @@ fn a_hold_ended_by_a_trip_elsewhere_hears_the_client_again() {
 #[test]
 #[ignore = "daily"]
 fn a_lit_command_destination_finishes_the_staged_credits_return() {
-    use horizon_protocol::packets::play::Clientbound as C;
     let mut resources = None;
     let (mut game, rx) = server(&mut resources);
     let far = [FAR, 150.0, FAR];
@@ -152,7 +152,13 @@ fn a_lit_command_destination_finishes_the_staged_credits_return() {
     assert!(game.on_server_trip(CONN));
     let at = [2.5, 108.0, 3.5];
     game.as_guest(CONN, |g| {
-        g.teleport_to(crate::game::commands::Target::Player, at, None, false, false)
+        g.teleport_to(
+            crate::game::commands::Target::Player,
+            at,
+            None,
+            false,
+            false,
+        )
     })
     .unwrap();
     game.tick_server_travel();
@@ -160,6 +166,11 @@ fn a_lit_command_destination_finishes_the_staged_credits_return() {
     let guest = &game.lan.as_ref().unwrap().hub.guests[0];
     assert!(!guest.credits_pending && !guest.landing);
     assert_eq!(guest.position, at);
+    assert_credits_arrival(&rx, at);
+}
+
+fn assert_credits_arrival(rx: &mpsc::Receiver<Out>, at: [f64; 3]) {
+    use horizon_protocol::packets::play::Clientbound as C;
     let mut packets = rx.try_iter().filter_map(|out| {
         let Out::Packet(body) = out else {
             return None;
@@ -176,6 +187,218 @@ fn a_lit_command_destination_finishes_the_staged_credits_return() {
     };
     assert_eq!((p.position, p.relatives), (at, 0));
     assert!(packets.next().is_none());
+}
+
+// Another player climbs past the upper recenter threshold while this
+// player's destination is loading. Supply the assigned window directly.
+fn shift_pending_maxless_guest(game: &mut Game<'_>) {
+    assert!(game.on_server_trip(CONN));
+    game.level.maxless.as_mut().unwrap().origin = 128.into();
+    game.place_maxless_guest(
+        CONN,
+        Dim::Overworld,
+        Destination {
+            origin: 128.into(),
+            position: [FAR, 42.0, FAR],
+            rotation: None,
+        },
+        Some(-128),
+    )
+    .unwrap();
+    game.tick_server_travel();
+    assert!(game.on_server_trip(CONN));
+    assert!(landing(game.lan.as_ref().unwrap()));
+}
+
+#[test]
+#[ignore = "daily"]
+fn maxless_rebase_keeps_pending_respawn_checks_and_spawn_searches() {
+    use horizon_client::world_spawn::PlayerSpawnFinder;
+    let mut resources = None;
+    for forced in [Some(true), Some(false), None] {
+        let (mut game, _rx) = server(&mut resources);
+        let pos = [FAR as i32, 170, FAR as i32];
+        game.level.maxless = Some(Window::new(Default::default()).unwrap());
+        game.level.world_spawn = Some(pos);
+        assert!(game.ui.rules.set_string("respawn_radius", "0"));
+        game.lan.as_mut().unwrap().hub.guests.update(0, |g| {
+            g.dead = true;
+            g.health = 0.0;
+            g.maxless_origin = Some(0.into());
+            g.maxless_respawn_origin = forced.map(|_| 0.into());
+            g.respawn_elsewhere = forced.map(|f| (Dim::Overworld.id().into(), pos, 93.0, 12.0, f));
+        });
+        game.guest_respawn(CONN);
+        game.tick_server_travel();
+        if forced.is_none() {
+            // A previous pass can leave a candidate tied to the old window.
+            game.server_trips[0].finder = Some(PlayerSpawnFinder::new(pos, 64, |_| 0));
+        }
+        shift_pending_maxless_guest(&mut game);
+        light(&mut game, pos[0] >> 4);
+        if forced.is_none() {
+            // The suggestion itself is obstructed. Only a fresh search in
+            // this window places the feet on top of the obstruction.
+            let stone = game
+                .pack
+                .assets
+                .registry
+                .default_state("minecraft:stone")
+                .unwrap();
+            game.world.set(pos[0], 42, pos[2], stone).unwrap();
+        }
+        game.tick_server_travel();
+        assert!(!game.on_server_trip(CONN));
+        let guest = &game.lan.as_ref().unwrap().hub.guests[0];
+        assert!(!guest.landing);
+        match forced {
+            Some(true) => {
+                assert_eq!(guest.position, [FAR, 42.1, FAR]);
+                assert_eq!([guest.yaw, guest.pitch], [93.0, 12.0]);
+                assert_eq!(
+                    game.maxless_spawn_projection(CONN, false),
+                    Some((Dim::Overworld, -128))
+                );
+            }
+            Some(false) => {
+                assert!(guest.respawn_elsewhere.is_none(), "missing bed was checked");
+                assert!(game.maxless_placement_pending(CONN), "fallback queued");
+            }
+            None => assert_eq!(guest.position, [FAR, 43.0, FAR]),
+        }
+    }
+}
+
+#[test]
+#[ignore = "daily"]
+fn maxless_rebase_resolves_the_portal_near_the_projected_exit() {
+    use horizon_core::position::BlockPos;
+    let mut resources = None;
+    let (mut game, _rx) = server(&mut resources);
+    game.level.maxless = Some(Window::new(Default::default()).unwrap());
+    let mut plan = game.portal_plan(
+        BlockPos::new(0, 100, 0),
+        Vec3::new(0.5, 100.0, 0.5),
+        0.6,
+        1.8,
+        true,
+    );
+    let far = FAR as i32;
+    plan.dim = Dim::Overworld;
+    plan.approximate = BlockPos::new(far, 170, far);
+    game.start_server_trip_in_frame(CONN, Dim::Overworld, Some(plan), false, None);
+    shift_pending_maxless_guest(&mut game);
+    light(&mut game, far >> 4);
+    let portal = game
+        .pack
+        .assets
+        .registry
+        .default_state("minecraft:nether_portal")
+        .unwrap();
+    // The stale local coordinate names a different exit. The approximate
+    // target at 42 is also not the actual portal floor at 40.
+    for y in [40, 170] {
+        game.world.set(far, y, far, portal).unwrap();
+    }
+    game.arrive_server_trips();
+    assert!(!game.on_server_trip(CONN));
+    let guest = &game.lan.as_ref().unwrap().hub.guests[0];
+    assert!(!guest.landing);
+    assert_eq!(guest.position[1], 40.0);
+}
+
+#[test]
+#[ignore = "daily"]
+fn maxless_rebase_delays_the_credits_position_even_when_a_command_replaces_it() {
+    use super::RespawnConfig;
+    let mut resources = None;
+    for replace in [false, true] {
+        let (mut game, rx) = server(&mut resources);
+        game.level.maxless = Some(Window::new(Default::default()).unwrap());
+        let point = RespawnConfig::forced(Dim::Overworld, [FAR as i32, 170, FAR as i32], 0.0, 0.0);
+        game.start_server_trip_in_frame(
+            CONN,
+            Dim::Overworld,
+            None,
+            true,
+            Some(Vec3::new(FAR, 170.0, FAR)),
+        );
+        game.trip_respawn(CONN, Some(point));
+        game.tick_server_travel();
+        shift_pending_maxless_guest(&mut game);
+        let expected = if replace {
+            let position = [2.5, 108.0, 3.5];
+            game.place_maxless_guest(
+                CONN,
+                Dim::Overworld,
+                Destination {
+                    origin: 128.into(),
+                    position,
+                    rotation: None,
+                },
+                None,
+            )
+            .unwrap();
+            position
+        } else {
+            light(&mut game, (FAR as i32) >> 4);
+            [FAR, 42.1, FAR]
+        };
+        game.tick_server_travel();
+        assert!(!game.on_server_trip(CONN));
+        let guest = &game.lan.as_ref().unwrap().hub.guests[0];
+        assert!(!guest.credits_pending && !guest.landing);
+        assert_eq!(guest.position, expected);
+        assert_credits_arrival(&rx, expected);
+    }
+}
+
+#[test]
+#[ignore = "daily"]
+fn maxless_credits_return_from_a_missing_bed_waits_for_the_world_spawn_window() {
+    use super::RespawnConfig;
+    let mut resources = None;
+    let (mut game, rx) = server(&mut resources);
+    let mut window = Window::new(Default::default()).unwrap();
+    window.origin = (1_i32 << 20).into();
+    game.lan.as_mut().unwrap().hub.guests.update(0, |g| {
+        g.maxless_origin = Some(window.origin.clone());
+    });
+    game.level.maxless = Some(window);
+    game.level.world_spawn = Some([0, 80, 0]);
+    assert!(game.ui.rules.set_string("respawn_radius", "0"));
+    let bed = RespawnConfig::wrapped(Dim::Overworld, [0, 100, 0], 0.0, false);
+    game.as_guest(CONN, |g| g.record_respawn_point(Some(bed)))
+        .unwrap();
+    game.start_server_trip_in_frame(
+        CONN,
+        Dim::Overworld,
+        None,
+        true,
+        Some(Vec3::new(0.5, 100.0, 0.5)),
+    );
+    game.trip_respawn(CONN, Some(bed));
+    game.tick_server_travel();
+    assert!(game.maxless_placement_pending(CONN));
+    assert!(game.lan.as_ref().unwrap().hub.guests[0].credits_pending);
+
+    // Supply the lit world-spawn window. The search lands exactly on its
+    // suggestion, but the client in the End has never seen that position.
+    game.level.maxless.as_mut().unwrap().origin = 0.into();
+    let stone = game
+        .pack
+        .assets
+        .registry
+        .default_state("minecraft:stone")
+        .unwrap();
+    game.world.set(0, 79, 0, stone).unwrap();
+    game.tick_maxless().unwrap();
+    game.tick_server_travel();
+    assert!(!game.on_server_trip(CONN));
+    let guest = &game.lan.as_ref().unwrap().hub.guests[0];
+    assert!(!guest.credits_pending && !guest.landing);
+    assert_eq!(guest.maxless_origin, Some(0.into()));
+    assert_credits_arrival(&rx, [0.5, 80.0, 0.5]);
 }
 
 #[test]
@@ -811,7 +1034,8 @@ fn a_gateway_jump_holds_the_player_until_its_exit_is_found() {
     });
     drain_packets(&mut game);
     assert_eq!(
-        game.lan.as_ref().unwrap().hub.guests[0].position, step,
+        game.lan.as_ref().unwrap().hub.guests[0].position,
+        step,
         "unheld, the same falling step is accepted"
     );
 }
