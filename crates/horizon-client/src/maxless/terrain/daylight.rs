@@ -107,10 +107,8 @@ impl Terrain {
     /// Rebuild the transient daylight boundary after constructing a column
     /// from absolute saved sections, using the untouched procedural terrain.
     pub fn attach_sky(&self, chunk: &mut Chunk) {
-        self.install_sky(chunk, std::iter::empty(), |_, bottom| {
-            // These are the generated palette's non-occluding shapes. The
-            // leaves and water in this recipe attenuate direct sky.
-            !self.transmits_sky(bottom)
+        self.install_sky(chunk, std::iter::empty(), |above, below| {
+            self.stops_generated_sky(above, below)
         });
     }
 

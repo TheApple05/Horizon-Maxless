@@ -28,6 +28,9 @@ block_palette! {
     Coal => "coal_ore", Copper => "copper_ore", Iron => "iron_ore",
     Gold => "deepslate_gold_ore", Lapis => "deepslate_lapis_ore",
     Redstone => "deepslate_redstone_ore", Diamond => "deepslate_diamond_ore",
+    Lava => "lava", Basalt => "basalt", Chiseled => "chiseled_stone_bricks", Cracked => "cracked_stone_bricks",
+    FrameNorth => "end_portal_frame", FrameSouth => "end_portal_frame",
+    FrameEast => "end_portal_frame", FrameWest => "end_portal_frame",
 }
 
 // Zero denotes untouched air. Explicit block and leaf states follow it.
@@ -79,6 +82,22 @@ impl Materials {
         for (block, properties) in [
             (Block::BerryVine, &[("age", "25"), ("berries", "true")][..]),
             (Block::Vine, &[("age", "25"), ("berries", "false")][..]),
+            (
+                Block::FrameNorth,
+                &[("eye", "false"), ("facing", "north")][..],
+            ),
+            (
+                Block::FrameSouth,
+                &[("eye", "false"), ("facing", "south")][..],
+            ),
+            (
+                Block::FrameEast,
+                &[("eye", "false"), ("facing", "east")][..],
+            ),
+            (
+                Block::FrameWest,
+                &[("eye", "false"), ("facing", "west")][..],
+            ),
             (
                 Block::Lichen,
                 &[
@@ -279,7 +298,7 @@ mod registry_tests {
         for &above in &mat.states {
             for &below in &mat.states {
                 assert_eq!(
-                    !t.transmits_sky(below),
+                    t.stops_generated_sky(above, below),
                     tables.stops_sky_ray(above, below),
                     "skylight edge {above} -> {below}"
                 );
