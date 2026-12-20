@@ -261,3 +261,128 @@ fn geode_cutting_an_offscreen_anchor_removes_only_the_severed_growth() {
         assert_ne!(buf.blocks[(y - MIN) as usize * 256 + 15], 0);
     }
 }
+
+#[test]
+fn missing_slabs_match_full_generation_and_leave_authoritative_sections_alone() {
+    let huge = BigInt::from(1) << 207usize;
+    for origin in [0.into(), 128.into(), (-256).into(), huge.clone(), -huge] {
+        for (floor, ceiling, spacing) in [
+            (None, None, 128),
+            (Some(&origin + 68), Some(&origin + 198), 4096),
+        ] {
+            let config = crate::maxless::Settings {
+                floor,
+                ceiling,
+                spacing,
+                structures: true,
+            };
+            let t = terrain(671233, &origin, &config);
+            for (cx, cz) in [(0, 0), (-6, 4), (-17, -10)] {
+                let full = t.base_column(cx, cz);
+                for bits in 0..8 {
+                    let missing = std::array::from_fn(|i| bits & (1 << i) != 0);
+                    let mut stitched = Chunk::empty(cx, cz);
+                    // Distinct Arc with an edited block in every saved slice.
+                    for s in &mut stitched.sections {
+                        Arc::make_mut(s).set(14, t.mat.id(Block::Bricks));
+                    }
+                    let edits = stitched.sections.clone();
+                    t.fill_missing_slabs(&mut stitched, missing);
+                    for (i, section) in stitched.sections.iter().enumerate() {
+                        if missing[i / 8] {
+                            assert!(
+                                section.same_as(&full.sections[i]),
+                                "origin {origin}, {cx},{cz}, mask {bits}, section {i}"
+                            );
+                        } else {
+                            assert!(Arc::ptr_eq(section, &edits[i]));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn adjacent_handoff_discards_old_light_and_keeps_authoritative_slabs() {
+    let huge = BigInt::from(1) << 207usize;
+    let window = |origin| crate::maxless::Window {
+        world_id: [27; 16],
+        origin,
+        spawn_origin: 0.into(),
+        settings: settings(),
+    };
+    let old = window(-huge);
+    for dy in [-128, 128] {
+        let new = window(&old.origin + dy);
+        let prev = terrain(17, &old.origin, &old.settings);
+        let mut next = terrain(17, &new.origin, &new.settings);
+        let mut resident = prev.column(-2, 3);
+        for section in &mut resident.sections {
+            Arc::make_mut(section).light = crate::chunk::Light::Uniform(0x55);
+        }
+        let resident = Arc::new(resident);
+        let snapshot = Handoff::capture(&old, &new, [&resident]);
+        next.install_handoff(&new, snapshot);
+        let reference = next.base_column(-2, 3);
+        let mut restored = Chunk::empty(-2, 3);
+        for section in &mut restored.sections[8..16] {
+            Arc::make_mut(section).set(1, next.mat.id(Block::Bricks));
+        }
+        let saved = restored.sections.clone();
+        next.fill_missing_slabs(&mut restored, [true, false, true]);
+        for (i, (a, b)) in restored
+            .sections
+            .iter()
+            .zip(&reference.sections)
+            .enumerate()
+        {
+            if (8..16).contains(&i) {
+                assert!(Arc::ptr_eq(a, &saved[i]));
+            } else {
+                assert!(a.same_as(b));
+            }
+        }
+        assert_eq!(resident.sections[8].light.get(1), 0x55);
+        let got = next.proto(&mut (), -2, 3).downcast::<Chunk>().unwrap();
+        for (a, b) in got.sections.iter().zip(&reference.sections) {
+            assert!(a.same_as(b));
+        }
+    }
+    let resident = Arc::new(Chunk::empty(0, 0));
+    for (dy, id) in [(0, 27), (256, 27), (-128, 42)] {
+        let mut new = window(&old.origin + dy);
+        new.world_id = [id; 16];
+        assert!(Handoff::capture(&old, &new, [&resident]).is_none());
+    }
+}
+
+#[test]
+fn handoff_retention_is_bounded_and_releases_old_sections() {
+    let w = |origin: i32| crate::maxless::Window {
+        world_id: [6; 16],
+        origin: origin.into(),
+        spawn_origin: 0.into(),
+        settings: settings(),
+    };
+    let rock = Arc::new(Section {
+        blocks: Section::from_blocks(&std::array::from_fn(|i| i as u32)),
+        ..Default::default()
+    });
+    let columns: Vec<_> = (0..Handoff::MAX_COLUMNS + 40)
+        .map(|x| {
+            let mut chunk = Chunk::empty(x as i32, 0);
+            chunk.sections.fill(rock.clone());
+            Arc::new(chunk)
+        })
+        .collect();
+    let original = Arc::strong_count(&rock);
+    let h = Handoff::capture(&w(-1024), &w(-896), &columns).unwrap();
+    assert!(h.columns() <= Handoff::MAX_COLUMNS);
+    assert!(h.columns() * 16 * rock.heap_bytes() <= 16 * 1024 * 1024);
+    assert_eq!(Arc::strong_count(&rock) - original, h.columns() * 16);
+    drop(h);
+    assert_eq!(Arc::strong_count(&rock), original);
+    assert!(Handoff::capture(&w(1), &w(129), &columns).is_none());
+}
