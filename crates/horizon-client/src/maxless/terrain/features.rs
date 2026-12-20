@@ -34,7 +34,9 @@ impl Terrain {
                 if !buf.near(x, z, 3)
                     || (x.unsigned_abs().max(z.unsigned_abs()) < 8 && layer.is_none())
                     || spring.is_some_and(|[sx, _, sz]| {
-                        (x - i64::from(sx)).abs() <= 4 && (z - i64::from(sz)).abs() <= 3
+                        // Keep the full crown (up to three blocks wide on
+                        // each side) out of the hot bank, even across columns.
+                        (x - i64::from(sx)).abs() <= 8 && (z - i64::from(sz)).abs() <= 8
                     })
                 {
                     continue;
