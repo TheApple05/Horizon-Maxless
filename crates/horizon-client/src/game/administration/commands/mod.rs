@@ -62,6 +62,29 @@ use horizon_world::registry::BlockStateId;
 
 pub(super) type R<T> = Result<T, CommandError>;
 
+impl super::levels::Levels {
+    /// A private simulation slot never changes the public Overworld key.
+    fn command_dimension_id(&self, dim: Dim) -> &'static str {
+        if self.maxless_windows.contains_key(&dim) {
+            Dim::Overworld.id()
+        } else {
+            dim.id()
+        }
+    }
+
+    /// Naming the public Overworld from a private Overworld frame keeps
+    /// that frame. Its internal, recyclable key is never a command target.
+    fn command_dimension(&self, source: Dim, named: Dim) -> Option<Dim> {
+        if self.maxless_windows.contains_key(&named) {
+            return None;
+        }
+        if named == Dim::Overworld && self.maxless_windows.contains_key(&source) {
+            return Some(source);
+        }
+        Some(named)
+    }
+}
+
 /// One execution of a guest's `/save-all`, deferred to the end of their turn:
 /// the feedback decisions `CommandSourceStack.sendSuccess` and
 /// `broadcastToAdmins` make when the command runs, which is not when the save
@@ -3188,21 +3211,12 @@ impl Game<'_> {
         Ok(1)
     }
 
-    /// A private simulation slot never changes the public Overworld key.
-    fn command_dimension_id(&self, dim: Dim) -> &'static str {
-        if self.levels.maxless_windows.contains_key(&dim) {
-            Dim::Overworld.id()
-        } else {
-            dim.id()
-        }
-    }
-
     /// The player sees the same block coordinate they can pass to another
     /// command. Block entity data itself stays in its native simulation frame.
     fn command_block_y(&self, local: i32) -> String {
         self.ui
             .registries
-            .y_projection(Some(self.command_dimension_id(self.dim)))
+            .y_projection(Some(self.levels.command_dimension_id(self.dim)))
             .map_or_else(
                 || local.to_string(),
                 |axis| axis.global_y(f64::from(local), 0),
@@ -3697,7 +3711,7 @@ impl Game<'_> {
                 )));
             });
         }
-        let dim = Text::literal(self.command_dimension_id(level));
+        let dim = Text::literal(self.levels.command_dimension_id(level));
         let mut args = vec![
             Text::literal(pos[0].to_string()),
             Text::literal(self.command_block_y(pos[1])),
@@ -3794,7 +3808,7 @@ impl Game<'_> {
             Text::literal(pos[2].to_string()),
             Text::literal(float_to_string(yaw)),
             Text::literal(float_to_string(pitch)),
-            Text::literal(self.command_dimension_id(level)),
+            Text::literal(self.levels.command_dimension_id(level)),
         ];
         self.feedback(Text::translate("commands.setworldspawn.success", &args));
         Ok(1)

@@ -40,10 +40,12 @@ impl Game<'_> {
             position("end")?,
             position("destination")?,
         );
-        let from_dim = self.clone_dimension(ctx, "sourceDimension")?;
+        let from_dim = self.clone_dimension(ctx, "sourceDimension", source_level)?;
         self.clone_loaded(from_dim, here, source_level, a)?;
         self.clone_loaded(from_dim, here, source_level, b)?;
-        let to_dim = self.clone_dimension(ctx, "targetDimension")?;
+        // Reading the source may already have switched the active level.
+        // Both explicit names belong to the original command source.
+        let to_dim = self.clone_dimension(ctx, "targetDimension", source_level)?;
         self.clone_loaded(to_dim, here, source_level, dest)?;
         self.clone_between(
             ctx,
@@ -82,7 +84,7 @@ impl Game<'_> {
     }
     /// `DimensionArgument.getDimension`: a built-in dimension, or
     /// `argument.dimension.invalid`; None when the argument is absent.
-    fn clone_dimension(&self, ctx: &Context, name: &str) -> R<Option<Dim>> {
+    fn clone_dimension(&self, ctx: &Context, name: &str, source: Dim) -> R<Option<Dim>> {
         let Some(Arg::Resource(id)) = ctx.get(name) else {
             return Ok(None);
         };
@@ -92,7 +94,10 @@ impl Game<'_> {
         ) {
             return Err(err("argument.dimension.invalid", &[id]));
         }
-        Ok(Some(Dim::from_id(id)))
+        self.levels
+            .command_dimension(source, Dim::from_id(id))
+            .map(Some)
+            .ok_or_else(|| err("argument.dimension.invalid", &[id]))
     }
     /// Put `dim`'s level in place for the clone, or fail it when it cannot be.
     pub(super) fn clone_enter(&mut self, dim: Dim) -> R<()> {

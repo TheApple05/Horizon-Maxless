@@ -1170,6 +1170,88 @@ impl Dispatcher {
         current
     }
 
+    /// Teleport resolves its original destination against the execution
+    /// source and can travel outside every currently loaded column.
+    fn teleport_location(&self, context: &Context, name: &str) -> bool {
+        name == "location"
+            && (context.has("teleport")
+                || context.has("tp")
+                || self
+                    .nodes
+                    .get(context.root)
+                    .is_some_and(|node| node.name() == "teleport"))
+    }
+
+    /// Bind a single command or execute modifier to the level that will
+    /// actually run it. An `at` fork can enter a different vertical window
+    /// after Brigadier has parsed the whole chain. Never reuse the previous
+    /// window's local number there. Read just the original typed arguments,
+    /// preserving the chosen branch and its permission checks.
+    pub fn bind_vertical<'a>(
+        &self,
+        context: &'a Context,
+        input: &str,
+        reg: &Registries,
+    ) -> CmdResult<std::borrow::Cow<'a, Context>> {
+        use args::{Coordinates, ScoreHolderArg};
+        let mut result = std::borrow::Cow::Borrowed(context);
+        if reg.vertical_coordinates.is_none() {
+            return Ok(result);
+        }
+        let invalid = || CommandError::tr("argument.pos.outofworld", &[]);
+        for (i, arg) in context.args.iter().enumerate() {
+            let absolute = match &arg.value {
+                Arg::Coords(Coordinates::World(axes)) => !axes[1].relative,
+                Arg::Entity(s) | Arg::ScoreHolder(ScoreHolderArg::Selector(s)) => {
+                    s.pos[1].is_some()
+                }
+                _ => false,
+            };
+            if !absolute || self.teleport_location(context, &arg.name) {
+                continue;
+            }
+            let ty = context
+                .nodes
+                .iter()
+                .find_map(|&(id, range)| {
+                    if range == arg.range
+                        && let NodeKind::Argument { name, ty } = &self.nodes.get(id)?.kind
+                        && name == &arg.name
+                    {
+                        return Some(ty);
+                    }
+                    None
+                })
+                .ok_or_else(invalid)?;
+            // Rotation and two-dimensional positions also use Coordinates.
+            if !matches!(
+                ty,
+                ArgType::BlockPos
+                    | ArgType::Vec3 { .. }
+                    | ArgType::Entity { .. }
+                    | ArgType::GameProfile
+                    | ArgType::ScoreHolder { .. }
+            ) {
+                continue;
+            }
+            let (start, end) = arg.range;
+            input.get(start..end).ok_or_else(invalid)?;
+            let mut reader = Reader {
+                string: input,
+                cursor: start,
+            };
+            let axis = self.position_y(context, &arg.name, reg, reg.y_projection(None));
+            let value = ty.parse_projected(&mut reader, reg, axis)?;
+            if reader.cursor != end {
+                return Err(invalid());
+            }
+            if value != arg.value {
+                result.to_mut().args[i].value = value;
+            }
+        }
+        Ok(result)
+    }
+
     fn parse_node(
         &self,
         node: usize,
@@ -1197,14 +1279,7 @@ impl Dispatcher {
                 Err(e)
             }
             NodeKind::Argument { name, ty } => {
-                let axis = if projection.is_some()
-                    && name == "location"
-                    && (context.has("teleport")
-                        || context.has("tp")
-                        || self.nodes[context.root].name() == "teleport")
-                {
-                    // Teleport can change the window. Its executor reads the
-                    // original token, including destinations outside this frame.
+                let axis = if projection.is_some() && self.teleport_location(context, name) {
                     None
                 } else {
                     self.position_y(context, name, reg, projection)
