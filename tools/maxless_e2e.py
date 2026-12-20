@@ -565,8 +565,78 @@ def check_lodestone(launch, settle, capture, record):
         probe(call, "broken-despite-decoy", False)
 
 
+def _capacity_flight(call, settle, record, label, edge, end, *, returning=False):
+    """Hold one movement key through the former signed address boundary."""
+    outward = 1 if edge > 0 else -1
+    step = -outward if returning else outward
+    button = "space" if step > 0 else "shift"
+    # On return, get the whole window back inside the old range. Outbound,
+    # both the player and the origin must clear the edge by at least 16 strides.
+    goal = step * (end - edge) if returning else 16 * 128
+
+    def offsets(status):
+        player = status["player"]
+        # Avoid Python's decimal string-to-int limit. Subtract the exact
+        # integer edge before doing any arithmetic on the small differences.
+        origin = int(Decimal(player["origin_y"]) - edge)
+        y = Decimal(player["global_y"]) - edge
+        local = y - origin
+        assert abs(local - Decimal(str(player["position"][1]))) < Decimal("0.00001")
+        assert -192 <= local < 448
+        return origin, y
+
+    def reached(origin, y):
+        return step * origin >= goal and step * y >= (0 if returning else goal)
+
+    call("scroll-at", 100, 100, 36)
+    call("wait", 8)
+    first = call("status")
+    origin, y = offsets(first)
+    assert step * origin < 0 and step * y < 0
+    origins = [origin]
+    first_y = y
+    started = time.perf_counter()
+    call("key", button, "down")
+    try:
+        # Each control request is bounded. Shorter return samples keep the
+        # original marker in range even when a handoff delays a response.
+        for _ in range(48):
+            call("wait", 40 if returning else 96)
+            status = call("status")
+            previous, previous_y = origin, y
+            origin, y = offsets(status)
+            change = step * (origin - previous)
+            assert change >= 0 and change % 128 == 0, (previous, origin)
+            assert step * (y - previous_y) >= 0, (previous_y, y)
+            origins.append(origin)
+            if reached(origin, y) or (len(origins) >= 6 and origins[-6] == origin):
+                break
+    finally:
+        call("key", button, "up")
+    seconds = time.perf_counter() - started
+    call("wait", 50)
+    final = settle(call, timeout=120)
+    final_origin, final_y = offsets(final)
+    record(
+        "capacity-flight",
+        direction=label,
+        leg="return" if returning else "outbound",
+        edge="-2^32719" if edge < 0 else "+2^32719",
+        offsets_y=[str(first_y), str(final_y)],
+        blocks=str(final_y - first_y),
+        strides=step * (final_origin - origins[0]) // 128,
+        held_ticks=status["ticks"] - first["ticks"],
+        held_seconds=round(seconds, 3),
+        origin_offsets=origins + [final_origin],
+    )
+    assert reached(origin, y) and reached(final_origin, final_y), (origin, y, final_origin, final_y)
+    assert step * (final_y - y) >= 0 and step * (final_origin - origin) >= 0
+    assert (final_origin - origin) % 128 == 0
+    return final["player"]
+
+
 def check_carry(launch, settle, capture, record, game, capacity):
-    """Fly across the old text boundary or into the last writable frame."""
+    """Fly across the former text or binary boundary, then save and reopen."""
     import gzip
     import struct
 
@@ -582,6 +652,15 @@ def check_carry(launch, settle, capture, record, game, capacity):
     (player_file,) = (game / "saves" / "Test" / "players" / "data").glob("*.dat")
     initial = gzip.decompress(player_file.read_bytes())
     key = b"\x08\x00\rMaxlessOrigin"
+
+    def binary_origin(number, width):
+        return (
+            b"\x07"
+            + key[1:]
+            + struct.pack(">I", width)
+            + number.to_bytes(width, "big", signed=True)
+        )
+
     pos = b"\x09\x00\x03Pos\x06\x00\x00\x00\x03"
     assert initial.count(key + b"\x00\x010") == initial.count(pos) == 1
     pos_offset = initial.index(pos) + len(pos)
@@ -591,8 +670,9 @@ def check_carry(launch, settle, capture, record, game, capacity):
         ("down", "-", 34.5, "shift", "gold_block", 161),
     ]:
         if capacity:
-            # Largest complete, aligned interval in 4,090 signed bytes.
+            # Start one stride inside the former last complete window.
             limit = 1 << (4090 * 8 - 1)
+            edge = -limit if sign else limit
             end = -limit + 192 if sign else limit - 448
             anchor = end + 128 if sign else end - 128
             start = format(Decimal(anchor), "f")
@@ -600,12 +680,7 @@ def check_carry(launch, settle, capture, record, game, capacity):
             assert len(destination.lstrip("-")) == 9850
             assert -limit <= end - 192 <= end + 447 < limit
             assert (end - 16 - 192 < -limit) if sign else (end + 16 + 447 >= limit)
-            value = (
-                b"\x07"
-                + key[1:]
-                + struct.pack(">I", 4090)
-                + anchor.to_bytes(4090, "big", signed=True)
-            )
+            value = binary_origin(anchor, 4090)
         else:
             start = sign + "9" * 8189 + "872"
             destination = sign + "1" + "0" * 8192
@@ -637,75 +712,76 @@ def check_carry(launch, settle, capture, record, game, capacity):
             call("key", "f3", "tap")
             call("wait", 9)
             capture(call, label + "-carry")
+            saved_target, saved_marker = target, marker
             if capacity:
-                call("command", "tp @s ~ ~" + sign + "10000 ~")
-                call("wait", 16)
-                rejected = settle(call)["player"]
-                assert rejected["origin_y"] == destination
-                assert rejected["global_y"] == after["global_y"]
-                record("guarded", direction=label, old_layer_preserved=True)
-                # Direct commands and natural movement take different paths.
-                # Hold an outward key past the preferred band and the actual
-                # end of the encodable interval, then turn back and save.
-                edge = 34 if sign else 221
-                delta = edge - float(after["position"][1])
-                call("command", f"tp @s ~ ~{delta:.5f} ~")
-                call("wait", 16)
-                assert settle(call)["player"]["origin_y"] == destination
-                call("scroll-at", 100, 100, 36)
-                call("key", button, "down")
-                try:
-                    call("wait", 196)
-                finally:
-                    call("key", button, "up")
-                call("wait", 32)
-                boundary = settle(call)["player"]
-                at = boundary["position"][1]
-                assert boundary["origin_y"] == destination
-                assert (-192 <= at < -155) if sign else (410 < at < 448)
-                away = "space" if sign else "shift"
-                call("key", away, "down")
-                try:
-                    call("wait", 12)
-                finally:
-                    call("key", away, "up")
-                call("wait", 30)
-                after = settle(call)["player"]
-                assert after["origin_y"] == destination
+                after = _capacity_flight(call, settle, record, label, edge, end)
+                destination = after["origin_y"]
                 local = Decimal(after["global_y"]) - Decimal(destination)
-                assert (float(local) > at + 4) if sign else (float(local) < at - 4)
-                record("outward-and-back", direction=label, edge=at, returned=str(local))
+                assert 32 <= local < 224
+                saved_target = int(local) - 1
+                saved_marker = "lapis_block" if sign else "diamond_block"
+                call("command", f"setblock ~ ~-1 ~ minecraft:{saved_marker}")
+                call("wait", 10)
+                assert call("block", 0, saved_target, 0)["block"] == "minecraft:" + saved_marker
+                capture(call, label + "-beyond")
             call("save")
+        if capacity:
+            # Inspect the closed save without rewriting it. A cursor that
+            # only displays a large coordinate is not evidence of persistence.
+            wide = int(Decimal(destination))
+            assert wide < -limit or wide >= limit
+            saved = gzip.decompress(player_file.read_bytes())
+            assert saved.count(binary_origin(wide, 4091)) == 1
+            record("capacity-save", direction=label, signed_bytes=4091, origin_offset=wide - edge)
         # No edits between this point and restart. Compare every global digit.
         with launch(label + "-reload") as (call, _, _sample):
             reloaded = settle(call)["player"]
             assert reloaded["origin_y"] == destination
             assert reloaded["global_y"] == after["global_y"]
-            assert call("block", 0, target, 0)["block"] == "minecraft:" + marker
+            assert abs(local - Decimal(str(reloaded["position"][1]))) < Decimal("0.00001")
+            assert call("block", 0, saved_target, 0)["block"] == "minecraft:" + saved_marker
             record(
                 "carried",
                 direction=label,
                 digits=len(destination.lstrip("-")),
-                marker=marker,
+                marker=saved_marker,
                 local_y=str(local),
                 restored=True,
             )
             if capacity:
-                # Continue moving inward until we enter the previous writer.
-                next_y = 221 if sign else 34
-                delta = next_y - float(reloaded["position"][1])
-                call("command", f"tp @s ~ ~{delta:.5f} ~")
-                call("wait", 15)
-                call("key", away, "down")
-                try:
-                    call("wait", 28)
-                finally:
-                    call("key", away, "up")
-                call("wait", 42)
-                returned = settle(call)["player"]
-                assert returned["origin_y"] == start
-                assert call("block", 0, int(y) - 1, 0)["block"] == "minecraft:" + marker
-                record("left-limit", direction=label, marker=marker, prior_origin=True)
+                # Skip only the long stretch wholly beyond the old range.
+                # Return across the actual boundary by keyboard in both cases.
+                outside = end + (-4 if sign else 4) * 128
+                aim = Decimal(outside - edge) + Decimal("128.5")
+                delta = aim - (Decimal(reloaded["global_y"]) - edge)
+                call("command", f"tp @s ~ ~{delta:.10f} ~")
+                call("wait", 16)
+                ready = settle(call, timeout=120)["player"]
+                assert Decimal(ready["origin_y"]) == outside
+                assert abs(Decimal(ready["global_y"]) - edge - aim) < Decimal("0.00001")
+                returned = _capacity_flight(call, settle, record, label, edge, end, returning=True)
+                old_target = int(y) - 1 - int(Decimal(returned["origin_y"]) - anchor)
+                assert -192 <= old_target < 448, old_target
+                assert call("block", 0, old_target, 0)["block"] == "minecraft:" + marker
+                record(
+                    "capacity-return",
+                    direction=label,
+                    marker=marker,
+                    local_block_y=old_target,
+                    shortcut_blocks=f"{delta:.10f}",
+                    shortcut_end_offset=str(aim),
+                )
+
+    if capacity:
+        # The recovery harness copies this closed save for its --wide case.
+        path = game / "saves" / "Test" / "maxless" / "terrain.sqlite3"
+        db = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)
+        try:
+            prefixes = db.execute("SELECT count(*) FROM prefixes").fetchone()[0]
+        finally:
+            db.close()
+        assert prefixes > 0, "No wide addresses saved"
+        record("capacity-fixture", prefixes=prefixes)
 
 
 def check_facing(launch, settle, record):
