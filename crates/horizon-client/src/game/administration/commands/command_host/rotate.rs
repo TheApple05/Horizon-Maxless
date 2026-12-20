@@ -22,6 +22,25 @@ impl RotateHost for Game<'_> {
     fn entity_eye_height(&self, entity: EntityRef) -> f64 {
         self.target_eye_height(target_of(entity))
     }
+    fn facing_y(
+        &self,
+        ctx: &Context,
+        observer: EntityRef,
+        target: Option<EntityRef>,
+        y: f64,
+    ) -> R<f64> {
+        let origin = self
+            .maxless_frame(self.target_level(target_of(observer)))
+            .map(|frame| &frame.origin);
+        Game::facing_y(
+            self,
+            ctx,
+            "facingLocation",
+            origin,
+            target.map(target_of),
+            y,
+        )
+    }
     fn look_at(&self, from: [f64; 3], to: [f64; 3]) -> [f32; 2] {
         world_cmds::look_at(from, to)
     }

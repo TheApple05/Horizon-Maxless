@@ -1125,19 +1125,31 @@ impl Game<'_> {
                     .into_iter()
                     .filter_map(|t| {
                         let p = self.target_position(t)?;
-                        let y = if eyes {
+                        let mut y = if eyes {
                             p[1] + self.target_eye_height(t)
                         } else {
                             p[1]
                         };
+                        if let (Some(from), Some(to)) = (
+                            self.maxless_frame(s.dimension),
+                            self.maxless_frame(self.target_level(t)),
+                        ) {
+                            y = horizon_client::maxless::commands::view_y(
+                                &from.origin,
+                                &to.origin,
+                                y,
+                            );
+                        }
                         Some(self.facing(s, [p[0], y, p[2]]))
                     })
                     .collect()
             }
             "facing" => {
-                let to = self
+                let mut to = self
                     .position_arg(c, "pos")
                     .ok_or_else(|| err("argument.pos.missing.double", &[]))?;
+                let origin = self.maxless_frame(s.dimension).map(|frame| &frame.origin);
+                to[1] = self.facing_y(c, "pos", origin, None, to[1])?;
                 vec![self.facing(s, to)]
             }
             "align" => {

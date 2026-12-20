@@ -58,6 +58,17 @@ impl VerticalCoordinates for MaxlessY {
     }
 }
 
+/// Translate a look target into the observer's frame. Subtract exactly
+/// first, so one-block differences above 2^53 do not disappear. For a gap
+/// beyond i64 even a full world diameter subtends less than 4e-10 degrees.
+/// Saturate the *angle input* to keep the squared distance finite.
+pub fn view_y(eye: &BigInt, target: &BigInt, local: f64) -> f64 {
+    let delta = target - eye;
+    let integer =
+        i64::try_from(&delta).unwrap_or_else(|_| if target < eye { i64::MIN } else { i64::MAX });
+    integer as f64 + local
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

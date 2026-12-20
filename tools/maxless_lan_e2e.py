@@ -1035,6 +1035,24 @@ def redirects(report):
         high = HEIGHT + y
         travel(pair, (str(y), str(high)), "redirect-targets")
         wrong = []
+        for who, target, pitch in [(host, peer, -90), (peer, host, 90)]:
+            # The players have equal local Y. In the global world each
+            # observer is looking almost exactly up or down at the other.
+            for command in [
+                f"tp @s ~ ~ ~ facing entity {target.name} feet",
+                f"rotate @s facing entity {target.name} eyes",
+                f"execute facing entity {target.name} feet run tp @s ~ ~ ~ ~ ~",
+            ]:
+                who.call("look", 0, 0)
+                who.call("wait", 5)
+                who.command(command)
+                who.call("wait", 10)
+                state = who.call("status")
+                report.record(
+                    "aim", observer=who.name, command=command, pitch=state["pitch"], expected=pitch
+                )
+                if abs(state["pitch"] - pitch) > 0.01:
+                    wrong.append(command)
         cases = [
             (host, f"at {peer.name} run setblock 1 {y} 0 gold_block", None, "lapis_block"),
             (
@@ -1147,7 +1165,7 @@ def redirects(report):
         report.record("block-source", player=actor)
         if Decimal(actor["global_y"]) != Decimal(f"{high + 2}.5"):
             wrong.append("command block relative teleport")
-        check(not wrong, f"Incorrect cross-window block edits for {wrong}")
+        check(not wrong, f"Incorrect cross-window commands for {wrong}")
         report.data["stages"]["command-origins"] = "passed"
 
 

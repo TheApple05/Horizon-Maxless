@@ -18,6 +18,16 @@ pub trait RotateHost: EntityHost {
     fn source_anchored_eyes(&self) -> bool;
     /// The entity's eye height above its position.
     fn entity_eye_height(&self, entity: EntityRef) -> f64;
+    /// Express a look target in the observer's coordinate frame.
+    fn facing_y(
+        &self,
+        _ctx: &Context,
+        _observer: EntityRef,
+        _target: Option<EntityRef>,
+        y: f64,
+    ) -> R<f64> {
+        Ok(y)
+    }
     /// `Entity.lookAt`: yaw and pitch from `from` towards `to`.
     fn look_at(&self, from: [f64; 3], to: [f64; 3]) -> [f32; 2];
     /// `Entity.forceSetRotation`, not a teleport.
@@ -51,7 +61,7 @@ pub fn rotate(host: &mut dyn RotateHost, ctx: &Context) -> R<i32> {
         c.rotation(host.source_rotation())
     } else {
         let mut faced_entity = None;
-        let to = if ctx.has("entity") {
+        let mut to = if ctx.has("entity") {
             let faced = host.facing_entities(ctx)?;
             let Some(f) = faced.first().copied() else {
                 return Ok(0);
@@ -68,6 +78,7 @@ pub fn rotate(host: &mut dyn RotateHost, ctx: &Context) -> R<i32> {
         };
         // LookAt.perform: Entity.lookAt from the source's anchor (the
         // feet, unless `anchored eyes`).
+        to[1] = host.facing_y(ctx, t, faced_entity.map(|(entity, _)| entity), to[1])?;
         let anchored_eyes = host.source_anchored_eyes();
         let eye = if anchored_eyes {
             host.entity_eye_height(t)

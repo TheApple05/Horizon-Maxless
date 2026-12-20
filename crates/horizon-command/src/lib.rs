@@ -1170,16 +1170,18 @@ impl Dispatcher {
         current
     }
 
-    /// Teleport resolves its original destination against the execution
-    /// source and can travel outside every currently loaded column.
-    fn teleport_location(&self, context: &Context, name: &str) -> bool {
-        name == "location"
-            && (context.has("teleport")
-                || context.has("tp")
-                || self
-                    .nodes
-                    .get(context.root)
-                    .is_some_and(|node| node.name() == "teleport"))
+    /// Destinations and look directions need no block read. Resolve their
+    /// exact Y against the final observer, which may be in a different frame.
+    fn unbounded_position(&self, context: &Context, name: &str) -> bool {
+        name == "facingLocation"
+            || (name == "pos" && context.has("facing"))
+            || (name == "location"
+                && (context.has("teleport")
+                    || context.has("tp")
+                    || self
+                        .nodes
+                        .get(context.root)
+                        .is_some_and(|node| node.name() == "teleport")))
     }
 
     /// Bind a single command or execute modifier to the level that will
@@ -1207,7 +1209,7 @@ impl Dispatcher {
                 }
                 _ => false,
             };
-            if !absolute || self.teleport_location(context, &arg.name) {
+            if !absolute || self.unbounded_position(context, &arg.name) {
                 continue;
             }
             let ty = context
@@ -1279,7 +1281,7 @@ impl Dispatcher {
                 Err(e)
             }
             NodeKind::Argument { name, ty } => {
-                let axis = if projection.is_some() && self.teleport_location(context, name) {
+                let axis = if projection.is_some() && self.unbounded_position(context, name) {
                     None
                 } else {
                     self.position_y(context, name, reg, projection)

@@ -582,6 +582,48 @@ impl Game<'_> {
         };
         c.position(origin, self.source_rotation())
     }
+    /// Recover a Y token before the general command parser's f64 conversion.
+    fn absolute_y_token<'a>(&'a self, ctx: &Context, name: &str) -> Option<&'a str> {
+        if !matches!(ctx.get(name), Some(Arg::Coords(Coordinates::World(c))) if !c[1].relative) {
+            return None;
+        }
+        let input = self.exec.native_command_input.as_deref()?;
+        let arg = ctx.args.iter().find(|a| a.name == name)?;
+        input
+            .get(arg.range.0..arg.range.1)?
+            .split_ascii_whitespace()
+            .nth(1)
+    }
+
+    fn facing_y(
+        &self,
+        ctx: &Context,
+        name: &str,
+        observer: Option<&horizon_client::maxless::BigInt>,
+        entity: Option<Target>,
+        y: f64,
+    ) -> R<f64> {
+        use horizon_client::maxless::{commands::view_y, split_y};
+        let Some(eye) = observer else { return Ok(y) };
+        if let Some(entity) = entity {
+            return Ok(self
+                .maxless_frame(self.target_level(entity))
+                .map_or(y, |frame| view_y(eye, &frame.origin, y)));
+        }
+        let Some(source) = self.maxless_frame(self.source_level()) else {
+            return Ok(y);
+        };
+        if let Some(raw) = self.absolute_y_token(ctx, name) {
+            let (block, fraction) =
+                split_y(raw).map_err(|_| err("argument.pos.outofworld", &[]))?;
+            return Ok(view_y(eye, &block, fraction));
+        }
+        if !y.is_finite() {
+            return Err(err("argument.pos.outofworld", &[]));
+        }
+        Ok(view_y(eye, &source.origin, y))
+    }
+
     pub(super) fn coords(&self, ctx: &Context, name: &str) -> Option<Coordinates> {
         match ctx.get(name) {
             Some(Arg::Coords(c)) => Some(c.clone()),
@@ -2410,13 +2452,7 @@ impl Game<'_> {
             .unwrap_or(self.source_position());
         let frame = self.maxless_frame(self.source_level());
         let destination = if let Some(frame) = frame {
-            let raw = self.exec.native_command_input.as_deref().and_then(|input| {
-                let a = ctx.args.iter().find(|a| a.name == "location")?;
-                input
-                    .get(a.range.0..a.range.1)?
-                    .split_ascii_whitespace()
-                    .nth(1)
-            });
+            let raw = self.absolute_y_token(ctx, "location");
             let relative_y = !matches!(ctx.get("location"), Some(Arg::Coords(Coordinates::World(c))) if !c[1].relative);
             let (origin, local) = frame
                 .destination(raw, pos[1], relative_y)
@@ -2445,14 +2481,9 @@ impl Game<'_> {
             _ => None,
         };
         // facing: look from the new position at a location or entity.
-        let facing = self.position_arg(ctx, "facingLocation").or_else(|| {
-            let Some(Arg::Entity(_)) = ctx.get("facingEntity") else {
-                return None;
-            };
-            None
-        });
+        let facing = self.position_arg(ctx, "facingLocation");
         let mut facing_entity = None;
-        let facing = match (facing, ctx.get("facingEntity")) {
+        let mut facing = match (facing, ctx.get("facingEntity")) {
             (Some(f), _) => Some(f),
             (None, Some(_)) => {
                 let e = self.entities(ctx, "facingEntity", false)?[0];
@@ -2465,6 +2496,15 @@ impl Game<'_> {
             }
             _ => None,
         };
+        if let Some(at) = &mut facing {
+            at[1] = self.facing_y(
+                ctx,
+                "facingLocation",
+                destination.as_ref().map(|(origin, _)| origin),
+                facing_entity.map(|(entity, _)| entity),
+                at[1],
+            )?;
+        }
         // Entity.lookAt: from the source's anchor (the feet, unless `anchored
         // eyes`) on the teleported entity, so the eyes depend on the target.
         let anchored_eyes = self.command_source.is_some_and(|s| s.eyes);

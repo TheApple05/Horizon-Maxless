@@ -17,6 +17,108 @@ from pathlib import Path
 from maxless_lan_e2e import isolated_environment
 
 
+def check_carry(launch, settle, capture, record, game):
+    """Start one stride inside the old text boundary, then fly into the next digit."""
+    import gzip
+    import struct
+
+    with launch("prepare", "--maxless") as (call, _, _sample):
+        call("command", "gamemode spectator")
+        call("command", "tp @s 0.5 100 0.5")
+        call("wait", 10)
+        assert settle(call)["player"]["origin_y"] == "0"
+        call("save")
+    # Only touch the player in the brand-new world this invocation created.
+    # A normal teleport cannot seed an 8192-digit fixture. All movement,
+    # world changes, edits, subsequent saves and reloads are performed by Horizon.
+    (player_file,) = (game / "saves" / "Test" / "players" / "data").glob("*.dat")
+    initial = gzip.decompress(player_file.read_bytes())
+    key = b"\x08\x00\rMaxlessOrigin"
+    pos = b"\x09\x00\x03Pos\x06\x00\x00\x00\x03"
+    assert initial.count(key + b"\x00\x010") == initial.count(pos) == 1
+    at = initial.index(pos) + len(pos)
+    assert struct.unpack_from(">ddd", initial, at) == (0.5, 100.0, 0.5)
+    for label, sign, y, button, marker, target in [
+        ("up", "", 221.125, "space", "emerald_block", 92),
+        ("down", "-", 34.5, "shift", "gold_block", 161),
+    ]:
+        start = sign + "9" * 8189 + "872"
+        destination = sign + "1" + "0" * 8192
+        fixture = bytearray(initial)
+        struct.pack_into(">d", fixture, at + 8, y)
+        value = key + struct.pack(">H", len(start)) + start.encode("ascii")
+        player_file.write_bytes(gzip.compress(fixture.replace(key + b"\x00\x010", value)))
+        with launch(label) as (call, _, _sample):
+            before = settle(call)["player"]
+            assert before["origin_y"] == start and before["position"][1] == y
+            call("command", f"setblock ~ ~-1 ~ minecraft:{marker}")
+            call("wait", 10)
+            assert call("block", 0, int(y) - 1, 0)["block"] == "minecraft:" + marker
+            call("key", button, "down")
+            try:
+                call("wait", 27)
+            finally:
+                call("key", button, "up")
+            call("wait", 50)
+            after = settle(call)["player"]
+            assert after["origin_y"] == destination
+            local = Decimal(after["global_y"]) - Decimal(destination)
+            assert abs(local - Decimal(str(after["position"][1]))) < Decimal("0.00001")
+            assert call("block", 0, target, 0)["block"] == "minecraft:" + marker
+            call("key", "f3", "tap")
+            call("wait", 9)
+            capture(call, label + "-carry")
+            call("save")
+        # No edits between this point and restart. Compare every global digit.
+        with launch(label + "-reload") as (call, _, _sample):
+            reloaded = settle(call)["player"]
+            assert reloaded["origin_y"] == destination
+            assert reloaded["global_y"] == after["global_y"]
+            assert call("block", 0, target, 0)["block"] == "minecraft:" + marker
+            record(
+                "carried",
+                direction=label,
+                digits=len(destination.lstrip("-")),
+                marker=marker,
+                local_y=str(local),
+                restored=True,
+            )
+
+
+def check_facing(launch, settle, record):
+    """Two different positions can have exactly the same Y inside their windows."""
+    import math
+
+    with launch("facing", "--maxless") as (call, _, _sample):
+        call("command", "gamemode spectator")
+        call("wait", 6)
+        high = 1 << 207
+        for height, point in [
+            ("1000", "104"),
+            ("104", "1000"),
+            (f"{high + 100}.125", f"{high + 101}.125"),
+            (f"{-high + 100}.125", f"{-high + 99}.125"),
+            (f"{high + 101}.25", f"{-high + 101}.25"),
+        ]:
+            call("command", f"tp @s 0.5 {height} 0.5 facing 1.5 {point} 0.5")
+            call("wait", 18)
+            state = settle(call)
+            player = state["player"]
+            expected = -math.degrees(math.atan2(float(Decimal(point) - Decimal(height)), 1.0))
+            record(
+                "look",
+                height=height,
+                target=point,
+                actual=player["global_y"],
+                yaw=state["yaw"],
+                pitch=state["pitch"],
+                expected=expected,
+            )
+            assert Decimal(player["global_y"]) == Decimal(height)
+            assert abs(state["yaw"] + 90) < 0.01
+            assert abs(state["pitch"] - expected) < 0.01
+
+
 def check_limits(call, settle, capture, record):
     """The menu's optional boundaries must exist physically and constrain spectator flight."""
     call("command", "gamemode spectator")
@@ -595,7 +697,17 @@ def run(args):
     fps = (
         "maxFps:30\n"
         if args.mode
-        in ("motion", "bounded", "cruise", "checkpoint", "stall", "survival", "construction")
+        in (
+            "motion",
+            "bounded",
+            "cruise",
+            "checkpoint",
+            "stall",
+            "survival",
+            "construction",
+            "carry",
+            "facing",
+        )
         else ""
     )
     (game / "options.txt").write_text(f"version:5023\ntutorialStep:none\n{fps}", encoding="utf8")
@@ -723,6 +835,8 @@ def run(args):
                     "stall",
                     "survival",
                     "construction",
+                    "carry",
+                    "facing",
                 ):
                     assert "global_y" not in status["player"]
                 else:
@@ -834,6 +948,10 @@ def run(args):
             stats=bench,
         )
 
+    if args.mode == "carry":
+        return check_carry(launch, settle, capture, record, game)
+    if args.mode == "facing":
+        return check_facing(launch, settle, record)
     if args.mode == "construction":
         return check_construction(launch, settle, capture, record)
     if args.mode == "checkpoint":
@@ -1111,6 +1229,8 @@ def main():
             "stall",
             "survival",
             "construction",
+            "carry",
+            "facing",
         ],
         help="checkpoint abruptly stops its own isolated child after two vertical handoffs",
         required=True,
