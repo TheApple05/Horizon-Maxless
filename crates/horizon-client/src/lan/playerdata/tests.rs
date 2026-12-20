@@ -1004,6 +1004,198 @@ fn the_owner_leaving_saves_the_file_it_loads() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+fn maxless_player_world() -> tempfile::TempDir {
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::create_dir(temp.path().join("maxless")).unwrap();
+    std::fs::write(temp.path().join("maxless/terrain.sqlite3"), b"").unwrap();
+    temp
+}
+
+#[test]
+fn maxless_player_bad_guest_anchor_cannot_become_a_first_join() {
+    use crate::maxless::{NETHER_RETURN, PLAYER_TAG};
+    let temp = maxless_player_world();
+    let dir = temp.path();
+    let mut g = guest();
+    let file = path(dir, g.uuid);
+    let join = |g: &mut Guest| try_load_disk(g, dir, &Default::default(), false, true);
+    assert!(!join(&mut g).unwrap());
+    let mut other = holding(43, "minecraft:diamond", 5);
+    other.maxless_origin = Some(256.into());
+    assert!(save(&other, dir));
+    let other_file = path(dir, other.uuid);
+    let untouched = std::fs::read(&other_file).unwrap();
+
+    let mut bad = player_tag(&holding(g.uuid, "minecraft:dirt", 1));
+    put(&mut bad, PLAYER_TAG, Tag::String("1".into()));
+    put(&mut bad, "UUID", uuid_tag(uuid_ints(other.uuid)));
+    write_dat(&file, bad).unwrap();
+    let bytes = std::fs::read(&file).unwrap();
+    let spawn = g.position;
+    assert!(join(&mut g).is_err());
+    assert_eq!(first_item(&g), None);
+    assert_eq!(g.position, spawn);
+    assert_eq!(std::fs::read(&file).unwrap(), bytes);
+    let prefix = format!("{}_corrupted_", uuid_string(g.uuid));
+    let copies = || {
+        std::fs::read_dir(file.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+            .collect::<Vec<_>>()
+    };
+    assert!(copies().is_empty());
+
+    // Vanilla still treats these unrecognized tags as opaque.
+    let mut vanilla = guest();
+    let ordinary = temp.path().join("ordinary");
+    let _ = directory(&ordinary);
+    std::fs::write(path(&ordinary, vanilla.uuid), &bytes).unwrap();
+    assert!(load(&mut vanilla, &ordinary, &Default::default()));
+    assert_eq!(first_item(&vanilla), Some(("minecraft:dirt", 1)));
+
+    let old = file.with_extension("dat_old");
+    std::fs::write(&old, &bytes).unwrap();
+    assert!(join(&mut g).is_err());
+    assert!(!save(&g, dir));
+    assert_eq!(std::fs::read(&file).unwrap(), bytes);
+    assert_eq!(std::fs::read(&old).unwrap(), bytes);
+    assert!(!file.with_extension("dat_new").exists());
+    assert!(copies().is_empty());
+    std::fs::remove_file(&old).unwrap();
+    let mut backup = holding(g.uuid, "minecraft:emerald", 9);
+    backup.maxless_origin = Some((-4096).into());
+    backup.maxless_nether_return = Some((-8193).into());
+    write_dat(&old, player_tag(&backup)).unwrap();
+    let good = std::fs::read(&old).unwrap();
+    assert!(join(&mut g).unwrap());
+    assert_eq!(g.position, backup.position);
+    assert_eq!(g.maxless_origin, backup.maxless_origin);
+    assert_eq!(g.maxless_nether_return, backup.maxless_nether_return);
+    assert_eq!(first_item(&g), Some(("minecraft:emerald", 9)));
+    assert!(copies().is_empty());
+    assert_eq!(std::fs::read(&file).unwrap(), bytes);
+    assert!(save(&g, dir));
+    assert_eq!(std::fs::read(&old).unwrap(), good);
+    let kept = copies();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(std::fs::read(kept[0].path()).unwrap(), bytes);
+    assert!(join(&mut g).unwrap());
+    assert_eq!(g.maxless_origin, backup.maxless_origin);
+    assert_eq!(std::fs::read(other_file).unwrap(), untouched);
+
+    // A cut-off rename can leave just .dat_old. Bad data there is not a
+    // first visit either, even when it is otherwise readable NBT.
+    std::fs::remove_file(&file).unwrap();
+    let mut bad = player_tag(&backup);
+    put(&mut bad, NETHER_RETURN, Tag::ByteArray(Vec::new()));
+    write_dat(&old, bad).unwrap();
+    assert!(join(&mut g).is_err());
+}
+
+#[test]
+fn maxless_player_migration_keeps_the_good_offline_backup_and_its_position() {
+    let temp = maxless_player_world();
+    let dir = temp.path();
+    let (old, account) = (77, 78);
+    let mut level = Level {
+        player_uuid: Some(uuid_ints(old)),
+        maxless: Some(crate::maxless::Window::new(Default::default()).unwrap()),
+        ..Level::default()
+    };
+    let mut original = holding(old, "minecraft:diamond", 5);
+    original.maxless_origin = Some(8192.into());
+    store(&original, &mut level, None);
+    level.write(dir).unwrap();
+    let offline = path(dir, old);
+    let mut bad = player_tag(&holding(old, "minecraft:dirt", 1));
+    put(&mut bad, "MaxlessRespawnOrigin", Tag::String("127".into()));
+    write_dat(&offline, bad).unwrap();
+    let mut level = Level::try_read_with_registry(dir, Default::default())
+        .unwrap()
+        .unwrap();
+    assert!(try_migrate_owner(dir, &mut level, old, account).unwrap());
+    assert_eq!(
+        level.maxless.as_ref().unwrap().origin,
+        crate::maxless::BigInt::from(8192)
+    );
+    assert!(offline.with_extension("dat_old_offline").is_file());
+    assert!(offline.with_extension("dat_offline").is_file());
+    let reopened = Level::try_read_with_registry(dir, Default::default())
+        .unwrap()
+        .unwrap();
+    let mut g = guest();
+    g.uuid = account;
+    assert!(try_load_owner(&mut g, dir, Some(&reopened), &Default::default(), true).unwrap());
+    assert_eq!(g.position, original.position);
+    assert_eq!(g.maxless_origin, original.maxless_origin);
+    assert_eq!(first_item(&g), Some(("minecraft:diamond", 5)));
+}
+
+#[test]
+fn maxless_player_account_recovery_checks_each_candidate_before_replacing_files() {
+    use std::time::{Duration, UNIX_EPOCH};
+    let temp = maxless_player_world();
+    let dir = temp.path();
+    let (old, account) = (81, 82);
+    let mut level = Level {
+        player_uuid: Some(uuid_ints(old)),
+        maxless: Some(crate::maxless::Window::new(Default::default()).unwrap()),
+        ..Level::default()
+    };
+    let mut offline = holding(old, "minecraft:diamond", 5);
+    offline.maxless_origin = Some(128.into());
+    store(&offline, &mut level, None);
+    level.write(dir).unwrap();
+    let header = std::fs::read(dir.join("level.dat")).unwrap();
+    let current = path(dir, account);
+    let mut bad = player_tag(&holding(account, "minecraft:dirt", 1));
+    put(
+        &mut bad,
+        crate::maxless::PLAYER_TAG,
+        Tag::String("bad".into()),
+    );
+    write_dat(&current, bad).unwrap();
+    let bytes = std::fs::read(&current).unwrap();
+    assert!(resolve_maxless_owner(dir, &mut level, account).is_err());
+    assert!(try_migrate_owner(dir, &mut level, old, account).is_err());
+    assert_eq!(std::fs::read(&current).unwrap(), bytes);
+    assert_eq!(std::fs::read(dir.join("level.dat")).unwrap(), header);
+    assert!(path(dir, old).is_file());
+
+    let mut winner = holding(account, "minecraft:emerald", 9);
+    winner.maxless_origin = Some((-4096).into());
+    winner.position[1] = -121.0;
+    let backup = current.with_extension("dat_old");
+    write_dat(&backup, player_tag(&winner)).unwrap();
+    let good = std::fs::read(&backup).unwrap();
+    let mut fallback = level.clone();
+    resolve_maxless_owner(dir, &mut fallback, account).unwrap();
+    assert!(fallback.singleplayer_file);
+    assert_eq!(fallback.position, Some(winner.position));
+    assert_eq!(fallback.maxless_player_origin, winner.maxless_origin);
+    assert_eq!(std::fs::read(&current).unwrap(), bytes);
+    assert_eq!(std::fs::read(&backup).unwrap(), good);
+    std::fs::File::options()
+        .write(true)
+        .open(path(dir, old))
+        .unwrap()
+        .set_modified(UNIX_EPOCH + Duration::from_secs(1_000_000_000))
+        .unwrap();
+    assert!(try_migrate_owner(dir, &mut level, old, account).unwrap());
+    assert_eq!(std::fs::read(backup).unwrap(), good);
+    assert_eq!(
+        level.maxless.as_ref().unwrap().origin,
+        crate::maxless::BigInt::from(-4096)
+    );
+    assert_eq!(level.position, Some(winner.position));
+    let mut g = guest();
+    g.uuid = account;
+    assert!(try_load_disk(&mut g, dir, &Default::default(), false, true).unwrap());
+    assert_eq!(first_item(&g), Some(("minecraft:emerald", 9)));
+    assert_eq!(g.maxless_origin, winner.maxless_origin);
+}
+
 #[test]
 fn opening_under_the_account_moves_an_offline_owners_files() {
     // A world older builds made names its player by the offline UUID: level.dat's

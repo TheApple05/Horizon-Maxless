@@ -6,7 +6,7 @@ use super::waypoints::Icon;
 use crate::{
     items::ItemStack,
     save::{
-        Level, put, read_dat, read_player_dat, upgrade_player_tag, uuid_from_tag, uuid_tag,
+        Level, put, read_dat, read_player_pair, upgrade_player_tag, uuid_from_tag, uuid_tag,
         write_dat,
     },
 };
@@ -101,19 +101,35 @@ pub fn load_disk(
     prototypes: &crate::item_data::ItemPrototypes,
     provenance: bool,
 ) -> bool {
+    try_load_disk(
+        guest,
+        world,
+        prototypes,
+        provenance,
+        world.join("maxless/terrain.sqlite3").is_file(),
+    )
+    .unwrap_or_else(|error| {
+        log::warn!("Horizon: {error}");
+        false
+    })
+}
+
+/// The live login must distinguish a first visit from failed recovery.
+/// The connection's identity alone selects the guest's file.
+pub fn try_load_disk(
+    guest: &mut Guest,
+    world: &Path,
+    prototypes: &crate::item_data::ItemPrototypes,
+    provenance: bool,
+    maxless: bool,
+) -> crate::Result<bool> {
     let file = path(world, guest.uuid);
-    // `PlayerDataStorage.load`: a `.dat` that does not read is copied aside
-    // (`<uuid>_corrupted_<time>.dat`) before the `.dat_old` is tried, so the
-    // guest's next save does not bury the only copy of it. The owner's load
-    // from level.dat (`Level::read_with_registry`) makes the same copy at its
-    // load; probe reads (`Level::read`/`read_summary`) make none.
-    let main = read_player_dat(&file);
-    if main.is_none() {
-        crate::save::back_up_unreadable_player(&file);
-    }
-    let Some(tag) = main.or_else(|| read_player_dat(&file.with_extension("dat_old"))) else {
-        return false;
+    // Vanilla backs up a broken main file at load. Maxless defers that copy
+    // to the first replacement so a refused login leaves no files behind.
+    let Some((mut tag, _)) = read_player_pair(&file, maxless, true)? else {
+        return Ok(false);
     };
+    upgrade_player_tag(&mut tag);
     let mut level = Level {
         health: 20.0,
         food: 20,
@@ -125,7 +141,7 @@ pub fn load_disk(
         level.player_extra = Some(tag);
         apply(guest, &level, prototypes);
     });
-    true
+    Ok(true)
 }
 
 /// `PlayerList.loadPlayerData` for the world's single-player owner: the file
@@ -142,6 +158,21 @@ pub fn load_owner(
     saved: Option<&Level>,
     prototypes: &crate::item_data::ItemPrototypes,
 ) -> bool {
+    let maxless = saved.is_some_and(|level| level.maxless.is_some())
+        || world.join("maxless/terrain.sqlite3").is_file();
+    try_load_owner(guest, world, saved, prototypes, maxless).unwrap_or_else(|error| {
+        log::warn!("Horizon: {error}");
+        false
+    })
+}
+
+pub fn try_load_owner(
+    guest: &mut Guest,
+    world: &Path,
+    saved: Option<&Level>,
+    prototypes: &crate::item_data::ItemPrototypes,
+    maxless: bool,
+) -> crate::Result<bool> {
     if let Some(level) = saved.filter(|l| l.singleplayer_file) {
         // The named file loaded, but the owner's own file — the one their
         // saves write — may be a different file (`read_with_registry` backed
@@ -149,19 +180,19 @@ pub fn load_owner(
         // too, so a later save cannot bury the only copy of it. When the
         // named file is their own, `read_with_registry` already made the copy
         // (and the same bytes would not be copied again here in any case).
-        if level.player_uuid != Some(uuid_ints(guest.uuid)) {
+        if !maxless && level.player_uuid != Some(uuid_ints(guest.uuid)) {
             crate::save::back_up_unreadable_player(&path(world, guest.uuid));
         }
         apply(guest, level, prototypes);
-        return level.position.is_some();
+        return Ok(level.position.is_some());
     }
-    if load(guest, world, prototypes) {
-        return true;
+    if try_load_disk(guest, world, prototypes, false, maxless)? {
+        return Ok(true);
     }
-    saved.is_some_and(|level| {
+    Ok(saved.is_some_and(|level| {
         apply(guest, level, prototypes);
         level.position.is_some()
-    })
+    }))
 }
 
 /// Save the world's single-player owner: its state into `level` (`store`), their file, written
@@ -201,33 +232,52 @@ pub fn save_owner(guest: &Guest, level: &mut Level, world: &Path) -> bool {
 /// is not this owner's (another account's world, a world made under another name): its
 /// files and level data are left alone.
 pub fn migrate_owner(world: &Path, level: &mut Level, old: u128, new: u128) -> bool {
+    try_migrate_owner(world, level, old, new).unwrap_or_else(|error| {
+        log::warn!("Horizon: {error}");
+        false
+    })
+}
+
+pub fn try_migrate_owner(
+    world: &Path,
+    level: &mut Level,
+    old: u128,
+    new: u128,
+) -> crate::Result<bool> {
     if old == new {
-        return false;
+        return Ok(false);
     }
     let (old_ints, new_ints) = (uuid_ints(old), uuid_ints(new));
+    if level.player_uuid.is_some_and(|owner| owner != old_ints) {
+        return Ok(false);
+    }
+    let maxless = level.maxless.is_some();
     let old_file = path(world, old);
     let old_old = old_file.with_extension("dat_old");
     let new_file = path(world, new);
     // `PlayerDataStorage.load`: the owner's file, else its `.dat_old` (what a save cut
     // off between its two renames leaves).
-    let old_data = read_dat(&old_file).or_else(|| read_dat(&old_old));
+    let old_data = read_player_pair(&old_file, maxless, false)?;
     // Only this owner's world: level.dat names the offline profile (its `singleplayer_uuid`
     // or the file's own `UUID`), or a world without an owner yet (a server world, a Realms
     // download) holds the owner's player file by that name. Another account's world names
     // neither and is left alone.
-    let owns_named_file = level.player_uuid == Some(old_ints);
-    let ownerless = level.player_uuid.is_none() && old_data.is_some();
-    if !owns_named_file && !ownerless {
-        return false;
+    if level.player_uuid.is_none() && old_data.is_none() {
+        return Ok(false);
     }
-    let new_data = read_dat(&new_file);
+    let new_data = if maxless {
+        read_player_pair(&new_file, true, false)?
+    } else {
+        read_dat(&new_file).map(|tag| (tag, new_file.clone()))
+    };
     // Both files: the one written more recently is the player's data. When their
     // times cannot be compared, the file level.dat names (the old one) wins.
     let prefer_new = match (&old_data, &new_data) {
-        (Some(_), Some(_)) => {
+        (Some((_, from)), Some((_, to))) => {
             let modified = |path: &Path| std::fs::metadata(path).and_then(|m| m.modified()).ok();
+            let from = if maxless { from } else { &old_file };
             matches!(
-                (modified(&old_file), modified(&new_file)),
+                (modified(from), modified(to)),
                 (Some(old), Some(new)) if new > old
             )
         }
@@ -239,9 +289,10 @@ pub fn migrate_owner(world: &Path, level: &mut Level, old: u128, new: u128) -> b
     // No player data anywhere: nothing to move, and the owner's first save names the new
     // file. (`level.dat`'s old `singleplayer_uuid` then names no data, as before.)
     if source.is_none() && level.player_extra.is_none() {
-        return false;
+        return Ok(false);
     }
-    if let Some(mut tag) = source {
+    let wrote_player = source.is_some();
+    if let Some((mut tag, _)) = source {
         // `PlayerDataStorage.load` (#20903): an older file is upgraded as it is
         // read, here on the file that won, before it is written under the
         // account's name and loaded into `level`.
@@ -249,17 +300,18 @@ pub fn migrate_owner(world: &Path, level: &mut Level, old: u128, new: u128) -> b
         // The player file is named after its `UUID` (`PlayerDataStorage.save`).
         put(&mut tag, "UUID", uuid_tag(new_ints));
         if let Err(e) = write_dat(&new_file, tag.clone()) {
+            if maxless {
+                return Err(e);
+            }
             log::warn!(
                 "Horizon: cannot move the owner's playerdata to {}: {e}",
                 new_file.display()
             );
-            return false;
+            return Ok(false);
         }
         // The player this open gives the account is the file that won, not the older one
         // `read_with_registry` loaded from `singleplayer_uuid`.
-        level.read_player(&tag);
-        level.player_extra = Some(tag);
-        level.singleplayer_file = true;
+        install_owner(level, tag);
         // The same data is under the account's name now. The offline files are kept
         // beside it as `.dat_offline` / `.dat_old_offline` rather than deleted, so a
         // migration that went wrong never costs the player their inventory.
@@ -270,11 +322,53 @@ pub fn migrate_owner(world: &Path, level: &mut Level, old: u128, new: u128) -> b
     // `saveDataTag`: `singleplayer_uuid` is the profile the world's player file is named
     // after. Written before the account's first session saves, so an interrupted first
     // open still finds the file written above.
-    if let Err(e) = level.write(world) {
+    // A second rotation here would overwrite the fallback we just recovered.
+    let written = if maxless && wrote_player {
+        level.write_without_player(world)
+    } else {
+        level.write(world)
+    };
+    if let Err(e) = written {
+        if maxless {
+            return Err(e);
+        }
         log::warn!("Horizon: cannot save the migrated owner: {e}");
-        return false;
+        return Ok(false);
     }
-    true
+    Ok(true)
+}
+
+// A migrated account or a fallback file can win after the initial window
+// was selected. Keep the winning position and frame together.
+fn install_owner(level: &mut Level, tag: Tag) {
+    level.read_player(&tag);
+    level.player_extra = Some(tag);
+    level.singleplayer_file = true;
+    if let Some(frame) = &mut level.maxless
+        && let Some(origin) = &level.maxless_player_origin
+    {
+        frame.origin.clone_from(origin);
+    }
+}
+
+/// When no named file exists, resolve the integrated account before starting
+/// the server. Even a stop before its first login can save the owner.
+pub fn resolve_maxless_owner(world: &Path, level: &mut Level, account: u128) -> crate::Result<()> {
+    let account_id = uuid_ints(account);
+    if level.maxless.is_none() || (level.singleplayer_file && level.player_uuid == Some(account_id))
+    {
+        return Ok(());
+    }
+    // A distinct named file still wins. Check the account's destination
+    // before admitting the owner so a failed recovery cannot block saving at quit.
+    if let Some((mut tag, _)) = read_player_pair(&path(world, account), true, false)?
+        && !level.singleplayer_file
+    {
+        upgrade_player_tag(&mut tag);
+        install_owner(level, tag);
+        level.player_uuid = Some(account_id);
+    }
+    Ok(())
 }
 
 /// A player new to the world faces the world spawn's angle (`PrepareSpawnTask`:

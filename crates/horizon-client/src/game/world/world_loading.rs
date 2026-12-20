@@ -218,7 +218,7 @@ impl WorldRequest {
             .map_err(|e| format!("reading {}'s saved data: {e}", save_root.display()))?;
         // RandomSequences: the world's data/minecraft/random_sequences.dat.
         let rand_sequences = super::trading::read_random_sequences(&save_root);
-        let existing = Level::read_with_registry(&save_root, rule_registry.clone());
+        let existing = Level::try_read_with_registry(&save_root, rule_registry.clone())?;
         let created = existing.is_none();
         let fallback_seed = || {
             seed.unwrap_or_else(|| {
@@ -252,24 +252,28 @@ impl WorldRequest {
         // file, its `UUID` and level.dat's `singleplayer_uuid`. Its entities follow as
         // their chunks load (`owner_migration`, `entity_nbt::migrate_player_uuid`).
         let account = owner.as_ref().map(|(_, account)| *account);
-        let owner_migration = owner.and_then(|(player, account)| {
-            let old = horizon_protocol::crypto::offline_uuid(&player);
-            (old != account).then(|| {
-                if created {
-                    // `IntegratedServer.initServer` saves with the profile before the first
-                    // tick: a world made under the account names it from its first level.dat.
-                    level.player_uuid = Some(horizon_client::lan::playerdata::uuid_ints(account));
-                } else if horizon_client::lan::playerdata::migrate_owner(
-                    &save_root, &mut level, old, account,
-                ) {
-                    log::info!(
-                        "Horizon: \"{folder}\" was made under the offline profile; \
-                         its owner moved to the account's UUID"
-                    );
-                }
-                (old, account)
-            })
-        });
+        let owner_migration = owner
+            .map(|(player, account)| (horizon_protocol::crypto::offline_uuid(&player), account))
+            .filter(|(old, account)| old != account);
+        if let Some((old, account)) = owner_migration {
+            if created {
+                // `IntegratedServer.initServer` saves with the profile before the first
+                // tick: a world made under the account names it from its first level.dat.
+                level.player_uuid = Some(horizon_client::lan::playerdata::uuid_ints(account));
+            } else if horizon_client::lan::playerdata::try_migrate_owner(
+                &save_root, &mut level, old, account,
+            )? {
+                log::info!(
+                    "Horizon: \"{folder}\" was made under the offline profile; \
+                     its owner moved to the account's UUID"
+                );
+            }
+        }
+        if !created && let Some(account) = account {
+            horizon_client::lan::playerdata::resolve_maxless_owner(
+                &save_root, &mut level, account,
+            )?;
+        }
         // `MinecraftServer.saveAllChunks` names the profile's own file on every save
         // (`saveDataTag(worldData, getSingleplayerProfile().id())`): a world with no owner
         // yet (a vanilla server's, a Realms download) belongs to the account too, so the
