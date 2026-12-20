@@ -3829,6 +3829,10 @@ mod spectator_tests;
 mod hold_tests;
 
 #[cfg(test)]
+#[path = "server_travel/maxless_boost_tests.rs"]
+mod maxless_boost_tests;
+
+#[cfg(test)]
 mod maxless_tests {
     use super::hold_tests::{CONN, server};
     use super::*;
