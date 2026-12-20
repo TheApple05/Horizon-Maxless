@@ -61,10 +61,18 @@ impl Game<'_> {
             .filter(|dy| dy.unsigned_abs() == STRIDE as u32);
         let overlap = stride.map_or_else(Vec::new, |dy| self.maxless_overlap(center, dy));
         let continuity = if change == Change::Rebase
-            && !self.replay.playing() && !overlap.is_empty() && remote.predictions.is_empty()
+            && !self.replay.playing()
+            && !overlap.is_empty()
+            && remote.predictions.is_empty()
             && let (Some(body), Some(dy)) = (&self.player, stride)
         {
-            continued_step(self.previous_position, body.position, Vec3::new(x, y, z), dy)
+            continued_step(
+                self.previous_position,
+                body.position,
+                Vec3::new(x, y, z),
+                dy,
+                remote.maxless_steps.iter().copied(),
+            )
         } else {
             None
         };
@@ -123,7 +131,8 @@ impl Game<'_> {
         }
         if let Some(remote) = self.remote.as_mut() {
             remote.maxless_origin = Some(origin);
-            remote.maxless_seat_wait = if change == Change::Remount {20} else {0};
+            remote.maxless_seat_wait = if change == Change::Remount { 20 } else { 0 };
+            remote.maxless_steps.clear();
             remote.predictions.clear();
             remote.placing = None;
             remote.use_target = None;
@@ -164,8 +173,8 @@ impl Game<'_> {
             self.streaming.free(uploads);
         }
         // Confirm the original absolute server coordinates. Only retain the
-        // local interpolation when that target matches one of our last two
-        // movement samples. The next move still goes through server validation.
+        // local interpolation when that target matches a recent movement
+        // sample. The next move still goes through server validation.
         self.remote_teleport(teleport)?;
         if let Some((previous, current)) = continuity
             && let Some(body) = self.player.as_mut()
@@ -233,15 +242,20 @@ pub(super) fn wait_for_seat(left: &mut u8, finished: bool) -> bool {
     true
 }
 
-fn continued_step(previous: Vec3, current: Vec3, target: Vec3, dy: i32) -> Option<(Vec3, Vec3)> {
+fn continued_step(previous: Vec3, current: Vec3, target: Vec3, dy: i32, mut recent: impl Iterator<Item=Vec3>) -> Option<(Vec3, Vec3)> {
     let shifted = |v: Vec3| Vec3::new(v.x, v.y - f64::from(dy), v.z);
     let (a, b) = (shifted(previous), shifted(current));
-    let distance = |p: Vec3, q: Vec3| Vec3::new(p.x-q.x, p.y-q.y, p.z-q.z).length_squared();
+    let distance = |p: Vec3, q: Vec3| Vec3::new(p.x - q.x, p.y - q.y, p.z - q.z).length_squared();
     // Reject corrections, large jumps and non-finite samples. Four blocks
     // covers a tick at the ordinary terminal falling speed.
-    (distance(a,b) <= 16.0 && (distance(a,target) < 1e-12 || distance(b,target) < 1e-12)
+    // The target may be several client ticks behind after durable disk I/O.
+    // Keep at most six blocks of already simulated displacement and leave
+    // headroom for the next tick. Never advance past an unmatched correction.
+    (distance(a, b) <= 16.0 && distance(b,target) <= 36.0
+        && (distance(a, target) < 1e-12 || distance(b, target) < 1e-12
+            || recent.any(|p| distance(shifted(p), target) < 1e-12))
         && (-64.0..320.0).contains(&b.y))
-        .then_some((a,b))
+    .then_some((a, b))
 }
 
 fn translate(chunk: &Chunk, dy: i32) -> Chunk {
@@ -276,21 +290,35 @@ mod tests {
         let after = Vec3::new(0.5, 27.5, 0.6);
         let to = Vec3::new(0.5, 159.2, 0.5);
         let predicted = Vec3::new(0.5, 155.5, 0.6);
-        assert_eq!(continued_step(before, after, to, -128), Some((to, predicted)));
-        assert_eq!(continued_step(before, after, predicted, -128), Some((to, predicted)));
+        let saved = Vec3::new(0.5, 32.0, 0.5);
+        let during_io = Vec3::new(0.5, 160.0, 0.5);
+        assert_eq!(continued_step(before, after, during_io, -128, [saved].into_iter()), Some((to, predicted)));
+        let distant = Vec3::new(0.5, 50.0, 0.5);
+        assert!(continued_step(before, after, Vec3::new(0.5, 178.0, 0.5), -128, [distant].into_iter()).is_none());
+        let continued_step = |a, b, c, dy| continued_step(a, b, c, dy, std::iter::empty());
+        assert_eq!(
+            continued_step(before, after, to, -128),
+            Some((to, predicted))
+        );
+        assert_eq!(
+            continued_step(before, after, predicted, -128),
+            Some((to, predicted))
+        );
         assert!(continued_step(before, after, Vec3::new(0.5, 159.3, 0.5), -128).is_none());
         assert!(continued_step(before, Vec3::ZERO, to, -128).is_none());
     }
 
     #[test]
     fn maxless_rider_resumes_immediately_or_after_a_bounded_wait() {
-        let mut ticks=20;
-        assert!(wait_for_seat(&mut ticks,false));
-        assert!(!wait_for_seat(&mut ticks,true));
-        assert!(!wait_for_seat(&mut ticks,false));
-        let mut missing=20;
-        for _ in 0..20 { assert!(wait_for_seat(&mut missing,false)); }
-        assert!(!wait_for_seat(&mut missing,false));
+        let mut ticks = 20;
+        assert!(wait_for_seat(&mut ticks, false));
+        assert!(!wait_for_seat(&mut ticks, true));
+        assert!(!wait_for_seat(&mut ticks, false));
+        let mut missing = 20;
+        for _ in 0..20 {
+            assert!(wait_for_seat(&mut missing, false));
+        }
+        assert!(!wait_for_seat(&mut missing, false));
     }
 
     #[test]

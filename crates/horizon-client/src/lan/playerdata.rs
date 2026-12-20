@@ -302,7 +302,9 @@ pub fn apply(guest: &mut Guest, level: &Level, prototypes: &crate::item_data::It
     guest
         .maxless_respawn_origin
         .clone_from(&level.maxless_respawn_origin);
-    guest.maxless_nether_return.clone_from(&level.maxless_nether_return);
+    guest
+        .maxless_nether_return
+        .clone_from(&level.maxless_nether_return);
     if let Some(p) = level.position {
         guest.place(p);
     }
@@ -785,7 +787,9 @@ pub fn store(guest: &Guest, level: &mut Level, vehicle: Option<Tag>) {
     level
         .maxless_respawn_origin
         .clone_from(&guest.maxless_respawn_origin);
-    level.maxless_nether_return.clone_from(&guest.maxless_nether_return);
+    level
+        .maxless_nether_return
+        .clone_from(&guest.maxless_nether_return);
     level.position = Some(guest.position);
     level.dimension =
         if guest.maxless_origin.is_some() && crate::maxless::slot_name(&guest.dimension) {

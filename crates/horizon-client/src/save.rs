@@ -5101,7 +5101,11 @@ pub fn read_player_dat(path: &Path) -> Option<Tag> {
     // Treat a malformed frame marker like a broken position record. The
     // normal reader backs it up and tries .dat_old, instead of pairing the
     // local position with the currently loaded altitude and overwriting it.
-    for key in [crate::maxless::PLAYER_TAG, "MaxlessRespawnOrigin", crate::maxless::NETHER_RETURN] {
+    for key in [
+        crate::maxless::PLAYER_TAG,
+        "MaxlessRespawnOrigin",
+        crate::maxless::NETHER_RETURN,
+    ] {
         if let Some(value) = tag.get(key)
             && text(Some(value)).is_none_or(|s| {
                 if key == crate::maxless::NETHER_RETURN {
@@ -7110,7 +7114,11 @@ impl Level {
             }
         }
         if let Some(y) = &self.maxless_nether_return {
-            put(&mut p, crate::maxless::NETHER_RETURN, string(&y.to_string()));
+            put(
+                &mut p,
+                crate::maxless::NETHER_RETURN,
+                string(&y.to_string()),
+            );
         }
         if let Some(origin) = &self.maxless_respawn_origin {
             put(&mut p, "MaxlessRespawnOrigin", string(&origin.to_string()));

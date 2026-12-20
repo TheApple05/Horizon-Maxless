@@ -578,7 +578,8 @@ pub(super) struct Levels {
     /// share one assignment, so no player observes a temporary empty level.
     pub(super) maxless_trips: std::collections::BTreeMap<u32, super::maxless_game::Trip>,
     pub(super) maxless_respawns: std::collections::BTreeSet<u32>,
-    pub(super) maxless_portals: std::collections::BTreeMap<u32, super::maxless_game::portals::Return>,
+    pub(super) maxless_portals:
+        std::collections::BTreeMap<u32, super::maxless_game::portals::Return>,
     /// A bed or anchor proved unusable after respawn. The world spawn
     /// must participate in placement before its free-column search starts.
     pub(super) maxless_fallbacks:

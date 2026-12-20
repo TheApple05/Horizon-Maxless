@@ -349,7 +349,10 @@ mod tests {
             assert!(decode(format!("\x01{invalid}").as_bytes()).is_none());
         }
         assert!(decode(&[]).is_none());
-        assert_eq!(decode(b"\x03-128"), Some((Change::Remount, BigInt::from(-128))));
+        assert_eq!(
+            decode(b"\x03-128"),
+            Some((Change::Remount, BigInt::from(-128)))
+        );
         assert!(decode(b"\x04-128").is_none());
         assert!(decode(b"\x00\xff").is_none());
         let large = format!("\x01-1{}", "0".repeat(MAXLESS_WIRE_DIGITS - 1));

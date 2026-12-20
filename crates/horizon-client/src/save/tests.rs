@@ -16,9 +16,13 @@ fn maxless_nether_return_keeps_exact_unaligned_height_without_a_current_frame() 
     assert!(restored.maxless_player_origin.is_none());
     restored.player_extra = Some(tag);
     restored.maxless_nether_return = None;
-    assert!(restored.player_tag().get(crate::maxless::NETHER_RETURN).is_none());
+    assert!(
+        restored
+            .player_tag()
+            .get(crate::maxless::NETHER_RETURN)
+            .is_none()
+    );
 }
-
 
 #[test]
 fn maxless_recovery_preserves_the_store_and_local_position_pair() {

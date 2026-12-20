@@ -306,7 +306,9 @@ impl Game<'_> {
                 .is_some_and(|g| g.placed && !g.dead && g.maxless_origin.is_some())
         });
         portals.retain(|&conn, route| {
-            let Some(target) = self.maxless_return_point(conn, route) else { return false };
+            let Some(target) = self.maxless_return_point(conn, route) else {
+                return false;
+            };
             trips.insert(conn, target);
             true
         });

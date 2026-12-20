@@ -261,7 +261,11 @@ fn display_height(number: String) -> String {
     }
     // Maxless display strings are signed decimal ASCII.
     let omitted = whole.len() - 22;
-    format!("{}...[{omitted}]...{}", &number[..10], &number[whole.len()-12..])
+    format!(
+        "{}...[{omitted}]...{}",
+        &number[..10],
+        &number[whole.len() - 12..]
+    )
 }
 
 /// The translated Y, block and section are formatted as integers before any
@@ -279,9 +283,17 @@ pub fn position_with_origin(
     let (y, block_line, chunk_line) = match origin {
         Some(origin) => (
             display_height(crate::maxless::global_y(origin, pos[1], 5)),
-            format!("Block: {} {} {}", block[0], display_height((origin + block[1]).to_string()), block[2]),
+            format!(
+                "Block: {} {} {}",
+                block[0],
+                display_height((origin + block[1]).to_string()),
+                block[2]
+            ),
             // Maxless sections are not in Anvil region files.
-            format!("Chunk: {cx} {} {cz}", display_height(((origin >> 4usize) + sy).to_string())),
+            format!(
+                "Chunk: {cx} {} {cz}",
+                display_height(((origin >> 4usize) + sy).to_string())
+            ),
         ),
         None => (
             java_number::format_fixed(pos[1], 5),
@@ -451,7 +463,10 @@ pub fn state_lines_with_origin<'a>(
 ) -> Vec<String> {
     let [x, y, z] = pos;
     let heading = match origin {
-        Some(o) => format!("{UNDERLINE}{prefix}: {x}, {}, {z}", display_height((o + y).to_string())),
+        Some(o) => format!(
+            "{UNDERLINE}{prefix}: {x}, {}, {z}",
+            display_height((o + y).to_string())
+        ),
         None => format!("{UNDERLINE}{prefix}: {x}, {y}, {z}"),
     };
     let mut out = vec![heading, name.to_owned()];
@@ -1002,7 +1017,13 @@ mod tests {
     fn maxless_debug_keeps_nearby_digits_accessible_at_the_console_limit() {
         let origin = -crate::maxless::BigInt::from(10u32).pow(4095);
         let lines = position_with_origin(
-            [1.5, -0.25, 7.5], 0.0, 0.0, "minecraft:overworld", 0, Some(&origin));
+            [1.5, -0.25, 7.5],
+            0.0,
+            0.0,
+            "minecraft:overworld",
+            0,
+            Some(&origin),
+        );
         assert!(lines[0].contains("-100000000...[4075]...000000000000.25000 / 7.500"));
         assert!(lines[1].ends_with("000000000001 7"));
         assert!(lines.iter().all(|line| line.len() < 96));

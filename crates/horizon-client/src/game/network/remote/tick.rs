@@ -190,7 +190,10 @@ impl Game<'_> {
                 self.riding.is_some() || self.screen == Screen::Dead,
             )
         });
-        if waiting_for_seat || self.player.is_none() || !self.remote.as_ref().is_some_and(|r| r.loaded_sent) {
+        if waiting_for_seat
+            || self.player.is_none()
+            || !self.remote.as_ref().is_some_and(|r| r.loaded_sent)
+        {
             // Block entities still tick while LocalPlayer.tick and sendChanges wait for loading.
             return horizon_client::block_contact::in_client_level(self.dim.id(), || {
                 self.push_remote_piston_entities()
@@ -198,6 +201,14 @@ impl Game<'_> {
         }
         if let Some(remote) = self.remote.as_mut() {
             remote.creative_drops = remote.creative_drops.saturating_sub(1);
+            if remote.maxless_origin.is_some() && let Some(body) = &self.player {
+                // Bound the prediction history even if a save takes longer
+                // than an entire second of the client's simulation.
+                if remote.maxless_steps.len() >= 32 {
+                    remote.maxless_steps.pop_front();
+                }
+                remote.maxless_steps.push_back(body.position);
+            }
         }
         // LocalPlayer.tick reaches Player.tick once the client has loaded
         // (`ClientPacketListener.hasClientLoaded`), wherever the player is; its

@@ -23,20 +23,31 @@ impl Game<'_> {
         plan: Option<Plan>,
         credits: bool,
     ) -> bool {
-        if target != Dim::Overworld || self.level.maxless.is_none()
+        if target != Dim::Overworld
+            || self.level.maxless.is_none()
             || !matches!((self.dim, plan), (Dim::Nether, Some(_)) | (Dim::End, None))
         {
             return false;
         }
-        self.levels.maxless_portals.insert(conn, Return {
-            source: self.dim, plan, credits, respawn: None,
-        });
+        self.levels.maxless_portals.insert(
+            conn,
+            Return {
+                source: self.dim,
+                plan,
+                credits,
+                respawn: None,
+            },
+        );
         true
     }
 
     pub(in crate::game) fn maxless_return_point(&self, conn: u32, route: &Return) -> Option<Trip> {
         let guest = self.lan.as_ref()?.hub.guest(conn)?;
-        if !guest.placed || guest.dead || guest.disconnect_pending || guest.dimension != route.source.id() {
+        if !guest.placed
+            || guest.dead
+            || guest.disconnect_pending
+            || guest.dimension != route.source.id()
+        {
             return None;
         }
         if let Some(plan) = route.plan {
@@ -51,7 +62,10 @@ impl Game<'_> {
             });
         }
         // An End vehicle exits at world spawn with all its passengers.
-        self.maxless_spawn_trip(conn, guest.vehicle.is_some() || guest.saved_vehicle.is_some())
+        self.maxless_spawn_trip(
+            conn,
+            guest.vehicle.is_some() || guest.saved_vehicle.is_some(),
+        )
     }
 
     /// A return arriving at a secondary slot still uses the public Overworld
@@ -61,14 +75,23 @@ impl Game<'_> {
         routes: BTreeMap<u32, Return>,
         assignments: &BTreeMap<u32, Trip>,
     ) -> Result<()> {
-        if routes.is_empty() { return Ok(()); }
+        if routes.is_empty() {
+            return Ok(());
+        }
         let back = self.dim;
         for (conn, mut route) in routes {
-            let Some(point) = assignments.get(&conn) else { continue };
-            let Some(guest) = self.lan.as_ref().and_then(|h| h.hub.guest(conn)) else { continue };
-            if guest.dead || guest.dimension != route.source.id() { continue; }
+            let Some(point) = assignments.get(&conn) else {
+                continue;
+            };
+            let Some(guest) = self.lan.as_ref().and_then(|h| h.hub.guest(conn)) else {
+                continue;
+            };
+            if guest.dead || guest.dimension != route.source.id() {
+                continue;
+            }
             let spectator = guest.spectator();
-            let (dim, delta) = self.maxless_projection(&point.origin, point.position[1])
+            let (dim, delta) = self
+                .maxless_projection(&point.origin, point.position[1])
                 .ok_or("Maxless portal returned outside its reserved frame")?;
             let [x, y, z] = point.position;
             let at = Vec3::new(x, y + f64::from(delta), z);

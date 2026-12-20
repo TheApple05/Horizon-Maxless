@@ -651,7 +651,8 @@ impl Game<'_> {
                     // builds an exit portal, it gets no transition without one.
                     // A Maxless return looks in its assigned frame after this tick.
                     if !(self.dim == Dim::Nether && self.level.maxless.is_some())
-                        && !self.spectator_exit_exists(&plan) {
+                        && !self.spectator_exit_exists(&plan)
+                    {
                         self.spectator_no_portal(conn);
                         return true;
                     }
@@ -741,11 +742,8 @@ impl Game<'_> {
     pub(super) fn spectator_no_portal(&mut self, conn: u32) {
         self.as_guest(conn, |g| {
             g.send_overlay_message(
-                horizon_client::text::Text::translate(
-                    "spectator.cannot_teleport",
-                    &[],
-                )
-                .with_color(horizon_client::text::RED),
+                horizon_client::text::Text::translate("spectator.cannot_teleport", &[])
+                    .with_color(horizon_client::text::RED),
             );
         });
     }
@@ -1393,7 +1391,8 @@ impl Game<'_> {
         } else {
             None
         };
-        let scaled = projected.or(own)
+        let scaled = projected
+            .or(own)
             .or_else(|| self.end_destination(target))
             .unwrap_or(Vec3::new(from.x * scale, from.y, from.z * scale));
         self.end_portal_travel = false;
@@ -1411,7 +1410,8 @@ impl Game<'_> {
             && let Some(host) = self.lan.as_mut()
         {
             host.hub.guests.update(i, |g| {
-                if target == Dim::Nether && plan.is_some()
+                if target == Dim::Nether
+                    && plan.is_some()
                     && let Some(old) = &g.maxless_origin
                 {
                     g.maxless_nether_return = Some(old + from.y.floor() as i64);
@@ -2495,7 +2495,9 @@ impl Game<'_> {
             let ctx = server_ctx!(self);
             if let Some(host) = self.lan.as_mut() {
                 if self.level.maxless.is_some() {
-                    host.hub.guests.update(i, |g| g.maxless_origin.clone_from(&frame));
+                    host.hub
+                        .guests
+                        .update(i, |g| g.maxless_origin.clone_from(&frame));
                 }
                 host.hub.change_level_with(
                     i,
