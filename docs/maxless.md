@@ -181,6 +181,8 @@ Use a new output directory for each additional scenario.
 | Singleplayer | `--mode lodestone` | Hand binding, storage and reloading in a barrel, and an unrelated decoy stone |
 | Singleplayer | `--mode release` | Raising and releasing a shield, equipping armor and predicting a drop during a deliberately delayed transfer |
 | Singleplayer | `--mode edges` | A ruin cut through its foundation, then falling objects, a platform just outside the window, a restart and collection |
+| Singleplayer | `--mode drop-travel` | Throw a diamond in Survival, restart, follow it down 1,760 blocks near 2²⁰⁷, collect it and restart again |
+| Singleplayer | `--mode vehicles` | Dropped chest boat and chest minecart with 46 diamonds, a rising cart and a full restart |
 | Singleplayer | `--mode motion` or `--mode survival` | Continuous fall, mounted flight, survival mining, fall damage and ladder movement |
 | Singleplayer | `--mode bounded` | Optional bedrock, collision, direct and relative edits |
 | Singleplayer | `--mode cruise` or `--mode stall` | Continuous keyboard travel or movement during a temporary writer lock |

@@ -113,6 +113,176 @@ def check_pillars(launch, settle, record, game):
             inspect(call, base, material, "reopened")
 
 
+def check_drop_travel(launch, settle, record, capture):
+    """Follow a real Survival drop more than 1,700 blocks through a clear sky interval."""
+    base = 1 << 207
+    high, landing = base + 2464, base + 704
+
+    def command(text, ticks=6):
+        call("command", text)
+        call("wait", ticks)
+
+    def read_drop(stage):
+        command("data get entity @e[type=item,limit=1] Pos")
+        line = call("chat-log", 1)["chat"][0]
+        frame = int(call("status")["player"]["origin_y"])
+        coords = line.rsplit("[", 1)[-1].rstrip("]").split(",")
+        assert len(coords) == 3, (stage, line, frame)
+        x, dy, z = [float(c.strip().removesuffix("d")) for c in coords]
+        record(stage, x=x, local=dy, z=z, frame=str(frame), relative=frame - base + dy)
+        return x, frame - base + dy, z
+
+    def diamonds():
+        return call("inventory")["counts"].get("minecraft:diamond", 0)
+
+    with launch("ledge", "--maxless", "--maxless-spacing", "4096") as (call, _, _):
+        command("gamemode spectator")
+        command(f"tp @s 0.5 {landing + 35} 0.5 0 0", 25)
+        settle(call)
+        command(f"fill -5 {landing - 1} -3 5 {landing - 1} 28 emerald_block")
+        command(f"tp @s 0.5 {high} 0.5 0 0", 25)
+        frame = int(settle(call)["player"]["origin_y"])
+        command(f"setblock 0 {high - 1} 0 gold_block")
+        command("gamemode survival")
+        command("item replace entity @s weapon.mainhand with diamond")
+        assert diamonds() == 1
+        call("key", "q", "tap")
+        call("wait", 24)
+        assert diamonds() == 0
+        read_drop("thrown")
+        call("wait", 238)
+        _, offset, _ = read_drop("waiting")
+        assert frame - base - 192 <= offset < frame - base - 191
+        call("save")
+    with launch("follow") as (call, _, _):
+        first = settle(call)["player"]
+        assert int(first["origin_y"]) == frame
+        assert read_drop("after-restart")[1] == offset
+        command("gamemode spectator")
+        call("scroll-at", 100, 100, 36)
+        command("time set noon")
+        trace = []
+        call("key", "shift", "down")
+        try:
+            deadline = time.monotonic() + 180
+            while True:
+                call("wait", 4)
+                state = call("status")
+                pos = state["player"]
+                relative_y = float(Decimal(pos["global_y"]) - base)
+                trace.append([relative_y, int(pos["origin_y"]) - base, state["chunks"]])
+                if relative_y < 755:
+                    break
+                assert time.monotonic() < deadline
+        finally:
+            call("key", "shift", "up")
+        call("wait", 170)
+        settle(call)
+        origins = [k for k, _ in itertools.groupby(r[1] for r in trace)]
+        record("keyboard", origins=origins, samples=trace)
+        assert len(origins) >= 13 and all(a - b == 128 for a, b in itertools.pairwise(origins))
+        assert min(r[2] for r in trace) > 0
+        x, y, z = read_drop("on-platform")
+        assert abs(y - 704) < 0.001
+        command(f"tp @s {x:.6f} {landing + 2} {z - 3:.6f} 0 30", 12)
+        call("key", "f1", "tap")
+        call("wait", 5)
+        capture(call, "recovered")
+        call("key", "f1", "tap")
+        command(f"tp @s {x:.6f} {landing} {z:.6f} 0 0", 12)
+        command("gamemode survival", 25)
+        record("collected", diamonds=diamonds(), y=call("status")["player"]["global_y"])
+        assert diamonds() == 1
+        call("save")
+    with launch("recovered") as (call, _, _):
+        player = settle(call)["player"]
+        assert int(Decimal(player["global_y"])) == landing
+        assert diamonds() == 1
+        record("preserved", diamonds=diamonds(), y=player["global_y"])
+
+
+def check_vehicles(launch, settle, record, capture):
+    """Drop two containers and launch a cart into the ceiling of the next slice."""
+    tags = ("CargoCart", "Freight", "Rising")
+
+    def command(text, ticks=5):
+        call("command", text)
+        call("wait", ticks)
+
+    def sample(name, stage):
+        target = f"@e[tag={name},limit=1]"
+        command(f"data get entity {target} Pos", 4)
+        line = call("chat-log", 1)["chat"][0]
+        frame = int(call("status")["player"]["origin_y"])
+        parts = line.rsplit("[", 1)[-1].rstrip("]").split(",")
+        height = frame + float(parts[1].strip().removesuffix("d")) if len(parts) == 3 else None
+        contents = None
+        if name != "Rising":
+            command(f"data get entity {target} Items[0].count")
+            contents = call("chat-log", 1)["chat"][0]
+        record(stage + "-" + name, text=line, frame=frame, y=height, contents=contents)
+        assert height is not None, line
+        if name == "Rising":
+            if stage == "released":
+                assert abs(height - 1338) < 0.01
+            else:
+                assert 1343 <= height < 1344
+                command(f"data get entity {target} Motion[1]")
+                speed = call("chat-log", 1)["chat"][0].split()[-1]
+                assert float(speed.removesuffix("d")) > 0
+        else:
+            assert abs(height - 704) < 0.01
+            count = 17 if name == "CargoCart" else 29
+            assert contents.split()[-1] == str(count), contents
+            command(f"data get entity {target} Items[0].id")
+            assert "minecraft:diamond" in call("chat-log", 1)["chat"][0]
+
+    def move(height):
+        command(f"tp @s 0.5 {height} 0.5 0 30", 22)
+        return int(settle(call)["player"]["origin_y"])
+
+    def inspect(stage):
+        for name in tags:
+            sample(name, stage)
+
+    with launch("cargo", "--maxless", "--maxless-spacing", "4096") as (call, _, _):
+        command("gamemode spectator")
+        assert move(740) == 640
+        command("fill -6 703 -4 6 703 4 smooth_stone")
+        assert move(1160) == 1024
+        command("fill -8 1344 -3 8 1344 3 red_concrete")
+        command("fill -8 1337 -3 8 1337 3 smooth_stone")
+        assert move(1000) == 896
+        for kind, name, x, count in [
+            ("chest_minecart", "CargoCart", -3.5, 17),
+            ("oak_chest_boat", "Freight", 3.5, 29),
+        ]:
+            command(
+                f'summon {kind} {x} 717 0.5 {{Tags:["{name}"],Items:[{{Slot:0b,id:"minecraft:diamond",count:{count}}}]}}',
+                1,
+            )
+        command('summon minecart 0.5 1342 0.5 {Tags:["Rising"],Motion:[0d,2.5d,0d]}', 1)
+        call("wait", 145)
+        inspect("edge")
+        call("save")
+    with launch("cargo-open") as (call, _, _):
+        assert int(settle(call)["player"]["origin_y"]) == 896
+        inspect("restart")
+        assert move(1160) == 1024
+        call("wait", 60)
+        sample("Rising", "released")
+        assert move(740) == 640
+        call("wait", 60)
+        sample("Freight", "landed")
+        sample("CargoCart", "landed")
+        command("tp @s 0.5 709 -6.5 0 33", 16)
+        call("key", "f1", "tap")
+        call("wait", 5)
+        capture(call, "cargo")
+        call("key", "f1", "tap")
+        call("save")
+
+
 def check_edges(launch, settle, record, capture):
     """Spot-check an edge feature, then drop objects across an unloaded boundary."""
 
@@ -123,7 +293,7 @@ def check_edges(launch, settle, record, capture):
     def locate(stage, landed=False):
         positions = {}
         frame = int(call("status")["player"]["origin_y"])
-        for tag in ("Catch", "Stand", "Sand", "Orb"):
+        for tag in ("Catch", "Stand", "Sand", "Orb", "Pig", "Arrow"):
             command(f"data get entity @e[tag={tag},limit=1] Pos", 3)
             line = call("chat-log", 1)["chat"][0]
             if landed and tag == "Sand":
@@ -145,7 +315,11 @@ def check_edges(launch, settle, record, capture):
             assert block["loaded"] and block["block"] == "minecraft:stone_bricks", block
         command("tp @s 0.5 740 0.5", 20)
         frame = int(settle(call)["player"]["origin_y"])
-        command("fill -3 703 -3 3 703 3 emerald_block")
+        command("fill -9 703 -3 3 703 3 emerald_block")
+        # Pen a normally ticking pig above the platform. NoAI would also
+        # suppress falling and invalidate this test.
+        command("fill -8 704 -1 -6 710 1 glass")
+        command("fill -7 704 0 -7 710 0 air")
         assert call("block", 0, 703 - frame, 0)["block"] == "minecraft:emerald_block"
         command("tp @s 0.5 1000 0.5", 20)
         assert settle(call)["player"]["origin_y"] == "896"
@@ -162,6 +336,8 @@ def check_edges(launch, settle, record, capture):
                 'Time:1,BlockState:{id:"minecraft:sand"},Tags:["Sand"]',
             ),
             ("experience_orb", "1.5 728 -1.5", 'Value:3s,Tags:["Orb"]'),
+            ("pig", "-6.5 706 0.5", 'Invulnerable:1b,PersistenceRequired:1b,Tags:["Pig"]'),
+            ("arrow", "2.5 717 -2.5", 'Tags:["Arrow"]'),
         ]:
             command(f"summon {kind} {pos} {{{data},Motion:[0d,0d,0d]}}", 1)
         released = locate("released")
@@ -178,7 +354,9 @@ def check_edges(launch, settle, record, capture):
         frame = int(settle(call)["player"]["origin_y"])
         call("wait", 56)
         landed = locate("landed", landed=True)
-        assert all(abs(y - 704) < 0.01 for y in landed.values()), landed
+        assert all(abs(y - 704) < 0.1 for y in landed.values()), landed
+        command("data get entity @e[tag=Arrow,limit=1] inGround")
+        assert call("chat-log", 1)["chat"][0].endswith("1b")
         assert call("block", -2, 704 - frame, 0)["block"] == "minecraft:sand"
         command("tp @s 0.5 704 0.5 -40 15", 8)
         command("gamemode survival", 20)
@@ -1339,6 +1517,10 @@ def run(args):
         return check_pillars(launch, settle, record, game)
     if args.mode == "release":
         return check_release(launch, settle, record, game)
+    if args.mode == "drop-travel":
+        return check_drop_travel(launch, settle, record, capture)
+    if args.mode == "vehicles":
+        return check_vehicles(launch, settle, record, capture)
     if args.mode == "edges":
         if args.seed != 671233:
             raise ValueError("The known gate foundation in edges requires seed 671233")
@@ -1640,6 +1822,8 @@ def main():
             "construction",
             "release",
             "edges",
+            "vehicles",
+            "drop-travel",
             "lodestone",
             "carry",
             "capacity",

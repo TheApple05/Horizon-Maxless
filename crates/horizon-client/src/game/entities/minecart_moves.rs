@@ -48,6 +48,11 @@ impl Game<'_> {
             c.stuck = Vec3::ZERO;
             c.velocity = Vec3::ZERO;
         }
+        // The last resident slab can hold a cart until its downward path
+        // is loaded. This limit must not register as a landing or a blast.
+        if let Some(window) = horizon_client::entities::VerticalWindow::of(&self.world) {
+            delta = window.clip(c.bounds(), delta);
+        }
         let scene = SceneCollisions {
             world: &self.world,
             binding: self.collision,

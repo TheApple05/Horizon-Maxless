@@ -60,6 +60,56 @@ mod tests {
         assert!(below_world(-64.5, 0));
     }
 
+    #[test]
+    #[ignore = "daily"]
+    fn maxless_vehicle_motion_resumes_after_the_window_moves() {
+        use horizon_client::chunk::Chunk;
+        use horizon_core::position::ChunkPos;
+
+        crate::game::native_entity_refs::tests::with_game(|g| {
+            g.world.vertical_window = true;
+            g.build_registries();
+            g.set_allow_commands(true);
+            g.world
+                .chunks
+                .insert((0, 0), std::sync::Arc::new(Chunk::empty(0, 0)));
+            g.block_ticks.add_empty_chunk(ChunkPos::new(0, 0)).unwrap();
+            assert!(g.run_command("forceload add 0 0"));
+            let edge = g.world.shape.min_y;
+            for (kind, x) in [("oak_boat", 2), ("minecart", 8)] {
+                let cmd = format!(
+                    "summon {kind} {x}.5 {} 2.5 {{Motion:[0d,-1.5d,0d]}}",
+                    edge + 1
+                );
+                assert!(g.run_command(&cmd), "{cmd}");
+            }
+            g.sync_tick_chunks();
+            g.tick_boats();
+            g.tick_carts();
+            let speeds = (g.boats[0].velocity.y, g.carts[0].velocity.y);
+            assert!(speeds.0 < 0.0 && speeds.1 < 0.0);
+            for _ in 0..10 {
+                g.tick_boats();
+                g.tick_carts();
+            }
+            let floor = f64::from(edge);
+            assert_eq!(g.boats[0].position.y, floor);
+            assert_eq!(g.carts[0].position.y, floor);
+            assert_eq!((g.boats[0].velocity.y, g.carts[0].velocity.y), speeds);
+            assert!(!g.boats[0].on_ground && !g.carts[0].on_ground);
+
+            // Reproject both bodies into the next slice below. The full
+            // on-disk transfer with two loaded vehicles is exercised in --mode vehicles.
+            let shift = f64::from(horizon_client::maxless::STRIDE);
+            g.boats.update(0, |b| b.position.y += shift);
+            g.carts.update(0, |c| c.position.y += shift);
+            g.tick_boats();
+            g.tick_carts();
+            assert!(g.boats[0].position.y < floor + shift);
+            assert!(g.carts[0].position.y < floor + shift);
+        });
+    }
+
     /// A tick discards vehicles below each dimension's own floor, even when
     /// its chunk storage extends lower, and spills the container's contents.
     /// Vehicles on the line or above it survive this tick.

@@ -514,7 +514,10 @@ impl Game<'_> {
             horizon_world::entity_move::MoverType::SelfMovement,
             movement,
         );
-        let movement = gate.delta();
+        let mut movement = gate.delta();
+        if let Some(window) = horizon_client::entities::VerticalWindow::of(&self.world) {
+            movement = window.clip(self.client_boat_bounds(&b), movement);
+        }
         if !gate.skipped()
             && let Ok(moved) = horizon_client::move_gate::entities_resolve(
                 &mut gate,
@@ -687,6 +690,19 @@ impl Game<'_> {
                         });
                     }
                     self.boat_server_passes(id, &driven, &ticking, &round);
+                    break 'boat;
+                }
+                let boat = &self.boats[i];
+                if horizon_client::entities::VerticalWindow::of(&self.world)
+                    .is_some_and(|window| window.paused(boat.bounds(), boat.velocity.y))
+                {
+                    if boat.previous != p {
+                        self.boats.update(i, |b| {
+                            b.previous = p;
+                            b.previous_pitch = b.pitch;
+                            b.previous_yaw = b.yaw;
+                        });
+                    }
                     break 'boat;
                 }
                 let kind = if round.listening() {

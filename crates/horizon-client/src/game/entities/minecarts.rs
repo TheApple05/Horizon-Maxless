@@ -1725,6 +1725,21 @@ impl Game<'_> {
             if Some(id) == self.riding || ridden.contains(&id) || !ticking(bx, bz) {
                 continue;
             }
+            let cart = &self.carts[i];
+            if horizon_client::entities::VerticalWindow::of(&self.world)
+                .is_some_and(|window| window.paused(cart.bounds(), cart.velocity.y))
+            {
+                // Preserve the moving cart's cargo and vertical momentum. A
+                // mounted player has a separate turn and travels with it.
+                if cart.previous != p {
+                    self.carts.update(i, |c| {
+                        c.previous = p;
+                        c.previous_pitch = c.pitch;
+                        c.previous_yaw = c.yaw;
+                    });
+                }
+                continue;
+            }
             let kind = self.carts[i].kind.id();
             horizon_threads::work::set_chunk(bx >> 4, bz >> 4);
             horizon_threads::work::set_entity(horizon_threads::work::entity_id(kind));
