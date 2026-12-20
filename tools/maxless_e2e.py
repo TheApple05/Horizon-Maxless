@@ -643,6 +643,37 @@ def check_carry(launch, settle, capture, record, game, capacity):
                 assert rejected["origin_y"] == destination
                 assert rejected["global_y"] == after["global_y"]
                 record("guarded", direction=label, old_layer_preserved=True)
+                # Direct commands and natural movement take different paths.
+                # Hold an outward key past the preferred band and the actual
+                # end of the encodable interval, then turn back and save.
+                edge = 34 if sign else 221
+                delta = edge - float(after["position"][1])
+                call("command", f"tp @s ~ ~{delta:.5f} ~")
+                call("wait", 16)
+                assert settle(call)["player"]["origin_y"] == destination
+                call("scroll-at", 100, 100, 36)
+                call("key", button, "down")
+                try:
+                    call("wait", 196)
+                finally:
+                    call("key", button, "up")
+                call("wait", 32)
+                boundary = settle(call)["player"]
+                at = boundary["position"][1]
+                assert boundary["origin_y"] == destination
+                assert (-192 <= at < -155) if sign else (410 < at < 448)
+                away = "space" if sign else "shift"
+                call("key", away, "down")
+                try:
+                    call("wait", 12)
+                finally:
+                    call("key", away, "up")
+                call("wait", 30)
+                after = settle(call)["player"]
+                assert after["origin_y"] == destination
+                local = Decimal(after["global_y"]) - Decimal(destination)
+                assert (float(local) > at + 4) if sign else (float(local) < at - 4)
+                record("outward-and-back", direction=label, edge=at, returned=str(local))
             call("save")
         # No edits between this point and restart. Compare every global digit.
         with launch(label + "-reload") as (call, _, _sample):
@@ -658,6 +689,22 @@ def check_carry(launch, settle, capture, record, game, capacity):
                 local_y=str(local),
                 restored=True,
             )
+            if capacity:
+                # Continue moving inward until we enter the previous writer.
+                next_y = 221 if sign else 34
+                delta = next_y - float(reloaded["position"][1])
+                call("command", f"tp @s ~ ~{delta:.5f} ~")
+                call("wait", 15)
+                call("key", away, "down")
+                try:
+                    call("wait", 28)
+                finally:
+                    call("key", away, "up")
+                call("wait", 42)
+                returned = settle(call)["player"]
+                assert returned["origin_y"] == start
+                assert call("block", 0, int(y) - 1, 0)["block"] == "minecraft:" + marker
+                record("left-limit", direction=label, marker=marker, prior_origin=True)
 
 
 def check_facing(launch, settle, record):

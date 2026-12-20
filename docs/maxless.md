@@ -88,7 +88,7 @@ A block belongs to five possible windows. Sort players by absolute Y. Two consec
 
 For a player let T be the largest aligned origin that contains their block. Candidate k is T − 128k. For consecutive players let the increase in T be 128g. A predecessor j and current candidate k are compatible exactly when g + j − k is zero or at least five. The first case has at most one predecessor. The second is a suffix of the previous choices, so storing one suffix minimum for each choice yields linear work per row. The two passes cost O(n × k) operations after sorting n players with k choices each. Big integer operations also depend on address width. The [independent complete-cover tests](../crates/horizon-client/src/maxless/placement.rs) compare this recurrence with a direct search on six-player fixtures.
 
-For the five-slab layout the following bounds are sharp. A margin counts whole blocks between the foot block and the nearer edge. An optimum in the table is the guaranteed maximum minimum before applying the 224-block movement cap.
+Away from storage endpoints, where all five candidate origins are writable, the following bounds are sharp. A margin counts whole blocks between the foot block and the nearer edge. An optimum in the table is the guaranteed maximum minimum before applying the 224-block movement cap.
 
 | Players | Margin guaranteed in the worst arrangement | Example Y values attaining the bound |
 | ---: | ---: | --- |
@@ -148,6 +148,10 @@ There is a finite per-message allocation budget. The largest Maxless payload is 
 
 Let H = 2³²⁷¹⁹. Signed addresses range from −H through H−1. For an aligned origin O to contain the entire active interval, O−192 must be at least −H and O+447 must be less than H. The first and last eligible origins are −H+256 and H−512. The [capacity test](../tools/maxless_e2e.py) initializes a closed test save one stride inward from each, then uses real movement, marker blocks and a restart.
 
+For a valid frame request the server discards any candidate whose whole span would exceed the encoding budget **before** optimizing margins. A projected center may be outside while the requested block still fits the last available interval. In that case the final aligned frame remains usable. During keyboard travel across the format's endpoint, the game corrects the position back inside the writable interval. A teleport beyond it fails. Returning inward uses the usual movement thresholds.
+
+There is always a legal assignment for an in-range player list on Windows x64. The complete address interval covered by writable frames has 2³²⁷¹³−1 slabs, each 128 blocks high. Even a list of 2⁶⁴−1 players marks at most that many distinct slabs. If every unoccupied run had at most seven slabs, the total could be at most n + 7(n+1) for n players, far smaller than the available interval. Pick a gap of at least eight empty slabs. Tile from the bottom on the left of the gap and from the top on the right. Each last occupied tile can extend by at most four slabs into the gap, so the two sets do not overlap. This proves existence of a cover, not a positive minimum margin at the endpoints.
+
 To put this in scale, consider an ordinary start, absolute teleports with at most 4,096 whole digits and movement steps that change altitude by less than 10¹⁶ blocks each. This bound on a step covers the relative command parser's 2⁵³ local arithmetic limit and ordinary flight. Even after 10⁹⁸³³ such steps, the triangle inequality bounds the distance from zero by 10⁴⁰⁹⁶ + 10⁹⁸⁴⁹. This is less than half of H. The argument assumes no injected coordinates, edited files or external modification of the player. It explains the practical range while keeping the finite encoding limit explicit.
 
 SQLite has its own [limits on row size and database capacity](https://www.sqlite.org/limits.html). A disk may run out of space much earlier. The world can only remember a finite number of player edits on any physical device.
@@ -179,7 +183,7 @@ Use a new output directory for each additional scenario.
 | --- | --- | --- |
 | [Singleplayer](../tools/maxless_e2e.py) | `--mode construction` | Two 2,048-block shafts at opposite extremes, including a complete excavated slab after a restart |
 | Singleplayer | `--mode carry` | Synthetic starting origin one stride inside the 8,192-digit text boundary, then keyboard travel, marker reads and real restarts at both signs |
-| Singleplayer | `--mode capacity` | Enter the last encodable frame in each direction, reject an out-of-range jump and verify both markers after reloading |
+| Singleplayer | `--mode capacity` | Enter the last encodable frame in each direction, reject an out-of-range jump, keep flying outward, reverse, reload and return to the preceding frame |
 | Singleplayer | `--mode pillars` | Hold jump and use to build a sixteen-block pillar in Survival near each of ±2²⁰⁷, then verify every block after reloading |
 | Singleplayer | `--mode facing` | Facing a distant point and a point one block away at huge altitudes |
 | Singleplayer | `--mode lodestone` | Hand binding, storage and reloading in a barrel, and an unrelated decoy stone |

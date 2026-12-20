@@ -41,6 +41,7 @@ struct Player {
     /// Largest possible origin. Choice k subtracts k strides from it.
     top: BigInt,
     first: i32,
+    admitted: [bool; SLABS],
     gap: usize,
     preferred: Option<i32>,
 }
@@ -110,11 +111,22 @@ impl Plan {
 /// fixed, every remaining cost is additive, so the second pass can find the
 /// cheapest complete assignment without sacrificing anyone's minimum.
 pub fn arrange(positions: &[(BigInt, BigInt)]) -> Plan {
+    search(positions, false).expect("a tiling covers the integer line")
+}
+
+/// A server can place players only in windows it can save. Restrict both
+/// passes before ranking candidates, so a non-writable but otherwise better
+/// choice cannot take precedence over the current legal placement.
+pub fn arrange_writable(positions: &[(BigInt, BigInt)]) -> Option<Plan> {
+    search(positions, true)
+}
+
+fn search(positions: &[(BigInt, BigInt)], writable: bool) -> Option<Plan> {
     if positions.is_empty() {
-        return Plan {
+        return Some(Plan {
             origins: Vec::new(),
             minimum: 0,
-        };
+        });
     }
     let mut order: Vec<_> = (0..positions.len()).collect();
     order.sort_unstable_by(|&a, &b| positions[a].0.cmp(&positions[b].0).then(a.cmp(&b)));
@@ -130,7 +142,16 @@ pub fn arrange(positions: &[(BigInt, BigInt)]) -> Plan {
             usize::try_from((&top - &prev.top) >> bits).unwrap_or(2 * SLABS)
         });
         let preferred = i32::try_from(&top - preference).ok();
+        let admitted = if writable && let Some((low, high)) = super::storage_edges(&top) {
+            std::array::from_fn(|k| {
+                let candidate = &top - k as i32 * STRIDE;
+                *low <= candidate && candidate <= *high
+            })
+        } else {
+            [true; SLABS]
+        };
         let player = Player {
+            admitted,
             index,
             top,
             first,
@@ -141,16 +162,13 @@ pub fn arrange(positions: &[(BigInt, BigInt)]) -> Plan {
             margins.as_ref(),
             gap,
             Reverse(TARGET),
-            |Reverse(prior), k, _| Some(Reverse(prior.min(depth(player.local(k))))),
+            |Reverse(prior), k, _| {
+                player.admitted[k].then(|| Reverse(prior.min(depth(player.local(k)))))
+            },
         ));
         players.push(player);
     }
-    let (Reverse(minimum), _) = margins
-        .unwrap()
-        .into_iter()
-        .flatten()
-        .min()
-        .expect("a tiling covers the integer line");
+    let (Reverse(minimum), _) = margins?.into_iter().flatten().min()?;
     let mut path = None;
     let mut predecessors: Vec<[u8; SLABS]> = Vec::with_capacity(players.len());
     for player in &players {
@@ -160,7 +178,7 @@ pub fn arrange(positions: &[(BigInt, BigInt)]) -> Plan {
             Cost::default(),
             |cost, k, new| {
                 let local = player.local(k);
-                (depth(local) >= minimum)
+                (player.admitted[k] && depth(local) >= minimum)
                     .then(|| cost.add(local, player.preferred != Some(k as i32 * STRIDE), new))
             },
         );
@@ -179,10 +197,10 @@ pub fn arrange(positions: &[(BigInt, BigInt)]) -> Plan {
         answer[player.index] = player.top - k as i32 * STRIDE;
         k = usize::from(row[k]);
     }
-    Plan {
+    Some(Plan {
         origins: answer,
         minimum,
-    }
+    })
 }
 
 #[cfg(test)]

@@ -44,6 +44,53 @@ fn packed_origin_admission_leaves_the_entire_active_column_representable() {
 }
 
 #[test]
+fn last_writable_windows_accept_the_whole_interval_and_allow_turning_back() {
+    let limit = BigInt::from(1_u8) << (8 * ADDRESS_BYTES - 1);
+    let (first, last) = (-&limit + 256_i32, &limit - 512_i32);
+    let mut frame = Window::new(Default::default()).unwrap();
+    for end in [&first, &last] {
+        frame.origin.clone_from(end);
+        for y in SHAPE.min_y..SHAPE.max_y() {
+            let absolute = end + y;
+            let (origin, local) = frame.locate(&absolute).unwrap();
+            check_frame(&origin).unwrap();
+            assert_eq!(&origin + local, absolute);
+            assert!(SHAPE.contains_y(local));
+            assert_eq!(frame.clamped_y(f64::from(y)), None);
+        }
+        let direction = if end == &first { -1 } else { 1 };
+        let outside = if direction < 0 { -193 } else { 448 };
+        assert!(frame.locate(&(end + outside)).is_err());
+        let staying = frame.clamped_y(f64::from(outside)).unwrap();
+        assert!(covers(staying));
+        let back = if direction < 0 { 224.5 } else { 31.5 };
+        let (other, pos) = frame.recenter(back).unwrap();
+        assert_eq!(other, end - direction * STRIDE);
+        assert_eq!(pos.fract(), 0.5);
+        frame.origin = other;
+        assert_eq!(frame.clamped_y(f64::from(outside)), None);
+    }
+
+    // At both ends an unconstrained optimizer would select origins
+    // outside the payload. A legal cover still exists, including a pair
+    // of players who must share the final positive window.
+    let points = [
+        (&last + 447, last.clone()),
+        (&first - 192, first.clone()),
+        (&last + 224, last.clone()),
+        (&first - 32, first.clone()),
+    ];
+    let plan = placement::arrange_writable(&points).unwrap();
+    assert_eq!(
+        plan.origins,
+        [&last, &first, &last, &first].map(Clone::clone)
+    );
+    for y in [&last + 448, &first - 193] {
+        assert!(placement::arrange_writable(&[(y, BigInt::ZERO)]).is_none());
+    }
+}
+
+#[test]
 fn clouds_and_cave_fog_ignore_the_choice_of_origin() {
     for base in [BigInt::from(0), BigInt::from(1) << 207usize] {
         for y in -64..448 {

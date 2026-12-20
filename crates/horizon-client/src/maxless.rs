@@ -86,14 +86,28 @@ pub fn decode_y(tag: &Tag) -> Result<BigInt> {
     }
 }
 
-/// Every address an active frame can commit must fit the save and both
-/// negotiated channels. Reject exhausted transport capacity before changing
-/// any writer, never after recording a position the decoder cannot restore.
+/// The first and last aligned origins whose *whole* window fits the
+/// signed storage and transport format. Ordinary positions are far enough
+/// from either end to skip constructing or comparing these integers.
+fn storage_edges(near: &BigInt) -> Option<&'static (BigInt, BigInt)> {
+    use std::sync::LazyLock;
+    const BITS: usize = ADDRESS_BYTES * 8 - 1;
+    if near.bits() < BITS as u64 {
+        return None;
+    }
+    static EDGES: LazyLock<(BigInt, BigInt)> = LazyLock::new(|| {
+        let limit = BigInt::from(1_u8) << BITS;
+        let shift = STRIDE.trailing_zeros() as usize;
+        let low = (-&limit - SHAPE.min_y + (STRIDE - 1)) >> shift;
+        let high = (&limit - SHAPE.max_y()) >> shift;
+        (low << shift, high << shift)
+    });
+    Some(&EDGES)
+}
+
 pub fn check_frame(origin: &BigInt) -> Result<()> {
-    if origin.bits() >= (ADDRESS_BYTES * 8 - 1) as u64
-        && [SHAPE.min_y, SHAPE.max_y() - 1]
-            .iter()
-            .any(|&y| (origin + y).to_signed_bytes_be().len() > ADDRESS_BYTES)
+    if let Some((low, high)) = storage_edges(origin)
+        && (origin < low || origin > high)
     {
         return Err("Maxless position exceeds the signed address payload budget".into());
     }
@@ -259,9 +273,20 @@ impl Window {
         if let Some(v @ 32..=223) = local.to_i32() {
             return Ok((self.origin.clone(), v));
         }
-        let origin: BigInt = ((y - 64i32) >> 7usize) << 7usize;
-        check_frame(&origin)?;
-        let local = (y - &origin).to_i32().expect("destination within one slab");
+        let mut origin: BigInt = ((y - 64i32) >> 7usize) << 7usize;
+        if let Some((low, high)) = storage_edges(&origin) {
+            // A preferred center can lie outside the format while a valid
+            // last window still covers this block. Never wrap the address.
+            if origin < *low {
+                origin.clone_from(low);
+            } else if origin > *high {
+                origin.clone_from(high);
+            }
+        }
+        let local = (y - &origin)
+            .to_i32()
+            .filter(|&v| SHAPE.contains_y(v))
+            .ok_or("Maxless position exceeds the signed address payload budget")?;
         Ok((origin, local))
     }
 
@@ -337,6 +362,19 @@ impl Window {
             && local >= f64::from(edge)
         {
             return Some(f64::from(edge) - 2.0);
+        }
+        // A custom starting save can be at the signed transport limit.
+        // Reject outward motion there like any other position correction,
+        // before a writer transfer. The player can always turn back.
+        if !covers(local)
+            && let Some((first, last)) = storage_edges(&self.origin)
+        {
+            if local < f64::from(SHAPE.min_y) {
+                let floor = f64::from((first - &self.origin).to_i32()?) + f64::from(SHAPE.min_y);
+                return (local < floor).then_some(floor);
+            }
+            let end = f64::from((last - &self.origin).to_i32()?) + f64::from(SHAPE.max_y());
+            return (local >= end).then_some(end - 2.0);
         }
         None
     }

@@ -475,7 +475,8 @@ impl Game<'_> {
                 ));
             }
         }
-        let plan = maxless::placement::arrange(&points);
+        let plan = maxless::placement::arrange_writable(&points)
+            .ok_or("No writable Maxless window covers the requested positions")?;
         // Keep only complete, already valid assignments. A new connection,
         // portal, clamp, respawn or teleport always gets a fresh placement.
         if occupants.len() == plan.origins.len()
