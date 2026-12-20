@@ -17,12 +17,16 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 
+#[path = "lan_ender_pearls/references.rs"]
+mod references;
+use references::Bindings;
+
 /// `ServerPlayer.saveEnderPearls`' list in the player's file.
 const PEARLS: &str = "ender_pearls";
 /// The level each saved pearl was in (`Level.RESOURCE_KEY_CODEC`).
 const DIMENSION: &str = "ender_pearl_dimension";
-/// The thrower's current window can differ from the pearl's. Save the
-/// pearl's own origin, even in the primary Overworld.
+/// The thrower's current window can differ from the pearl's. Save its
+/// own origin, or a compact reference to the block containing the pearl.
 const ORIGIN: &str = "MaxlessPearlOrigin";
 
 /// A pearl from a player's file that waits for its chunk to load: it joins its
@@ -39,7 +43,11 @@ pub(super) struct WaitingPearl {
 impl WaitingPearl {
     /// Back in the form of the player's file.
     fn into_saved(self) -> Tag {
-        saved_pearl(self.tag, self.dim, None)
+        if self.deferred() {
+            self.tag
+        } else {
+            saved_pearl(self.tag, self.dim, None)
+        }
     }
 
     /// If no window covers this altitude the pearl retains its on-disk
@@ -49,10 +57,10 @@ impl WaitingPearl {
     }
 }
 
-fn saved_pearl(mut tag: Tag, dim: Dim, origin: Option<&BigInt>) -> Tag {
+fn saved_pearl(mut tag: Tag, dim: Dim, origin: Option<Tag>) -> Tag {
     if let Tag::Compound(map) = &mut tag {
         if let Some(origin) = origin {
-            map.insert(ORIGIN.into(), maxless::encode_y(origin));
+            map.insert(ORIGIN.into(), origin);
         }
         let saved = if map.contains_key(&ORIGIN.into()) {
             Dim::Overworld
@@ -64,11 +72,19 @@ fn saved_pearl(mut tag: Tag, dim: Dim, origin: Option<&BigInt>) -> Tag {
     tag
 }
 
+// A fraction just below a face can round onto that face after translation.
+// Keep the signed block exact even when the new local fraction loses a bit.
+fn translated_y(local: f64, delta: i32) -> f64 {
+    let offset = f64::from(delta);
+    (local + offset).min((local.floor() + offset + 1.0).next_down())
+}
+
 /// Find the one active window containing the pearl. Keep the original tag
 /// on a miss and never convert a global altitude to floating point.
 fn project_pearl<'a>(
     tag: &mut Tag,
     windows: impl IntoIterator<Item = (Dim, &'a BigInt)>,
+    bindings: &Bindings,
 ) -> Option<Dim> {
     let source = maxless::decode_origin(tag.get(ORIGIN)?).ok()?;
     let Tag::List(pos) = tag.get_mut("Pos")? else {
@@ -79,13 +95,23 @@ fn project_pearl<'a>(
     };
     let local = f64::from_bits(*y);
     let (dim, origin, placed) = windows.into_iter().find_map(|(dim, origin)| {
-        let y = local + f64::from(i32::try_from(&source - origin).ok()?);
+        // A normal saved height can be waiting while the live player is
+        // millions of bits away. Avoid a full-width subtraction per pearl.
+        if source.bits().max(origin.bits()) > 32
+            && (source.sign() != origin.sign() || source.bits().abs_diff(origin.bits()) > 1)
+        {
+            return None;
+        }
+        let y = translated_y(local, i32::try_from(&source - origin).ok()?);
         horizon_client::maxless::covers(y).then_some((dim, origin, y))
     })?;
     *y = placed.to_bits();
     if let Tag::Compound(fields) = tag {
         fields.remove(&DIMENSION.into());
-        fields.insert(ORIGIN.into(), maxless::encode_y(origin));
+        let updated = bindings
+            .marker(dim, placed)
+            .unwrap_or_else(|| maxless::encode_y(origin));
+        fields.insert(ORIGIN.into(), updated);
     }
     Some(dim)
 }
@@ -102,6 +128,25 @@ fn store_pearls(guest: &mut Guest, saved: Vec<Tag>) {
         .get_or_insert_with(|| Tag::Compound(Default::default()));
     if let Tag::Compound(file) = file {
         file.insert(PEARLS.into(), Tag::List(saved));
+    }
+}
+
+fn referenced(tag: &Tag) -> bool {
+    matches!(tag.get(ORIGIN), Some(Tag::Compound(_)))
+}
+
+fn bind_thrower(tag: &mut Tag, owner: [i32; 4], maxless: bool) {
+    // A missing thrower comes from the player's file. A compact reference
+    // can only teleport its owning profile, even if a saved Owner went stale
+    // during an offline-to-account migration.
+    let bind = referenced(tag) || entity_nbt::owner_uuid(tag).is_none();
+    if let Tag::Compound(map) = tag {
+        if maxless {
+            map.remove(&ORIGIN.into());
+        }
+        if bind {
+            map.insert("Owner".into(), Tag::IntArray(owner.to_vec()));
+        }
     }
 }
 
@@ -261,6 +306,7 @@ impl Game<'_> {
             .map(|p| p.id)
             .collect();
         let mut saved = Vec::new();
+        let bindings = Bindings::new(self.maxless_frame(self.dim).map(|frame| (self.dim, frame)));
         for id in ids {
             let Some(i) = self.creatures.projectiles.iter().position(|p| p.id == id) else {
                 continue;
@@ -268,7 +314,11 @@ impl Game<'_> {
             let chunk = Self::chunk_of(self.creatures.projectiles[i].position);
             if let Some((_, mut tag)) = self.save_projectile(i, &HashSet::from([chunk])) {
                 super::persist::write_attachments(&mut tag, id, &self.entity_attachments);
-                let origin = self.maxless_frame(self.dim).map(|frame| &frame.origin);
+                let origin = self.maxless_frame(self.dim).map(|frame| {
+                    entity_nbt::position(&tag)
+                        .and_then(|pos| bindings.marker(self.dim, pos.y))
+                        .unwrap_or_else(|| maxless::encode_y(&frame.origin))
+                });
                 saved.push(saved_pearl(tag, self.dim, origin));
             }
             self.remove_projectile(id);
@@ -315,8 +365,9 @@ impl Game<'_> {
         let Some(Tag::List(pearls)) = pearls else {
             return;
         };
+        let mut bindings = self.pearl_bindings(pearls.iter());
         for pearl in pearls {
-            self.load_and_spawn_ender_pearl(owner, pearl);
+            self.load_and_spawn_ender_pearl(owner, pearl, &mut bindings);
         }
         self.mirror_waiting_maxless_pearls();
     }
@@ -324,10 +375,10 @@ impl Game<'_> {
     /// A sleeping window has no chunk to save its pearl. Keep an on-disk
     /// copy in the owner's autosaves for as long as the ticket is waiting.
     fn mirror_waiting_maxless_pearls(&mut self) {
-        if self.level.maxless.is_none() {
+        let Some(host) = &mut self.lan else { return };
+        if self.level.maxless.is_none() && !host.ender_pearls.iter().any(|w| referenced(&w.tag)) {
             return;
         }
-        let Some(host) = &mut self.lan else { return };
         let mut waiting: HashMap<_, Vec<_>> = HashMap::new();
         for pearl in &host.ender_pearls {
             if pearl.tag.get(ORIGIN).is_some() {
@@ -371,10 +422,44 @@ impl Game<'_> {
             .into_iter()
             .partition::<Vec<_>, _>(|w| w.tag.get(ORIGIN).is_some());
         host.ender_pearls = unchanged;
+        let mut bindings = self.pearl_bindings(shifted.iter().map(|w| &w.tag));
         for pearl in shifted {
-            self.load_and_spawn_ender_pearl(pearl.owner, pearl.into_saved());
+            self.load_and_spawn_ender_pearl(pearl.owner, pearl.into_saved(), &mut bindings);
         }
         self.mirror_waiting_maxless_pearls();
+    }
+
+    fn pearl_bindings<'a>(&self, mut tags: impl Iterator<Item = &'a Tag>) -> Bindings {
+        let Some(main) = &self.level.maxless else {
+            return Bindings::default();
+        };
+        if !tags.any(|tag| matches!(tag.get(ORIGIN), Some(Tag::Compound(_) | Tag::ByteArray(_)))) {
+            return Bindings::default();
+        }
+        Bindings::new(
+            std::iter::once((Dim::Overworld, main)).chain(
+                self.levels
+                    .maxless_windows
+                    .iter()
+                    .map(|(&dim, frame)| (dim, frame)),
+            ),
+        )
+    }
+
+    fn verify_pearl_prefix(&self, dim: Dim, key: &maxless::compact::Prefix, at: i32) -> bool {
+        let (Some(frame), Some(save)) = (self.maxless_frame(dim), self.save_in(dim)) else {
+            return false;
+        };
+        let Some(store) = save.maxless_store() else {
+            return false;
+        };
+        match store.return_block(key) {
+            Ok(block) => block == &frame.origin + at,
+            Err(error) => {
+                log::warn!("Horizon: keeping a Maxless pearl dormant: {error}");
+                false
+            }
+        }
     }
 
     /// `ServerPlayer.loadAndSpawnEnderPearl`: the pearl loads into the level its
@@ -382,7 +467,12 @@ impl Game<'_> {
     /// `addWithUUID`), and `placeEnderPearlTicket` puts an `ENDER_PEARL` ticket of
     /// radius 2 on its chunk, so the chunk loads and ticks wherever it is. A pearl
     /// whose chunk is not loaded yet waits for it ([`WaitingPearl`]).
-    fn load_and_spawn_ender_pearl(&mut self, owner: [i32; 4], mut tag: Tag) {
+    fn load_and_spawn_ender_pearl(
+        &mut self,
+        owner: [i32; 4],
+        mut tag: Tag,
+        bindings: &mut Bindings,
+    ) {
         // `read(ender_pearl_dimension)` empty: nothing loads, and nothing is said.
         let Some(Tag::String(id)) = tag.get(DIMENSION) else {
             return;
@@ -394,19 +484,41 @@ impl Game<'_> {
         } else {
             format!("minecraft:{id}")
         };
-        if id == Dim::Overworld.id()
-            && tag.get(ORIGIN).is_some()
-            && let Some(main) = &self.level.maxless
+        let compact = referenced(&tag);
+        if compact
+            || (id == Dim::Overworld.id()
+                && tag.get(ORIGIN).is_some()
+                && self.level.maxless.is_some())
         {
-            let windows = std::iter::once((Dim::Overworld, &main.origin)).chain(
-                self.levels
-                    .maxless_windows
+            let projected = if compact {
+                // A missing or foreign binding must not fall through to
+                // vanilla placement in the currently loaded Overworld.
+                if id == Dim::Overworld.id()
+                    && entity_nbt::kind(&tag).as_deref() == Some("minecraft:ender_pearl")
+                {
+                    bindings.project(&mut tag, |dim, key, at| {
+                        self.verify_pearl_prefix(dim, key, at)
+                    })
+                } else {
+                    None
+                }
+            } else {
+                let windows = self
+                    .level
+                    .maxless
                     .iter()
-                    .map(|(&dim, frame)| (dim, &frame.origin)),
-            );
+                    .map(|frame| (Dim::Overworld, &frame.origin))
+                    .chain(
+                        self.levels
+                            .maxless_windows
+                            .iter()
+                            .map(|(&dim, frame)| (dim, &frame.origin)),
+                    );
+                project_pearl(&mut tag, windows, bindings)
+            };
             // Secondary slots are private and absent from the network level
             // registry. Resolve them only via the active Maxless frames.
-            if let Some(dim) = project_pearl(&mut tag, windows) {
+            if let Some(dim) = projected {
                 self.place_ender_pearl(owner, dim, tag);
             } else if let Some(host) = &mut self.lan
                 && let Some(at) = entity_nbt::position(&tag)
@@ -508,7 +620,9 @@ impl Game<'_> {
         let Some(host) = self.lan.as_mut() else {
             return;
         };
-        if host.ender_pearls.is_empty() {
+        // Sleeping records have no ticket or current region. Only a window
+        // assignment can wake them, so don't repartition them every tick.
+        if host.ender_pearls.iter().all(WaitingPearl::deferred) {
             return;
         }
         let (dim, chunks) = (self.dim, &self.world.chunks);
@@ -518,11 +632,14 @@ impl Game<'_> {
                 w.dim == dim && !w.deferred() && chunks.contains_key(&w.chunk)
             });
         host.ender_pearls = waiting;
-        // A pearl whose chunk went to another game (its region split) waits there.
+        // A ticketed pearl whose chunk moved to another region waits there.
+        // A dormant one has no region until its actual altitude is active.
         let me = self.regions.link.as_ref().map_or(SERVER, |l| l.id);
         let (kept, moved) = std::mem::take(&mut host.ender_pearls)
             .into_iter()
-            .partition::<Vec<_>, _>(|w| self.regions.tasks.owner(w.dim, w.chunk) == me);
+            .partition::<Vec<_>, _>(|w| {
+                w.deferred() || self.regions.tasks.owner(w.dim, w.chunk) == me
+            });
         if let Some(host) = self.lan.as_mut() {
             host.ender_pearls = kept;
         }
@@ -549,12 +666,20 @@ impl Game<'_> {
             return;
         };
         let waiting = std::mem::take(&mut host.ender_pearls);
+        if waiting.is_empty() {
+            return;
+        }
+        let update = waiting.iter().any(|w| w.tag.get(ORIGIN).is_some());
+        let mut bindings = self.pearl_bindings(waiting.iter().map(|w| &w.tag));
         for pearl in waiting {
             if pearl.tag.get(ORIGIN).is_some() {
-                self.load_and_spawn_ender_pearl(pearl.owner, pearl.into_saved());
+                self.load_and_spawn_ender_pearl(pearl.owner, pearl.into_saved(), &mut bindings);
             } else {
                 self.place_ender_pearl(pearl.owner, pearl.dim, pearl.tag);
             }
+        }
+        if update {
+            self.mirror_waiting_maxless_pearls();
         }
     }
 
@@ -579,19 +704,7 @@ impl Game<'_> {
             log::warn!("Failed to spawn player ender pearl in level ({level}), skipping");
             return false;
         }
-        if self.level.maxless.is_some()
-            && let Tag::Compound(map) = &mut tag
-        {
-            map.remove(&ORIGIN.into());
-        }
-        // A saved pearl with no owner link (its file held none): the player whose file it came
-        // from is its thrower, so it teleports them when it lands, as `loadAndSpawnEnderPearl`'s
-        // pearl does for the player it is loaded for.
-        if entity_nbt::owner_uuid(&tag).is_none()
-            && let Tag::Compound(map) = &mut tag
-        {
-            map.insert("Owner".into(), Tag::IntArray(owner.to_vec()));
-        }
+        bind_thrower(&mut tag, owner, self.level.maxless.is_some());
         self.world.queue_entity_nbt(chunk, vec![tag]);
         self.spawn_loaded_entities();
         true
@@ -621,10 +734,225 @@ mod maxless_tests {
         }
     }
 
+    fn window(origin: BigInt) -> maxless::Window {
+        maxless::Window {
+            world_id: [19; 16],
+            origin,
+            spawn_origin: BigInt::ZERO,
+            settings: Default::default(),
+        }
+    }
+
+    fn at(bindings: &Bindings, y: f64) -> Tag {
+        let mut tag = pearl();
+        let Some(Tag::List(pos)) = tag.get_mut("Pos") else {
+            panic!()
+        };
+        pos[1] = Tag::Double(y.to_bits());
+        let marker = bindings.marker(slot(), y).unwrap();
+        saved_pearl(tag, slot(), Some(marker))
+    }
+
+    #[test]
+    fn maxless_pearl_stack_fits_one_player_file_at_the_signed_budget() {
+        use horizon_core::nbt::{Limits, NamedTag, read_named, write_named};
+        let high = BigInt::from(1u8) << (maxless::ADDRESS_BYTES * 8 - 2);
+        let frame = window(high);
+        let mut bindings = Bindings::new([(slot(), &frame)]);
+        let pearls = (0..32)
+            .map(|i| at(&bindings, f64::from(i) + 0.125))
+            .collect();
+        let file = NamedTag {
+            name: "".into(),
+            tag: Tag::compound([(PEARLS, Tag::List(pearls))]),
+        };
+        let bytes = write_named(&file, Limits::saved()).unwrap();
+        assert!(bytes.len() < 16 * 1024, "{} bytes", bytes.len());
+        let (mut decoded, _) = read_named(&bytes, Limits::saved()).unwrap();
+        let Some(Tag::List(tags)) = decoded.tag.get_mut(PEARLS) else {
+            panic!()
+        };
+        assert_eq!(tags.len(), 32);
+        let mut checks = 0;
+        for (i, tag) in tags.iter_mut().enumerate() {
+            let dim = bindings.project(tag, |dim, prefix, offset| {
+                checks += 1;
+                assert_eq!(dim, slot());
+                maxless::compact::Prefix::for_block(&(&frame.origin + offset)) == Some(*prefix)
+            });
+            assert_eq!(dim, Some(slot()));
+            assert_eq!(entity_nbt::position(tag).unwrap().y, i as f64 + 0.125);
+        }
+        assert_eq!(checks, 1, "one authoritative lookup for the whole interval");
+    }
+
+    #[test]
+    fn maxless_pearl_refs_cross_signed_intervals_and_reused_slots_exactly() {
+        let high = BigInt::from(1u8) << 40_000usize;
+        for origin in [high.clone(), -high] {
+            let original = window(origin);
+            let opposite = window(-&original.origin);
+            let next_interval = window(&original.origin + 65_536i32);
+            let mut source = Bindings::new([(slot(), &original)]);
+            let mut away = Bindings::new([(slot(), &opposite), (Dim::Overworld, &next_interval)]);
+            for y in [-192.0, -0.125, 0.125, 447.875] {
+                let mut tag = at(&source, y);
+                let before = tag.clone();
+                assert_eq!(
+                    away.project(&mut tag, |_, _, _| panic!("unrelated lookup")),
+                    None
+                );
+                assert_eq!(waiting(Dim::Overworld, &tag).into_saved(), before);
+
+                let delta = if y < 0.0 { -128i32 } else { 128 };
+                let rebased = window(&original.origin + delta);
+                let mut active = Bindings::new([(slot(), &opposite), (Dim::Overworld, &rebased)]);
+                assert_eq!(
+                    active.project(&mut tag, |dim, key, at| {
+                        assert_eq!(dim, Dim::Overworld);
+                        maxless::compact::Prefix::for_block(&(&rebased.origin + at)) == Some(*key)
+                    }),
+                    Some(Dim::Overworld)
+                );
+                assert_eq!(entity_nbt::position(&tag).unwrap().y, y - f64::from(delta));
+                assert_eq!(tag.get(ORIGIN), before.get(ORIGIN));
+                let ticket = waiting(Dim::Overworld, &tag);
+                assert!(!ticket.deferred());
+                tag = ticket.into_saved();
+                assert_eq!(source.project(&mut tag, |_, _, _| true), Some(slot()));
+                assert_eq!(waiting(slot(), &tag).into_saved(), before);
+            }
+        }
+    }
+
+    #[test]
+    fn maxless_pearl_missing_foreign_or_damaged_binding_stays_asleep() {
+        let mut frame = window(BigInt::from(1u8) << 40_000usize);
+        let mut active = Bindings::new([(slot(), &frame)]);
+        let original = at(&active, 72.125);
+        let mut no_writer = Bindings::default();
+        let mut tag = original.clone();
+        assert_eq!(no_writer.project(&mut tag, |_, _, _| unreachable!()), None);
+        assert_eq!(active.project(&mut tag, |_, _, _| false), None);
+        assert!(waiting(slot(), &tag).deferred());
+        assert_eq!(tag, original);
+        frame.world_id[0] ^= 1;
+        let mut foreign = Bindings::new([(slot(), &frame)]);
+        assert_eq!(foreign.project(&mut tag, |_, _, _| unreachable!()), None);
+        assert_eq!(tag, original);
+        frame.world_id[0] ^= 1;
+        let mut reopened = Bindings::new([(slot(), &frame)]);
+        let mut absent = original.clone();
+        *absent.get_mut(ORIGIN).unwrap() = Tag::Compound(Default::default());
+        assert_eq!(
+            reopened.project(&mut absent, |_, _, _| unreachable!()),
+            None
+        );
+        let mut moved = original.clone();
+        let Some(Tag::List(pos)) = moved.get_mut("Pos") else {
+            panic!()
+        };
+        pos[1] = Tag::Double(73.125_f64.to_bits());
+        assert_eq!(reopened.project(&mut moved, |_, _, _| unreachable!()), None);
+        for index in [0, 16, 48, 50] {
+            let mut damaged = original.clone();
+            let Some(Tag::ByteArray(bytes)) = damaged.get_mut(ORIGIN).unwrap().get_mut("BlockV1")
+            else {
+                panic!()
+            };
+            bytes[index] ^= 1;
+            let saved = damaged.clone();
+            assert_eq!(
+                reopened.project(&mut damaged, |_, _, _| unreachable!()),
+                None
+            );
+            assert_eq!(waiting(slot(), &damaged).into_saved(), saved);
+        }
+        assert_eq!(reopened.project(&mut tag, |_, _, _| true), Some(slot()));
+    }
+
+    #[test]
+    fn maxless_pearl_inline_threshold_and_sub_block_rounding_keep_the_right_block() {
+        use maxless::compact::{INLINE_BYTES, Prefix};
+        let boundary = BigInt::from(1u8) << (INLINE_BYTES * 8 - 1);
+        for origin in [boundary.clone(), -boundary] {
+            let frame = window(origin);
+            let mut bindings = Bindings::new([(slot(), &frame)]);
+            for y in [-192.0_f64, -0.125, 0.125, 447.875] {
+                let block = &frame.origin + y.floor() as i32;
+                assert_eq!(
+                    bindings.marker(slot(), y).is_some(),
+                    Prefix::for_block(&block).is_some()
+                );
+                if bindings.marker(slot(), y).is_some() {
+                    let mut saved = at(&bindings, y);
+                    assert_eq!(bindings.project(&mut saved, |_, _, _| true), Some(slot()));
+                    assert_eq!(entity_nbt::position(&saved).unwrap().y, y);
+                }
+            }
+        }
+
+        let frame = window(BigInt::from(1u8) << 40_000usize);
+        let mut before = Bindings::new([(slot(), &frame)]);
+        let mut tag = at(&before, -f64::EPSILON);
+        let lower = window(&frame.origin - 128i32);
+        let mut after = Bindings::new([(slot(), &lower)]);
+        assert_eq!(after.project(&mut tag, |_, _, _| true), Some(slot()));
+        assert_eq!(entity_nbt::position(&tag).unwrap().y.floor(), 127.0);
+        let mut ticket = waiting(slot(), &tag).into_saved();
+        assert_eq!(before.project(&mut ticket, |_, _, _| true), Some(slot()));
+        assert_eq!(entity_nbt::position(&ticket).unwrap().y.floor(), -1.0);
+    }
+
+    #[test]
+    fn maxless_pearl_reference_cannot_redirect_the_thrower_to_another_profile() {
+        let frame = window(BigInt::from(1u8) << 40_000usize);
+        let mut current = Bindings::new([(slot(), &frame)]);
+        let mut tag = at(&current, 72.125);
+        let owner = [11, 12, 13, 14];
+        let stale = [21, 22, 23, 24];
+        let Tag::Compound(map) = &mut tag else {
+            panic!()
+        };
+        map.insert("Owner".into(), Tag::IntArray(stale.to_vec()));
+        assert_eq!(current.project(&mut tag, |_, _, _| true), Some(slot()));
+        bind_thrower(&mut tag, owner, true);
+        assert_eq!(entity_nbt::owner_uuid(&tag), Some(owner));
+        assert!(tag.get(ORIGIN).is_none());
+        assert!(tag.get(DIMENSION).is_none());
+
+        let mut vanilla = pearl();
+        bind_thrower(&mut vanilla, stale, false);
+        bind_thrower(&mut vanilla, owner, false);
+        assert_eq!(entity_nbt::owner_uuid(&vanilla), Some(stale));
+    }
+
+    #[test]
+    fn maxless_pearl_old_binary_origin_converts_only_after_projection() {
+        let high = BigInt::from(1u8) << 40_000usize;
+        let frame = window(&high + 128i32);
+        let bindings = Bindings::new([(slot(), &frame)]);
+        let mut tag = saved_pearl(pearl(), slot(), Some(maxless::encode_y(&high)));
+        assert!(matches!(tag.get(ORIGIN), Some(Tag::ByteArray(_))));
+        let saved = tag.clone();
+        assert_eq!(
+            project_pearl(&mut tag, [(slot(), &BigInt::ZERO)], &bindings),
+            None
+        );
+        assert_eq!(tag, saved);
+        assert_eq!(
+            project_pearl(&mut tag, [(slot(), &frame.origin)], &bindings),
+            Some(slot())
+        );
+        assert!(referenced(&tag));
+        assert_eq!(entity_nbt::position(&tag).unwrap().y, -55.875);
+    }
+
     #[test]
     fn a_secondary_pearl_survives_a_reused_slot_and_pending_logouts() {
         let high = BigInt::from(1) << 330usize;
-        let mut file = saved_pearl(pearl(), slot(), Some(&high));
+        let bindings = Bindings::default();
+        let mut file = saved_pearl(pearl(), slot(), Some(maxless::encode_y(&high)));
         assert_eq!(
             file.get(DIMENSION),
             Some(&Tag::String("minecraft:overworld".into()))
@@ -633,7 +961,11 @@ mod maxless_tests {
         let far = -&high;
         let zero = BigInt::ZERO;
         assert_eq!(
-            project_pearl(&mut file, [(slot(), &far), (Dim::Overworld, &zero)]),
+            project_pearl(
+                &mut file,
+                [(slot(), &far), (Dim::Overworld, &zero)],
+                &bindings
+            ),
             None
         );
         let sleeping = waiting(Dim::Overworld, &file);
@@ -643,7 +975,11 @@ mod maxless_tests {
 
         let next = &high + 128;
         assert_eq!(
-            project_pearl(&mut file, [(Dim::Overworld, &zero), (slot(), &next)]),
+            project_pearl(
+                &mut file,
+                [(Dim::Overworld, &zero), (slot(), &next)],
+                &bindings
+            ),
             Some(slot())
         );
         assert_eq!(entity_nbt::position(&file).unwrap().y, -55.875);
@@ -651,7 +987,7 @@ mod maxless_tests {
         assert!(!ticketed.deferred());
         file = ticketed.into_saved();
         assert_eq!(
-            project_pearl(&mut file, [(Dim::Overworld, &high)]),
+            project_pearl(&mut file, [(Dim::Overworld, &high)], &bindings),
             Some(Dim::Overworld)
         );
         assert_eq!(waiting(Dim::Overworld, &file).into_saved(), original);
@@ -665,9 +1001,13 @@ mod maxless_tests {
         }
         let zero = BigInt::ZERO;
         let next = BigInt::from(640);
-        let mut file = saved_pearl(tag, Dim::Overworld, Some(&zero));
+        let mut file = saved_pearl(tag, Dim::Overworld, Some(maxless::encode_y(&zero)));
         assert_eq!(
-            project_pearl(&mut file, [(Dim::Overworld, &zero), (slot(), &next)]),
+            project_pearl(
+                &mut file,
+                [(Dim::Overworld, &zero), (slot(), &next)],
+                &Bindings::default()
+            ),
             Some(slot())
         );
         assert_eq!(entity_nbt::position(&file).unwrap().y, -192.0);
