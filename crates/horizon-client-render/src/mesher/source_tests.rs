@@ -5,23 +5,16 @@ use horizon_world::registry::BlockRegistry;
 use serde_json::json;
 use std::{collections::BTreeMap, path::PathBuf};
 
-pub(crate) struct Scratch(PathBuf);
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        std::fs::remove_dir_all(&self.0).unwrap();
-    }
-}
+pub(crate) type Scratch = tempfile::TempDir;
 
 pub(crate) fn fixture() -> (Scratch, Assets, RenderAssets, MeshTables, Biomes) {
-    let path = std::env::temp_dir().join(format!(
-        "terrain-source-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&path).unwrap();
+    // Parallel stream and lighting tests must never share a timestamped
+    // path. Reserve a new directory atomically for each fixture.
+    let scratch = tempfile::Builder::new()
+        .prefix("terrain-source-")
+        .tempdir()
+        .unwrap();
+    let path = scratch.path().to_path_buf();
     let write = |name: &str, value: serde_json::Value| {
         let file = path.join(name);
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
@@ -191,7 +184,7 @@ pub(crate) fn fixture() -> (Scratch, Assets, RenderAssets, MeshTables, Biomes) {
         path.clone(),
     ))
     .unwrap();
-    (Scratch(path), assets, render, tables, biomes)
+    (scratch, assets, render, tables, biomes)
 }
 
 #[test]
