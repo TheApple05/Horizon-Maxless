@@ -369,7 +369,10 @@ struct Kept {
     effects: Option<crate::effects::PlayerEffects>,
     game_mode: Option<GameMode>,
     position: Option<([f64; 3], [f64; 3], f32, f32, f32, bool, Option<[i32; 4]>)>,
+    maxless_origin: Option<crate::maxless::BigInt>,
+    maxless_nether_return: Option<crate::maxless::BigInt>,
     spawn: Option<(Option<[f64; 3]>, Option<(String, [i32; 3], f32, f32, bool)>)>,
+    maxless_respawn_origin: Option<crate::maxless::BigInt>,
     recipes: Option<crate::recipe_book::Settings>,
     /// The body's values: its fall goes with the position, its air and fire with the
     /// health.
@@ -378,6 +381,7 @@ struct Kept {
         Option<Tag>,
         super::waypoints::Icon,
         Option<(String, [i32; 3])>,
+        Option<crate::maxless::BigInt>,
         bool,
         Vec<String>,
         horizon_mod_runtime::attachments::Attachments,
@@ -428,7 +432,10 @@ impl Kept {
                 g.on_ground,
                 g.saved_vehicle,
             )),
+            maxless_origin: g.maxless_origin.clone(),
+            maxless_nether_return: g.maxless_nether_return.clone(),
             spawn: (!has("spawn_point")).then(|| (g.spawn, g.respawn_elsewhere.clone())),
+            maxless_respawn_origin: g.maxless_respawn_origin.clone(),
             recipes: (!has("recipe_book")).then(|| g.recipe_book.clone()),
             body: g.loaded_body,
             other: (!all).then(|| {
@@ -436,6 +443,7 @@ impl Kept {
                     g.saved.clone(),
                     g.waypoint_icon.clone(),
                     g.last_death.clone(),
+                    g.maxless_death_origin.clone(),
                     g.seen_credits,
                     g.post_effects.clone(),
                     horizon_mod_runtime::attachments::Attachments::clone(&g.attachments),
@@ -474,6 +482,8 @@ impl Kept {
             g.abilities = mode.abilities;
         }
         if let Some((position, previous, yaw, pitch, head, ground, vehicle)) = self.position {
+            g.maxless_origin = self.maxless_origin;
+            g.maxless_nether_return = self.maxless_nether_return;
             g.place(position); // loaded before `addEntity`: the tickets start there
             g.previous_position = previous;
             (g.yaw, g.pitch, g.head_yaw, g.on_ground) = (yaw, pitch, head, ground);
@@ -481,6 +491,7 @@ impl Kept {
             g.saved_vehicle = vehicle;
         }
         if let Some((spawn, elsewhere)) = self.spawn {
+            g.maxless_respawn_origin = self.maxless_respawn_origin;
             (g.spawn, g.respawn_elsewhere) = (spawn, elsewhere);
         }
         if let Some(recipes) = self.recipes {
@@ -508,8 +519,9 @@ impl Kept {
             (Some(mine), None) => g.loaded_body = Some(mine),
             (None, _) => {}
         }
-        if let Some((saved, icon, death, credits, post, attachments)) = self.other {
+        if let Some((saved, icon, death, origin, credits, post, attachments)) = self.other {
             g.waypoint_icon = icon;
+            g.maxless_death_origin = origin;
             (g.saved, g.last_death, g.seen_credits, g.post_effects) = (saved, death, credits, post);
             g.attachments.replace_contents(attachments);
         }
@@ -671,6 +683,36 @@ fn playerdata_dimension(level: &Level) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selective_import_keeps_origins_with_their_own_coordinates() {
+        let (mut hub, _rx) = crate::lan::hub::tests::hub_with_a_guest();
+        hub.guests.update(0, |g| {
+            g.maxless_origin = Some(128.into());
+            g.maxless_respawn_origin = Some(256.into());
+            g.maxless_death_origin = Some(384.into());
+            g.maxless_nether_return = Some(523.into());
+            g.last_death = Some(("minecraft:overworld".into(), [1, 70, 2]));
+            let parts = ["inventory"];
+            let kept = Kept::of(g, &parts);
+            playerdata::apply(g, &Level::default(), &Default::default());
+            kept.restore(g, &parts);
+            assert_eq!(g.maxless_origin, Some(128.into()));
+            assert_eq!(g.maxless_respawn_origin, Some(256.into()));
+            assert_eq!(g.maxless_nether_return, Some(523.into()));
+            assert_eq!(g.maxless_death_origin, Some(384.into()));
+            assert_eq!(g.last_death.as_ref().unwrap().1, [1, 70, 2]);
+
+            let parts = ["position"];
+            let kept = Kept::of(g, &parts);
+            playerdata::apply(g, &Level::default(), &Default::default());
+            kept.restore(g, &parts);
+            assert!(g.maxless_origin.is_none());
+            assert!(g.maxless_nether_return.is_none());
+            assert_eq!(g.maxless_respawn_origin, Some(256.into()));
+            assert_eq!(g.maxless_death_origin, Some(384.into()));
+        });
+    }
 
     /// The raw check reads `Pos` with the same numeric codec the load does,
     /// and refuses what no player can have.

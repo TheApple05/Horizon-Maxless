@@ -397,6 +397,9 @@ pub fn apply(guest: &mut Guest, level: &Level, prototypes: &crate::item_data::It
     guest.seen_credits = level.seen_credits;
     guest.post_effects.clone_from(&level.post_effects);
     guest.last_death = level.last_death.clone();
+    guest
+        .maxless_death_origin
+        .clone_from(&level.maxless_death_origin);
     let extra = level.player_extra.as_ref();
     let short = |key: &str, default: i64| {
         extra
@@ -838,6 +841,9 @@ pub fn store(guest: &Guest, level: &mut Level, vehicle: Option<Tag>) {
     level.seen_credits = guest.seen_credits;
     level.post_effects.clone_from(&guest.post_effects);
     level.last_death = guest.last_death.clone();
+    level
+        .maxless_death_origin
+        .clone_from(&guest.maxless_death_origin);
     level.player_extra = guest.saved.clone();
     let extra = level
         .player_extra

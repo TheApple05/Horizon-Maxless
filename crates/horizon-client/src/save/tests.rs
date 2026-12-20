@@ -1,6 +1,65 @@
 use crate::mobs::spawner::SpawnDataExt;
 
 #[test]
+fn maxless_death_origin_round_trips_independently_of_player_and_spawn() {
+    use super::{Level, read_dat, text, write_dat};
+    use crate::maxless::{BigInt, DEATH_ORIGIN};
+
+    // Carrying one block past a 4096-digit destination is valid in a save.
+    let origin = -BigInt::from(10u8).pow(4096);
+    let player = Level {
+        maxless_player_origin: Some(BigInt::from(128)),
+        maxless_respawn_origin: Some(BigInt::from(256)),
+        maxless_death_origin: Some(origin.clone()),
+        last_death: Some(("maxless:frame/3".into(), [-12, 70, 54])),
+        ..Default::default()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("player.dat");
+    write_dat(&path, player.player_tag()).unwrap();
+    let tag = read_dat(&path).unwrap();
+    assert_eq!(text(tag.get(DEATH_ORIGIN)), Some(origin.to_string()));
+    let mut restored = Level::default();
+    restored.read_player(&tag);
+    assert_eq!(restored.maxless_death_origin, Some(origin));
+    assert_eq!(restored.maxless_player_origin, player.maxless_player_origin);
+    assert_eq!(
+        restored.maxless_respawn_origin,
+        player.maxless_respawn_origin
+    );
+    assert_eq!(
+        restored.last_death,
+        Some(("minecraft:overworld".into(), [-12, 70, 54]))
+    );
+
+    restored.player_extra = Some(tag);
+    restored.last_death = None;
+    let cleared = restored.player_tag();
+    assert!(cleared.get("LastDeathLocation").is_none());
+    assert!(cleared.get(DEATH_ORIGIN).is_none());
+}
+
+#[test]
+fn invalid_maxless_death_marker_does_not_discard_the_player() {
+    use super::{Level, Tag};
+    let mut player = Level::default();
+    player.read_player(&Tag::compound([
+        ("Health", Tag::Float(9.5f32.to_bits())),
+        (crate::maxless::DEATH_ORIGIN, Tag::String("127".into())),
+        (
+            "LastDeathLocation",
+            Tag::compound([
+                ("dimension", Tag::String("minecraft:overworld".into())),
+                ("pos", Tag::IntArray(vec![1, 2, 3])),
+            ]),
+        ),
+    ]));
+    assert_eq!(player.health, 9.5);
+    assert!(player.last_death.is_none());
+    assert!(player.maxless_death_origin.is_none());
+}
+
+#[test]
 fn maxless_nether_return_keeps_exact_unaligned_height_without_a_current_frame() {
     use super::Level;
     let y: crate::maxless::BigInt = -(crate::maxless::BigInt::from(1u8) << 207usize) - 25i32;

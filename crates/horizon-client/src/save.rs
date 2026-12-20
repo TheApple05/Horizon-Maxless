@@ -6538,6 +6538,9 @@ pub struct Level {
     /// The origin saved atomically alongside this player's local Pos.
     pub maxless_player_origin: Option<crate::maxless::BigInt>,
     pub maxless_respawn_origin: Option<crate::maxless::BigInt>,
+    /// Only paired with an Overworld LastDeathLocation. Its local block
+    /// may belong to a window other than the current player or spawn.
+    pub maxless_death_origin: Option<crate::maxless::BigInt>,
     pub maxless_nether_return: Option<crate::maxless::BigInt>,
     pub name: String,
     pub seed: i64,
@@ -7017,14 +7020,23 @@ impl Level {
                 .collect(),
             _ => Vec::new(),
         };
+        self.maxless_death_origin = None;
         self.last_death = p.get("LastDeathLocation").and_then(|d| {
             let Some(Tag::IntArray(pos)) = d.get("pos") else {
                 return None;
             };
-            Some((
-                text(d.get("dimension"))?,
-                [*pos.first()?, *pos.get(1)?, *pos.get(2)?],
-            ))
+            let pos = [*pos.first()?, *pos.get(1)?, *pos.get(2)?];
+            let mut dimension = text(d.get("dimension"))?;
+            if let Some(value) = p.get(crate::maxless::DEATH_ORIGIN)
+                && (dimension == "minecraft:overworld" || crate::maxless::slot_name(&dimension))
+            {
+                // An invalid optional marker loses the compass target only.
+                // The player's inventory and position remain recoverable.
+                let origin = crate::maxless::read_origin(&text(Some(value))?).ok()?;
+                self.maxless_death_origin = Some(origin);
+                dimension = "minecraft:overworld".to_owned();
+            }
+            Some((dimension, pos))
         });
         if let Some(mode) = n("playerGameType") {
             self.creative = mode == 1;
@@ -7136,6 +7148,7 @@ impl Level {
                 "respawn",
                 "recipeBook",
                 "LastDeathLocation",
+                crate::maxless::DEATH_ORIGIN,
                 "previousPlayerGameType",
                 "sleeping_pos",
             ] {
@@ -7368,6 +7381,14 @@ impl Level {
             Tag::List(self.post_effects.iter().map(|e| string(e)).collect()),
         ));
         if let Some((dimension, pos)) = &self.last_death {
+            let dimension = if let Some(origin) = &self.maxless_death_origin
+                && (dimension == "minecraft:overworld" || crate::maxless::slot_name(dimension))
+            {
+                entries.push((crate::maxless::DEATH_ORIGIN, string(&origin.to_string())));
+                "minecraft:overworld"
+            } else {
+                dimension.as_str()
+            };
             entries.push((
                 "LastDeathLocation",
                 Tag::compound([

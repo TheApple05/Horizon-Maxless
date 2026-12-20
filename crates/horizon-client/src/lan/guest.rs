@@ -804,6 +804,8 @@ pub struct Guest {
     pub maxless_origin: Option<crate::maxless::BigInt>,
     /// Paired with the player's bed or forced respawn point, not current Pos.
     pub maxless_respawn_origin: Option<crate::maxless::BigInt>,
+    /// Origin of the last death block, independent of the next respawn.
+    pub maxless_death_origin: Option<crate::maxless::BigInt>,
     /// Absolute block height of the Overworld side of this player's last
     /// Nether trip. Two players may share a Nether portal at different heights.
     pub maxless_nether_return: Option<crate::maxless::BigInt>,
@@ -850,6 +852,15 @@ pub struct Guest {
 }
 
 impl Guest {
+    /// LastDeathLocation in the same frame as the receiving player.
+    pub fn projected_last_death(&self) -> Option<(String, [i32; 3])> {
+        crate::maxless::projected_death(
+            self.last_death.as_ref(),
+            self.maxless_death_origin.as_ref(),
+            self.maxless_origin.as_ref(),
+        )
+    }
+
     /// Mark the change of owner on the same log timeline as movement corrections and deaths.
     pub fn trace_handoff(&self, reason: &str) {
         if trace_movement() {
@@ -1281,6 +1292,7 @@ impl Guest {
             dimension: "minecraft:overworld".into(),
             maxless_origin: None,
             maxless_respawn_origin: None,
+            maxless_death_origin: None,
             maxless_nether_return: None,
             menu: None,
             next_window: 0,

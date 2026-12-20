@@ -359,6 +359,28 @@ mod tests {
     }
 
     #[test]
+    fn recovery_compass_only_receives_a_reachable_death_block() {
+        let (mut hub, _rx) = hub_with_a_guest();
+        let high = BigInt::from(1) << 500usize;
+        hub.guests.update(0, |g| {
+            g.maxless_origin = Some(&high + 128);
+            g.maxless_death_origin = Some(high.clone());
+            g.last_death = Some(("minecraft:overworld".into(), [-3, 100, 5]));
+        });
+        let info = hub.spawn_info_in(0, "maxless:frame/1", 0, 63);
+        let death = info.last_death.unwrap();
+        assert_eq!(death.dimension, "minecraft:overworld");
+        assert_eq!(death.pos, [-3, -28, 5]);
+        hub.guests.update(0, |g| g.maxless_origin = Some(-&high));
+        assert!(hub.spawn_info(0, 0, 63).last_death.is_none());
+        hub.guests.update(0, |g| g.maxless_origin = Some(high));
+        assert_eq!(
+            hub.spawn_info(0, 0, 63).last_death.unwrap().pos,
+            [-3, 100, 5]
+        );
+    }
+
+    #[test]
     fn origin_parser_requires_canonical_aligned_bounded_decimal() {
         assert_eq!(
             decode(b"\x00-128"),

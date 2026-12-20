@@ -36,6 +36,17 @@ impl Game<'_> {
             {
                 return Err("Maxless origin changed without a teleport".into());
             }
+            // SpawnInfo supplied this local block before announcing the
+            // origin. Repeated joins must not re-anchor it after a shift.
+            if self.level.maxless_death_origin.is_none()
+                && self
+                    .level
+                    .last_death
+                    .as_ref()
+                    .is_some_and(|(dimension, _)| dimension == "minecraft:overworld")
+            {
+                self.level.maxless_death_origin = Some(origin.clone());
+            }
             remote.maxless_origin = Some(origin);
             self.streaming.use_server_lighting();
             self.sync_maxless_command_y();

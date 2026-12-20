@@ -225,6 +225,14 @@ impl Game<'_> {
             .last_death
             .as_ref()
             .map(|d| (d.dimension.clone(), d.pos));
+        // A same-level respawn can retain its window. Otherwise the next
+        // Maxless Join marker anchors this packet's local block.
+        self.level.maxless_death_origin = self
+            .level
+            .last_death
+            .as_ref()
+            .filter(|(dimension, _)| dimension == "minecraft:overworld")
+            .and_then(|_| self.remote.as_ref()?.maxless_origin.clone());
         if !same {
             // A new ClientLevel: Minecraft.setLevel stops every sound.
             self.stop_sounds_for_new_level();
