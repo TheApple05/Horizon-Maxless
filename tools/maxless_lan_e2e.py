@@ -20,7 +20,7 @@ import sys
 import tempfile
 import time
 from contextlib import contextmanager
-from decimal import Decimal
+from decimal import Decimal, getcontext
 from pathlib import Path
 
 NAMES = ("MaxlessHost", "MaxlessPeer")
@@ -597,6 +597,42 @@ def restored(pair, targets, blocks):
         game.capture("reopened")
 
 
+def command_travel(pair):
+    """Begin separated after restart. Visit another player by name, then teleport both users in one turn."""
+    host, peer = pair
+
+    def same_destination(y):
+        def both(rows):
+            return all(
+                ready(row)
+                and abs(Decimal(row["global_y"]) - Decimal(y)) < EPS
+                and abs(row["position"][0] - 0.5) < 0.001
+                and abs(row["position"][2] - 0.5) < 0.001
+                for row in rows
+            )
+
+        rows = wait_for(
+            "same destination", lambda: [game.snapshot() for game in pair], both, host.args.timeout
+        )
+        host.report.record("shared-destination", states=rows)
+        peer.command("tp @s ~3 ~ ~")
+        positions(pair, "adjacent-after-teleport", (y, y))
+        tracking(pair, True)
+
+    peer.command(f"tp @s {host.name}")
+    same_destination(FAR[0])
+    markers(pair, [DISTANT_BLOCKS[0]] * 2)
+
+    y = (1 << 207) + 232
+    host.command(f"tp @a 0.5 {y}.125 0.5")
+    same_destination(f"{y}.125")
+    peer.write(y, "amethyst_block")
+    markers(pair, [(y, "amethyst_block")] * 2)
+    travel(pair, FAR, "commands-return")
+    markers(pair, DISTANT_BLOCKS)
+    tracking(pair, False)
+
+
 def exercise(report):
     chosen = report.args.scenario
     with connected(report, "first") as pair:
@@ -643,7 +679,9 @@ def exercise(report):
         report.record("saved", targets=targets)
     with connected(report, "restart") as pair:
         stage = "restart-split" if split else "restart-nearby"
-        report.stage(stage, pair, lambda: restored(pair, targets, blocks))
+        recovered = report.stage(stage, pair, lambda: restored(pair, targets, blocks))
+        if recovered and split and report.args.command_travel:
+            report.stage("command-travel", pair, lambda: command_travel(pair))
 
 
 def main():
@@ -664,7 +702,13 @@ def main():
     parser.add_argument("--timeout", type=int, default=60, help="seconds per observation")
     parser.add_argument("--startup-timeout", type=int, default=480)
     parser.add_argument("--no-screenshots", action="store_true")
+    parser.add_argument(
+        "--command-travel",
+        action="store_true",
+        help="also check player-name and multi-player teleports after restart",
+    )
     args = parser.parse_args()
+    getcontext().prec = 128
     if min(args.timeout, args.startup_timeout) < 1 or args.distance < 2:
         parser.error("timeouts must be positive and render distance must be at least two")
     args.out = args.out.resolve()

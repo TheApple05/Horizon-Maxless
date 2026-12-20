@@ -2,6 +2,7 @@
 """Exercise an actual game binary in an isolated home via Horizon's control interface."""
 
 import argparse
+import itertools
 import json
 import os
 import shutil
@@ -13,6 +14,116 @@ from decimal import Decimal
 from pathlib import Path
 
 
+def check_motion(call, sample, capture, record):
+    """Measure natural falling and a controlled flight under a changing origin."""
+
+    def command(text):
+        call("command", text)
+
+    command("gamemode spectator")
+    command("tp @s 0.5 90 0.5")
+    call("wait", 18)
+    command("fill -7 82 -7 7 82 7 smooth_stone")
+    command("tp @s 0.5 520.5 0.5")
+    call("wait", 35)
+    command("effect give @s minecraft:resistance 180 9 true")
+    call("wait", 4)
+    command("gamemode survival")
+    fall = sample("fall", 206)
+    shifts = [
+        row["origin"]
+        for i, row in enumerate(fall)
+        if not i or row["origin"] != fall[i - 1]["origin"]
+    ]
+    # Gravity accelerates the falling player towards terminal velocity. A second
+    # absolute teleport at each transition used to set their velocity to zero.
+    resets = [
+        (a, b)
+        for a, b in itertools.pairwise(fall)
+        if not b["ground"] and b["y"] > 83.5 and b["vy"] > a["vy"] + 0.10
+    ]
+    landed = fall[-1]
+    record(
+        "drop",
+        origins=shifts,
+        peak_downward=min(p["vy"] for p in fall),
+        resets=resets,
+        landed=landed,
+    )
+    capture(call, "after-drop")
+    assert shifts == [384, 256, 128, 0], shifts
+    assert not resets, resets
+    assert landed["ground"] and landed["y"] == 83 and landed["hp"] == 20, landed
+
+    # Use real interactions to equip and board the mount. It must still be
+    # steerable after the server recreates its entity with a different ID.
+    command("gamemode spectator")
+    command("tp @s 0.5 100 0.5 0 0")
+    call("wait", 25)
+    command("fill -7 214 -7 7 214 7 smooth_stone")
+    command("tp @s 0.5 215 0.5 0 0")
+    call("wait", 12)
+    command("gamemode survival")
+    call("wait", 4)
+    command("item replace entity @s weapon.mainhand with minecraft:white_harness")
+    command(
+        'summon minecraft:happy_ghast 0.5 215 3.2 {Tags:["MaxlessRide"],PersistenceRequired:1b}'
+    )
+    call("wait", 3)
+
+    def mounts():
+        return [
+            m
+            for m in call("mobs", 28)["near"]
+            if m["kind"].endswith("happy_ghast") and m["health"] > 0
+        ]
+
+    found = mounts()
+    assert len(found) == 1, found
+    for item in ("white_harness", "air"):
+        command(f"item replace entity @s weapon.mainhand with minecraft:{item}")
+        call("wait", 2)
+        mob = mounts()[0]
+        x, y, z = mob["pos"]
+        if abs(x - 0.5) > 0.48 or abs(z - 3.2) > 0.48:
+            command(f"tp @s {x:.2f} 215 {z - 2.7:.2f} 0 0")
+            call("wait", 1)
+        call("look-at", x, y + 2, z)
+        call("mouse", "right", "click")
+        call("wait", 5)
+    call("wait", 10)
+    assert call("status").get("riding") == found[0]["id"], "Failed to board the test mount"
+    call("look", 0, -10)
+    call("wait", 4)
+    capture(call, "mounted-before")
+    call("key", "space", "down")
+    try:
+        ride = sample("mounted", 95)
+    finally:
+        call("key", "space", "up")
+    call("wait", 8)
+    capture(call, "mounted-after")
+    final = call("status")
+    remaining = mounts()
+    record(
+        "mounted-flight",
+        initial=ride[0],
+        final=ride[-1],
+        instances=len(remaining),
+        unmounted_samples=sum(p["riding"] is None for p in ride),
+    )
+    assert ride[0]["origin"] == 0 and ride[-1]["origin"] == 128
+    assert max(p["y"] for p in ride) > 226 and len(remaining) == 1, ride[-1]
+    assert final.get("riding") == remaining[0]["id"], "Player lost their seat"
+    assert final["player"]["health"] == 20
+    call("key", "shift", "down")
+    call("wait", 9)
+    call("key", "shift", "up")
+    call("wait", 3)
+    assert call("status").get("riding") is None
+    record("dismounted")
+
+
 def run(args):
     exe = ".exe" if os.name == "nt" else ""
     client, ctl = [args.bins.resolve() / (name + exe) for name in ("horizon-client", "horizon-ctl")]
@@ -21,7 +132,8 @@ def run(args):
     out.mkdir(exist_ok=False, parents=True)
     game = out / "game"
     game.mkdir()
-    (game / "options.txt").write_text("version:5023\ntutorialStep:none\n", encoding="utf8")
+    fps = "maxFps:30\n" if args.mode == "motion" else ""
+    (game / "options.txt").write_text(f"version:5023\ntutorialStep:none\n{fps}", encoding="utf8")
     report = {"mode": args.mode, "seed": args.seed, "distance": args.distance, "observations": []}
 
     def record(name, **fields):
@@ -92,6 +204,41 @@ def run(args):
                     raise RuntimeError(f"{words}: {answer}")
                 return answer
 
+            def sample(label, count):
+                lines = ["status"] + ["wait 1", "status"] * count
+                response = subprocess.run(
+                    [ctl, "--socket", endpoint, "script"],
+                    env=env,
+                    cwd=game,
+                    capture_output=True,
+                    input=("\n".join(lines) + "\n").encode(),
+                    check=True,
+                    timeout=180,
+                )
+                trace = []
+                for line in response.stdout.decode("utf8").splitlines():
+                    if not line.strip():
+                        continue
+                    state = json.loads(line)
+                    if "error" in state:
+                        raise RuntimeError(state["error"])
+                    if player := state.get("player"):
+                        trace.append(
+                            {
+                                "tick": state["ticks"],
+                                "y": float(player["global_y"]),
+                                "origin": int(player["origin_y"]),
+                                "vy": round(player["velocity"][1], 5),
+                                "ground": player["on_ground"],
+                                "hp": player["health"],
+                                "riding": state.get("riding"),
+                                "chunks": state["chunks"],
+                            }
+                        )
+                (out / (label + ".json")).write_text(json.dumps(trace, indent=1), encoding="utf8")
+                assert len(trace) == count + 1, len(trace)
+                return trace
+
             try:
                 deadline = time.monotonic() + 480
                 while not endpoint.exists():
@@ -108,11 +255,11 @@ def run(args):
                     player=status.get("player"),
                     screen=status.get("screen"),
                 )
-                if args.mode != "maxless":
+                if args.mode not in ("maxless", "motion"):
                     assert "global_y" not in status["player"]
                 else:
                     assert "global_y" in status["player"]
-                yield call, process
+                yield call, process, sample
             finally:
                 if process.poll() is None:
                     try:
@@ -217,11 +364,17 @@ def run(args):
             stats=bench,
         )
 
-    with launch("first", *(["--maxless"] if args.mode == "maxless" else [])) as (call, process):
+    options = ["--maxless"] if args.mode in ("maxless", "motion") else []
+    if args.mode == "motion":
+        options.extend(["--maxless-spacing", "4096"])
+    with launch("first", *options) as (call, process, sample):
         call("command", "time set noon")
         call("command", "weather clear")
         call("look", -38, 15)
         call("wait", 25)
+        if args.mode == "motion":
+            check_motion(call, sample, capture, record)
+            return
         measure(call, process, "spawn")
         capture(call, "spawn")
         if args.mode != "maxless":
@@ -338,7 +491,7 @@ def run(args):
         capture(call, "debug")
         call("key", "f3", "tap")
         call("save")
-    with launch("reopen") as (call, process):
+    with launch("reopen") as (call, process, _sample):
         status = settle(call)
         assert Decimal(status["player"]["global_y"]) == Decimal(2**64), status["player"]
         block(1, 2**64, 0, "emerald_block")
@@ -418,7 +571,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for flag in ("bins", "resources", "out"):
         parser.add_argument("--" + flag, type=Path, required=True)
-    parser.add_argument("--mode", choices=["baseline", "vanilla", "maxless"], required=True)
+    parser.add_argument(
+        "--mode", choices=["baseline", "vanilla", "maxless", "motion"], required=True
+    )
     parser.add_argument("--seed", type=int, default=671233)
     parser.add_argument("--distance", type=int, default=5)
     parser.add_argument("--seconds", type=int, default=8)

@@ -1,0 +1,151 @@
+#!/usr/bin/env python3
+"""Reject damaged, mixed and converted saves in the real native executable.
+
+Run after maxless_e2e.py. --world and --ordinary point to its closed Test
+directories in two separate isolated game/saves folders. Only copies are opened.
+"""
+
+import argparse
+import gzip
+import hashlib
+import json
+import os
+import shutil
+import sqlite3
+import subprocess
+from pathlib import Path
+
+from maxless_lan_e2e import isolated_environment
+
+
+def snapshot(world):
+    # File ownership locks and SQLite's disposable shared-memory cache are transient.
+    return {
+        file.relative_to(world).as_posix(): hashlib.sha256(file.read_bytes()).hexdigest()
+        for file in world.rglob("*")
+        if file.is_file()
+        and file.name not in {"session.lock", "terrain.sqlite3-shm"}
+        and not (file.name == "terrain.sqlite3-wal" and file.stat().st_size == 0)
+    }
+
+
+def run(args):
+    exe = args.bins.resolve() / ("horizon-client.exe" if os.name == "nt" else "horizon-client")
+    resources = args.resources.resolve()
+    out = args.out.resolve()
+    for source in (args.world, args.ordinary):
+        if not (source / "level.dat").is_file() or out.is_relative_to(source.resolve()):
+            raise ValueError("Expected a closed test save and a separate output folder")
+        for file in source.rglob("*"):
+            if file.is_symlink() or getattr(file, "is_junction", lambda: False)():
+                raise ValueError("This test accepts only ordinary fixture files")
+    out.mkdir(exist_ok=False, parents=True)
+    results = []
+    for name, reason, options in (
+        ("ordinary", "Choose a new world name", ["--maxless"]),
+        ("no-store", "Maxless terrain is missing", []),
+        ("no-header", "Maxless", []),
+        ("recipe", "Maxless", []),
+        ("identity", "Maxless world ID", []),
+        ("version", "unsupported or damaged Maxless store", []),
+        ("options", "Maxless terrain settings", ["--maxless-spacing", "1024"]),
+        ("convert", "Maxless", None),
+        ("convert-no-store", "Maxless", None),
+    ):
+        case = out / name
+        game = case / "game"
+        save = game / "saves" / "Test"
+        source = args.ordinary if name == "ordinary" else args.world
+        omitted = {"session.lock"}
+        if name in {"no-store", "convert-no-store"}:
+            omitted.add("maxless")
+        if name == "no-header":
+            omitted.update({"level.dat", "level.dat_old"})
+        shutil.copytree(source, save, ignore=shutil.ignore_patterns(*omitted))
+        if name == "recipe":
+            for path in (save / "level.dat", save / "level.dat_old"):
+                if not path.is_file():
+                    continue
+                header = gzip.decompress(path.read_bytes())
+                field = b"\x03\x00\x09Generator"
+                if header.count(field) != 1:
+                    raise ValueError("Expected one generator version")
+                at = header.index(field) + len(field)
+                path.write_bytes(gzip.compress(header[:at] + bytes(4) + header[at + 4 :]))
+        if name in {"identity", "version"}:
+            db = sqlite3.connect(
+                (save / "maxless" / "terrain.sqlite3").as_uri() + "?mode=rw", uri=True
+            )
+            try:
+                with db:
+                    if name == "identity":
+                        cursor = db.execute(
+                            "UPDATE world SET identity = zeroblob(length(identity))"
+                        )
+                        if cursor.rowcount != 1:
+                            raise ValueError("Expected one world identity")
+                    else:
+                        db.execute("PRAGMA user_version = 999")
+            finally:
+                db.close()
+        before = snapshot(save)
+        env = isolated_environment(case / "home")
+        if options is None:
+            cmd = [exe, "convert", save, "--into", "native", "--resources", resources]
+        else:
+            cmd = [
+                exe,
+                "--offscreen",
+                "--game-dir",
+                game,
+                "--world",
+                "Test",
+                "--name",
+                "MaxlessTest",
+                "--resources",
+                resources,
+                "--render-distance",
+                "3",
+                "--world-frames",
+                "2",
+                "--timeout-seconds",
+                "100",
+                *options,
+            ]
+        with (case / "run.log").open("wb") as log:
+            result = subprocess.run(
+                cmd,
+                env=env,
+                cwd=game,
+                stdin=subprocess.DEVNULL,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                timeout=135,
+                check=False,
+            )
+        after = snapshot(save)
+        changed = sorted(k for k in before.keys() | after.keys() if before.get(k) != after.get(k))
+        log = (case / "run.log").read_text(encoding="utf-8", errors="replace")
+        lines = [line for line in log.splitlines() if reason.casefold() in line.casefold()]
+        recognized = bool(lines) and "panicked at" not in log and "timed out" not in log.lower()
+        passed = result.returncode != 0 and recognized and not changed
+        row = {
+            "case": name,
+            "passed": passed,
+            "code": result.returncode,
+            "expected_error": reason,
+            "recognized": recognized,
+            "changed": changed,
+            "files": len(before),
+        }
+        print(json.dumps(row), flush=True)
+        results.append(row)
+        (out / "report.json").write_text(json.dumps(results, indent=2), encoding="utf-8")
+    return int(not all(case["passed"] for case in results))
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    for flag in ("bins", "resources", "out", "world", "ordinary"):
+        parser.add_argument("--" + flag, type=Path, required=True)
+    raise SystemExit(run(parser.parse_args()))
