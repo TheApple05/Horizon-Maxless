@@ -349,6 +349,7 @@ Use a new output directory for each additional scenario. For the optional damage
 | [Singleplayer](../tools/maxless_e2e.py) | `--mode construction` | Two 2,048-block shafts at opposite extremes, including a complete excavated interval after a restart |
 | Singleplayer | `--mode carry` | Synthetic starting origin one stride inside the 8,192-digit text boundary, then keyboard travel, marker reads and real restarts at both signs |
 | Singleplayer | `--mode endpoints` | Disposable player anchors one step inside the actual allocation endpoints, movement, outside refusal, block recovery, return commands, a spawn opposite a distant death marker, and a full restart |
+| Singleplayer | `--mode imports` | Two isolated, irregular 1 MiB addresses that require the full transport width. Test stepping, edited blocks, copied returns and an independent death marker across restarts |
 | Singleplayer | `--mode capacity` | Fly at least 2,048 blocks through each former 4,090-byte endpoint. Inspect a 4,091-byte saved origin, restart, recover a marker and fly back across the old boundary |
 | Singleplayer | `--mode pillars` | Hold jump and use to build a sixteen-block pillar in Survival near each of ±2²⁰⁷, then verify every block after reloading |
 | [Interaction scenarios](../tools/maxless_interactions.py) | `--mode waterfall` or `--mode frame` | Falling water at a loaded edge or an item frame just below an unloaded support, then restart and return |

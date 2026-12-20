@@ -1529,7 +1529,7 @@ def run(args):
     def launch(name, *options):
         home = Path(tempfile.mkdtemp(prefix=name + "-", dir=out))
         env = game_env(home)
-        if args.mode in ("exact-return", "endpoints"):
+        if args.mode in ("exact-return", "endpoints", "imports"):
             env["HORIZON_TEST_PRIVATE_CLIPBOARD"] = "1"
         endpoint = home / "control.json"
         cmd = [
@@ -1771,8 +1771,10 @@ def run(args):
         return check_edges(launch, settle, record, capture)
     if args.mode == "lodestone":
         return check_lodestone(launch, settle, capture, record)
-    if args.mode == "endpoints":
-        return maxless_endpoints.endpoints(launch, settle, capture, record, game)
+    if args.mode in ("endpoints", "imports"):
+        return maxless_endpoints.endpoints(
+            launch, settle, capture, record, game, irregular=args.mode == "imports"
+        )
     if args.mode in ("carry", "capacity"):
         return check_carry(launch, settle, capture, record, game, args.mode == "capacity")
     if args.mode == "facing":
@@ -2083,6 +2085,7 @@ def main():
             "carry",
             "capacity",
             "endpoints",
+            "imports",
             "pillars",
             *maxless_interactions.CHECKS,
             "facing",

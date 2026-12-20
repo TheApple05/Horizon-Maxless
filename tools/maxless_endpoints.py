@@ -3,14 +3,15 @@
 import gzip
 import hashlib
 import math
+import random
 import sqlite3
 import struct
 import time
 import zlib
 
 
-def endpoints(launch, settle, capture, record, game):
-    """Seed just the two closed fixture anchors, then exercise both physical edges."""
+def endpoints(launch, settle, capture, record, game, *, irregular=False):
+    """Seed closed test anchors at the two physical edges or two full-width imports."""
     width = 1 << 20
 
     def cmd(t, ticks=10):
@@ -32,6 +33,11 @@ def endpoints(launch, settle, capture, record, game):
     at = initial.index(where) + len(where)
     assert struct.unpack_from(">ddd", initial, at) == (0.5, 100.0, 0.5)
     limit = 1 << (8 * width - 1)
+    if irregular:
+        # Full-width in both signs, with no power shortcut or packable first
+        # digit. Stay halfway inside each 65,536-block prefix while visiting.
+        middle = random.Random(671233).randbytes(width - 3)
+        limit = int.from_bytes(b"\x35" + middle + b"\x80\x00", "big")
 
     def encoded(n):
         return (
@@ -81,7 +87,7 @@ def endpoints(launch, settle, capture, record, game):
         ("down", -1, 34.5, "shift", "gold_block"),
     ]:
         edge = sign * limit
-        end = edge + (-448 if sign > 0 else 192)
+        end = edge if irregular else edge + (-448 if sign > 0 else 192)
         anchor = end - sign * 128
         raw = bytearray(initial)
         struct.pack_into(">d", raw, at + 8, y)
@@ -106,10 +112,13 @@ def endpoints(launch, settle, capture, record, game):
             )
             target = math.floor(y) - 1 - sign * 128
             assert call("block", 2, target, 0)["block"] == "minecraft:" + marker
-            cmd("tp @s ~ ~" + str(1024 * sign) + " ~", 23)
-            assert pose("outward_refused") == (o, py)
-            # The last frame may be used right up to its legal end.
-            local = 446.5 if sign > 0 else -191.5
+            if irregular:
+                local = 178.5 if sign > 0 else 60.5
+            else:
+                cmd("tp @s ~ ~" + str(1024 * sign) + " ~", 23)
+                assert pose("outward_refused") == (o, py)
+                # The last frame may be used right up to its legal end.
+                local = 446.5 if sign > 0 else -191.5
             cmd("tp @s ~ ~" + str(round(local - py, 11)) + " ~", 30)
             last, local_y = pose("boundary")
             assert last == end and abs(local_y - local) < 0.00001
@@ -193,26 +202,33 @@ def endpoints(launch, settle, capture, record, game):
     path = world / "maxless/terrain.sqlite3"
     with sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True) as db:
         assert db.execute("pragma integrity_check").fetchall() == [("ok",)]
-        assert db.execute("pragma user_version").fetchone() == (8,)
+        assert db.execute("pragma user_version").fetchone() == (7 if irregular else 8,)
         data = db.execute("select id,prefix,crc,digest from prefixes").fetchall()
         expected = {}
-        # Include the two physical intervals outside the player range.
-        # Derive the high bytes independently from exact signed arithmetic.
-        for sign in [1, -1]:
-            tag = (8 * width - 17) | (0x800000 if sign < 0 else 0)
-            for delta in [-1, 0]:
-                q = (sign * limit >> 16) + delta
-                size = ((q if q >= 0 else ~q).bit_length() + 8) // 8
-                key = tag.to_bytes(3, "big") + (b"\xff" if delta else b"")
-                expected[key] = q.to_bytes(size, "big", signed=True)
-        assert len(data) == 4 and {row[1] for row in data} == set(expected)
+        if irregular:
+            for sign in [1, -1]:
+                raw = (sign * limit).to_bytes(width, "big", signed=True)
+                expected[raw[:-2]] = raw[:-2]
+        else:
+            # Include the two physical intervals outside the player range.
+            # Derive the high bytes independently from exact signed arithmetic.
+            for sign in [1, -1]:
+                tag = (8 * width - 17) | (0x800000 if sign < 0 else 0)
+                for delta in [-1, 0]:
+                    q = (sign * limit >> 16) + delta
+                    size = ((q if q >= 0 else ~q).bit_length() + 8) // 8
+                    key = tag.to_bytes(3, "big") + (b"\xff" if delta else b"")
+                    expected[key] = q.to_bytes(size, "big", signed=True)
+        assert len(data) == len(expected) and {row[1] for row in data} == set(expected)
         for number, key, crc, digest in data:
             high = expected[key]
             assert zlib.crc32(high, zlib.crc32(number.to_bytes(8, "big"))) == crc
             assert hashlib.sha256(high).digest() == digest
         record(
             "verified",
-            codes=sorted(key.hex() for key in expected),
+            codes=sorted(
+                hashlib.sha256(key).hexdigest() if irregular else key.hex() for key in expected
+            ),
             stored=sum(map(len, expected)),
             expanded=sum(map(len, expected.values())),
             database=path.stat().st_size,

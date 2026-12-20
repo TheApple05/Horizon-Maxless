@@ -9,6 +9,7 @@ horizon-client game::lan_actions::crack_feedback_tests::maxless_rebase_forgets_d
 horizon-client game::lan_actions::sleep::sleep_level_tests::maxless_sleep_follows_a_moving_bed_and_waits_for_its_column lib daily resources
 horizon-client game::lan_actions::sleep::sleep_level_tests::maxless_sleep_votes_once_and_wakes_both_windows_at_their_own_beds lib daily resources
 horizon-client game::native_player_death::tests::maxless_last_death_follows_the_guests_window_across_turns lib daily resources
+horizon-client game::nether_portal::exit_search_tests::maxless_forced_gate_respects_the_return_and_its_entire_writable_rectangle lib daily resources
 horizon-client game::nether_portal::exit_search_tests::maxless_portals_are_found_in_both_extensions_of_the_active_column lib daily resources
 horizon-client game::regions::tests::maxless_nether_death_waits_on_server_until_world_spawn_is_covered lib daily resources
 horizon-client game::remote::tests::maxless_recovery_compass_finds_an_unreachable_login_marker_after_travel lib daily resources
