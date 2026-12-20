@@ -293,7 +293,7 @@ def check_edges(launch, settle, record, capture):
     def locate(stage, landed=False):
         positions = {}
         frame = int(call("status")["player"]["origin_y"])
-        for tag in ("Catch", "Stand", "Sand", "Orb", "Pig", "Arrow"):
+        for tag in ("Catch", "Stand", "Sand", "Orb", "Pig", "Arrow", "Spear"):
             command(f"data get entity @e[tag={tag},limit=1] Pos", 3)
             line = call("chat-log", 1)["chat"][0]
             if landed and tag == "Sand":
@@ -338,6 +338,7 @@ def check_edges(launch, settle, record, capture):
             ("experience_orb", "1.5 728 -1.5", 'Value:3s,Tags:["Orb"]'),
             ("pig", "-6.5 706 0.5", 'Invulnerable:1b,PersistenceRequired:1b,Tags:["Pig"]'),
             ("arrow", "2.5 717 -2.5", 'Tags:["Arrow"]'),
+            ("trident", "-3.5 719 2.5", 'Tags:["Spear"],pickup:1b'),
         ]:
             command(f"summon {kind} {pos} {{{data},Motion:[0d,0d,0d]}}", 1)
         released = locate("released")
@@ -355,19 +356,24 @@ def check_edges(launch, settle, record, capture):
         call("wait", 56)
         landed = locate("landed", landed=True)
         assert all(abs(y - 704) < 0.1 for y in landed.values()), landed
-        command("data get entity @e[tag=Arrow,limit=1] inGround")
-        assert call("chat-log", 1)["chat"][0].endswith("1b")
+        for tag in ("Arrow", "Spear"):
+            command(f"data get entity @e[tag={tag},limit=1] inGround")
+            assert call("chat-log", 1)["chat"][0].endswith("1b")
         assert call("block", -2, 704 - frame, 0)["block"] == "minecraft:sand"
         command("tp @s 0.5 704 0.5 -40 15", 8)
         command("gamemode survival", 20)
         count = call("inventory")["counts"].get("minecraft:diamond", 0)
-        record("pickup", diamonds=count)
         assert count == 13, count
+        command("tp @s -3.5 704 2.5 -100 12", 25)
+        spears = call("inventory")["counts"].get("minecraft:trident", 0)
+        record("pickup", diamonds=count, tridents=spears)
+        assert spears == 1, spears
         capture(call, "collection")
         call("save")
     with launch("after-collection") as (call, _, _):
         settle(call)
         assert call("inventory")["counts"].get("minecraft:diamond", 0) == 13
+        assert call("inventory")["counts"].get("minecraft:trident", 0) == 1
         command("data get entity @e[tag=Catch,limit=1] Pos")
         assert "No entity" in call("chat-log", 1)["chat"][0]
 

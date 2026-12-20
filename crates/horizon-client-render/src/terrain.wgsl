@@ -753,7 +753,7 @@ fn apply_fog(color: vec4<f32>, spherical: f32, cylindrical: f32) -> vec4<f32> {
 }
 // A floating island at the render limit can sit in front of the sunrise fan.
 // Fading to the flat horizon colour there would leave its entire silhouette.
-// Use the same ray as fs_sky for just the distance contribution. The excess
+// Use the sky's view ray for just the distance contribution. The excess
 // of environmental fog over distance fog keeps the ordinary environment tint.
 fn terrain_fog(in: TerrainOut) -> vec4<f32> {
     let far = linear_fog(in.cylindrical, globals.fog.z, globals.fog.w);
