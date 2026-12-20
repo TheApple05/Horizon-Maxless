@@ -1,12 +1,11 @@
-//! A single adjacent-frame transfer. The server captures the old resident
+//! A transfer between overlapping windows. The server captures the old resident
 //! sections after the durable save barrier. The destination store determines
 //! which slabs have authoritative rows before either generation entry point.
 use super::{
-    Chunk, FIRST_ISLAND, HEIGHT, ISLAND_REACH, MAINLAND_REACH, MAX, MIN, SLAB_SECTIONS, Section,
-    Terrain, noise,
+    Chunk, FIRST_ISLAND, HEIGHT, ISLAND_REACH, MAINLAND_REACH, MAX, MIN, Section, Terrain, noise,
 };
 use crate::chunk::Light;
-use crate::maxless::{SHAPE, SLABS, STRIDE, Settings, Window};
+use crate::maxless::{SHAPE, SLAB_HEIGHT, SLABS, Settings, Window};
 use num_bigint::BigInt;
 use std::collections::HashMap;
 use std::mem::size_of;
@@ -17,8 +16,7 @@ use std::sync::{Arc, Mutex};
 // This is a limit on existing snapshot references, not a new allocation
 // per transition or player. A worker consumes each column at most once.
 const MAX_BYTES: usize = 64 * 1024 * 1024;
-const OVERLAP: usize = HEIGHT / 16 - SLAB_SECTIONS;
-type Sections = [Arc<Section>; OVERLAP];
+type Sections = Box<[Arc<Section>]>;
 
 /// Immutable section snapshots for exactly one destination. No entities,
 /// heightmaps, fluid or block-entity records, or work queues cross this boundary.
@@ -31,6 +29,7 @@ pub struct Handoff {
 
 pub(super) struct Overlap {
     first: usize,
+    len: usize,
     admitted: usize,
     remaining: AtomicUsize,
     entries: Mutex<Entries>,
@@ -61,12 +60,12 @@ impl Handoff {
         if old.world_id != next.world_id
             || old.settings != next.settings
             || !(128..=4096).contains(&next.settings.spacing)
-            || &old.origin % STRIDE != BigInt::ZERO
+            || &old.origin % SLAB_HEIGHT != BigInt::ZERO
         {
             return None;
         }
         let delta = i32::try_from(&next.origin - &old.origin).ok()?;
-        if delta != -STRIDE && delta != STRIDE {
+        if delta == 0 || delta % SLAB_HEIGHT != 0 || delta.unsigned_abs() >= HEIGHT as u32 {
             return None;
         }
         // A long, empty sky band costs only the sixteen continental climate
@@ -83,14 +82,13 @@ impl Handoff {
                 return None;
             }
         }
-        let (source, first) = if delta == STRIDE {
-            (SLAB_SECTIONS, 0)
-        } else {
-            (0, SLAB_SECTIONS)
-        };
+        let shift = delta / SLAB_HEIGHT;
+        let source = shift.max(0) as usize;
+        let first = (-shift).max(0) as usize;
+        let len = SLABS - source - first;
         let mut retained = 0;
         let mut entries = HashMap::new();
-        let fixed = OVERLAP * (size_of::<Section>() + 2 * size_of::<usize>());
+        let fixed = len * (size_of::<Section>() + 3 * size_of::<usize>());
         for c in columns.into_iter().take(Self::MAX_COLUMNS) {
             if fixed > MAX_BYTES - retained {
                 break;
@@ -98,7 +96,7 @@ impl Handoff {
             if c.layout() != SHAPE.column() {
                 continue;
             }
-            let slab = &c.sections[source..source + OVERLAP];
+            let slab = &c.sections[source..source + len];
             // Conservatively charge shared allocations once per slot. The map
             // itself is bounded independently by MAX_COLUMNS.
             let bytes = fixed + slab.iter().map(|s| s.heap_bytes()).sum::<usize>();
@@ -106,7 +104,7 @@ impl Handoff {
                 continue;
             }
             retained += bytes;
-            entries.insert((c.x, c.z), std::array::from_fn(|i| Arc::clone(&slab[i])));
+            entries.insert((c.x, c.z), slab.into());
         }
         (!entries.is_empty()).then(|| Self {
             id: next.world_id,
@@ -114,6 +112,7 @@ impl Handoff {
             settings: next.settings.clone(),
             overlap: Overlap {
                 first,
+                len,
                 admitted: entries.len(),
                 remaining: AtomicUsize::new(entries.len()),
                 entries: Mutex::new(Entries {
@@ -150,8 +149,7 @@ impl Overlap {
         if !self.pending() {
             return missing;
         }
-        let first_slab = self.first / SLAB_SECTIONS;
-        let overlap = first_slab..first_slab + SLABS - 1;
+        let overlap = self.first..self.first + self.len;
         let sections = {
             let mut entries = self.entries.lock().expect("Maxless handoff");
             let Some(sections) = entries.columns.remove(&(chunk.x, chunk.z)) else {
@@ -169,7 +167,7 @@ impl Overlap {
         };
         for (i, mut section) in sections.into_iter().enumerate() {
             let pos = self.first + i;
-            if !missing[pos / SLAB_SECTIONS] {
+            if !missing[pos] {
                 continue;
             }
             // Preserve only geometry. A source-window fringe, a temporary

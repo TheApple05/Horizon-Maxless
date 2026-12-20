@@ -14,7 +14,7 @@ mod noise;
 #[cfg(test)]
 mod tests;
 
-use super::{SHAPE, SLABS, STRIDE};
+use super::{SHAPE, SLAB_HEIGHT, SLABS};
 use crate::{
     chunk::{BIOME_STRATEGY, Chunk, ColumnLayout, Section},
     lod::{Column, Span, Spans, Surface},
@@ -31,7 +31,7 @@ use std::sync::Arc;
 
 const MIN: i32 = SHAPE.min_y;
 const MAX: i32 = MIN + SHAPE.height - 1;
-const SLAB_SECTIONS: usize = STRIDE as usize / 16;
+
 const SECTION_GRID: i32 = MIN - 16;
 const GEODE_GRID: i32 = MIN - 64;
 const MAINLAND_REACH: i32 = 200;
@@ -323,7 +323,7 @@ impl Terrain {
     }
 
     /// Fills only procedural geometry in a freshly assembled, unlit window.
-    /// Each entry corresponds to eight sections, lowest first. Existing slabs
+    /// Each entry corresponds to one section, lowest first. Saved sections
     /// and all decoded simulation data remain owned by the caller. Install the
     /// destination sky boundary after assembling the column.
     pub(super) fn fill_missing_slabs(&self, chunk: &mut Chunk, missing: [bool; SLABS]) {
@@ -340,9 +340,11 @@ impl Terrain {
         let generated = if first == 0 && last == SLABS {
             self.base_column(chunk.x, chunk.z)
         } else {
-            let layout =
-                ColumnLayout::new(MIN + STRIDE * first as i32, STRIDE * (last - first) as i32)
-                    .expect("aligned Maxless slab");
+            let layout = ColumnLayout::new(
+                MIN + SLAB_HEIGHT * first as i32,
+                SLAB_HEIGHT * (last - first) as i32,
+            )
+            .expect("aligned Maxless slab");
             self.generate_band::<true>(chunk.x, chunk.z, layout)
         };
         if missing == [true; SLABS] {
@@ -350,8 +352,8 @@ impl Terrain {
             return;
         }
         for (i, new) in generated.sections.into_iter().enumerate() {
-            let slot = first * SLAB_SECTIONS + i;
-            if missing[slot / SLAB_SECTIONS] {
+            let slot = first + i;
+            if missing[slot] {
                 chunk.sections[slot] = new;
             }
         }

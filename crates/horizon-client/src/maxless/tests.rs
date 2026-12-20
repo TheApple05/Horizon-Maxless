@@ -23,8 +23,8 @@ fn crossing_the_decimal_boundary_produces_a_reopenable_world_on_both_sides() {
 fn packed_origin_admission_leaves_the_entire_active_column_representable() {
     let limit = BigInt::from(1u8) << (8 * ADDRESS_BYTES - 1);
     for (origin, outside) in [
-        (&limit - 512i32, &limit - 384i32),
-        (-&limit + 256i32, -&limit + 128i32),
+        (&limit - 448i32, &limit - 432i32),
+        (-&limit + 192i32, -&limit + 176i32),
     ] {
         assert_eq!(decode_origin(&encode_y(&origin)).unwrap(), origin);
         for offset in [SHAPE.min_y, SHAPE.max_y() - 1] {
@@ -46,7 +46,7 @@ fn packed_origin_admission_leaves_the_entire_active_column_representable() {
 #[test]
 fn last_writable_windows_accept_the_whole_interval_and_allow_turning_back() {
     let limit = BigInt::from(1_u8) << (8 * ADDRESS_BYTES - 1);
-    let (first, last) = (-&limit + 256_i32, &limit - 512_i32);
+    let (first, last) = (-&limit + 192_i32, &limit - 448_i32);
     let mut frame = Window::new(Default::default()).unwrap();
     for end in [&first, &last] {
         frame.origin.clone_from(end);
@@ -96,8 +96,11 @@ fn clouds_and_cave_fog_ignore_the_choice_of_origin() {
         for y in -64..448 {
             let local = f64::from(y) + 0.25;
             let a = cloud_deck(&base, local, 192.25);
-            let b = cloud_deck(&(&base + 128), local - 128.0, 192.25);
-            assert_eq!(a, (b.0 + 128.0, b.1));
+            for shift in (-256..=256).step_by(16) {
+                let dy = f64::from(shift);
+                let b = cloud_deck(&(&base + shift), local - dy, 192.25);
+                assert_eq!(a, (b.0 + dy as f32, b.1));
+            }
         }
     }
     // A descent past local Y 32 can still be far above the global horizon.

@@ -5,7 +5,7 @@ use super::{Chunk, Game, Result, Vec3, play};
 use horizon_client::{
     chunk::{Light, Section, sky_frame::SkyFrame},
     lan::hub::maxless::{Change, decode, decode_death},
-    maxless::{BigInt, STRIDE, position_y},
+    maxless::{BigInt, SLAB_HEIGHT, position_y},
 };
 use std::sync::Arc;
 
@@ -189,7 +189,9 @@ impl Game<'_> {
             // A multiplayer split or merge can shift a stationary player by
             // several slabs. Keep the confirmed overlap for every such move.
             .filter(|dy| {
-                *dy != 0 && dy % STRIDE == 0 && dy.unsigned_abs() < self.world.shape.height as u32
+                *dy != 0
+                    && dy % SLAB_HEIGHT == 0
+                    && dy.unsigned_abs() < self.world.shape.height as u32
             });
         let overlap = stride.map_or_else(Vec::new, |dy| self.maxless_overlap(center, dy));
         let continuity = if change == Change::Rebase

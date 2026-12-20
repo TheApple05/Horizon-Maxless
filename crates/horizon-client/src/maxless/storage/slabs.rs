@@ -1,7 +1,7 @@
 //! Move existing Horizon NBT into the slabs that own it. Only coordinates
 //! with known world-space semantics are translated. An item stack, a motion
 //! vector or a mod's private compound is not a block position.
-use super::{BOTTOM, COUNT, Coord, Fragment, HEIGHT, Overrides, Parts, SECTIONS};
+use super::{BOTTOM, COUNT, Coord, Fragment, HEIGHT, Overrides, Parts};
 use crate::{
     Result,
     chunk::{Section, block_strategy},
@@ -104,8 +104,8 @@ fn record_slot(name: &str, record: &Tag) -> Result<usize> {
 // Keep the original ordinal beside each value rather than grouping by height
 // permanently. An entity and its passenger tree always stay together.
 fn partition(fields: &mut Compound, bins: &mut [Compound; COUNT], name: &str) -> Result<()> {
-    let mut values: [Vec<Tag>; COUNT] = Default::default();
-    let mut order: [Vec<i32>; COUNT] = Default::default();
+    let mut values: [Vec<Tag>; COUNT] = std::array::from_fn(|_| Default::default());
+    let mut order: [Vec<i32>; COUNT] = std::array::from_fn(|_| Default::default());
     for (n, item) in list(fields, name)?.into_iter().enumerate() {
         let i = record_slot(name, &item)?;
         values[i].push(item);
@@ -131,37 +131,31 @@ fn split_region(fields: &mut Compound, bins: &mut [Compound; COUNT]) -> Result<(
     if !list(fields, "entities")?.is_empty() {
         return Err("inline entities require a world upgrade".into());
     }
-    let mut sections: [Vec<Tag>; COUNT] = Default::default();
-    let mut seen = [false; COUNT * SECTIONS];
+    let mut seen = [false; COUNT];
     for mut section in list(fields, "sections")? {
         let sy = section_y(&section)?;
         let index = section_slot(sy)?;
-        if std::mem::replace(&mut seen[(sy - (BOTTOM >> 4)) as usize], true) {
+        if std::mem::replace(&mut seen[index], true) {
             return Err("duplicate Maxless section".into());
         }
         if let Tag::Compound(map) = &mut section {
             map.remove(&"BlockLight".into());
             map.remove(&"SkyLight".into());
         }
-        sections[index].push(section);
+        bins[index].insert("section".into(), section);
     }
     if seen.contains(&false) {
         return Err("incomplete Maxless terrain column".into());
     }
     let mut post = list(fields, "PostProcessing")?;
     if post.is_empty() {
-        post.resize(COUNT * SECTIONS, Tag::List(Vec::new()));
+        post.resize(COUNT, Tag::List(Vec::new()));
     }
-    if post.len() != COUNT * SECTIONS {
+    if post.len() != COUNT {
         return Err("invalid section postprocessing count".into());
     }
-    let mut post = post.into_iter();
-    for (bin, part) in bins.iter_mut().zip(sections) {
-        bin.insert("sections".into(), Tag::List(part));
-        bin.insert(
-            "PostProcessing".into(),
-            Tag::List(post.by_ref().take(SECTIONS).collect()),
-        );
+    for (bin, mark) in bins.iter_mut().zip(post) {
+        bin.insert("PostProcessing".into(), mark);
     }
     for name in LISTS {
         partition(fields, bins, name)?;
@@ -185,12 +179,12 @@ pub(super) fn split(folder: &str, key: Coord, root: NamedTag) -> Result<Parts<Na
     let Tag::Compound(mut fields) = root.tag else {
         return Err("invalid Maxless record".into());
     };
-    let mut bins: [Compound; COUNT] = Default::default();
+    let mut bins: [Compound; COUNT] = std::array::from_fn(|_| Default::default());
     match folder {
         "region" => split_region(&mut fields, &mut bins)?,
         "entities" => partition(&mut fields, &mut bins, "Entities")?,
         "poi" => {
-            let mut sections: [Compound; COUNT] = Default::default();
+            let mut sections: [Compound; COUNT] = std::array::from_fn(|_| Default::default());
             for (name, mut section) in poi_sections(&mut fields)? {
                 let sy = name.to_string()?.parse()?;
                 let index = section_slot(sy)?;
@@ -207,7 +201,7 @@ pub(super) fn split(folder: &str, key: Coord, root: NamedTag) -> Result<Parts<Na
     }
     Ok(bins.map(|mut bin| {
         // Empty entities and POI records erase any previous occupants.
-        // Terrain bins always contain all eight sections, even in air.
+        // Terrain always owns its section, even in air.
         if bin.is_empty() {
             return None;
         }
@@ -435,25 +429,15 @@ fn join_poi(fields: &mut Compound, source: usize, delta: i32, out: &mut Compound
     Ok(())
 }
 
-/// The native NBT list can arrive in any order. Require exactly one
-/// section at each address before projecting it into a different window.
-fn ordered_sections(fields: &mut Compound, source: usize) -> Result<[Tag; SECTIONS]> {
-    let mut ordered = std::array::from_fn(|_| Tag::End);
-    for section in list(fields, "sections")? {
-        let sy = section_y(&section)?;
-        if section_slot(sy)? != source {
-            return Err("section in the wrong Maxless slab".into());
-        }
-        let local = (sy - (BOTTOM >> 4)) as usize % SECTIONS;
-        if ordered[local] != Tag::End {
-            return Err("duplicate Maxless section".into());
-        }
-        ordered[local] = section;
+/// The stored section Y is the local address in its writer's window.
+fn read_section(fields: &mut Compound, source: usize) -> Result<Tag> {
+    let section = fields
+        .remove(&"section".into())
+        .ok_or("missing Maxless section")?;
+    if section_slot(section_y(&section)?)? != source {
+        return Err("section in the wrong Maxless slab".into());
     }
-    if ordered.contains(&Tag::End) {
-        return Err("incomplete Maxless slab".into());
-    }
-    Ok(ordered)
+    Ok(section)
 }
 
 /// Daylight only needs block states. Do not instantiate block entities,
@@ -471,14 +455,9 @@ pub(super) fn sky_sections(
     let Tag::Compound(mut fields) = part.root.tag else {
         return Err("invalid Maxless roof".into());
     };
-    for (i, section) in ordered_sections(&mut fields, part.source)?
-        .into_iter()
-        .enumerate()
-    {
-        let y = bottom + i as i32 * 16;
-        if y > end {
-            break;
-        }
+    let section = read_section(&mut fields, part.source)?;
+    let y = bottom;
+    if y <= end {
         let states = section.get("block_states").ok_or("missing roof blocks")?;
         let Some(Tag::List(entries)) = states.get("palette") else {
             return Err("missing roof palette".into());
@@ -515,8 +494,8 @@ pub(super) fn join(folder: &str, key: Coord, parts: Parts<Fragment>) -> Result<O
     if parts.iter().all(Option::is_none) {
         return Ok(None);
     }
-    let mut sections = Vec::with_capacity(COUNT * SECTIONS);
-    let mut post = vec![Tag::List(Vec::new()); COUNT * SECTIONS];
+    let mut sections = Vec::with_capacity(COUNT);
+    let mut post = vec![Tag::List(Vec::new()); COUNT];
     let mut poi = Compound::new();
     let mut lists: [Vec<(i32, Tag)>; 3] = Default::default();
     let names: &[&str] = match folder {
@@ -537,26 +516,18 @@ pub(super) fn join(folder: &str, key: Coord, parts: Parts<Fragment>) -> Result<O
         };
         let delta = (slot as i32 - source as i32) * HEIGHT;
         if folder == "region" {
-            for (i, mut section) in ordered_sections(&mut fields, source)?
-                .into_iter()
-                .enumerate()
+            let mut section = read_section(&mut fields, source)?;
+            if delta != 0
+                && let Tag::Compound(map) = &mut section
             {
-                if delta != 0
-                    && let Tag::Compound(map) = &mut section
-                {
-                    let sy = (BOTTOM >> 4) + (slot * SECTIONS + i) as i32;
-                    map.insert("Y".into(), Tag::Byte(sy as i8));
-                }
-                sections.push(section);
+                let sy = (BOTTOM >> 4) + slot as i32;
+                map.insert("Y".into(), Tag::Byte(sy as i8));
             }
-            let marks = list(&mut fields, "PostProcessing")?;
-            if marks.len() != SECTIONS {
+            sections.push(section);
+            let Some(marks @ Tag::List(_)) = fields.remove(&"PostProcessing".into()) else {
                 return Err("incomplete Maxless slab".into());
-            }
-            let at = slot * SECTIONS;
-            for (dst, src) in post[at..at + SECTIONS].iter_mut().zip(marks) {
-                *dst = src;
-            }
+            };
+            post[slot] = marks;
         } else if folder == "poi" {
             join_poi(&mut fields, source, delta, &mut poi)?;
         }

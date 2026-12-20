@@ -15,7 +15,7 @@ pub const SERIES: &str = "horizon_maxless_1";
 pub const PRESET: &str = "maxless:terrain";
 /// Covers density, surface decoration and the placement of sky sources.
 /// Never silently stitch different procedural recipes into an existing save.
-pub const GENERATOR_VERSION: i32 = 2;
+pub const GENERATOR_VERSION: i32 = 3;
 /// Private server cursors. Only registered slots in a Maxless game use these
 /// names. Players see the same Overworld key in packets and in player data.
 pub const SLOT_PREFIX: &str = "maxless:frame/";
@@ -29,14 +29,17 @@ pub const WORLD_TAG: &str = "HorizonMaxless";
 pub const PLAYER_TAG: &str = "MaxlessOrigin";
 pub(crate) const NETHER_RETURN: &str = "MaxlessNetherReturnY";
 pub(crate) const DEATH_ORIGIN: &str = "MaxlessDeathOrigin";
+/// Normal solo travel advances eight native sections at a time.
 pub const STRIDE: i32 = 128;
-/// Five slabs leave at least 224 blocks above and below the preferred
-/// single-player band, enough for a twelve-chunk view and its mesh halo.
-pub const SLABS: usize = 5;
+/// One section per storage unit lets a group move its shared window
+/// independently of the solo travel cadence. Forty sections leave a
+/// 224-block halo around the preferred band, enough for a 12-chunk view.
+pub const SLAB_HEIGHT: i32 = 16;
+pub const SLABS: usize = 40;
 pub const SHAPE: crate::chunk::LevelShape = crate::chunk::LevelShape {
     min_y: -192,
-    height: STRIDE * SLABS as i32,
-    logical_height: STRIDE * SLABS as i32,
+    height: SLAB_HEIGHT * SLABS as i32,
+    logical_height: SLAB_HEIGHT * SLABS as i32,
     ..crate::chunk::LevelShape::OVERWORLD
 };
 
@@ -97,8 +100,8 @@ fn storage_edges(near: &BigInt) -> Option<&'static (BigInt, BigInt)> {
     }
     static EDGES: LazyLock<(BigInt, BigInt)> = LazyLock::new(|| {
         let limit = BigInt::from(1_u8) << BITS;
-        let shift = STRIDE.trailing_zeros() as usize;
-        let low = (-&limit - SHAPE.min_y + (STRIDE - 1)) >> shift;
+        let shift = SLAB_HEIGHT.trailing_zeros() as usize;
+        let low = (-&limit - SHAPE.min_y + (SLAB_HEIGHT - 1)) >> shift;
         let high = (&limit - SHAPE.max_y()) >> shift;
         (low << shift, high << shift)
     });
@@ -111,7 +114,7 @@ pub fn check_frame(origin: &BigInt) -> Result<()> {
     {
         return Err("Maxless position exceeds the signed address payload budget".into());
     }
-    if origin % STRIDE != BigInt::ZERO {
+    if origin % SLAB_HEIGHT != BigInt::ZERO {
         return Err("Misaligned Maxless origin".into());
     }
     Ok(())
@@ -273,7 +276,10 @@ impl Window {
         if let Some(v @ 32..=223) = local.to_i32() {
             return Ok((self.origin.clone(), v));
         }
-        let mut origin: BigInt = ((y - 64i32) >> 7usize) << 7usize;
+        // Preserve the current section alignment on a regular stride,
+        // including after sharing an offset window with other players.
+        let bits = STRIDE.trailing_zeros() as usize;
+        let mut origin = &self.origin + (((local - STRIDE / 2) >> bits) << bits);
         if let Some((low, high)) = storage_edges(&origin) {
             // A preferred center can lie outside the format while a valid
             // last window still covers this block. Never wrap the address.
@@ -379,7 +385,7 @@ impl Window {
         None
     }
 
-    /// Every point in the middle slab is at least 256 blocks from a window
+    /// Every point in the center band is at least 256 blocks from a window
     /// edge. Hysteresis lets the player reverse direction without thrashing.
     pub fn recenter(&self, local: f64) -> Option<(BigInt, f64)> {
         if (32.0..224.0).contains(&local) || !local.is_finite() {
@@ -542,7 +548,9 @@ pub fn cloud_deck(origin: &BigInt, local: f64, base: f32) -> (f32, f32) {
     {
         return ((base - f64::from(y)) as f32, 1.0);
     }
-    let phase = if origin.bit(7) { 128.0 } else { 0.0 };
+    // The window need only be section aligned. Query the low bits without
+    // converting (or copying) an entire high-altitude coordinate.
+    let phase = (4..8).fold(0u8, |p, bit| p | (u8::from(origin.bit(bit)) << bit)) as f64;
     let delta = (base - phase - local + 128.0).rem_euclid(256.0) - 128.0;
     (
         (local + delta) as f32,

@@ -1,11 +1,11 @@
 //! Disk records for an active Maxless window.
 //!
-//! A window owns five adjacent 128-block slabs. Only their absolute
+//! A window owns forty native 16-block sections. Only their absolute
 //! bottoms reach SQLite, as signed big-endian integers. Moving a window one
 //! step therefore reuses four slabs without a scan, a copy, or any renaming.
 //! SaveDir is still responsible for pending writes and the lifetime of its
 //! snapshots. Flush the old window before admitting another writer to its slabs.
-use super::{SHAPE, SLABS as COUNT, STRIDE as HEIGHT, Window, terrain::Terrain};
+use super::{SHAPE, SLAB_HEIGHT as HEIGHT, SLABS as COUNT, Window, terrain::Terrain};
 use crate::{
     Result,
     chunk::{Chunk, Light, Section},
@@ -32,9 +32,9 @@ pub use slabs::rebase_vehicle;
 #[cfg(test)]
 mod tests;
 
-// Source slots are relative to the layout which wrote the record. Even an
-// entity-only row from the three-slab format has a different Y projection.
-const FORMAT: i32 = 3;
+// Source slots are relative to the layout that wrote each record. Earlier
+// builds used eight sections per slot and cannot be reinterpreted.
+const FORMAT: i32 = 4;
 const APPLICATION: i32 = i32::from_be_bytes(*b"HMX1");
 const DIRECTORY: &str = "maxless";
 const FILE: &str = "terrain.sqlite3";
@@ -44,7 +44,6 @@ const _: () = {
     assert!(BOTTOM % 16 == 0 && HEIGHT > 0 && HEIGHT % 16 == 0);
     assert!(COUNT <= 256 && SHAPE.height == HEIGHT * COUNT as i32);
 };
-const SECTIONS: usize = (HEIGHT / 16) as usize;
 type Parts<T> = [Option<T>; COUNT];
 type Coord = (i32, i32);
 type Overrides = Vec<(i32, Arc<Section>)>;
@@ -87,7 +86,7 @@ fn fill_missing(
         return Ok(());
     }
     let generated = generate(chunk.x, chunk.z);
-    if generated.sections.len() != COUNT * SECTIONS {
+    if generated.sections.len() != COUNT {
         return Err("unexpected Maxless terrain height".into());
     }
     if missing.iter().all(|m| *m) {
@@ -98,7 +97,7 @@ fn fill_missing(
     // the missing sections, including their biomes. A saved air
     // section is an edit in its own right.
     for (index, section) in generated.sections.into_iter().enumerate() {
-        if missing[index / SECTIONS] {
+        if missing[index] {
             chunk.sections[index] = section;
         }
     }
@@ -150,6 +149,9 @@ fn verified_connection(path: &Path, seed: i64, window: &Window) -> Result<Connec
     let version: i32 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if application == APPLICATION && version == 2 {
         return Err("Maxless storage v2 cannot open in the 640-block build. Use the matching build or create a new world.".into());
+    }
+    if application == APPLICATION && version == 3 {
+        return Err("Maxless storage v3 uses eight-section records. Use the matching build or create a new world.".into());
     }
     let mode: String = db.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
     if (application, version) != (APPLICATION, FORMAT) || mode != "wal" {
@@ -363,7 +365,7 @@ impl Store {
         key: Coord,
         projection: Projection<'_>,
     ) -> Result<(Parts<Fragment>, Overrides)> {
-        let mut parts: Parts<Fragment> = Default::default();
+        let mut parts: Parts<Fragment> = std::array::from_fn(|_| None);
         let mut above = Vec::new();
         let last = COUNT + self.above.len();
         let (range, registry) = match projection {
@@ -444,7 +446,7 @@ impl Store {
         record: &BackendRecord<'_>,
     ) -> Result<Parts<Vec<u8>>> {
         let root = match record {
-            BackendRecord::Delete => return Ok(Default::default()),
+            BackendRecord::Delete => return Ok(std::array::from_fn(|_| None)),
             BackendRecord::Tag(tag) => (*tag).clone(),
             BackendRecord::Chunk(chunk, ctx, _) => {
                 if folder != "region"
@@ -462,7 +464,7 @@ impl Store {
         } else {
             slabs::split(folder, key, root)?
         };
-        let mut out: Parts<Vec<u8>> = Default::default();
+        let mut out: Parts<Vec<u8>> = std::array::from_fn(|_| None);
         for (slot, fragment) in fragments.into_iter().enumerate() {
             if let Some(fragment) = fragment {
                 out[slot] = Some(pack(folder, key, &self.keys[slot], slot, &fragment)?);

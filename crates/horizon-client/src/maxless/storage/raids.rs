@@ -42,7 +42,7 @@ fn wrap(raids: Raids) -> NamedTag {
 
 pub(super) fn split(root: &NamedTag) -> Result<Parts<NamedTag>> {
     let mut raids = decode(root)?;
-    let mut parts: Parts<NamedTag> = Default::default();
+    let mut parts: Parts<NamedTag> = std::array::from_fn(|_| None);
     for (index, part) in parts.iter_mut().enumerate() {
         let low = BOTTOM + index as i32 * HEIGHT;
         let here = raids.split_off(|_, raid| (low..low + HEIGHT).contains(&raid.center[1]));
@@ -116,12 +116,9 @@ mod tests {
             ]),
         };
         let mut parts = split(&root).unwrap();
-        let mut read: [Option<Fragment>; COUNT] = Default::default();
-        for i in 1..COUNT {
-            read[i - 1] = Some(Fragment {
-                source: i,
-                root: parts[i].take().unwrap(),
-            });
+        let mut read: [Option<Fragment>; COUNT] = std::array::from_fn(|_| None);
+        for i in 8..COUNT {
+            read[i - 8] = parts[i].take().map(|root| Fragment { source: i, root });
         }
         let shifted = decode(&join(read).unwrap().unwrap()).unwrap();
         assert_eq!(shifted.tick, 300);

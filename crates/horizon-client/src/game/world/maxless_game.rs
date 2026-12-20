@@ -785,11 +785,8 @@ impl Game<'_> {
     ) -> Option<maxless::terrain::Handoff> {
         use maxless::terrain::Handoff;
         let old = self.level.maxless.as_ref()?;
-        if centers.is_empty()
-            || i32::try_from(&next.origin - &old.origin)
-                .ok()?
-                .unsigned_abs()
-                != maxless::STRIDE as u32
+        let shift = i32::try_from(&next.origin - &old.origin).ok()?;
+        if centers.is_empty() || shift == 0 || shift.unsigned_abs() >= maxless::SHAPE.height as u32
         {
             return None;
         }

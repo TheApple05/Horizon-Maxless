@@ -1,4 +1,6 @@
 use super::*;
+use crate::maxless::STRIDE;
+const STEP_SECTIONS: usize = (STRIDE / SLAB_HEIGHT) as usize;
 
 fn settings() -> crate::maxless::Settings {
     crate::maxless::Settings {
@@ -199,9 +201,9 @@ fn overlapping_windows_agree_on_every_block_and_biome() {
         let direct: Vec<_> = coords.iter().map(|&(x, z)| lower.column(x, z)).collect();
         for ((x, z), a) in coords.into_iter().zip(direct).rev() {
             let b = upper.column(x, z);
-            for section in SLAB_SECTIONS..HEIGHT / 16 {
+            for section in STEP_SECTIONS..HEIGHT / 16 {
                 assert!(
-                    a.sections[section].same_as(&b.sections[section - SLAB_SECTIONS]),
+                    a.sections[section].same_as(&b.sections[section - STEP_SECTIONS]),
                     "column {x} {z}, local section {section}, origin {origin}"
                 );
             }
@@ -310,7 +312,7 @@ fn ruin_supports_survive_a_cut_through_the_foundation() {
     assert!(a.sections[31].same_as(&b.sections[39]));
     let slab = ColumnLayout::new(MAX + 1 - STRIDE, STRIDE).unwrap();
     let entering = lower.generate_band::<true>(272, -254, slab);
-    assert!(entering.sections[SLAB_SECTIONS - 1].same_as(&a.sections[31]));
+    assert!(entering.sections[STEP_SECTIONS - 1].same_as(&a.sections[31]));
 }
 
 #[test]
@@ -556,8 +558,16 @@ fn missing_slabs_match_full_generation_and_leave_authoritative_sections_alone() 
             let t = terrain(671233, &origin, &config);
             for (cx, cz) in [(0, 0), (-6, 4), (-17, -10)] {
                 let full = t.base_column(cx, cz);
-                for bits in 0..1 << SLABS {
-                    let missing = std::array::from_fn(|i| bits & (1 << i) != 0);
+                // Retain all 32 coarse patterns and exercise every
+                // native section as a lone hole and a lone saved edit.
+                let coarse = (0u64..32).map(|bits| {
+                    (0..5)
+                        .map(|i| (((bits >> i) & 1) * 255) << (i * 8))
+                        .sum::<u64>()
+                });
+                let fine = (0..SLABS).flat_map(|i| [1u64 << i, !(1u64 << i)]);
+                for bits in coarse.chain(fine).chain([0x5555555555, 0xaaaaaaaaaa]) {
+                    let missing = std::array::from_fn(|i| bits & (1u64 << i) != 0);
                     let mut stitched = Chunk::with_layout(cx, cz, SHAPE.column());
                     // Distinct Arc with an edited block in every saved slice.
                     for s in &mut stitched.sections {
@@ -566,7 +576,7 @@ fn missing_slabs_match_full_generation_and_leave_authoritative_sections_alone() 
                     let edits = stitched.sections.clone();
                     t.fill_missing_slabs(&mut stitched, missing);
                     for (i, section) in stitched.sections.iter().enumerate() {
-                        if missing[i / SLAB_SECTIONS] {
+                        if missing[i] {
                             assert!(
                                 section.same_as(&full.sections[i]),
                                 "origin {origin}, {cx},{cz}, mask {bits}, section {i}"
@@ -591,7 +601,7 @@ fn adjacent_handoff_discards_old_light_and_keeps_authoritative_slabs() {
         settings: settings(),
     };
     let old = window(-huge);
-    for dy in [-128, 128] {
+    for dy in [-624, -256, -128, -16, 16, 128, 256, 624] {
         let new = window(&old.origin + dy);
         let prev = terrain(17, &old.origin, &old.settings);
         let mut next = terrain(17, &new.origin, &new.settings);
@@ -601,6 +611,7 @@ fn adjacent_handoff_discards_old_light_and_keeps_authoritative_slabs() {
         }
         let resident = Arc::new(resident);
         let snapshot = Handoff::capture(&old, &new, [&resident]);
+        assert!(snapshot.is_some());
         next.install_handoff(&new, snapshot);
         let reference = next.base_column(-2, 3);
         let mut restored = Chunk::with_layout(-2, 3, SHAPE.column());
@@ -608,7 +619,10 @@ fn adjacent_handoff_discards_old_light_and_keeps_authoritative_slabs() {
             Arc::make_mut(section).set(1, next.mat.id(Block::Bricks));
         }
         let saved = restored.sections.clone();
-        next.fill_missing_slabs(&mut restored, std::array::from_fn(|i| i != 1));
+        next.fill_missing_slabs(
+            &mut restored,
+            std::array::from_fn(|i| !(8..16).contains(&i)),
+        );
         for (i, (a, b)) in restored
             .sections
             .iter()
@@ -628,7 +642,7 @@ fn adjacent_handoff_discards_old_light_and_keeps_authoritative_slabs() {
         }
     }
     let resident = Arc::new(Chunk::with_layout(0, 0, SHAPE.column()));
-    for (dy, id) in [(0, 27), (256, 27), (-128, 42)] {
+    for (dy, id) in [(0, 27), (17, 27), (640, 27), (-640, 27), (-128, 42)] {
         let mut new = window(&old.origin + dy);
         new.world_id = [id; 16];
         assert!(Handoff::capture(&old, &new, [&resident]).is_none());
@@ -657,10 +671,10 @@ fn handoff_retention_is_bounded_and_releases_old_sections() {
     let original = Arc::strong_count(&rock);
     let h = Handoff::capture(&w(-1024), &w(-896), &columns).unwrap();
     assert!(h.columns() < Handoff::MAX_COLUMNS);
-    assert!(h.columns() * (HEIGHT / 16 - SLAB_SECTIONS) * rock.heap_bytes() <= 64 * 1024 * 1024);
+    assert!(h.columns() * (HEIGHT / 16 - STEP_SECTIONS) * rock.heap_bytes() <= 64 * 1024 * 1024);
     assert_eq!(
         Arc::strong_count(&rock) - original,
-        h.columns() * (HEIGHT / 16 - SLAB_SECTIONS)
+        h.columns() * (HEIGHT / 16 - STEP_SECTIONS)
     );
     drop(h);
     assert_eq!(Arc::strong_count(&rock), original);

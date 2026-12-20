@@ -52,7 +52,7 @@ fn packet(change: Change, origin: &BigInt) -> C {
 }
 
 /// Check the grammar and work bound before parsing, including on replay input.
-/// An origin must be a multiple of the 128-block translation stride.
+/// An origin must be aligned to a native 16-block section.
 pub fn decode(data: &[u8]) -> Option<(Change, BigInt)> {
     let (&kind, text) = data.split_first()?;
     let change = match kind & !BINARY {

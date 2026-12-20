@@ -510,17 +510,17 @@ fn point_of_interest_section_and_ticket_position_stay_together() {
 }
 
 #[test]
-fn all_five_slabs_keep_entity_ids_and_poi_claims_across_every_overlap() {
+fn every_section_keeps_entity_ids_and_poi_claims_across_every_overlap() {
     let dir = create();
     let base = -BigInt::from(10u8).pow(4096);
     let store = open(&dir, base.clone());
     // Both faces of every slab. The same world-space endpoints must survive
     // even when the active window shares only its first or its last slab.
-    let heights = [-192, -65, -64, 63, 64, 191, 192, 319, 320, 447];
+    let heights = || (-192..448).step_by(16).flat_map(|y| [y, y + 15]);
     let records = |offset: i32| {
         let mut entities = Vec::new();
         let mut sections = Compound::new();
-        for (index, y) in heights.into_iter().enumerate() {
+        for (index, y) in heights().enumerate() {
             let local = y - offset;
             if !(-192..448).contains(&local) {
                 continue;
@@ -535,10 +535,17 @@ fn all_five_slabs_keep_entity_ids_and_poi_claims_across_every_overlap() {
                 ("type", named("minecraft:meeting")),
                 ("free_tickets", Tag::Int(id)),
             ]);
-            sections.insert(
-                local.div_euclid(16).to_string().as_str().into(),
-                Tag::compound([("Records", Tag::List(vec![poi]))]),
-            );
+            let key = local.div_euclid(16).to_string();
+            let section = sections
+                .entry(key.as_str().into())
+                .or_insert_with(|| Tag::compound([("Records", Tag::List(Vec::new()))]));
+            let Tag::Compound(fields) = section else {
+                unreachable!()
+            };
+            let Some(Tag::List(records)) = fields.get_mut(&"Records".into()) else {
+                unreachable!()
+            };
+            records.push(poi);
         }
         [
             root([
@@ -553,8 +560,7 @@ fn all_five_slabs_keep_entity_ids_and_poi_claims_across_every_overlap() {
             .write(folder, &[((0, 0), BackendRecord::Tag(&data))])
             .unwrap();
     }
-    for step in -5..=5 {
-        let offset = step * 128;
+    for offset in (-640i32..=640).step_by(16) {
         let view = open(&dir, &base + offset);
         for (folder, expected) in ["entities", "poi"].into_iter().zip(records(offset)) {
             let actual = view.read_tag(folder, 0, 0).unwrap();
