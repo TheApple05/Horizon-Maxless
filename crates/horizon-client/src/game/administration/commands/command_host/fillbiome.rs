@@ -1,10 +1,13 @@
 use crate::game::Game;
-use horizon_client::command::Context;
+use horizon_client::{command::Context, text::Text};
 use horizon_gameplay::commands::{fillbiome::FillbiomeHost, host::R};
 
 impl FillbiomeHost for Game<'_> {
     fn block_pos_arg(&self, ctx: &Context, name: &str) -> R<[i32; 3]> {
         Game::block_pos_arg(self, ctx, name)
+    }
+    fn block_height_text(&self, y: i32) -> Text {
+        self.command_block_height(y)
     }
     fn max_block_modifications(&mut self) -> i32 {
         let vanilla_limit = self

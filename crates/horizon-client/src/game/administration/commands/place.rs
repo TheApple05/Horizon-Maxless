@@ -132,6 +132,15 @@ impl Game<'_> {
         }
         Ok(())
     }
+    /// All successful placements report the same public block coordinates.
+    fn place_feedback(&mut self, key: &str, id: Option<String>, [x, y, z]: [i32; 3]) {
+        let (x, y, z) = (num(x), self.command_block_height(y), num(z));
+        let message = match id {
+            Some(id) => Text::translate(key, &[Text::literal(id), x, y, z]),
+            None => Text::translate(key, &[x, y, z]),
+        };
+        self.feedback(message);
+    }
     /// `PlaceCommand.placeFeature`, `placeJigsaw` and `placeStructure`.
     pub(super) fn cmd_place_generated(&mut self, id: &str, ctx: &Context) -> R<i32> {
         match id {
@@ -164,10 +173,7 @@ impl Game<'_> {
                     if !placed {
                         return Err(err("commands.place.feature.failed", &[]));
                     }
-                    self.feedback(Text::translate(
-                        "commands.place.feature.success.inline",
-                        &[num(pos[0]), num(pos[1]), num(pos[2])],
-                    ));
+                    self.place_feedback("commands.place.feature.success.inline", None, pos);
                     return Ok(1);
                 }
                 let name = if raw.contains(':') {
@@ -188,10 +194,7 @@ impl Game<'_> {
                 if !placed {
                     return Err(err("commands.place.feature.failed", &[]));
                 }
-                self.feedback(Text::translate(
-                    "commands.place.feature.success",
-                    &[Text::literal(name), num(pos[0]), num(pos[1]), num(pos[2])],
-                ));
+                self.place_feedback("commands.place.feature.success", Some(name), pos);
                 Ok(1)
             }
             "place.jigsaw" => {
@@ -237,10 +240,7 @@ impl Game<'_> {
                 if !placed {
                     return Err(err("commands.place.jigsaw.failed", &[]));
                 }
-                self.feedback(Text::translate(
-                    "commands.place.jigsaw.success",
-                    &[num(pos[0]), num(pos[1]), num(pos[2])],
-                ));
+                self.place_feedback("commands.place.jigsaw.success", None, pos);
                 Ok(1)
             }
             _ => {
@@ -276,15 +276,7 @@ impl Game<'_> {
                 if !placed {
                     return Err(err("commands.place.structure.failed", &[]));
                 }
-                self.feedback(Text::translate(
-                    "commands.place.structure.success",
-                    &[
-                        Text::literal(structure),
-                        num(pos[0]),
-                        num(pos[1]),
-                        num(pos[2]),
-                    ],
-                ));
+                self.place_feedback("commands.place.structure.success", Some(structure), pos);
                 Ok(1)
             }
         }
@@ -327,10 +319,7 @@ impl Game<'_> {
         if !self.place_template_entry(&entry, at, settings, mirror, rotation) {
             return Err(err("commands.place.template.failed", &[]));
         }
-        self.feedback(Text::translate(
-            "commands.place.template.success",
-            &[Text::literal(id), num(pos[0]), num(pos[1]), num(pos[2])],
-        ));
+        self.place_feedback("commands.place.template.success", Some(id), pos);
         Ok(1)
     }
 }

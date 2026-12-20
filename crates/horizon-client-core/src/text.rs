@@ -126,6 +126,23 @@ impl Style {
             ..Self::default()
         }
     }
+    /// Suggest a teleport without executing it. Chat truncates input after
+    /// 256 UTF-16 units, so offer to copy longer commands intact.
+    pub fn teleport_command(command: String, color: u32) -> Self {
+        let (click, tooltip) = if command.encode_utf16().count() <= 256 {
+            (
+                ClickEvent::SuggestCommand(command),
+                "chat.coordinates.tooltip",
+            )
+        } else {
+            (ClickEvent::CopyToClipboard(command), "chat.copy.click")
+        };
+        Self {
+            click: Some(click),
+            hover: Some(std::sync::Arc::new(Text::translate(tooltip, &[]))),
+            ..Self::color(color)
+        }
+    }
     /// Fill unset fields from `base` (Style.applyTo).
     pub fn inherit(&mut self, base: &Style) {
         self.color = self.color.or(base.color);
@@ -413,27 +430,13 @@ impl Text {
         Self::teleport_link_with_height(x, &y, z, None)
     }
     /// Keep the exact destination even if its height needs a shorter label.
-    /// Chat truncates input after 256 UTF-16 units. Copy a longer command
-    /// intact instead of suggesting a partial destination.
     pub fn teleport_link_with_height(x: i32, y: &str, z: i32, label: Option<&str>) -> Self {
         let coords = Self::tr("chat.coordinates", &[&x, &label.unwrap_or(y), &z]);
         let command = format!("/tp @s {x} {y} {z}");
-        let (click, tooltip) = if command.encode_utf16().count() <= 256 {
-            (
-                ClickEvent::SuggestCommand(command),
-                "chat.coordinates.tooltip",
-            )
-        } else {
-            (ClickEvent::CopyToClipboard(command), "chat.copy.click")
-        };
         Self::literal("[")
             .append(coords)
             .append("]")
-            .with_style(&Style {
-                click: Some(click),
-                hover: Some(std::sync::Arc::new(Self::translate(tooltip, &[]))),
-                ..Style::color(GREEN)
-            })
+            .with_style(&Style::teleport_command(command, GREEN))
     }
     /// Component.translatable(key, args) in the current language.
     pub fn translate(key: &str, args: &[Text]) -> Self {

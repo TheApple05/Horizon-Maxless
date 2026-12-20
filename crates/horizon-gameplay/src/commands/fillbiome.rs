@@ -9,6 +9,10 @@ use horizon_client::{
 pub trait FillbiomeHost: CommandHost {
     /// `BlockPosArgument.getLoadedBlockPos`.
     fn block_pos_arg(&self, ctx: &Context, name: &str) -> R<[i32; 3]>;
+    /// The public block height for feedback, after snapping to biome cells.
+    fn block_height_text(&self, y: i32) -> Text {
+        num(y)
+    }
     /// The `max_block_modifications` game rule.
     fn max_block_modifications(&mut self) -> i32;
     /// The index of the biome named `name` in the world's biome table.
@@ -109,17 +113,41 @@ pub fn fillbiome(host: &mut dyn FillbiomeHost, ctx: &Context) -> R<i32> {
         .filter(|key| touched.contains(key))
         .collect();
     host.commit_biome_columns(&touched, &columns);
-    host.feedback(Text::translate(
+    let reply = fillbiome_reply(changed, lo, hi, |y| host.block_height_text(y));
+    host.feedback(reply);
+    Ok(changed)
+}
+
+fn fillbiome_reply(changed: i32, lo: [i32; 3], hi: [i32; 3], height: impl Fn(i32) -> Text) -> Text {
+    Text::translate(
         "commands.fillbiome.success.count",
         &[
             num(changed),
             num(lo[0]),
-            num(lo[1]),
+            height(lo[1]),
             num(lo[2]),
             num(hi[0]),
-            num(hi[1]),
+            height(hi[1]),
             num(hi[2]),
         ],
-    ));
-    Ok(changed)
+    )
+}
+
+#[test]
+fn maxless_fillbiome_feedback_projects_both_cell_heights_only() {
+    use horizon_client::maxless::{BigInt, SHAPE, commands::projection};
+    use serde_json::json;
+
+    let lo = [-4, 80, -4];
+    let hi = [4, 88, 4];
+    let axis = projection(&(BigInt::from(1) << 64usize), SHAPE, true, None);
+    let reply = fillbiome_reply(27, lo, hi, |y| num(axis.global_y(f64::from(y), 0)));
+    assert_eq!(
+        reply.component()["with"],
+        json!([27, -4, {"text":"18446744073709551696"}, -4, 4, {"text":"18446744073709551704"}, 4])
+    );
+    assert_eq!(
+        fillbiome_reply(27, lo, hi, num).component()["with"],
+        json!([27, -4, 80, -4, 4, 88, 4])
+    );
 }

@@ -203,6 +203,37 @@ fn tr_error(key: &str, args: &[Text]) -> CommandError {
     CommandError::new(Text::translate(key, args))
 }
 
+fn maxless_waypoint_link(
+    name: Text,
+    dimension: &str,
+    origin: Option<&horizon_client::maxless::BigInt>,
+    [x, y, z]: [i32; 3],
+    color: u32,
+) -> Text {
+    let y = origin.map_or_else(|| y.to_string(), |origin| (origin + y).to_string());
+    let style = Style::teleport_command(
+        format!("/execute in {dimension} run tp @s {x} {y} {z}"),
+        color,
+    );
+    // Player names already carry a /tell click and entity hover. with_style
+    // fills missing fields, so clear those on this copy of the name first.
+    let mut shown = name.component();
+    if let Some(root) = shown.as_object_mut() {
+        for key in [
+            "click_event",
+            "clickEvent",
+            "hover_event",
+            "hoverEvent",
+            "color",
+        ] {
+            if let Some(old) = root.remove(key) {
+                horizon_client_core::component::discard_component(old);
+            }
+        }
+    }
+    name.with_component(shown).with_style(&style)
+}
+
 impl Game<'_> {
     /// CommandSourceStack.getPlayerOrException.
     pub(in crate::game) fn source_player(&self) -> R<Target> {
@@ -451,7 +482,7 @@ impl Game<'_> {
     }
     pub(super) fn cmd_waypoint(&mut self, id: &str, ctx: &Context) -> R<i32> {
         if id == "waypoint.list" {
-            let dimension = self.dim.id();
+            let dimension = self.levels.command_dimension_id(self.dim);
             let waypoints = self.waypoint_transmitters();
             if waypoints.is_empty() {
                 self.feedback(Text::translate(
@@ -467,9 +498,26 @@ impl Game<'_> {
                 }
                 let pos = self
                     .target_position(*t)
-                    .unwrap_or_default()
-                    .map(|v| v.floor() as i32);
+                    .map(|p| p.map(|v| v.floor() as i32));
                 let color = self.waypoint_icon(*t).color.unwrap_or(-1) as u32 & 0xFF_FFFF;
+                if self.level.maxless.is_some() {
+                    // A guest's coordinates belong to their own window. The
+                    // recyclable slot name must never enter a chat command.
+                    let level = self.target_level(*t);
+                    let name = self.target_name(*t);
+                    names.push(match pos {
+                        Some(pos) => maxless_waypoint_link(
+                            name,
+                            self.levels.command_dimension_id(level),
+                            self.maxless_frame(level).map(|w| &w.origin),
+                            pos,
+                            color,
+                        ),
+                        None => name.with_color(color),
+                    });
+                    continue;
+                }
+                let pos = pos.unwrap_or_default();
                 let style = Style {
                     color: Some(color),
                     click: Some(text::ClickEvent::SuggestCommand(format!(
@@ -1529,6 +1577,52 @@ impl Game<'_> {
             map.remove(&Icon::SAVE_KEY.into());
         }
     }
+}
+
+#[test]
+fn maxless_waypoint_links_preserve_the_target_height_and_color() {
+    use horizon_client::maxless::BigInt;
+    let color = 0x33_66_CC;
+    let position = [12, 85, -7];
+    let label = |dimension, origin| {
+        let player = Text::styled(
+            "Explorer",
+            Style {
+                click: Some(ClickEvent::SuggestCommand("/tell Explorer ".into())),
+                ..Style::color(text::GREEN)
+            },
+        );
+        maxless_waypoint_link(player, dimension, origin, position, color)
+    };
+    let y = BigInt::from(-1) << 64usize;
+    let name = label("minecraft:overworld", Some(&y));
+    assert_eq!(name.plain(), "Explorer");
+    assert_eq!(name.spans[0].style.color, Some(color));
+    assert_eq!(
+        name.spans[0].style.click,
+        Some(ClickEvent::SuggestCommand(
+            "/execute in minecraft:overworld run tp @s 12 -18446744073709551531 -7".into()
+        ))
+    );
+    assert_eq!(
+        name.component()["click_event"]["command"],
+        "/execute in minecraft:overworld run tp @s 12 -18446744073709551531 -7"
+    );
+    let huge = BigInt::from(10u32).pow(300);
+    let name = label("minecraft:overworld", Some(&huge));
+    assert_eq!(
+        name.spans[0].style.click,
+        Some(ClickEvent::CopyToClipboard(format!(
+            "/execute in minecraft:overworld run tp @s 12 {} -7",
+            &huge + 85i32
+        )))
+    );
+    assert_eq!(
+        label("minecraft:the_nether", None).spans[0].style.click,
+        Some(ClickEvent::SuggestCommand(
+            "/execute in minecraft:the_nether run tp @s 12 85 -7".into()
+        ))
+    );
 }
 
 #[cfg(test)]
