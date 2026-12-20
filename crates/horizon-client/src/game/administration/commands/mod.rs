@@ -3172,12 +3172,21 @@ impl Game<'_> {
         Ok(1)
     }
 
+    /// A private simulation slot never changes the public Overworld key.
+    fn command_dimension_id(&self, dim: Dim) -> &'static str {
+        if self.levels.maxless_windows.contains_key(&dim) {
+            Dim::Overworld.id()
+        } else {
+            dim.id()
+        }
+    }
+
     /// The player sees the same block coordinate they can pass to another
     /// command. Block entity data itself stays in its native simulation frame.
     fn command_block_y(&self, local: i32) -> String {
         self.ui
             .registries
-            .y_projection(Some(self.dim.id()))
+            .y_projection(Some(self.command_dimension_id(self.dim)))
             .map_or_else(
                 || local.to_string(),
                 |axis| axis.global_y(f64::from(local), 0),
@@ -3672,12 +3681,11 @@ impl Game<'_> {
                 )));
             });
         }
-        let dim = Text::literal(self.dim.id());
-        let p = pos.map(|v| Text::literal(v.to_string()));
+        let dim = Text::literal(self.command_dimension_id(level));
         let mut args = vec![
-            p[0].clone(),
-            p[1].clone(),
-            p[2].clone(),
+            Text::literal(pos[0].to_string()),
+            Text::literal(self.command_block_y(pos[1])),
+            Text::literal(pos[2].to_string()),
             Text::literal(float_to_string(yaw)),
             Text::literal(float_to_string(pitch)),
             dim,
@@ -3766,11 +3774,11 @@ impl Game<'_> {
         let [yaw, pitch] = self.set_world_spawn_in(level, pos, rot);
         let args = [
             Text::literal(pos[0].to_string()),
-            Text::literal(pos[1].to_string()),
+            Text::literal(self.command_block_y(pos[1])),
             Text::literal(pos[2].to_string()),
             Text::literal(float_to_string(yaw)),
             Text::literal(float_to_string(pitch)),
-            Text::literal(level.id()),
+            Text::literal(self.command_dimension_id(level)),
         ];
         self.feedback(Text::translate("commands.setworldspawn.success", &args));
         Ok(1)

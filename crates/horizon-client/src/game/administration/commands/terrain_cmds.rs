@@ -595,7 +595,7 @@ impl Game<'_> {
             if slots.is_empty() {
                 return Err(err(
                     "commands.item.target.not_a_container",
-                    &[&p[0], &p[1], &p[2]],
+                    &[&p[0], &self.command_block_y(p[1]), &p[2]],
                 ));
             }
             for d in &drops {
@@ -684,7 +684,7 @@ impl Game<'_> {
                     if self.block_container_size(*p).is_none() {
                         return Err(err(
                             "commands.item.target.not_a_container",
-                            &[&p[0], &p[1], &p[2]],
+                            &[&p[0], &self.command_block_y(p[1]), &p[2]],
                         ));
                     }
                     return Err(err("commands.item.target.no_such_slot", &[&slot_name]));

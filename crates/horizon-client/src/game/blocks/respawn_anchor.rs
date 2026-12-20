@@ -291,6 +291,15 @@ impl Game<'_> {
         if config.is_some() {
             self.spawn = None;
         }
+        // The exact same local block can be a different personal spawn
+        // after a window change. Record the address even when the local
+        // spawn tuple itself has not changed.
+        if self.level.maxless.is_some() && let Some(conn) = self.lan_acting {
+            let origin = config.and_then(|c| self.maxless_frame(c.dim)).map(|w| w.origin.clone());
+            if let Some(host) = self.lan.as_mut() {
+                host.hub.update_guest(conn, |g| g.maxless_respawn_origin = origin);
+            }
+        }
         self.respawn_config = config;
         true
     }

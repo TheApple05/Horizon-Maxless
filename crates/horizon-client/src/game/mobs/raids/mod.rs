@@ -337,8 +337,7 @@ impl Game<'_> {
         } else {
             horizon_client::save::read_saved_dat(&self.raids_path(self.dim))
         };
-        let (raids, order) = match record.and_then(|tag| tag.get("data").cloned())
-        {
+        let (raids, order) = match record.and_then(|tag| tag.get("data").cloned()) {
             Some(data) => Raids::from_nbt_unseeded(&data),
             None => (Raids::default(), Vec::new()),
         };

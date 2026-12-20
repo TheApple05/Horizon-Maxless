@@ -3655,8 +3655,12 @@ impl Game<'_> {
             && let Some(g) = host.hub.guest(conn)
             && g.dimension == super::Dim::Overworld.id()
         {
-            let origin = g.maxless_origin.as_ref().filter(|_| known)
-                .unwrap_or(&frame.spawn_origin).clone();
+            let origin = g
+                .maxless_origin
+                .as_ref()
+                .filter(|_| known)
+                .unwrap_or(&frame.spawn_origin)
+                .clone();
             let feet = if known { g.position } else { spawn };
             host.hub.update_guest(conn, |g| {
                 g.maxless_origin = Some(origin.clone());
@@ -3664,9 +3668,8 @@ impl Game<'_> {
                 g.previous_position = feet;
             });
             if origin != frame.origin {
-                self.pending_spawns.push((
-                    conn, None, Vec::new(), spawn, None, Some(feet), known,
-                ));
+                self.pending_spawns
+                    .push((conn, None, Vec::new(), spawn, None, Some(feet), known));
                 return;
             }
         }
@@ -3877,7 +3880,8 @@ impl Game<'_> {
             let ready = match self.lan.as_ref().and_then(|h| h.hub.guest(conn)) {
                 Some(g) if self.level.maxless.is_some() && g.maxless_origin.is_some() => {
                     self.dim.id() == g.dimension.as_str()
-                        && self.maxless_frame(self.dim).map(|w| &w.origin) == g.maxless_origin.as_ref()
+                        && self.maxless_frame(self.dim).map(|w| &w.origin)
+                            == g.maxless_origin.as_ref()
                 }
                 _ => self.dim == super::Dim::Overworld,
             };
@@ -3905,8 +3909,15 @@ impl Game<'_> {
             if !missing.is_empty() {
                 self.spawn_wait
                     .extend(missing.into_iter().map(|chunk| (self.dim, chunk)));
-                self.pending_spawns
-                    .push((conn, state, entities, spawn, renamed, Some(feet), returning));
+                self.pending_spawns.push((
+                    conn,
+                    state,
+                    entities,
+                    spawn,
+                    renamed,
+                    Some(feet),
+                    returning,
+                ));
                 continue;
             }
             if returning || self.place_new_guest_at(conn, feet) {

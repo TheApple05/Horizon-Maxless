@@ -10,10 +10,10 @@ profile, LAN discovery, or server configuration file is needed. The same save is
 reopened without --maxless. In the full run, failed separation still permits a
 nearby restart check, but the process exits nonzero.
 """
+
 import argparse
 import json
 import os
-from pathlib import Path
 import re
 import subprocess
 import sys
@@ -21,6 +21,7 @@ import tempfile
 import time
 from contextlib import contextmanager
 from decimal import Decimal
+from pathlib import Path
 
 NAMES = ("MaxlessHost", "MaxlessPeer")
 NEAR = ("210.25", "210.25")
@@ -58,9 +59,16 @@ class Report:
         self.args = args
         self.start = time.monotonic()
         self.path = args.out / "report.json"
-        self.data = dict(scenario=args.scenario, seed=args.seed, render_distance=args.distance,
-                         transport="127.0.0.1", players=NAMES, result="running",
-                         stages={}, observations=[])
+        self.data = {
+            "scenario": args.scenario,
+            "seed": args.seed,
+            "render_distance": args.distance,
+            "transport": "127.0.0.1",
+            "players": NAMES,
+            "result": "running",
+            "stages": {},
+            "observations": [],
+        }
 
     def record(self, name, **values):
         entry = dict(name=name, seconds=round(time.monotonic() - self.start, 3), **values)
@@ -75,8 +83,12 @@ class Report:
             action()
         except Failure as err:
             self.data["stages"][name] = "failed"
-            self.record(name, result="failed", error=str(err),
-                        diagnostics=[game.diagnostics() for game in pair])
+            self.record(
+                name,
+                result="failed",
+                error=str(err),
+                diagnostics=[game.diagnostics() for game in pair],
+            )
             return False
         self.data["stages"][name] = "passed"
         self.record(name, result="passed")
@@ -90,14 +102,29 @@ class Report:
 def isolated_environment(home):
     # No inherited launcher session, mods, default control socket or external profile.
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith("HORIZON_")}
-    for name in ("HORIZON_HOME", "HORIZON_LAUNCHER_HOME", "XDG_DATA_HOME", "XDG_CONFIG_HOME",
-                 "XDG_CACHE_HOME", "HORIZON_LAUNCHER_TRASH", "HORIZON_LAUNCHER_CLIPBOARD",
-                 "HORIZON_LAUNCHER_DESKTOP", "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA"):
+    for name in (
+        "HORIZON_HOME",
+        "HORIZON_LAUNCHER_HOME",
+        "XDG_DATA_HOME",
+        "XDG_CONFIG_HOME",
+        "XDG_CACHE_HOME",
+        "HORIZON_LAUNCHER_TRASH",
+        "HORIZON_LAUNCHER_CLIPBOARD",
+        "HORIZON_LAUNCHER_DESKTOP",
+        "HOME",
+        "USERPROFILE",
+        "APPDATA",
+        "LOCALAPPDATA",
+    ):
         folder = home / name
         folder.mkdir(parents=True)
         env[name] = str(folder)
-    env.update(HORIZON_TEST_LOOPBACK="1", HORIZON_NO_AUDIO="1",
-               HORIZON_LAUNCHER_NO_SELF_UPDATE="1", RUST_MIN_STACK="16777216")
+    env.update(
+        HORIZON_TEST_LOOPBACK="1",
+        HORIZON_NO_AUDIO="1",
+        HORIZON_LAUNCHER_NO_SELF_UPDATE="1",
+        RUST_MIN_STACK="16777216",
+    )
     return env
 
 
@@ -108,6 +135,10 @@ class Client:
         self.label = f"{run}-{self.name}"
         self.game = self.args.out / self.name / "game"
         self.game.mkdir(parents=True, exist_ok=True)
+        if run == "first":
+            (self.game / "options.txt").write_text(
+                "version:5023\nmaxFps:30\ntutorialStep:none\n", encoding="utf8"
+            )
         self.env = isolated_environment(self.args.out / self.name / run)
         self.endpoint = endpoint
         self.last = None
@@ -116,9 +147,15 @@ class Client:
         what = f"{self.label} {words[0]}"
         check(self.process.poll() is None, f"{what}: process exited {self.process.returncode}")
         try:
-            result = subprocess.run([self.args.ctl, "--socket", self.endpoint, *map(str, words)],
-                                    cwd=self.game, env=self.env, capture_output=True,
-                                    timeout=timeout, stdin=subprocess.DEVNULL)
+            result = subprocess.run(
+                [self.args.ctl, "--socket", self.endpoint, *map(str, words)],
+                cwd=self.game,
+                env=self.env,
+                capture_output=True,
+                check=False,
+                timeout=timeout,
+                stdin=subprocess.DEVNULL,
+            )
         except subprocess.TimeoutExpired:
             raise Failure(f"{what}: no control reply in {timeout}s") from None
         # Never include the endpoint contents, environment or unfiltered control
@@ -127,28 +164,41 @@ class Client:
             answer = json.loads(result.stdout.decode("utf-8").strip().splitlines()[-1])
         except (IndexError, ValueError):
             raise Failure(f"{what}: invalid control reply, exit {result.returncode}") from None
-        check(isinstance(answer, dict) and result.returncode == 0 and "error" not in answer,
-              f"{what}: control rejected request, exit {result.returncode}")
+        check(
+            isinstance(answer, dict) and result.returncode == 0 and "error" not in answer,
+            f"{what}: control rejected request, exit {result.returncode}",
+        )
         return answer
 
     def snapshot(self):
         status = self.call("status")
         player = status.get("player") or {}
-        self.last = {k: status.get(k) for k in
-                     ("dimension", "screen", "chunks", "pending_chunks", "terrain_loading", "ticks")}
+        self.last = {
+            k: status.get(k)
+            for k in ("dimension", "screen", "chunks", "pending_chunks", "terrain_loading", "ticks")
+        }
         self.last.update({k: player.get(k) for k in ("position", "origin_y", "global_y")})
         self.last["loaded"] = (status.get("server") or {}).get("loaded")
         origin, y = self.last["origin_y"], self.last["global_y"]
-        check(isinstance(origin, str) and re.fullmatch(r"-?[0-9]+", origin)
-              and isinstance(y, str) and re.fullmatch(r"-?[0-9]+(?:\.[0-9]+)?", y),
-              f"{self.label}: Maxless coordinates missing or malformed")
+        check(
+            isinstance(origin, str)
+            and re.fullmatch(r"-?[0-9]+", origin)
+            and isinstance(y, str)
+            and re.fullmatch(r"-?[0-9]+(?:\.[0-9]+)?", y),
+            f"{self.label}: Maxless coordinates missing or malformed",
+        )
         check(int(origin) % 128 == 0, f"{self.label}: unaligned origin {origin}")
-        check(isinstance(self.last["position"], list) and len(self.last["position"]) == 3
-              and all(isinstance(n, (int, float)) for n in self.last["position"]),
-              f"{self.label}: no numeric local position")
+        check(
+            isinstance(self.last["position"], list)
+            and len(self.last["position"]) == 3
+            and all(isinstance(n, (int, float)) for n in self.last["position"]),
+            f"{self.label}: no numeric local position",
+        )
         local = Decimal(str(self.last["position"][1]))
-        check(abs(Decimal(y) - Decimal(origin) - local) <= Decimal("0.00001"),
-              f"{self.label}: global and local Y disagree")
+        check(
+            abs(Decimal(y) - Decimal(origin) - local) <= Decimal("0.00001"),
+            f"{self.label}: global and local Y disagree",
+        )
         return self.last
 
     def diagnostics(self):
@@ -156,8 +206,12 @@ class Client:
         if self.process.poll() is None:
             try:
                 lines = self.call("chat-log", 5, timeout=5).get("chat", [])
-                info["chat"] = [s[:300] for s in lines if isinstance(s, str)
-                                and not re.search(r"token|auth|password|[a-f0-9]{32}", s, re.I)]
+                info["chat"] = [
+                    s[:300]
+                    for s in lines
+                    if isinstance(s, str)
+                    and not re.search(r"token|auth|password|[a-f0-9]{32}", s, re.IGNORECASE)
+                ]
             except (Failure, OSError):
                 pass
         return info
@@ -188,9 +242,15 @@ class Client:
         check(-64 <= local < 320, f"{self.label}: {y} outside frame at {before}")
         result = self.call("block", MARKER[0], local, MARKER[1])
         after = self.snapshot()["origin_y"]
-        return dict(client=self.name, absolute_y=str(y), origin_y=before,
-                    local_pos=result.get("pos"), block=result.get("block"),
-                    loaded=result.get("loaded"), stable=before == after)
+        return {
+            "client": self.name,
+            "absolute_y": str(y),
+            "origin_y": before,
+            "local_pos": result.get("pos"),
+            "block": result.get("block"),
+            "loaded": result.get("loaded"),
+            "stable": before == after,
+        }
 
     def capture(self, name):
         if self.args.no_screenshots:
@@ -234,10 +294,25 @@ def launch(report, run, port=None):
     # even when Horizon crashes before it can remove its own endpoint.
     with tempfile.TemporaryDirectory(prefix="maxless-ctl-") as private:
         game = Client(report, int(port is not None), run, Path(private) / "control.json")
-        cmd = [args.client, "--game-dir", game.game, "--resources", args.resources,
-               "--offscreen", "--no-pause", "--width", "960", "--height", "540",
-               "--name", game.name, "--control-socket", game.endpoint,
-               "--render-distance", str(args.distance)]
+        cmd = [
+            args.client,
+            "--game-dir",
+            game.game,
+            "--resources",
+            args.resources,
+            "--offscreen",
+            "--no-pause",
+            "--width",
+            "960",
+            "--height",
+            "540",
+            "--name",
+            game.name,
+            "--control-socket",
+            game.endpoint,
+            "--render-distance",
+            str(args.distance),
+        ]
         if port is None:
             cmd += ["--world", "MaxlessLAN", "--seed", str(args.seed), "--creative"]
             if run == "first":
@@ -246,8 +321,14 @@ def launch(report, run, port=None):
             cmd += ["--server", f"127.0.0.1:{port}"]
         log = args.out / (game.label + ".log")
         with log.open("wb") as output:
-            game.process = subprocess.Popen(cmd, cwd=game.game, env=game.env, stdin=subprocess.DEVNULL,
-                                            stdout=output, stderr=subprocess.STDOUT)
+            game.process = subprocess.Popen(
+                cmd,
+                cwd=game.game,
+                env=game.env,
+                stdin=subprocess.DEVNULL,
+                stdout=output,
+                stderr=subprocess.STDOUT,
+            )
         started = False
         try:
             report.record("launch", client=game.label, pid=game.process.pid, log=log.name)
@@ -257,11 +338,21 @@ def launch(report, run, port=None):
                 return game.endpoint.exists()
 
             wait_for(game.label + " control", ready, bool, args.startup_timeout)
-            game.call("wait-for", "loaded", "--timeout", args.startup_timeout,
-                      timeout=args.startup_timeout + 10)
+            game.call(
+                "wait-for",
+                "loaded",
+                "--timeout",
+                args.startup_timeout,
+                timeout=args.startup_timeout + 10,
+            )
             hello = game.call("hello")
-            report.record("loaded", client=game.label, state=game.snapshot(),
-                          protocol=hello.get("protocol"), release=hello.get("release"))
+            report.record(
+                "loaded",
+                client=game.label,
+                state=game.snapshot(),
+                protocol=hello.get("protocol"),
+                release=hello.get("release"),
+            )
             started = True
             yield game
         except Failure:
@@ -284,38 +375,61 @@ def connected(report, run):
         port = host.call("lan", "open", 0, "commands")["port"]
         check(isinstance(port, int) and 0 < port < 65536, "Invalid loopback port")
         with launch(report, run, port) as peer:
+
             def roster():
                 lan = host.call("lan", "status")
-                check(lan.get("open") and lan.get("guest_commands") and lan.get("port") == port,
-                      "Integrated server did not retain its test listener and guest commands")
-                return [{k: g.get(k) for k in ("name", "placed", "loaded", "game_mode", "chunks")}
-                        for g in lan.get("guests", [])]
+                check(
+                    lan.get("open") and lan.get("guest_commands") and lan.get("port") == port,
+                    "Integrated server did not retain its test listener and guest commands",
+                )
+                return [
+                    {k: g.get(k) for k in ("name", "placed", "loaded", "game_mode", "chunks")}
+                    for g in lan.get("guests", [])
+                ]
 
-            guests = wait_for("guest login", roster,
-                              lambda rows: any(g["name"] == peer.name and g["placed"] and g["loaded"]
-                                               for g in rows), report.args.timeout)
+            guests = wait_for(
+                "guest login",
+                roster,
+                lambda rows: any(
+                    g["name"] == peer.name and g["placed"] and g["loaded"] for g in rows
+                ),
+                report.args.timeout,
+            )
             report.record("roster", run=run, port=port, guests=guests)
             yield host, peer
         # Stop the external client first. Keep the host alive for its final
         # player-data write before taking the integrated server down.
-        wait_for("guest logout", roster, lambda rows: all(g["name"] != peer.name for g in rows),
-                 report.args.timeout)
+        wait_for(
+            "guest logout",
+            roster,
+            lambda rows: all(g["name"] != peer.name for g in rows),
+            report.args.timeout,
+        )
         host.call("save", timeout=120)
 
 
 def ready(position):
-    return (position["dimension"] == "minecraft:overworld" and position["loaded"] is not False
-            and position["chunks"] and not position["pending_chunks"]
-            and not position["terrain_loading"])
+    return (
+        position["dimension"] == "minecraft:overworld"
+        and position["loaded"] is not False
+        and position["chunks"]
+        and not position["pending_chunks"]
+        and not position["terrain_loading"]
+    )
 
 
 def positions(pair, label, targets):
     """Both clients must be at their destinations in the same observation."""
+
     def arrived(rows):
         for player, row, y in zip(pair, rows, targets):
             x, _, z = row["position"]
-            if (not ready(row) or abs(x - player.x) > 0.001 or abs(z - 0.5) > 0.001
-                    or abs(Decimal(row["global_y"]) - Decimal(y)) > EPS):
+            if (
+                not ready(row)
+                or abs(x - player.x) > 0.001
+                or abs(z - 0.5) > 0.001
+                or abs(Decimal(row["global_y"]) - Decimal(y)) > EPS
+            ):
                 return False
         return True
 
@@ -336,8 +450,12 @@ def markers(pair, expected):
     def correct(rows):
         for row, (y, block) in zip(rows, expected):
             local = y - int(row["origin_y"])
-            if (not row["stable"] or not row["loaded"] or row["block"] != "minecraft:" + block
-                    or row["local_pos"] != [MARKER[0], local, MARKER[1]]):
+            if (
+                not row["stable"]
+                or not row["loaded"]
+                or row["block"] != "minecraft:" + block
+                or row["local_pos"] != [MARKER[0], local, MARKER[1]]
+            ):
                 return False
         return True
 
@@ -354,8 +472,10 @@ def tracking(pair, together):
     states = [game.snapshot() for game in pair]
 
     def read():
-        return [[e["pos"] for e in game.call("entities", 512, "minecraft:player")["entities"]]
-                for game in pair]
+        return [
+            [e["pos"] for e in game.call("entities", 512, "minecraft:player")["entities"]]
+            for game in pair
+        ]
 
     def visible(rows):
         if not together:
@@ -365,8 +485,11 @@ def tracking(pair, together):
                 return False
             x, local_y, z = tracked[0]
             global_y = Decimal(states[i]["origin_y"]) + Decimal(str(local_y))
-            if (abs(x - pair[1 - i].x) > 0.1 or abs(z - 0.5) > 0.1
-                    or abs(global_y - Decimal(states[1 - i]["global_y"])) > Decimal("0.1")):
+            if (
+                abs(x - pair[1 - i].x) > 0.1
+                or abs(z - 0.5) > 0.1
+                or abs(global_y - Decimal(states[1 - i]["global_y"])) > Decimal("0.1")
+            ):
                 return False
         return True
 
@@ -378,8 +501,12 @@ def tracking(pair, together):
 def prepare(pair):
     for game in pair:
         game.command("gamemode spectator")
-        wait_for(game.name + " spectator", lambda: game.call("state").get("gamemode"),
-                 lambda mode: mode == "spectator", game.args.timeout)
+        wait_for(
+            game.name + " spectator",
+            lambda game=game: game.call("state").get("gamemode"),
+            lambda mode: mode == "spectator",
+            game.args.timeout,
+        )
     travel(pair, NEAR, "adjacent")
     pair[0].write(210, "diamond_block")
     markers(pair, [(210, "diamond_block")] * 2)
@@ -391,8 +518,9 @@ def overlap(pair):
     # Both fit in the overlap. Each player leads one crossing while the other
     # holds position, so dragging either passenger along is a failure.
     for actor, other, key, y, step, block in (
-            (host, peer, "space", "222.5", 128, "diamond_block"),
-            (peer, host, "shift", "161.5", -128, "gold_block")):
+        (host, peer, "space", "222.5", 128, "diamond_block"),
+        (peer, host, "shift", "161.5", -128, "gold_block"),
+    ):
         if step < 0 and actor.snapshot()["origin_y"] == "0":
             # Independent per-player origins can keep the stationary peer in
             # frame zero. Put that player above the seam before testing descent.
@@ -403,17 +531,25 @@ def overlap(pair):
         start = int(before[pair.index(actor)]["origin_y"])
         actor.move(key)
 
-        def crossed(rows):
+        def crossed(rows, start=start, step=step):
             moving, still = rows
             new_y = Decimal(moving["global_y"])
-            return (all(map(ready, rows)) and int(moving["origin_y"]) == start + step
-                    and (new_y > 224 if step > 0 else new_y < 160)
-                    and abs(Decimal(still["global_y"]) - Decimal(NEAR[0])) <= EPS)
+            return (
+                all(map(ready, rows))
+                and int(moving["origin_y"]) == start + step
+                and (new_y > 224 if step > 0 else new_y < 160)
+                and abs(Decimal(still["global_y"]) - Decimal(NEAR[0])) <= EPS
+            )
 
-        states = wait_for("joint " + key, lambda: [actor.snapshot(), other.snapshot()],
-                          crossed, actor.args.timeout)
-        actor.report.record("rebase", leader=actor.name, key=key, leader_state=states[0],
-                            other_state=states[1])
+        states = wait_for(
+            "joint " + key,
+            lambda actor=actor, other=other: [actor.snapshot(), other.snapshot()],
+            crossed,
+            actor.args.timeout,
+        )
+        actor.report.record(
+            "rebase", leader=actor.name, key=key, leader_state=states[0], other_state=states[1]
+        )
         markers(pair, [(210, block)] * 2)
         if step > 0:
             other.write(210, "gold_block")
@@ -476,8 +612,9 @@ def exercise(report):
                 near_block = None
         split = False
         if chosen != "nearby":
-            arrived = report.stage("separate-arrival", pair,
-                                   lambda: travel(pair, FAR, "opposite-altitudes"))
+            arrived = report.stage(
+                "separate-arrival", pair, lambda: travel(pair, FAR, "opposite-altitudes")
+            )
             if arrived:
                 report.stage("isolated-tracking", pair, lambda: tracking(pair, False))
                 split = report.stage("separate-edits", pair, lambda: separate(pair))
@@ -497,7 +634,9 @@ def exercise(report):
             # The first crossing might have succeeded before descent failed.
             # Never repair or create a marker to turn that failure into a pass.
             actual = pair[0].probe(210)
-            near_block = "gold_block" if actual["block"] == "minecraft:gold_block" else "diamond_block"
+            near_block = (
+                "gold_block" if actual["block"] == "minecraft:gold_block" else "diamond_block"
+            )
         blocks = DISTANT_BLOCKS if split else [(210, near_block)] * 2
         markers(pair, blocks)
         pair[0].call("save", timeout=120)
@@ -508,13 +647,18 @@ def exercise(report):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__,
-                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
     for name in ("bins", "resources", "out"):
         parser.add_argument("--" + name, type=Path, required=True)
-    parser.add_argument("--scenario", choices=("all", "nearby", "split"), default="all",
-                        help="nearby checks joint flight, split checks distant edits and reunion. "
-                             "Every run checks a shared marker and reopens the save.")
+    parser.add_argument(
+        "--scenario",
+        choices=("all", "nearby", "split"),
+        default="all",
+        help="nearby checks joint flight, split checks distant edits and reunion. "
+        "Every run checks a shared marker and reopens the save.",
+    )
     parser.add_argument("--seed", type=int, default=671233)
     parser.add_argument("--distance", type=int, default=3)
     parser.add_argument("--timeout", type=int, default=60, help="seconds per observation")
@@ -538,7 +682,14 @@ def main():
     report.record("start", scenario=args.scenario)
     try:
         exercise(report)
-    except (Failure, OSError, ValueError, KeyError, subprocess.SubprocessError, KeyboardInterrupt) as err:
+    except (
+        Failure,
+        OSError,
+        ValueError,
+        KeyError,
+        subprocess.SubprocessError,
+        KeyboardInterrupt,
+    ) as err:
         report.data["stages"]["session"] = "failed"
         report.record("session", result="failed", error=f"{type(err).__name__}: {err}")
     success = all(value == "passed" for value in report.data["stages"].values())

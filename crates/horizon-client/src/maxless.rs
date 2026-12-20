@@ -305,5 +305,31 @@ pub fn global_y(origin: &BigInt, local: f64, decimals: usize) -> String {
     format!("{sign}{whole}.{part:0digits$}")
 }
 
+/// Absolute environment sampling, also for remote clients. At great depths
+/// the sky must not show through the fog or through spectator camera clipping.
+pub fn sky_visibility(origin: &BigInt, local: f64) -> f32 {
+    let y = origin.to_i32().map_or_else(
+        || if origin.sign() == num_bigint::Sign::Minus { -256.0 } else { 256.0 },
+        |whole| f64::from(whole) + local,
+    );
+    ((y + 128.0) / 128.0).clamp(0.0, 1.0) as f32
+}
+
+/// Keep clouds in world space while the native column moves. The renderer
+/// draws one deck, so cross-fade to empty before changing to the next one.
+/// The first deck keeps the resource pack's cloud height. Weather layers
+/// repeat every 256 blocks, independently of the terrain spacing.
+pub fn cloud_deck(origin: &BigInt, local: f64, base: f32) -> (f32, f32) {
+    let base = f64::from(base);
+    if let Some(y) = origin.to_i32()
+        && f64::from(y) + local < base
+    {
+        return ((base - f64::from(y)) as f32, 1.0);
+    }
+    let phase = if origin.bit(7) { 128.0 } else { 0.0 };
+    let delta = (base - phase - local + 128.0).rem_euclid(256.0) - 128.0;
+    ((local + delta) as f32, ((128.0 - delta.abs()) / 20.0).clamp(0.0, 1.0) as f32)
+}
+
 #[cfg(test)]
 mod tests;

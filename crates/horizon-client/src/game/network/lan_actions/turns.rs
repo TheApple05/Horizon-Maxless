@@ -1106,7 +1106,8 @@ impl Game<'_> {
                 && (g.spawn != guest_spawn || g.respawn_elsewhere != saved_point)
             {
                 g.maxless_respawn_origin = (guest_spawn.is_some() || saved_point.is_some())
-                    .then(|| g.maxless_origin.clone()).flatten();
+                    .then(|| g.maxless_origin.clone())
+                    .flatten();
             }
             (g.bed, g.sleep_timer, g.spawn) = (bed, guest_sleep_timer, guest_spawn);
             g.respawn_elsewhere = saved_point;

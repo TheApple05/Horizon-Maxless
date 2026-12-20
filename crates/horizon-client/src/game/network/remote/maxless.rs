@@ -50,23 +50,25 @@ impl Game<'_> {
         };
         let [x, y, z] = teleport.position;
         let center = (x.floor() as i32 >> 4, z.floor() as i32 >> 4);
-        let overlap = match remote.maxless_origin.as_ref() {
-            Some(old) if change == Change::Rebase => {
-                let delta = i32::try_from(&origin - old).ok();
-                match delta {
-                    Some(dy) if dy.unsigned_abs() == STRIDE as u32 => {
-                        self.maxless_overlap(center, dy)
-                    }
-                    _ => Vec::new(),
-                }
-            }
-            _ => Vec::new(),
-        };
+        let stride = remote.maxless_origin.as_ref()
+            .filter(|_| change == Change::Rebase)
+            .and_then(|old| i32::try_from(&origin - old).ok())
+            .filter(|dy| dy.unsigned_abs() == STRIDE as u32);
+        let overlap = stride.map_or_else(Vec::new, |dy| self.maxless_overlap(center, dy));
+        // A speculative client block could still be present in its GPU mesh.
+        // Only transfer confirmed geometry between column addresses.
+        let reuse = stride.filter(|_| remote.predictions.is_empty() && !overlap.is_empty());
 
         // Forgetting all columns also retires worker job sequence numbers.
         // Late old meshes/lights cannot attach to newly reused column keys.
         self.clear_lod();
-        self.forget_all_remote_columns();
+        if let Some(dy) = reuse {
+            let retained = overlap.iter().map(|c| (c.x, c.z)).collect();
+            let mut gone = self.world.chunks.keys().copied().collect();
+            self.forget_remote_columns_body(&mut gone, false, Some((dy, &retained)));
+        } else {
+            self.forget_all_remote_columns();
+        }
         self.world.dirty_sections.clear();
         self.world.immediate_sections.clear();
         self.world.dirty_light.clear();
@@ -78,8 +80,7 @@ impl Game<'_> {
         self.world.modified.clear();
         self.streaming.free(self.pending_uploads.take_all());
         if let Some(renderer) = self.renderer.as_mut() {
-            // Removing every column already returned its GPU ranges to the
-            // arenas. Keep the empty pages for incoming replacement meshes.
+            // The old camera matrix cannot sample the new local coordinates.
             renderer.reset_shader_pack_history();
         }
         self.clear_client_particles();
@@ -139,11 +140,13 @@ impl Game<'_> {
 
     /// Keep the collision scene around the player during a one-stride rebase.
     /// Only share immutable sections; cached absolute heights and entity positions
-    /// belong to the old window. The work is independent of render distance.
+    /// belong to the old window. Bound the temporary view to a nearby
+    /// neighborhood even at very large render distances.
     fn maxless_overlap(&self, (cx, cz): (i32, i32), dy: i32) -> Vec<Chunk> {
-        let mut columns = Vec::with_capacity(25);
-        for x in cx - 2..=cx + 2 {
-            for z in cz - 2..=cz + 2 {
+        let radius = self.streaming.radius.clamp(2, 8);
+        let mut columns = Vec::with_capacity((2 * radius + 1).pow(2) as usize);
+        for x in cx - radius..=cx + radius {
+            for z in cz - radius..=cz + radius {
                 if let Some(chunk) = self.world.chunks.get(&(x, z)) {
                     columns.push(translate(chunk, dy));
                 }

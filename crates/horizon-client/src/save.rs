@@ -3922,10 +3922,17 @@ impl SaveDir {
 
     pub fn save_window_raids(&self, tag: Tag) -> Result<()> {
         let backend = self.backend.as_ref().ok_or("Missing Maxless storage")?;
-        let root = NamedTag { name: "".into(), tag };
-        backend.write_batch("raids", &[((0, 0), BackendRecord::Tag(&root))], &mut |_, error| {
-            backend.fail_read("raids", 0, 0, error);
-        })?;
+        let root = NamedTag {
+            name: "".into(),
+            tag,
+        };
+        backend.write_batch(
+            "raids",
+            &[((0, 0), BackendRecord::Tag(&root))],
+            &mut |_, error| {
+                backend.fail_read("raids", 0, 0, error);
+            },
+        )?;
         backend.write_status()
     }
 
@@ -5097,7 +5104,10 @@ pub fn read_player_dat(path: &Path) -> Option<Tag> {
     for key in [crate::maxless::PLAYER_TAG, "MaxlessRespawnOrigin"] {
         if let Some(value) = tag.get(key)
             && text(Some(value)).is_none_or(|s| crate::maxless::read_origin(&s).is_err())
-            && path.ancestors().nth(3).is_some_and(|world| world.join("maxless/terrain.sqlite3").is_file())
+            && path
+                .ancestors()
+                .nth(3)
+                .is_some_and(|world| world.join("maxless/terrain.sqlite3").is_file())
         {
             return None;
         }
@@ -5254,7 +5264,10 @@ pub fn dedicated_world_needs_creation(world: &Path) -> Result<bool> {
     require_no_conversion_journal(world)?;
     let native = is_native_world(world);
     let level_dat = world.join("level.dat");
-    if world.join("maxless").is_dir() && world.join("maxless/terrain.sqlite3").try_exists()? && !level_dat.is_file() {
+    if world.join("maxless").is_dir()
+        && world.join("maxless/terrain.sqlite3").try_exists()?
+        && !level_dat.is_file()
+    {
         return Err(format!("{}: missing Maxless world metadata", world.display()).into());
     }
     let has_store = has_native_store(&world.join("dimensions"), native)?;

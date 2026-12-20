@@ -531,6 +531,33 @@ mod tests {
     }
 
     #[test]
+    fn maxless_is_opt_in_and_preserves_signed_world_limits() {
+        let parse = |args: &[&str]| Options::parse(args.iter().map(|arg| arg.to_string()));
+        let regular = parse(&["--world", "Default"]).unwrap().unwrap();
+        assert!(regular.maxless.is_none());
+        let maxless = parse(&["--maxless"]).unwrap().unwrap();
+        assert_eq!(maxless.world.as_deref(), Some("Maxless"));
+        assert_eq!(maxless.maxless, Some(Default::default()));
+        let chosen = parse(&[
+            "--world", "Vertical", "--maxless-floor", "-18446744073709551616",
+            "--maxless-ceiling", "4096", "--maxless-spacing", "512",
+        ]).unwrap().unwrap().maxless.unwrap();
+        assert_eq!(chosen.floor.unwrap().to_string(), "-18446744073709551616");
+        assert_eq!(chosen.ceiling, Some(4096.into()));
+        assert_eq!(chosen.spacing, 512);
+        for invalid in [
+            ["--maxless-spacing", "0"],
+            ["--maxless-spacing", "4097"],
+            ["--maxless-ceiling", "10"],
+            ["--maxless-floor", "1"],
+            ["--maxless-floor", "-4.5"],
+            ["--maxless", "--test-terrain"],
+        ] {
+            assert!(parse(&invalid).is_err(), "{invalid:?}");
+        }
+    }
+
+    #[test]
     fn cache_preparation_cannot_also_convert_a_world() {
         let args = ["--warm-cache", "convert", "copy", "--into", "native"];
         let error = Options::parse(args.map(str::to_owned).into_iter())

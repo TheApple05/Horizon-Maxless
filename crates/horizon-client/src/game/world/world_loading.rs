@@ -172,7 +172,8 @@ impl WorldRequest {
         // new one with a random seed under the same name.
         horizon_client::save::require_no_conversion_journal(&save_root)?;
         super::maxless_game::preflight(
-            &save_root, options.maxless.is_some() || create.is_some_and(|o| o.is_maxless())
+            &save_root,
+            options.maxless.is_some() || create.is_some_and(|o| o.is_maxless()),
         )?;
         fall_back_to_level_dat_old_without_asking(options.execution_role, &save_root, &folder);
         if let Some(issue) = horizon_client::save::level_data_needs_recovery(&save_root) {
@@ -1319,9 +1320,9 @@ pub(super) fn make_streaming(
 )> {
     let (seed, feature_seed_salt) = (seeds.world_seed, seeds.feature_seed_salt);
     let mut maxless = None;
-    let mut save = if let Some(window) = window.filter(|_| {
-        dim == Dim::Overworld || horizon_client::maxless::slot_name(dim.id())
-    }) {
+    let mut save = if let Some(window) =
+        window.filter(|_| dim == Dim::Overworld || horizon_client::maxless::slot_name(dim.id()))
+    {
         use horizon_client::maxless::{storage::Store, terrain::Terrain};
         if shape != horizon_client::chunk::LevelShape::OVERWORLD {
             return Err("Maxless requires the standard Overworld dimension type".into());

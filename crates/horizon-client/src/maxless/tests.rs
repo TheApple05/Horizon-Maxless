@@ -1,6 +1,22 @@
 use super::*;
 
 #[test]
+fn clouds_and_cave_fog_ignore_the_choice_of_origin() {
+    for base in [BigInt::from(0), BigInt::from(1) << 207usize] {
+        for y in 64..320 {
+            let local = f64::from(y) + 0.25;
+            let a = cloud_deck(&base, local, 192.25);
+            let b = cloud_deck(&(&base + 128), local - 128.0, 192.25);
+            assert_eq!(a, (b.0 + 128.0, b.1));
+        }
+    }
+    assert_eq!(sky_visibility(&(-256).into(), 192.0), 0.5);
+    assert_eq!(sky_visibility(&(-128).into(), 64.0), 0.5);
+    assert_eq!(sky_visibility(&(BigInt::from(-1) << 207), 128.0), 0.0);
+    assert_eq!(sky_visibility(&(BigInt::from(1) << 207), 128.0), 1.0);
+}
+
+#[test]
 fn exact_teleports_round_trip_without_global_floats() {
     let w = Window::new(Settings::default()).unwrap();
     for (input, floor, printed) in [

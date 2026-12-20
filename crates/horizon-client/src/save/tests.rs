@@ -13,7 +13,12 @@ fn maxless_recovery_preserves_the_store_and_local_position_pair() {
     assert_eq!(fs::read(db).unwrap(), b"existing terrain");
     let file = world.join("players/data/player.dat");
     fs::create_dir_all(file.parent().unwrap()).unwrap();
-    for (origin, valid) in [("4294967296", true), ("-128", true), ("1", false), ("broken", false)] {
+    for (origin, valid) in [
+        ("4294967296", true),
+        ("-128", true),
+        ("1", false),
+        ("broken", false),
+    ] {
         let data = Tag::compound([
             ("DataVersion", Tag::Int(DATA_VERSION)),
             ("MaxlessOrigin", Tag::String(origin.into())),

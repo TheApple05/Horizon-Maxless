@@ -130,6 +130,10 @@ impl Game<'_> {
     /// `SkyRenderer`'s overworld skybox: sun, moon, stars and clouds.
     pub(super) fn overworld_skybox(&self) -> bool {
         self.dimension_type().skybox == Skybox::Overworld
+            && self.remote_y_origin().is_none_or(|origin| {
+                let y = self.player.as_ref().map_or(0.0, |p| p.position.y);
+                horizon_client::maxless::sky_visibility(origin, y) > 0.0
+            })
     }
     /// `SkyRenderer`'s End skybox and its flashes.
     pub(super) fn end_skybox(&self) -> bool {

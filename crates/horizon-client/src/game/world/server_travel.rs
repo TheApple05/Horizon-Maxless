@@ -1543,7 +1543,8 @@ impl Game<'_> {
         let Some([x, y, z]) = self.level.world_spawn else {
             return;
         };
-        let (dim, offset) = self.maxless_spawn_projection(conn, true)
+        let (dim, offset) = self
+            .maxless_spawn_projection(conn, true)
             .unwrap_or((Dim::Overworld, 0));
         let y = y.saturating_add(offset);
         self.server_trips.retain(|t| !t.is(conn));

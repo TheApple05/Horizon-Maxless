@@ -315,7 +315,7 @@ impl Game<'_> {
         {
             return Err(err(
                 "commands.item.source.not_a_container",
-                &[&p[0], &p[1], &p[2]],
+                &[&p[0], &self.command_block_y(p[1]), &p[2]],
             ));
         }
         Ok(match self.resolved_slot_source(raw)? {
@@ -387,7 +387,7 @@ impl Game<'_> {
         {
             return Err(err(
                 "commands.item.target.not_a_container",
-                &[&p[0], &p[1], &p[2]],
+                &[&p[0], &self.command_block_y(p[1]), &p[2]],
             ));
         }
         if let Some(source) = self.resolved_slot_source(raw)? {
@@ -1054,7 +1054,7 @@ impl Game<'_> {
             },
             Owner::Block(p) => Holder {
                 name: String::new(),
-                text: Text::literal(format!("{}, {}, {}", p[0], p[1], p[2])),
+                text: Text::literal(format!("{}, {}, {}", p[0], self.command_block_y(p[1]), p[2])),
                 display: None,
             },
         }
@@ -1572,7 +1572,7 @@ impl Game<'_> {
                 {
                     return Err(err(
                         "commands.item.target.not_a_container",
-                        &[&p[0], &p[1], &p[2]],
+                        &[&p[0], &self.command_block_y(p[1]), &p[2]],
                     ));
                 }
                 continue;
@@ -1656,7 +1656,7 @@ impl Game<'_> {
                         &[
                             n,
                             Text::literal(p[0].to_string()),
-                            Text::literal(p[1].to_string()),
+                            Text::literal(self.command_block_y(p[1])),
                             Text::literal(p[2].to_string()),
                         ],
                     ),
@@ -1709,7 +1709,7 @@ impl Game<'_> {
                     // (a sign, a lectern, a beacon) is no source either.
                     [Owner::Block(p)] if self.block_container_size(*p).is_none() => err(
                         "commands.item.source.not_a_container",
-                        &[&p[0], &p[1], &p[2]],
+                        &[&p[0], &self.command_block_y(p[1]), &p[2]],
                     ),
                     _ if source_slots.starts_with('{') || source_slots.starts_with('[') => {
                         err("commands.item.source.no_such_slot.unnamed", &[])
@@ -1756,7 +1756,7 @@ impl Game<'_> {
                 {
                     return Err(err(
                         "commands.item.target.not_a_container",
-                        &[&p[0], &p[1], &p[2]],
+                        &[&p[0], &self.command_block_y(p[1]), &p[2]],
                     ));
                 }
                 continue;
@@ -1840,7 +1840,7 @@ impl Game<'_> {
                         &[
                             n,
                             Text::literal(pos[0].to_string()),
-                            Text::literal(pos[1].to_string()),
+                            Text::literal(self.command_block_y(pos[1])),
                             Text::literal(pos[2].to_string()),
                             item.clone(),
                         ],
@@ -1850,7 +1850,7 @@ impl Game<'_> {
                         &[
                             n,
                             Text::literal(pos[0].to_string()),
-                            Text::literal(pos[1].to_string()),
+                            Text::literal(self.command_block_y(pos[1])),
                             Text::literal(pos[2].to_string()),
                         ],
                     ),
@@ -1895,7 +1895,7 @@ impl Game<'_> {
             {
                 return Err(err(
                     "commands.item.source.not_a_container",
-                    &[&p[0], &p[1], &p[2]],
+                    &[&p[0], &self.command_block_y(p[1]), &p[2]],
                 ));
             }
             let slots = self.command_slots(&o, &slot_name)?;

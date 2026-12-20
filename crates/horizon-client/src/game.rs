@@ -9004,6 +9004,17 @@ impl Game<'_> {
             sky.sky_light_factor = 1.0;
             sky.lightning_flash = true;
         }
+        if !self.shows_panorama() && let Some(origin) = self.remote_y_origin() {
+            let sun = horizon_client::maxless::sky_visibility(origin, camera.y);
+            let (height, fade) = horizon_client::maxless::cloud_deck(origin, camera.y, sky.cloud_height);
+            sky.cloud_height = height;
+            sky.cloud_color[3] *= fade * sun;
+            sky.sunrise_color[3] *= sun;
+            sky.star_brightness *= sun;
+            for channel in sky.sky_color.iter_mut().chain(&mut sky.fog_color) {
+                *channel *= sun;
+            }
+        }
         pr.lap("pr_environment");
         let mut lines = self.fishing_line(alpha, size);
         let fishing_end = lines.len();
