@@ -46,6 +46,15 @@ impl Recovery {
     }
 }
 
+impl super::Remote {
+    pub(super) fn set_maxless_origin(&mut self, origin: Option<BigInt>) {
+        if self.maxless_origin != origin {
+            self.debug_query.forget_target();
+            self.maxless_origin = origin;
+        }
+    }
+}
+
 impl Game<'_> {
     /// An invalid or stale supplement cannot replace a spawn marker, change
     /// the origin or affect teleport handling. It is safe to lose this hint.
@@ -101,7 +110,7 @@ impl Game<'_> {
             {
                 self.level.maxless_death_origin = Some(origin.clone());
             }
-            remote.maxless_origin = Some(origin);
+            remote.set_maxless_origin(Some(origin));
             self.streaming.use_server_lighting();
             self.sync_maxless_command_y();
         } else {
@@ -206,7 +215,7 @@ impl Game<'_> {
             }
         }
         if let Some(remote) = self.remote.as_mut() {
-            remote.maxless_origin = Some(origin);
+            remote.set_maxless_origin(Some(origin));
             remote.maxless_hold = 0;
             remote.maxless_seat_wait = if change == Change::Remount { 20 } else { 0 };
             remote.maxless_steps.clear();

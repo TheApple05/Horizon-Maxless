@@ -158,7 +158,7 @@ impl Game<'_> {
         r.maxless_hold = 0;
         r.maxless_steps.clear();
         if !same {
-            r.maxless_origin = None;
+            r.set_maxless_origin(None);
         }
         // A Horizon server's bulk edit sends whole columns with the light
         // from before its relight; any other server's packet light is final.

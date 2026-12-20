@@ -1635,6 +1635,12 @@ impl DebugQuery {
         self.transaction = self.transaction.wrapping_add(1);
         self.transaction
     }
+    /// F3+I targets and replies use the local coordinates of the old frame.
+    /// Keep the transaction counter so a late answer cannot match a new query.
+    pub(super) fn forget_target(&mut self) {
+        self.pending = None;
+    }
+
     /// `DebugQueryHandler.handleResponse`: what the answer to `transaction`
     /// completes, once, when it answers the newest query.
     fn answer(&mut self, transaction: i32) -> Option<QueryReply> {
@@ -1761,6 +1767,18 @@ mod tests {
         assert_eq!(q.start(block(3)), 2);
         assert_eq!(q.answer(1), None);
         assert_eq!(q.answer(2), Some(block(3)));
+    }
+
+    #[test]
+    fn maxless_frame_change_retires_a_local_inspection_without_reusing_its_id() {
+        let mut q = DebugQuery::default();
+        let first = q.start(block(1));
+        q.forget_target();
+        assert_eq!(q.answer(first), None);
+        let next = q.start(block(1));
+        assert_ne!(first, next);
+        assert_eq!(q.answer(first), None);
+        assert_eq!(q.answer(next), Some(block(1)));
     }
 
     #[test]
