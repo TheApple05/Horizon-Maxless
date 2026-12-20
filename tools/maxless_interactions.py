@@ -289,12 +289,15 @@ def progression(launch, settle, record, capture):
         cooled = view(x - 4, y, z - 3, 8, 0, 6)
         record("cast", blocks=cooled, held=held)
         assert held.get("item") == "minecraft:bucket" and cooled.get("minecraft:obsidian", 0) >= 10
-        move(x + 0.5, rim, z + 2.5, 180, 89)
-        aim(180, 89)
+        # Stay on the dry bank. Standing in the source pushes the
+        # player into the pool and out of reach of the pickup point.
+        aim(180, math.degrees(math.atan2(shore + 1.62 - rim - 0.88, 1)))
         collected = click()
         assert collected.get("item") == "minecraft:water_bucket", collected
         call("wait", 91)
-        record("drained", blocks=view(x - 4, y, z - 3, 8, 2, 6), held=collected)
+        drained = view(x - 4, y, z - 3, 8, 2, 6)
+        record("drained", blocks=drained, held=collected)
+        assert "minecraft:water" not in drained and drained["minecraft:obsidian"] >= 10, drained
         cmd("gamemode spectator")
         move(x + 2, y + 6, z + 4.5, 159.44, 57.65)
         scene("obsidian")
