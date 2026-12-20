@@ -41,6 +41,7 @@ use std::{
 mod backup_recovery;
 pub(in crate::game) mod ban_screen;
 mod biome_regions;
+mod maxless_preset;
 mod missing_mods;
 mod safe_mode;
 pub(crate) use missing_mods::is_missing_mods_refusal;
