@@ -1,52 +1,96 @@
-//! Own the old worker tree through a continuous, private altitude shift.
-//! Only CPU work moves here. The retained view stays on the render thread.
-//! Another sampler cannot start before this slot has been drained.
+//! One cleanup worker for a sequence of continuous private altitude shifts.
+//! The old GPU view stays on the render thread. The next CPU sampler must
+//! wait for the old one to release its reader, including outstanding jobs.
 use super::Lod;
-use std::thread;
+use std::{sync::mpsc, thread};
 
 #[derive(Default)]
 pub struct Retirement {
-    owner: Option<thread::JoinHandle<()>>,
+    worker: Option<Worker>,
+}
+
+struct Worker {
+    pending: bool,
+    jobs: mpsc::SyncSender<Lod>,
+    released: mpsc::Receiver<()>,
+    owner: thread::JoinHandle<()>,
+}
+
+impl Worker {
+    fn spawn() -> std::io::Result<Self> {
+        let (jobs, take) = mpsc::sync_channel::<Lod>(1);
+        let (done, released) = mpsc::sync_channel(1);
+        let owner = thread::Builder::new()
+            .name("Far terrain cleanup".into())
+            .spawn(move || {
+                horizon_threads::far_terrain_current();
+                while let Ok(old) = take.recv() {
+                    drop(old);
+                    if done.send(()).is_err() {
+                        break;
+                    }
+                }
+            })?;
+        Ok(Self {
+            pending: false,
+            jobs,
+            released,
+            owner,
+        })
+    }
 }
 
 impl Retirement {
     pub fn pending(&self) -> bool {
-        self.owner.is_some()
+        self.worker.as_ref().is_some_and(|w| w.pending)
     }
 
-    /// Stop both queues immediately. A worker in an existing read may
-    /// still own its save until it returns. Never detach that owner.
     pub fn start(&mut self, mut old: Lod) {
-        self.finish();
+        if self.pending() {
+            self.finish();
+        }
         old.stop_workers();
-        let worker = thread::Builder::new()
-            .name("Far terrain cleanup".into())
-            .spawn(move || {
-                horizon_threads::far_terrain_current();
-                drop(old);
-            });
-        match worker {
-            Ok(owner) => self.owner = Some(owner),
-            // A failed spawn drops the closure and its Lod synchronously.
-            Err(error) => log::warn!("Could not defer far terrain cleanup: {error}"),
+        let worker = match &mut self.worker {
+            Some(worker) => worker,
+            None => match Worker::spawn() {
+                Ok(worker) => self.worker.insert(worker),
+                // No thread was created. Retire synchronously on failure.
+                Err(error) => {
+                    log::warn!("Could not defer far terrain cleanup: {error}");
+                    return;
+                }
+            },
+        };
+        // No new sampler can have started until the previous acknowledgement.
+        // The single slot must therefore be empty. A failure drops old here.
+        worker.pending = worker.jobs.try_send(old).is_ok();
+        if !worker.pending {
+            self.finish();
         }
     }
 
-    /// Probe while presenting. On world exit or an explicit reset use
-    /// `finish` so no old reader can outlive the session.
+    /// Poll only for completion of the drop, without joining an OS thread
+    /// on the frame path. Consume the acknowledgement before admitting a job.
     pub fn ready(&mut self) -> bool {
-        if self.owner.as_ref().is_some_and(|h| !h.is_finished()) {
-            return false;
+        let Some(worker) = self.worker.as_mut().filter(|w| w.pending) else {
+            return true;
+        };
+        match worker.released.try_recv() {
+            Ok(()) => worker.pending = false,
+            Err(mpsc::TryRecvError::Empty) => return false,
+            Err(mpsc::TryRecvError::Disconnected) => self.finish(),
         }
-        self.finish();
         true
     }
 
+    /// Drain on a reset or world exit. Closing the sender wakes an idle
+    /// worker, and queued work still releases its reader before we return.
     pub fn finish(&mut self) {
-        if let Some(owner) = self.owner.take()
-            && owner.join().is_err()
-        {
-            log::warn!("Far terrain cleanup ended unexpectedly");
+        if let Some(worker) = self.worker.take() {
+            drop(worker.jobs);
+            if worker.owner.join().is_err() {
+                log::warn!("Far terrain cleanup ended unexpectedly");
+            }
         }
     }
 }
@@ -61,9 +105,32 @@ impl Drop for Retirement {
 mod tests {
     use super::*;
     use std::{
-        sync::{Arc, atomic::Ordering, mpsc},
+        sync::{Arc, atomic::Ordering},
         time::Duration,
     };
+
+    #[test]
+    fn maxless_continuous_retirements_share_one_worker_and_release_every_reader() {
+        let mut slot = Retirement::default();
+        let mut owner = None;
+        for _ in 0..12 {
+            let old = Lod::scheduler_for_test();
+            let shared = Arc::downgrade(&old.shared);
+            slot.start(old);
+            let thread_id = slot.worker.as_ref().unwrap().owner.thread().id();
+            assert_eq!(*owner.get_or_insert(thread_id), thread_id);
+            let now = std::time::Instant::now();
+            while !slot.ready() {
+                assert!(now.elapsed() < Duration::from_secs(10));
+                thread::sleep(Duration::from_millis(1));
+            }
+            assert!(shared.upgrade().is_none());
+            assert!(slot.ready());
+        }
+        slot.finish();
+        assert!(slot.worker.is_none());
+        assert!(!slot.pending());
+    }
 
     #[test]
     fn maxless_one_retiring_owner_holds_the_reader_until_its_last_job_returns() {
