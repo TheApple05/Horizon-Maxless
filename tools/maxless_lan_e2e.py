@@ -29,6 +29,7 @@ import lab
 
 NAMES = ("MaxlessHost", "MaxlessPeer")
 TOWER = (*NAMES, "MaxlessNorth", "MaxlessSouth")
+STACK = (*TOWER, "MaxlessWest")
 NEAR = ("210.25", "210.25")
 FAR = ("18446744073709551616.125", "-18446744073709551616.125")
 HEIGHT = 2**64
@@ -69,7 +70,9 @@ class Report:
             "seed": args.seed,
             "render_distance": args.distance,
             "transport": "127.0.0.1",
-            "players": TOWER
+            "players": STACK
+            if args.scenario == "gravity"
+            else TOWER
             if args.scenario == "tower"
             else NAMES[:1]
             if args.scenario == "visibility"
@@ -147,7 +150,7 @@ def game_env(home):
 class Client:
     def __init__(self, report, index, run, endpoint):
         self.report, self.args = report, report.args
-        self.name, self.x = TOWER[index], 0.5 + 3 * index
+        self.name, self.x = STACK[index], 0.5 + 3 * index
         self.label = f"{run}-{self.name}"
         self.game = self.args.out / self.name / "game"
         self.game.mkdir(parents=True, exist_ok=True)
@@ -223,7 +226,7 @@ class Client:
             and re.fullmatch(r"-?[0-9]+(?:\.[0-9]+)?", y),
             f"{self.label}: Maxless coordinates missing or malformed",
         )
-        check(int(origin) % 128 == 0, f"{self.label}: unaligned origin {origin}")
+        check(int(origin) % 16 == 0, f"{self.label}: unaligned origin {origin}")
         check(
             isinstance(self.last["position"], list)
             and len(self.last["position"]) == 3
@@ -350,7 +353,9 @@ def launch(report, run, port=None, peer_index=1):
             "--resources",
             args.resources,
             "--headless"
-            if args.scenario == "tower" or (args.scenario == "lighting" and args.no_screenshots)
+            if args.scenario == "tower"
+            or (args.scenario == "lighting" and args.no_screenshots)
+            or (args.scenario == "gravity" and (port is not None or args.no_screenshots))
             else "--offscreen",
             "--no-pause",
             "--width",
@@ -428,7 +433,7 @@ def connected(report, run):
         port = host.call("lan", "open", 0, "commands")["port"]
         check(isinstance(port, int) and 0 < port < 65536, "Invalid loopback port")
         with ExitStack() as stack:
-            players = 4 if report.args.scenario == "tower" else 2
+            players = len(report.data["players"])
             peers = [
                 stack.enter_context(launch(report, run, port, index)) for index in range(1, players)
             ]
@@ -889,6 +894,108 @@ def lighting(report):
             sample(pair, "readmitted-" + block, sky)
 
 
+def gravity(report):
+    """Exercise a cover which used to put a player's support outside the simulation."""
+    root = 1 << 66
+    sites = [
+        (root + i, block)
+        for i, block in zip(
+            [-192, -64, 64, 192, 320],
+            ["gold_block", "lapis_block", "iron_block", "diamond_block", "emerald_block"],
+        )
+    ]
+    goals = [str(y) for y, _ in sites]
+    floor = sites[0][0] - 1
+
+    def mode(game, name):
+        game.command(f"gamemode {name}")
+        wait_for(
+            game.name + " " + name,
+            lambda: game.call("state")["gamemode"],
+            lambda active: active == name,
+            game.args.timeout,
+        )
+
+    def verify(players, stage):
+        rows = positions(players, stage, goals)
+        origins = [int(row["origin_y"]) for row in rows]
+        physical = sorted(set(origins))
+        check(all(b - a >= 640 for a, b in itertools.pairwise(physical)), str(physical))
+        margins = [min(y - o + 192, o + 447 - y) for (y, _), o in zip(sites, origins)]
+        report.record(stage + "-coverage", origins=[str(o) for o in origins], margins=margins)
+        check(min(margins) == 63, f"lost clearance {margins}")
+        check(
+            players[0].call("block", 0, floor - origins[0], 0)["block"]
+            == "minecraft:emerald_block",
+            "support hidden or lost",
+        )
+
+    def stand(host, stage):
+        samples = []
+        for _ in range(21):
+            host.call("wait", 5)
+            st = host.call("status")["player"]
+            samples.append([st["origin_y"], st["global_y"], st["on_ground"], st["health"]])
+        report.record(stage, samples=samples, expected=goals[0])
+        check(
+            all(abs(Decimal(y) - Decimal(goals[0])) < EPS and hp == 20 for _, y, _, hp in samples),
+            "moved through floor",
+        )
+        check(samples[-1][2], "no ground collision")
+
+    with connected(report, "first") as players:
+        for game in players:
+            mode(game, "spectator")
+        host = players[0]
+        host.teleport(str(floor + 5))
+        positions([host], "prepared", [str(floor + 5)])
+        host.command(f"fill -2 {floor} -2 2 {floor} 2 emerald_block")
+        host.command(f"fill -2 {floor + 1} -2 2 {floor + 5} 2 air")
+        host.call("wait", 15)
+        support = host.call("block", 0, floor - int(host.snapshot()["origin_y"]), 0)
+        check(support["block"] == "minecraft:emerald_block", str(support))
+        report.record("support", absolute=str(floor), support=support)
+        host.call("save", timeout=120)
+        travel(players, goals, "five-arrived")
+        verify(players, "before-gravity")
+        for game, (y, block) in zip(players, sites):
+            game.write(y, block)
+        markers(players, sites)
+        mode(host, "survival")
+        stand(host, "five-stand")
+        host.command("tp @s ~ ~ ~ 0 59")
+        host.call("wait", 10)
+        host.capture("support")
+        report.data["stages"]["five-stand"] = "passed"
+        mode(host, "spectator")
+        host.move("shift")
+        new_y = Decimal(host.snapshot()["global_y"])
+        moved = Decimal(goals[0]) - new_y
+        report.record("stepped-through", distance=str(moved), position=str(new_y))
+        check(moved > 1, "movement did not cross the lower edge")
+        host.teleport(goals[0])
+        verify(players, "after-walk")
+        markers(players, sites)
+        mode(host, "survival")
+        host.call("wait", 10)
+        host.call("save", timeout=120)
+        report.data["stages"]["five-movement"] = "passed"
+    with connected(report, "restart") as players:
+        verify(players, "after-restart")
+        check(players[0].call("state")["gamemode"] == "survival", "lost survival mode")
+        stand(players[0], "second-stand")
+        markers(players, sites)
+        report.data["stages"]["five-persistence"] = "passed"
+        mode(players[0], "spectator")
+        reunite = [str(root + 85 + i) for i in range(5)]
+        travel(players, reunite, "shared")
+        rows = positions(players, "shared-read", reunite)
+        check(len({row["origin_y"] for row in rows}) == 1, "missing common window")
+        players[4].write(root + 88, "amethyst_block")
+        markers(players, [(root + 88, "amethyst_block")] * 5)
+        report.data["stages"]["five-shared-edit"] = "passed"
+
+
 def tower(report):
     """Four native clients occupy disjoint, constrained and shared frames."""
     base = 2**66
@@ -932,10 +1039,10 @@ def tower(report):
         markers(pair, sites)
         report.data["stages"]["four-restarts"] = "passed"
         # Tight example for the 640-block layout. A legal cover exists with
-        # 64 blocks on each side of every player, but 65 is impossible.
-        crowded = tuple(str(base + dy) for dy in (-192, -128, 0, 256))
+        # 72 blocks on each side of every player, but 73 is impossible.
+        crowded = tuple(str(base + dy) for dy in (72, 232, 392, 552))
         travel(pair, crowded, "constrained")
-        verify(pair, crowded, "tower", 64 if report.args.window_height == 640 else 0)
+        verify(pair, crowded, "tower", 72 if report.args.window_height == 640 else 0)
         for game, target, (_, block) in zip(pair, crowded, sites):
             game.write(int(target), block)
         markers(pair, [(int(y), b) for y, (_, b) in zip(crowded, sites)])
@@ -958,14 +1065,14 @@ def stability(report):
     with connected(report, "first") as pair:
         host, peer = pair
         prepare(pair)
-        travel(pair, ("80", "445.5"), "tie")
+        travel(pair, ("80", "398.5"), "tie")
         host.command("fill -1 79 -1 1 79 1 stone")
         host.command("fill -1 80 -1 1 83 1 air")
         host.write(80, "barrel")
         host.command("item replace block 1 80 0 container.0 with minecraft:diamond 7")
         host.command("gamemode survival")
         host.call("wait", 24)
-        before = positions(pair, "at-barrel", ("80", "445.5"))
+        before = positions(pair, "at-barrel", ("80", "398.5"))
         markers(pair, [(80, "barrel")] * 2)
         host.call("interact", 1, 80 - int(before[0]["origin_y"]), 0)
         host.call("wait", 8)
@@ -985,7 +1092,7 @@ def stability(report):
             rows = [g.snapshot() for g in pair]
             y = Decimal(rows[1]["global_y"])
             check(Decimal(rows[0]["global_y"]) == 80, "Stationary player moved")
-            check((y >= 448) == (key == "space"), f"Peer missed the tie on {key} at {y}")
+            check((y >= 401) == (key == "space"), f"Peer missed the tie on {key} at {y}")
             sample = {
                 "key": key,
                 "height": str(y),
@@ -1279,6 +1386,8 @@ def exercise(report):
         return stability(report)
     if chosen == "redirects":
         return redirects(report)
+    if chosen == "gravity":
+        return gravity(report)
     if chosen == "tower":
         return tower(report)
     if chosen == "lighting":
@@ -1349,6 +1458,7 @@ def main():
             "portals",
             "lighting",
             "tower",
+            "gravity",
             "stability",
             "redirects",
             "visibility",

@@ -1,0 +1,416 @@
+"""Native Maxless interaction scenarios run by maxless_e2e.py."""
+
+import math
+from decimal import Decimal
+
+
+def waterfall(launch, settle, record, capture):
+    def cmd(text, n=8):
+        call("command", text)
+        call("wait", n)
+
+    def column(phase):
+        m = settle(call)["player"]
+        origin = int(m["origin_y"])
+        blocks = {
+            str(y): call("block", 0, y - origin, 0)["block"]
+            for y in range(841, max(820, origin - 193), -1)
+        }
+        record(phase, origin=origin, blocks=blocks)
+        return blocks
+
+    with launch("start", "--maxless", "--maxless-spacing", "4096") as (call, _, _):
+        cmd("gamemode spectator")
+        cmd("tp @s 4.5 1130 -5.5", 27)
+        assert settle(call)["player"]["origin_y"] == "1024"
+        cmd("fill -1 832 -1 1 842 1 glass")
+        cmd("fill 0 832 0 0 842 0 air")
+        cmd("setblock 0 841 0 water", 150)
+        assert column("at-edge")["832"] == "minecraft:water"
+        call("save")
+        cmd("tp @s 4.5 1040 -5.5", 135)
+        assert settle(call)["player"]["origin_y"] == "896"
+        assert column("entered")["825"] == "minecraft:water", "flow stopped at the seam"
+        call("save")
+    with launch("restart") as (call, _, _):
+        call("wait", 28)
+        assert column("after-restart")["825"] == "minecraft:water", "flow lost on restart"
+
+
+def eyes(launch, settle, record, capture):
+    def command(line, ticks=7):
+        call("command", line)
+        call("wait", ticks)
+
+    def last():
+        return call("chat-log", 1)["chat"][0]
+
+    with launch("flight", "--maxless", "--maxless-spacing", "512") as (call, _, _):
+        command("time set noon")
+        command("weather clear")
+        command("difficulty peaceful")
+        command("gamemode spectator")
+        command("effect give @s minecraft:night_vision 600 0 true")
+        for index, (px, pz, y) in enumerate(
+            [(0.5, 0.5, 114), (440.0, -424.0, 2**207 + 110), (440.0, -424.0, -(2**207) + 110)]
+        ):
+            command(f"tp @s {px} {y} {pz} -134 0", 25)
+            origin = int(settle(call)["player"]["origin_y"])
+            command("locate structure minecraft:stronghold")
+            report = last()
+            record("locate", x=px, y=str(y), z=pz, message=report)
+            assert "440, 11, -420" in report, report
+            # A test floor for a real Survival throw. The first flight
+            # must point toward positive X and negative Z.
+            command("fill ~-2 ~ ~-2 ~2 ~4 ~2 air")
+            command("fill ~-2 ~-1 ~-2 ~2 ~-1 ~2 smooth_stone")
+            command("gamemode survival", 10)
+            command("item replace entity @s weapon.mainhand with ender_eye 3")
+            call("look", -134, -16)
+            call("wait", 6)
+            call("mouse", "right", "click")
+            call("wait", 12)
+            client = call("status")
+            held = client.get("held")
+
+            def find(state):
+                matches = [p for p in state["projectiles"] if p["kind"] == "minecraft:eye_of_ender"]
+                assert len(matches) == 1, matches
+                at = matches[0]["position"]
+                assert all(map(math.isfinite, at)), at
+                return at
+
+            start = find(call("simulation"))
+            shown = find(client)
+            call("wait", 14)
+            finish = find(call("simulation"))
+            record(
+                "throw",
+                step=index,
+                origin=str(origin),
+                held=held,
+                shown=shown,
+                start=start,
+                finish=finish,
+            )
+            assert held and held.get("count") == 2, held
+            if index == 0:
+                assert finish[0] > start[0] > px and finish[2] < start[2] < pz, finish
+            else:
+                assert finish[0] == px and finish[2] == pz, finish
+                assert finish[1] < start[1] if index == 1 else finish[1] > start[1], finish
+            call("wait", 80)
+            command("gamemode spectator")
+        command("tp @s 440.5 11 -419.5 180 5", 28)
+        position = settle(call)["player"]
+        assert Decimal(position["global_y"]) == 11
+        block = call("block", 440, 10 - int(position["origin_y"]), -420)
+        assert block["block"].endswith("bricks"), block
+        capture(call, "entrance")
+        call("save")
+
+
+def biomes(launch, settle, record, capture):
+    def cmd(text, ticks=7):
+        call("command", text)
+        call("wait", ticks)
+
+    with launch("search", "--maxless") as (call, _, _sample):
+        cmd("gamemode spectator")
+        failures = []
+        for n in (2**64 + 85, -(2**207) + 85, 10**180 + 85):
+            cmd(f"tp @s 0.5 {n} 0.5", 20)
+            assert Decimal(settle(call)["player"]["global_y"]) == n
+            cmd("fillbiome ~-4 ~-4 ~-4 ~4 ~4 ~4 minecraft:mushroom_fields", 20)
+            cmd("execute if biome ~ ~ ~ minecraft:mushroom_fields run say matching-biome")
+            msg = call("chat-log", 3)["chat"]
+            if len(str(n)) <= 68:
+                assert f"-4, {n - 5}, -4 and 4, {n + 3}, 4" in msg[1], msg
+            else:
+                assert msg[1].count("...[") == 2 and len(msg[1]) < 175, msg
+            cmd("locate biome minecraft:mushroom_fields", 9)
+            line = call("chat-log", 1)["chat"][0]
+            record("located", y=str(n), confirmed=msg, line=line)
+            ok = (
+                "matching-biome" in " ".join(msg)
+                and "mushroom_fields" in line
+                and ("0 blocks" in line or "0 block" in line)
+            )
+            ok = ok and (
+                (str(n) in line) if len(str(n)) <= 68 else ("...[" in line and len(line) < 150)
+            )
+            if not ok:
+                failures.append(str(n))
+            if n < 0:
+                cmd("waypoint modify @s color red")
+                cmd("waypoint list")
+                waypoints = call("chat-log", 2)["chat"]
+                record("waypoints", lines=waypoints)
+                assert "MaxlessTest" in waypoints[0] and "overworld" in waypoints[0], waypoints
+                capture(call, "locate-deep")
+        assert not failures, failures
+
+
+def frame(launch, settle, record, capture):
+    def cmd(line, ticks=8):
+        call("command", line)
+        call("wait", ticks)
+
+    def where(y, angle=0):
+        cmd(f"tp @s 0.5 {y} 0.5 0 {angle}", 23)
+        p = settle(call)["player"]
+        assert Decimal(p["global_y"]) == y
+        return int(p["origin_y"])
+
+    def use(item):
+        cmd(f"item replace entity @s weapon.mainhand with minecraft:{item}")
+        call("look", 0, -90)
+        call("wait", 6)
+        call("mouse", "right", "click")
+        call("wait", 14)
+
+    def gem(stage):
+        cmd("data get entity @e[type=minecraft:item_frame,limit=1] Item.id")
+        text = call("chat-log", 1)["chat"][0]
+        record(stage, frame=text, origin=call("status")["player"]["origin_y"])
+        return "diamond" in text
+
+    with launch("attach", "--maxless", "--maxless-spacing", "4096") as (call, _, _):
+        cmd("gamemode spectator")
+        assert where(445) == 256
+        cmd("fill -2 444 -2 2 444 2 smooth_stone")
+        cmd("fill -2 445 -2 2 452 2 air")
+        cmd("setblock 0 448 0 emerald_block")
+        cmd("gamemode survival")
+        use("item_frame")
+        use("diamond")
+        if not gem("set"):
+            record("debug", chat=call("chat-log", 8)["chat"], state=call("status")["player"])
+            raise AssertionError("could not set up the frame")
+        cmd("gamemode spectator")
+        where(445, -90)
+        capture(call, "before")
+        call("save")
+        assert where(128) == 0
+        call("wait", 143)
+        edge = gem("support-above")
+        call("save")
+    with launch("restart") as (call, _, _):
+        call("wait", 111)
+        held = gem("after-restart")
+        assert where(445, -90) == 256
+        call("wait", 112)
+        capture(call, "after")
+        final = gem("after-return")
+        assert edge and held and final, "frame lost when attached to unloaded block"
+        cmd("setblock 0 448 0 air", 125)
+        assert not gem("legitimate-break")
+        cmd("data get entity @e[type=item,limit=1] Pos")
+        assert "entity data" in call("chat-log", 1)["chat"][0]
+        call("save")
+
+
+def progression(launch, settle, record, capture):
+    """Use untouched Overworld terrain and native controls to collect lava and complete a ring."""
+
+    def cmd(line, n=8):
+        call("command", line)
+        call("wait", n)
+
+    def move(x, y, z, yaw=0, pitch=0):
+        cmd(f"tp @s {x} {y} {z} {yaw} {pitch}", 19)
+        state = settle(call)["player"]
+        assert abs(Decimal(state["global_y"]) - y) < Decimal("0.002"), state
+        return int(state["origin_y"])
+
+    def aim(yaw, pitch):
+        call("look", yaw, pitch)
+        call("wait", 5)
+
+    def click():
+        call("mouse", "right", "click")
+        call("wait", 12)
+        return call("status").get("held") or {}
+
+    def scene(phase):
+        call("key", "f1", "tap")
+        call("wait", 4)
+        capture(call, phase)
+        call("key", "f1", "tap")
+
+    def view(x, y, z, dx, dy, dz):
+        ox = int(call("status")["player"]["origin_y"])
+        return call("blocks", x, y - ox, z, x + dx, y + dy - ox, z + dz)["counts"]
+
+    with launch("source", "--maxless", "--maxless-spacing", "512") as (call, _, _sample):
+        cmd("difficulty peaceful")
+        cmd("weather clear")
+        cmd("time set 1000")
+        cmd("gamemode spectator")
+        cmd("effect give @s minecraft:night_vision 1200 0 true")
+        # The natural spring and ring are untouched. Commands move the camera
+        # and provide tools only. Use actual Survival interactions for both.
+        x, y, z = 88, 68, 184
+        origin = move(x - 5.5, y + 6, z - 7.5, -36.87, 33.82)
+        call("wait", 25)
+        spring = view(x - 4, y, z - 3, 8, 0, 6)
+        record("spring", source=[x, y, z], blocks=spring)
+        assert spring.get("minecraft:lava", 0) >= 10, spring
+        scene("lava")
+
+        def bank(dz):
+            return next(
+                t + 1
+                for t in range(y + 4, y - 1, -1)
+                if call("block", x, t - origin, z + dz)["block"]
+                not in ("minecraft:lava", "minecraft:air")
+            )
+
+        rim = bank(2)
+        shore = bank(3)
+        angle = math.degrees(math.atan2(rim + 1.62 - y - 0.86, 2))
+        record("shore", ground=shore, rim=rim, angle=angle)
+        move(x + 0.5, rim, z + 2.5, 180, angle)
+        cmd("gamemode survival", 14)
+        cmd("item replace entity @s weapon.mainhand with bucket")
+        aim(180, angle)
+        held = click()
+        after = view(x - 4, y, z - 3, 8, 0, 6)
+        record("bucket", held=held, after=after, player=call("status")["player"])
+        assert held.get("item") == "minecraft:lava_bucket", held
+        assert after.get("minecraft:lava", 0) >= 10
+        # Empty a water bucket against the edge to cast obsidian.
+        angle = math.degrees(math.atan2(shore + 1.62 - rim, 1))
+        move(x + 0.5, shore, z + 3.5, 180, angle)
+        cmd("item replace entity @s weapon.mainhand with water_bucket")
+        aim(180, angle)
+        held = click()
+        call("wait", 91)
+        cooled = view(x - 4, y, z - 3, 8, 0, 6)
+        record("cast", blocks=cooled, held=held)
+        assert held.get("item") == "minecraft:bucket" and cooled.get("minecraft:obsidian", 0) >= 10
+        cmd("gamemode spectator")
+        move(x - 5.5, y + 6, z - 7.5, -36.87, 33.82)
+        scene("obsidian")
+        cx, cy, cz = 440, 12, -424
+        move(cx + 0.5, cy + 1, cz + 4.5, 180, 29)
+        initial = view(cx - 2, cy, cz - 2, 4, 0, 4)
+        record("ring", blocks=initial)
+        assert initial.get("minecraft:end_portal_frame") == 12, initial
+        assert initial.get("minecraft:end_portal", 0) == 0
+        assert view(cx - 1, cy - 2, cz - 1, 2, 0, 2).get("minecraft:lava") == 9
+        scene("vault")
+        sides = [(0, 1, 180), (1, 0, 90), (0, -1, 0), (-1, 0, -90)]
+        cmd("item replace entity @s weapon.mainhand with ender_eye 12")
+        for i, (nx, nz, yaw) in enumerate(sides):
+            for j, u in enumerate([-1, 0, 1]):
+                start = [cx + 0.5 + 4 * nx + u * nz, cy - 1, cz + 0.5 + 4 * nz + u * nx]
+                move(*start, yaw, 7)
+                if i == 0 and j == 0:
+                    cmd("gamemode survival")
+                aim(yaw, 7)
+                state = call("status")
+                assert state["player"]["on_ground"], state["player"]
+                remaining = 11 - (3 * i + j)
+                held = click()
+                v = view(cx - 2, cy, cz - 2, 4, 0, 4)
+                record("insert", side=i, slot=j, remaining=held.get("count", 0), ring=v)
+                assert held.get("count", 0) == remaining, (held, start)
+                assert v.get("minecraft:end_portal", 0) == (0 if remaining else 9)
+        cmd("gamemode spectator")
+        move(cx + 0.5, cy + 1, cz + 4.5, 180, 29)
+        scene("activated")
+        call("save")
+    with launch("reopen") as (call, _, _sample):
+        now = view(cx - 2, cy, cz - 2, 4, 0, 4)
+        assert now.get("minecraft:end_portal") == 9 and now.get("minecraft:end_portal_frame") == 12
+        record("restored", blocks=now)
+        cmd("gamemode survival")
+        cmd(f"tp @s {cx + 0.5} {cy + 1} {cz + 0.5}", 20)
+        for _ in range(25):
+            state = call("status")
+            if (
+                state.get("dimension") == "minecraft:the_end"
+                and state.get("chunks", 0) > 0
+                and not state.get("terrain_loading")
+            ):
+                break
+            call("wait", 10)
+        record(
+            "arrival",
+            dimension=state.get("dimension"),
+            chunks=state.get("chunks"),
+            screen=state.get("screen"),
+            position=state["player"]["position"],
+        )
+        assert state["dimension"] == "minecraft:the_end"
+        call("wait", 30)
+        capture(call, "arrival")
+        call("save")
+
+
+def return_command(launch, settle, record, capture):
+    def cmd(line, ticks=8):
+        call("command", line)
+        call("wait", ticks)
+
+    def at(stage, dim):
+        dest = "minecraft:" + dim
+        for _ in range(10):
+            state = call("status")
+            if (
+                state.get("dimension") == dest
+                and state.get("screen") == "playing"
+                and state["chunks"] > 0
+                and not state.get("terrain_loading")
+            ):
+                break
+            call("wait", 6)
+        state = call("status")
+        p = state["player"]
+        record(
+            stage,
+            dimension=state["dimension"],
+            origin=p.get("origin_y"),
+            y=p.get("global_y"),
+            position=p["position"],
+            chat=call("chat-log", 2)["chat"],
+        )
+        assert state["dimension"] == dest, stage
+        return p
+
+    def route(dim, xyz):
+        cmd("execute in minecraft:" + dim + " run tp @s " + xyz, 37)
+
+    with launch("tour", "--maxless") as (call, _, _):
+        cmd("gamemode spectator")
+        cmd("effect give @s minecraft:night_vision 900 0 true")
+        destinations = [(1 << 207) + 121, -(1 << 207) + 125]
+        for idx, (other, goal) in enumerate(zip(["the_nether", "the_end"], destinations)):
+            route(other, "0.5 94 0.5 12 3")
+            at("depart-" + other, other)
+            route("overworld", f"2.5 {goal}.125 1.5 38 15")
+            p = at("return-" + other, "overworld")
+            assert Decimal(p["global_y"]) == Decimal(f"{goal}.125")
+            assert p["position"][0] == 2.5 and p["position"][2] == 1.5
+            cmd(f"setblock ~ ~-1 ~ {'iron_block' if idx else 'gold_block'}")
+            call("save")
+    with launch("verify") as (call, _, _):
+        for idx, goal in enumerate(destinations):
+            route("overworld", f"2.5 {goal}.125 1.5 38 15")
+            p = at(f"read-{idx}", "overworld")
+            assert Decimal(p["global_y"]) == Decimal(f"{goal}.125")
+            local = math.floor(Decimal(p["global_y"])) - int(p["origin_y"]) - 1
+            assert call("block", 2, local, 1)["block"] == (
+                "minecraft:iron_block" if idx else "minecraft:gold_block"
+            )
+
+
+CHECKS = {
+    "waterfall": waterfall,
+    "eyes": eyes,
+    "biomes": biomes,
+    "frame": frame,
+    "progression": progression,
+    "return-command": return_command,
+}

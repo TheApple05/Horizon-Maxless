@@ -14,6 +14,7 @@ from contextlib import contextmanager
 from decimal import Decimal
 from pathlib import Path
 
+import maxless_interactions
 from maxless_lan_e2e import game_env
 
 
@@ -592,13 +593,13 @@ def check_carry(launch, settle, capture, record, game, capacity):
         if capacity:
             # Largest complete, aligned interval in 4,090 signed bytes.
             limit = 1 << (4090 * 8 - 1)
-            end = -limit + 256 if sign else limit - 512
+            end = -limit + 192 if sign else limit - 448
             anchor = end + 128 if sign else end - 128
             start = format(Decimal(anchor), "f")
             destination = format(Decimal(end), "f")
             assert len(destination.lstrip("-")) == 9850
             assert -limit <= end - 192 <= end + 447 < limit
-            assert (end - 128 - 192 < -limit) if sign else (end + 128 + 447 >= limit)
+            assert (end - 16 - 192 < -limit) if sign else (end + 16 + 447 >= limit)
             value = (
                 b"\x07"
                 + key[1:]
@@ -1195,7 +1196,7 @@ def check_construction(launch, settle, capture, record):
         hi = lo + length - 1
         assert -192 <= lo <= hi < 448, (lo, hi)
         # One non-air wall all the way round. The hollow 3x3 and lamp
-        # pairs at every actual slab boundary are part of the oracle.
+        # pairs every eight native sections are part of the oracle.
         got = call("blocks", -2, lo, -2, 2, hi, 2)
         found = {(x, y, z): block for x, y, z, block in got["blocks"]}
         for y in range(lo, hi + 1):
@@ -1221,7 +1222,7 @@ def check_construction(launch, settle, capture, record):
         )
 
     def check_excavation(call, start, origin):
-        # An unvisited deep slab would contain rock. Air must win after
+        # An unvisited deep interval would contain rock. Air must win after
         # unloading the whole column, even when every section was emptied.
         for part in range(0, 128, 32):
             local = start + part - origin
@@ -1566,6 +1567,10 @@ def run(args):
             stats=bench,
         )
 
+    if args.mode in maxless_interactions.CHECKS:
+        if args.mode in ("eyes", "progression") and args.seed != 671233:
+            raise ValueError("The landmark coordinates in this scenario require seed 671233")
+        return maxless_interactions.CHECKS[args.mode](launch, settle, record, capture)
     if args.mode == "pillars":
         return check_pillars(launch, settle, record, game)
     if args.mode == "release":
@@ -1881,6 +1886,7 @@ def main():
             "carry",
             "capacity",
             "pillars",
+            *maxless_interactions.CHECKS,
             "facing",
         ],
         help="checkpoint abruptly stops its own isolated child after two vertical handoffs",
