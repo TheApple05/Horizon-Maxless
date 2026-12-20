@@ -373,7 +373,7 @@ def launch(report, run, port=None, peer_index=1):
             cmd += ["--world", "MaxlessLAN", "--seed", str(args.seed), "--creative"]
             if run == "first":
                 cmd += ["--maxless"]
-                if args.scenario in ("lighting", "visibility"):
+                if args.scenario in ("lighting", "visibility", "far-terrain"):
                     cmd += ["--maxless-spacing", "4096"]
         else:
             cmd += ["--server", f"127.0.0.1:{port}"]
@@ -1378,8 +1378,73 @@ def visibility(report):
             report.data["stages"][label] = "passed" if visible == n else "failed"
 
 
+def far_frame(game, source, solid, label):
+    """Wait for a full resample. Empty sky must retire every old solid tile."""
+
+    def progress():
+        state = game.call("status")
+        lod = state["lod"]
+        check(lod["source"] in ("none", source), f"Unexpected far source {lod['source']}")
+        return lod
+
+    def settled(lod):
+        if source == "none":
+            return not lod["target_tiles"] and not lod["resident_quads"]
+        return (
+            lod["source"] == source
+            and lod["target_tiles"] > 0
+            and lod["sampled_target_tiles"] == lod["target_tiles"]
+            and bool(lod["resident_quads"]) == solid
+        )
+
+    game.call("wait", 15)
+    try:
+        wait_for(label, progress, settled, game.args.timeout)
+    finally:
+        game.report.record(label, player=game.name, coordinates=game.snapshot(), lod=progress())
+    # A late reply cannot put the old surface back.
+    game.call("wait", 15)
+    check(settled(progress()), "Stale far tile after " + label)
+    game.capture(label)
+
+
+def far_terrain(report):
+    # Use known empty gaps halfway between the 4096-block island layers.
+    # The same X and Z still contain continental crust at the other height.
+    with connected(report, "first") as pair:
+        host, peer = pair
+        prepare(pair)
+        for game in pair:
+            game.call("lod-distance", 16)
+        far_frame(host, "integrated", True, "mainland")
+        far_frame(peer, "none", False, "no-offer")
+        high = f"{(1 << 207) + 2048}.125"
+        deep = f"-{(1 << 207) - 128}.25"
+        host.teleport(high)
+        positions(pair, "above-peer", (high, NEAR[1]))
+        far_frame(host, "integrated", False, "high-gap")
+        far_frame(peer, "none", False, "peer-no-cache")
+        host.teleport(deep)
+        positions(pair, "below-peer", (deep, NEAR[1]))
+        far_frame(host, "integrated", True, "low-caves")
+        # Change the current slot before the previous height can resample.
+        host.teleport(NEAR[0])
+        host.call("wait", 3)
+        host.teleport(high)
+        positions(pair, "above-again", (high, NEAR[1]))
+        far_frame(host, "integrated", False, "reused-gap")
+        host.teleport(NEAR[0])
+        positions(pair, "back-with-peer", NEAR)
+        far_frame(host, "integrated", True, "reunited")
+        host.call("lod-distance", 0)
+        far_frame(host, "none", False, "disabled")
+        report.data["stages"]["far-terrain"] = "passed"
+
+
 def exercise(report):
     chosen = report.args.scenario
+    if chosen == "far-terrain":
+        return far_terrain(report)
     if chosen == "visibility":
         return visibility(report)
     if chosen == "stability":
@@ -1461,6 +1526,7 @@ def main():
             "gravity",
             "stability",
             "redirects",
+            "far-terrain",
             "visibility",
         ),
         default="all",
@@ -1468,6 +1534,7 @@ def main():
         "Portals pins one player at spawn during a second player's Nether and End trips. "
         "Lighting tests a roof in a separate vertical frame. Tower runs four headless players. "
         "Stability checks a shared inventory at a placement tie. Redirects checks execute targets. "
+        "Far-terrain checks mainland, void, cave and slot reuse across two heights. "
         "Visibility records solo flights across a saved platform at distance 8 or 12 (requires Pillow).",
     )
     parser.add_argument("--seed", type=int, default=671233)

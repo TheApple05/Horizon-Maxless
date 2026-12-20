@@ -1,6 +1,7 @@
 """Native Maxless interaction scenarios run by maxless_e2e.py."""
 
 import math
+import time
 from decimal import Decimal
 
 
@@ -490,7 +491,80 @@ def boosts(launch, settle, record, capture):
         assert not failed, failed
 
 
+def far_terrain(launch, settle, record, capture):
+    def cmd(text, ticks=8):
+        call("command", text)
+        call("wait", ticks)
+
+    def detail(phase):
+        s = call("status")
+        style = s["lod"]
+        record(
+            phase,
+            lod=style,
+            origin=s["player"]["origin_y"],
+            y=s["player"]["global_y"],
+            chunks=s["chunks"],
+        )
+        return style
+
+    def wait(phase):
+        st = time.monotonic()
+        for i in range(110):
+            call("wait", 12)
+            s = call("status")["lod"]
+            if s["source"] == "none" and i >= 3:
+                break
+            if (
+                s["resident_quads"] > 0
+                and s["sampled_target_tiles"] >= s["target_tiles"]
+                and i >= 4
+            ):
+                break
+            if time.monotonic() - st > 85:
+                break
+        record(phase + "-time", seconds=round(time.monotonic() - st, 3))
+        lod = detail(phase)
+        assert lod["source"] == "integrated" and lod["terrain_distance"] == 32, lod
+        assert lod["active_tiles"] and lod["resident_quads"] and lod["target_tiles"], lod
+        assert lod["sampled_target_tiles"] >= lod["target_tiles"], lod
+        capture(call, phase)
+
+    with launch("lod", "--maxless", "--maxless-spacing", "512") as (call, _, _):
+        cmd("gamemode spectator")
+        cmd("weather clear")
+        cmd("time set 4000")
+        cmd("gamerule advance_time false")
+        call("key", "f1", "tap")
+        call("lod-distance", 0)
+        views = [
+            ("inlet", "5.1 114 -25.3 -55.6 19"),
+            ("islands", "102 797.4 316 107.2 29"),
+            (
+                "distant",
+                "-393.5 205688069665150755269371147819668813122841983204197482918576398.125 -338.5 117 16",
+            ),
+            ("coast", "5.1 114 -25.3 -55.6 19"),
+        ]
+        for i, (name, xyz) in enumerate(views):
+            cmd("tp @s " + xyz, 24)
+            row = settle(call)
+            assert Decimal(row["player"]["global_y"]) == Decimal(xyz.split()[1]), row["player"]
+            if i == 0:
+                detail("near")
+                capture(call, "near")
+                call("lod-distance", 32)
+            wait(name)
+        call("lod-distance", 0)
+        call("wait", 25)
+        off = detail("off")
+        assert off["source"] == "none" and not off["resident_quads"]
+        capture(call, "off")
+        call("save")
+
+
 CHECKS = {
+    "far-terrain": far_terrain,
     "boosts": boosts,
     "waterfall": waterfall,
     "eyes": eyes,

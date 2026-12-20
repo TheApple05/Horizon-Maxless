@@ -35,6 +35,7 @@ from maxless_lan_e2e import (
     Failure,
     Report,
     check,
+    far_frame,
     game_env,
     launch,
     markers,
@@ -95,6 +96,9 @@ def configure(game, args):
         "generator-settings": '{"spacing":512,"floor":null,"ceiling":null}',
         "generate-structures": "false",
     }
+    if args.far_terrain:
+        settings["horizon-lod-distance"] = 16
+        settings["generator-settings"] = '{"spacing":4096}'
     properties = game / "server.properties"
     text = "".join(f"{key}={value}\n" for key, value in settings.items())
     properties.write_text(text, encoding="ascii")
@@ -298,6 +302,21 @@ def extreme_trip(host, peer, digits):
     host.report.record("extreme-positions", digits=digits, signs=["+", "-"], marker_recovered=True)
 
 
+def offered_terrain(host, peer):
+    peer.call("lod-distance", 16)
+    for label, y, solid in [
+        ("server-mainland", "124", True),
+        ("server-gap", f"{(1 << 207) + 2048}.125", False),
+        ("server-rock", f"-{(1 << 207) - 128}.25", True),
+        ("server-gap-return", f"{(1 << 207) + 2048}.125", False),
+    ]:
+        host.console(f"tp {peer.name} {peer.x} {y} 0.5")
+        positions((peer,), label + "-position", (y,))
+        far_frame(peer, "server", solid, label)
+    peer.call("lod-distance", 0)
+    far_frame(peer, "none", False, "server-disabled")
+
+
 def visit(report, run):
     timeout = report.args.timeout
     with server(report, run) as host:
@@ -318,6 +337,8 @@ def visit(report, run):
                         lambda mode: mode == "spectator",
                         timeout,
                     )
+                    if report.args.far_terrain:
+                        offered_terrain(host, peer)
                     host.console(f"tp {peer.name} {peer.x} {TARGET} 0.5")
                 elif report.args.address_digits:
                     # Check the larger position and edit before the console is
@@ -376,6 +397,16 @@ def run(args):
                 report.data["stages"][phase] = "passed"
                 if not args.no_screenshots:
                     names = ["marker"]
+                    if phase == "first" and args.far_terrain:
+                        names.extend(
+                            (
+                                "server-mainland",
+                                "server-gap",
+                                "server-rock",
+                                "server-gap-return",
+                                "server-disabled",
+                            )
+                        )
                     if phase == "first" and args.address_digits:
                         names.append("extreme")
                     for name in names:
@@ -422,6 +453,11 @@ def main():
     parser.add_argument("--startup-timeout", type=int, default=480)
     parser.add_argument("--timeout", type=int, default=60)
     parser.add_argument("--no-screenshots", action="store_true")
+    parser.add_argument(
+        "--far-terrain",
+        action="store_true",
+        help="also test negotiated 16-chunk far terrain at widely separated heights",
+    )
     parser.add_argument(
         "--address-digits",
         type=int,
