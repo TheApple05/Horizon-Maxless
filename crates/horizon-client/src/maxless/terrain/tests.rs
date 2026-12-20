@@ -79,7 +79,7 @@ fn stronghold_locator_and_twelve_inward_frames_agree() {
 fn surface_lava_is_accessible_and_contained_with_tight_caps_and_no_structures() {
     for seed in [0, 671233, i64::MIN, i64::MAX] {
         let [x, y, z] = lava_spring(seed);
-        assert!(x.abs().max(z.abs()) >= 24);
+        assert!(x.abs().max(z.abs()) >= 19);
         assert!((SEA + 1..=105).contains(&y));
         let config = crate::maxless::Settings {
             floor: Some(0.into()),
@@ -117,6 +117,77 @@ fn surface_lava_is_accessible_and_contained_with_tight_caps_and_no_structures() 
 }
 
 #[test]
+fn spring_has_a_walkable_bank_a_backed_floor_and_clear_tree_crowns() {
+    for seed in [671233, 0, 24, 243] {
+        let [x, y, z] = lava_spring(seed);
+        let protected = x.abs().max(z.abs()) <= 24;
+        let radius = if protected { 5 } else { 8 };
+        let t = terrain(seed, &0.into(), &settings());
+        let mut tree_states = Vec::new();
+        for tree in [
+            materials::Tree::Oak,
+            materials::Tree::Birch,
+            materials::Tree::Spruce,
+        ] {
+            tree_states.push(t.mat.id(tree.trunk()));
+            tree_states.extend((1..=6).map(|d| t.mat.state(tree.leaf_token(d))));
+        }
+        let mut bank = Vec::new();
+        for cz in (z - radius) >> 4..=(z + radius) >> 4 {
+            for cx in (x - radius) >> 4..=(x + radius) >> 4 {
+                let chunk = t.base_column(cx, cz);
+                for wz in (cz * 16).max(z - radius)..=(cz * 16 + 15).min(z + radius) {
+                    for wx in (cx * 16).max(x - radius)..=(cx * 16 + 15).min(x + radius) {
+                        let (dx, dz) = (wx - x, wz - z);
+                        let top = t.surface(wx, wz);
+                        if dx.abs() <= 5 && dz.abs() <= 5 {
+                            for at in y..=top + 12 {
+                                assert!(!tree_states.contains(&chunk.get(wx, at, wz)));
+                            }
+                        }
+                        if dx * dx + 2 * dz * dz < 16 {
+                            for at in y - 5..y {
+                                assert_ne!(chunk.get(wx, at, wz), 0, "{seed} below {wx} {at} {wz}");
+                            }
+                        } else {
+                            assert!(top > SEA);
+                            for at in top - 2..=top {
+                                let state = chunk.get(wx, at, wz);
+                                assert_ne!(state, 0, "{seed} bank {wx} {at} {wz}");
+                                assert_ne!(state, t.mat.id(Block::Water));
+                            }
+                            bank.push(top);
+                        }
+                    }
+                }
+            }
+        }
+        let relief = bank.iter().max().unwrap() - bank.iter().min().unwrap();
+        assert!(relief <= if protected { 6 } else { 4 });
+    }
+}
+
+#[test]
+fn ocean_start_has_a_dry_path_from_spawn_to_the_spring() {
+    let seed = 24;
+    let t = terrain(seed, &0.into(), &settings());
+    for (x, z) in [(0, 96), (96, 0), (0, -96), (-96, 0)] {
+        assert!(t.surface(x, z) <= SEA);
+    }
+    let [x, y, z] = lava_spring(seed);
+    let steps = x.abs().max(z.abs());
+    assert!((19..=24).contains(&steps));
+    let mut previous = t.surface(0, 0);
+    for step in 1..=steps - 4 {
+        let (wx, wz) = (x * step / steps, z * step / steps);
+        let top = t.surface(wx, wz);
+        assert!(top > SEA && top.abs_diff(previous) <= 1);
+        previous = top;
+    }
+    assert!(previous.abs_diff(y + 1) <= 2);
+}
+
+#[test]
 fn progression_landmarks_match_cold_windows_and_individual_sections() {
     let seed = 671233;
     let config = crate::maxless::Settings {
@@ -148,9 +219,12 @@ fn progression_landmarks_match_cold_windows_and_individual_sections() {
 fn distant_mesh_shows_the_exposed_surface_spring() {
     let seed = 671233;
     let [x, y, z] = lava_spring(seed);
+    // Inspect the mainland horizon in a window ending below the sky islands.
+    let origin = (y.div_euclid(16) + 1) * 16 - (MAX + 1);
+    let y = y - origin;
     let t = terrain(
         seed,
-        &0.into(),
+        &origin.into(),
         &crate::maxless::Settings {
             spacing: 4096,
             ..settings()

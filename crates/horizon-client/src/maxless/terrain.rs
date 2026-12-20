@@ -41,6 +41,10 @@ const CAVE_GROWTH: i32 = 6;
 const ISLAND_REACH: i32 = 130;
 const HEIGHT: usize = (MAX - MIN + 1) as usize;
 
+fn mainland_mouth_region(seed: u64, x: i64, z: i64) -> bool {
+    x.unsigned_abs().max(z.unsigned_abs()) > 24 && noise::noise(seed ^ 877, x, z, 91) > 0.21
+}
+
 fn terrain_seed(seed: i64) -> u64 {
     mix(seed as u64 ^ 0x6d61_786c_6573_7301)
 }
@@ -286,9 +290,7 @@ impl Terrain {
     }
 
     fn entrances(&self, ground: Land, x: i64, z: i64) -> bool {
-        ground.top - self.zero > SEA + 5
-            && x.unsigned_abs().max(z.unsigned_abs()) > 24
-            && noise::noise(self.seed ^ 877, x, z, 91) > 0.21
+        ground.top - self.zero > SEA + 5 && mainland_mouth_region(self.seed, x, z)
     }
 
     fn plant(&self, seed: u64, x: i64, z: i64, biome: Biome) -> Block {
@@ -457,9 +459,9 @@ impl Terrain {
             self.geodes(&mut buf, low, high);
         }
         if (low - 180..=high).contains(&self.zero) {
-            let spring = self.spring_in(cx, cz);
+            let spring = self.spring_near(cx, cz);
             self.features(&mut buf, None, spring);
-            if let Some(at) = spring {
+            if let Some(at) = spring.filter(|[x, _, z]| (x >> 4, z >> 4) == (cx, cz)) {
                 self.carve_spring(&mut buf, at);
             }
             if self.structures {
@@ -908,16 +910,16 @@ impl Terrain {
     }
 
     fn distant<const VOLUME: bool>(&self, x: i32, z: i32) -> Column {
+        let ground = mainland(self.seed, self.zero, i64::from(x), i64::from(z));
         let spring = (self.zero <= MAX && self.zero + 180 >= MIN)
-            .then(|| self.spring_in(x >> 4, z >> 4))
+            .then(|| self.spring_near(x >> 4, z >> 4))
             .flatten()
-            .and_then(|site| landmarks::SpringLane::at(site, x, z));
+            .and_then(|site| landmarks::SpringLane::at(site, x, z, ground.top));
         let (x, z) = (i64::from(x), i64::from(z));
         let mut out = Column {
             spans: Spans::new(),
             surface: None,
         };
-        let ground = mainland(self.seed, self.zero, x, z);
         let mut span = |low: i32, high: i32, block: Block, biome: Biome| {
             let edge = i32::from(block != Block::Bedrock);
             let low = low.max(MIN).max(self.floor + edge);

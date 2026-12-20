@@ -52,44 +52,142 @@ pub fn lava_spring(seed: i64) -> [i32; 3] {
 }
 
 fn spring_site(seed: u64) -> [i32; 3] {
-    // Walk 12 × 12 chunk centers in a seed-dependent permutation. Prefer
-    // dry, nearly level ground outside the spawn clearing. The fallback
-    // chooses the gentlest site and raises the stone lip above sea level.
-    let start = (mix(seed ^ 0x5d71_c8ab) % 144) as i32;
-    let mut best = None;
-    for i in 0..144 {
-        let n = (start + i * 17) % 144;
-        let x = (n % 12 - 6) * 16 + 8;
-        let z = (n / 12 - 6) * 16 + 8;
-        if x.abs().max(z.abs()) < 24 || near_gate(seed, i64::from(x), i64::from(z)) {
-            continue;
-        }
-        let mut min = i32::MAX;
-        let mut max = i32::MIN;
-        for (dx, dz) in [(0, 0), (-4, -3), (4, -3), (-4, 3), (4, 3)] {
-            let top = mainland(seed, 0, i64::from(x + dx), i64::from(z + dz)).top;
-            min = min.min(top);
-            max = max.max(top);
-        }
-        let score = (SEA + 4 - min).max(0) * 8 + (max - 105).max(0) * 8 + max - min;
-        let site = [x, min.clamp(SEA + 3, 104) - 1, z];
-        if score <= 2 && x.abs().max(z.abs()) >= 40 {
-            return site;
-        }
-        if best.is_none_or(|(quality, _)| score < quality) {
-            best = Some((score, site));
+    // Each active Terrain also has a OnceLock. Share the expensive first
+    // search across travel windows, sky projections, and locator calls.
+    type Entry = Option<(u64, [i32; 3])>;
+    static SITES: [std::sync::Mutex<Entry>; 4] = [const { std::sync::Mutex::new(None) }; 4];
+    let mut slot = SITES[(seed & 3) as usize].lock().expect("spring cache");
+    if let Some((key, site)) = *slot
+        && key == seed
+    {
+        return site;
+    }
+    let site = choose_spring(seed);
+    *slot = Some((seed, site));
+    site
+}
+
+fn choose_spring(seed: u64) -> [i32; 3] {
+    let start = (mix(seed ^ 0x5d71_c8ab) % 576) as i32;
+    let caves = std::cell::OnceCell::new();
+    // A bounded sample of the surrounding shores, outside the spawn meadow.
+    // All candidates are within 261 blocks of the center.
+    for i in 0..80 {
+        let n = (start + i * 17) % 576;
+        let x = (n % 24 - 12) * 16 + 8;
+        let z = (n / 24 - 12) * 16 + 8;
+        if x.abs().max(z.abs()) >= 120
+            && !near_gate(seed, i64::from(x), i64::from(z))
+            && let Some(y) = spring_bank(seed, x, z, &caves)
+        {
+            return [x, y, z];
         }
     }
-    // A gate anchor can exclude at most one chunk center per 72 × 72
-    // cell, leaving many of the 144 candidates available on every seed.
-    best.expect("a spring site outside the ruins").1
+    protected_spring(seed)
+}
+
+// Reject bad candidates before the full bank survey. Both the surrounding
+// shore and the actual excavation need to be sound, including at chunk edges.
+fn spring_bank(
+    seed: u64,
+    x: i32,
+    z: i32,
+    caves: &std::cell::OnceCell<super::caves::Caves>,
+) -> Option<i32> {
+    let land = |dx, dz| {
+        let (x, z) = (i64::from(x + dx), i64::from(z + dz));
+        if super::mainland_mouth_region(seed, x, z) {
+            return None;
+        }
+        let top = mainland(seed, 0, x, z).top;
+        (SEA + 3..=110).contains(&top).then_some(top)
+    };
+    let center = land(0, 0)?;
+    if !(SEA + 4..=105).contains(&center) {
+        return None;
+    }
+    let (mut low, mut high) = (center, center);
+    for (dx, dz) in [(-8, -8), (8, -8), (-8, 8), (8, 8)] {
+        let h = land(dx, dz)?;
+        low = low.min(h);
+        high = high.max(h);
+    }
+    if high - low > 4 {
+        return None;
+    }
+
+    let mut core = [[0; 9]; 7];
+    let (mut core_low, mut core_high) = (center, center);
+    let mut north = [0; 17];
+    for dz in -8_i32..=8 {
+        let mut west = None;
+        for dx in -8_i32..=8 {
+            let h = land(dx, dz)?;
+            let previous = &mut north[(dx + 8) as usize];
+            if dz > -8 && h.abs_diff(*previous) > 1 || west.is_some_and(|w| h.abs_diff(w) > 1) {
+                return None;
+            }
+            *previous = h;
+            west = Some(h);
+            low = low.min(h);
+            high = high.max(h);
+            if dx.abs() <= 4 && dz.abs() <= 3 {
+                core[(dz + 3) as usize][(dx + 4) as usize] = h;
+                core_low = core_low.min(h);
+                core_high = core_high.max(h);
+            }
+            if high - low > 4 || core_high - core_low > 2 {
+                return None;
+            }
+        }
+    }
+
+    let y = core_low - 1;
+    let caves = caves.get_or_init(|| super::caves::Caves::new(seed, &0.into()));
+    for (dz, heights) in core.iter().enumerate() {
+        let row = caves.row(i64::from(x - 4), i64::from(z - 3) + dz as i64, y - 5, y);
+        for (lane, &top) in row.iter().zip(heights) {
+            if (y - 5..=y).any(|at| caves.sample(lane, at, top - at, false).open()) {
+                return None;
+            }
+        }
+    }
+    Some(y)
+}
+
+fn protected_spring(seed: u64) -> [i32; 3] {
+    // For ocean or mountainous starts, recess the pool into the protected
+    // dry turf. The banks and the inward approach stay inside the cave seal.
+    let mut best = None;
+    for (x, z) in [(-8, -19), (8, -19), (-8, 19), (8, 19), (19, 7), (19, 19)] {
+        if near_gate(seed, x, z) {
+            continue;
+        }
+        let mut low = i32::MAX;
+        let mut high = i32::MIN;
+        for dz in -2..=2 {
+            for dx in -3..=3 {
+                let h = mainland(seed, 0, x + dx, z + dz).top;
+                low = low.min(h);
+                high = high.max(h);
+            }
+        }
+        let quality = ((SEA + 3 - low).max(0), high - low, at(seed, x, z));
+        if best.is_none_or(|(score, _)| quality < score) {
+            best = Some((quality, [x as i32, low - 1, z as i32]));
+        }
+    }
+    // The last two placements share one 72×72 gate cell, but their disjoint
+    // Z intervals cannot both intersect its single anchor.
+    best.expect("protected spring outside the ruins").1
 }
 
 fn near_gate(seed: u64, x: i64, z: i64) -> bool {
-    for gz in (z - 7).div_euclid(72)..=(z + 7).div_euclid(72) {
-        for gx in (x - 7).div_euclid(72)..=(x + 7).div_euclid(72) {
+    // The pool reaches three blocks in X and two in Z. The gate reaches three.
+    for gz in (z - 5).div_euclid(72)..=(z + 5).div_euclid(72) {
+        for gx in (x - 6).div_euclid(72)..=(x + 6).div_euclid(72) {
             if ruin_anchor(seed, gx, gz)
-                .is_some_and(|(rx, rz, _)| (rx - x).abs() <= 7 && (rz - z).abs() <= 7)
+                .is_some_and(|(rx, rz, _)| (rx - x).abs() <= 6 && (rz - z).abs() <= 5)
             {
                 return true;
             }
@@ -110,21 +208,23 @@ pub(super) struct SpringLane {
 }
 
 impl SpringLane {
-    pub(super) fn at([x, y, z]: [i32; 3], wx: i32, wz: i32) -> Option<Self> {
+    pub(super) fn at([x, y, z]: [i32; 3], wx: i32, wz: i32, natural: i32) -> Option<Self> {
         let (dx, dz) = (wx - x, wz - z);
         let radius = dx * dx + 2 * dz * dz;
-        if radius > 16 {
+        if radius >= 16 {
             return None;
         }
         let wet = radius <= 6 && (dx, dz) != (-2, 1);
-        let top = y + i32::from(!wet && (dx + 2 * dz).rem_euclid(5) == 0);
+        let top = if wet { y } else { natural.clamp(y + 1, y + 2) };
         let rim = match (dx - 3 * dz).rem_euclid(7) {
             0 | 1 => Block::Basalt,
             2 => Block::Andesite,
             _ => Block::Tuff,
         };
         Some(Self {
-            base: y - 2,
+            // Even on a small spawn island the player can safely excavate
+            // the basin without immediately breaching a cavern below it.
+            base: y - 5,
             top,
             rim,
             surface: if wet { Block::Lava } else { rim },
@@ -133,24 +233,24 @@ impl SpringLane {
 }
 
 impl Terrain {
-    pub(super) fn spring_in(&self, cx: i32, cz: i32) -> Option<[i32; 3]> {
-        if !(-6..6).contains(&cx) || !(-6..6).contains(&cz) {
+    pub(super) fn spring_near(&self, cx: i32, cz: i32) -> Option<[i32; 3]> {
+        if !(-13..13).contains(&cx) || !(-13..13).contains(&cz) {
             return None;
         }
         let [x, y, z] = *self.spring.get_or_init(|| spring_site(self.seed));
-        (x >> 4 == cx && z >> 4 == cz).then_some([x, self.zero + y, z])
+        ((x >> 4).abs_diff(cx) <= 1 && (z >> 4).abs_diff(cz) <= 1).then_some([x, self.zero + y, z])
     }
 
     pub(super) fn carve_spring(&self, buf: &mut Buffer, site: [i32; 3]) {
         let [x, _, z] = site;
-        for dz in -3_i32..=3 {
-            for dx in -4_i32..=4 {
+        for dz in -2_i32..=2 {
+            for dx in -3_i32..=3 {
                 let gx = x + dx;
                 let gz = z + dz;
-                let Some(lane) = SpringLane::at(site, gx, gz) else {
+                let natural = self.surface(gx, gz);
+                let Some(lane) = SpringLane::at(site, gx, gz, natural) else {
                     continue;
                 };
-                let natural = self.surface(gx, gz);
                 let low = lane.base.min(natural).max(buf.layout.min_y());
                 let high = (natural.max(lane.top) + 1).min(buf.layout.max_y() - 1);
                 for at in low..=high {
