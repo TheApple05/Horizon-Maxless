@@ -56,10 +56,18 @@ impl Game<'_> {
         let stride = remote
             .maxless_origin
             .as_ref()
-            .filter(|_| change == Change::Rebase)
+            .filter(|_| matches!(change, Change::Rebase | Change::Remount))
             .and_then(|old| i32::try_from(&origin - old).ok())
             .filter(|dy| dy.unsigned_abs() == STRIDE as u32);
         let overlap = stride.map_or_else(Vec::new, |dy| self.maxless_overlap(center, dy));
+        let continuity = if change == Change::Rebase
+            && !self.replay.playing() && !overlap.is_empty() && remote.predictions.is_empty()
+            && let (Some(body), Some(dy)) = (&self.player, stride)
+        {
+            continued_step(self.previous_position, body.position, Vec3::new(x, y, z), dy)
+        } else {
+            None
+        };
         // A speculative client block could still be present in its GPU mesh.
         // Only transfer confirmed geometry between column addresses.
         let reuse = stride.filter(|_| remote.predictions.is_empty() && !overlap.is_empty());
@@ -115,6 +123,7 @@ impl Game<'_> {
         }
         if let Some(remote) = self.remote.as_mut() {
             remote.maxless_origin = Some(origin);
+            remote.maxless_seat_wait = if change == Change::Remount {20} else {0};
             remote.predictions.clear();
             remote.placing = None;
             remote.use_target = None;
@@ -153,6 +162,17 @@ impl Game<'_> {
                 renderer.upload(*key, mesh);
             }
             self.streaming.free(uploads);
+        }
+        // Confirm the original absolute server coordinates. Only retain the
+        // local interpolation when that target matches one of our last two
+        // movement samples. The next move still goes through server validation.
+        self.remote_teleport(teleport)?;
+        if let Some((previous, current)) = continuity
+            && let Some(body) = self.player.as_mut()
+        {
+            body.old_position = previous;
+            body.position = current;
+            self.previous_position = previous;
         }
         Ok(())
     }
@@ -202,6 +222,28 @@ impl Game<'_> {
     }
 }
 
+pub(super) fn wait_for_seat(left: &mut u8, finished: bool) -> bool {
+    if finished {
+        *left = 0;
+    }
+    if *left == 0 {
+        return false;
+    }
+    *left -= 1;
+    true
+}
+
+fn continued_step(previous: Vec3, current: Vec3, target: Vec3, dy: i32) -> Option<(Vec3, Vec3)> {
+    let shifted = |v: Vec3| Vec3::new(v.x, v.y - f64::from(dy), v.z);
+    let (a, b) = (shifted(previous), shifted(current));
+    let distance = |p: Vec3, q: Vec3| Vec3::new(p.x-q.x, p.y-q.y, p.z-q.z).length_squared();
+    // Reject corrections, large jumps and non-finite samples. Four blocks
+    // covers a tick at the ordinary terminal falling speed.
+    (distance(a,b) <= 16.0 && (distance(a,target) < 1e-12 || distance(b,target) < 1e-12)
+        && (-64.0..320.0).contains(&b.y))
+        .then_some((a,b))
+}
+
 fn translate(chunk: &Chunk, dy: i32) -> Chunk {
     let mut translated = Chunk::with_layout(chunk.x, chunk.z, chunk.layout());
     // New air is unknown, not open sky. Keep the copied sections' solved
@@ -227,6 +269,29 @@ fn translate(chunk: &Chunk, dy: i32) -> Chunk {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn maxless_shift_replays_only_the_last_matching_movement() {
+        let before = Vec3::new(0.5, 31.2, 0.5);
+        let after = Vec3::new(0.5, 27.5, 0.6);
+        let to = Vec3::new(0.5, 159.2, 0.5);
+        let predicted = Vec3::new(0.5, 155.5, 0.6);
+        assert_eq!(continued_step(before, after, to, -128), Some((to, predicted)));
+        assert_eq!(continued_step(before, after, predicted, -128), Some((to, predicted)));
+        assert!(continued_step(before, after, Vec3::new(0.5, 159.3, 0.5), -128).is_none());
+        assert!(continued_step(before, Vec3::ZERO, to, -128).is_none());
+    }
+
+    #[test]
+    fn maxless_rider_resumes_immediately_or_after_a_bounded_wait() {
+        let mut ticks=20;
+        assert!(wait_for_seat(&mut ticks,false));
+        assert!(!wait_for_seat(&mut ticks,true));
+        assert!(!wait_for_seat(&mut ticks,false));
+        let mut missing=20;
+        for _ in 0..20 { assert!(wait_for_seat(&mut missing,false)); }
+        assert!(!wait_for_seat(&mut missing,false));
+    }
 
     #[test]
     fn maxless_overlap_keeps_the_floor_in_both_directions_without_wrapping() {

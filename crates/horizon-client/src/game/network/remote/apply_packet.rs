@@ -354,8 +354,12 @@ impl Game<'_> {
             C::PlayerPosition(p) => {
                 if let Some(change) = self.remote.as_mut().and_then(|r| r.maxless_pending.take()) {
                     self.enter_maxless_window(change, &p)?;
+                } else {
+                    if let Some(remote) = self.remote.as_mut() {
+                        remote.maxless_seat_wait = 0;
+                    }
+                    self.remote_teleport(&p)?;
                 }
-                self.remote_teleport(&p)?;
             }
             C::PlayerRotation(p) => self.remote_rotation(&p),
             C::PlayerLookAt(p) => self.remote_look_at(&p),

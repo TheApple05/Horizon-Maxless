@@ -12,7 +12,7 @@ use horizon_protocol::packets::custom_payload::{
     CustomPayload, MAXLESS_ORIGIN_CHANNEL, MAXLESS_WIRE_DIGITS,
 };
 
-/// Version 1 of the optional, clientbound play channel. A rebase is continuous
+/// Version 2 of the optional, clientbound play channel. A rebase is continuous
 /// travel; a jump can be any distance, including within the current window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -20,6 +20,8 @@ pub enum Change {
     Join = 0,
     Rebase = 1,
     Jump = 2,
+    /// Do not predict a fall between the old seat and its replacement.
+    Remount = 3,
 }
 
 fn negotiated(g: &Guest) -> bool {
@@ -44,6 +46,7 @@ pub fn decode(data: &[u8]) -> Option<(Change, BigInt)> {
         0 => Change::Join,
         1 => Change::Rebase,
         2 => Change::Jump,
+        3 => Change::Remount,
         _ => return None,
     };
     if text.len() > MAXLESS_WIRE_DIGITS + 1
@@ -144,7 +147,9 @@ impl Hub {
                 g.clear_player_displacements();
             }
             if negotiated(g) {
-                let change = if keep_motion {
+                let change = if keep_motion && g.maxless_vehicle_root.is_some() {
+                    Change::Remount
+                } else if keep_motion {
                     Change::Rebase
                 } else {
                     Change::Jump
@@ -344,7 +349,8 @@ mod tests {
             assert!(decode(format!("\x01{invalid}").as_bytes()).is_none());
         }
         assert!(decode(&[]).is_none());
-        assert!(decode(b"\x03-128").is_none());
+        assert_eq!(decode(b"\x03-128"), Some((Change::Remount, BigInt::from(-128))));
+        assert!(decode(b"\x04-128").is_none());
         assert!(decode(b"\x00\xff").is_none());
         let large = format!("\x01-1{}", "0".repeat(MAXLESS_WIRE_DIGITS - 1));
         assert!(decode(large.as_bytes()).is_some());

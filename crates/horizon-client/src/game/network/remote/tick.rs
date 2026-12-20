@@ -181,7 +181,16 @@ impl Game<'_> {
         if let Some(r) = self.remote.as_mut() {
             r.own_tick_count = r.own_tick_count.wrapping_add(1);
         }
-        if self.player.is_none() || !self.remote.as_ref().is_some_and(|r| r.loaded_sent) {
+        // The old vehicle was unpaired for the save. Wait for the server's
+        // passenger list instead of predicting a fall through its seat. Never
+        // wait on a vanished vehicle indefinitely, or delay a death screen.
+        let waiting_for_seat = self.remote.as_mut().is_some_and(|remote| {
+            super::maxless::wait_for_seat(
+                &mut remote.maxless_seat_wait,
+                self.riding.is_some() || self.screen == Screen::Dead,
+            )
+        });
+        if waiting_for_seat || self.player.is_none() || !self.remote.as_ref().is_some_and(|r| r.loaded_sent) {
             // Block entities still tick while LocalPlayer.tick and sendChanges wait for loading.
             return horizon_client::block_contact::in_client_level(self.dim.id(), || {
                 self.push_remote_piston_entities()

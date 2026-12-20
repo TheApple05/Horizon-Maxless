@@ -793,9 +793,13 @@ impl Game<'_> {
         if !self.save.failed_chunk_writes().is_empty() {
             return Err("Cannot shift Maxless terrain with unsaved chunks".into());
         }
+        let elapsed_ms = || started.elapsed().as_secs_f64() * 1000.0;
+        let saved = elapsed_ms();
         let handoff = self.nearby_maxless_sections(&next, centers);
         let reused = handoff.as_ref().map_or(0, |cache| cache.columns());
+        let captured = elapsed_ms();
         let mut fresh = self.open_level_in_frame(Dim::Overworld, Some(&next), handoff)?;
+        let opened = elapsed_ms();
         let chunks: Vec<_> = self.world.chunks.values().cloned().collect();
         self.native_chunks_unloaded(&chunks);
         for id in self.persist.uuids.keys() {
@@ -812,6 +816,7 @@ impl Game<'_> {
         // LevelEvent.Load to bind the new lists. Retire the old producers
         // before publishing UUIDs for the arriving entities and their riders.
         drop(fresh);
+        let retired = elapsed_ms();
         let journal = self.resident_entities.table.borrow().producer();
         self.bind_resident_owners(&journal, self.dim.key(), true);
         self.level.maxless = Some(next);
@@ -824,11 +829,15 @@ impl Game<'_> {
         self.apply_settings();
         self.read_raids();
         self.sync_hub_clocks();
+        let total = elapsed_ms();
         log::info!(
-            "Maxless: frame origin {} after {} columns in {:.2} ms ({reused} overlapping columns retained)",
+            "Maxless: frame origin {} after {} columns in {total:.2} ms ({reused} overlapping columns retained, save {saved:.2}, capture {:.2}, open {:.2}, retire {:.2}, resume {:.2} ms)",
             origin,
             chunks.len(),
-            started.elapsed().as_secs_f64() * 1000.
+            captured - saved,
+            opened - captured,
+            retired - opened,
+            total - retired
         );
         Ok(())
     }

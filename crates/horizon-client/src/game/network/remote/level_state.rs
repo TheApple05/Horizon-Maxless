@@ -153,6 +153,7 @@ impl Game<'_> {
         }
         let r = self.remote.as_mut().unwrap();
         r.maxless_pending = None;
+        r.maxless_seat_wait = 0;
         if !same {
             r.maxless_origin = None;
         }
