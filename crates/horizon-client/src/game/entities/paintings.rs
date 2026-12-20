@@ -275,6 +275,27 @@ impl PaintingVariants {
 fn overlaps(a: ([f64; 3], [f64; 3]), b: ([f64; 3], [f64; 3])) -> bool {
     (0..3).all(|i| a.0[i] < b.1[i] && b.0[i] < a.1[i])
 }
+
+/// An entity's position can be loaded while part of its collision box or
+/// backing lies beyond a moving window edge, where block reads return air.
+/// Only defer periodic checks of existing entities, never placement.
+pub(super) fn hanging_in_window(
+    shape: horizon_client::chunk::LevelShape,
+    (lo, hi): ([f64; 3], [f64; 3]),
+) -> bool {
+    lo[1] >= f64::from(shape.min_y) && hi[1] <= f64::from(shape.max_y())
+}
+
+fn painting_check_due(world: &horizon_client::world::World, p: &mut Painting) -> bool {
+    p.check_interval += 1;
+    if p.check_interval < 100 {
+        return false;
+    }
+    p.check_interval = 0;
+    // A painting's wall spans the same rows as its box.
+    !world.vertical_window || hanging_in_window(world.shape, p.bounds())
+}
+
 /// `HangingEntity.canCoexist(true)` for an item frame.
 pub(super) fn frame_coexists(f: &ItemFrame, frames: &[ItemFrame], paintings: &[Painting]) -> bool {
     !frames
@@ -653,9 +674,7 @@ impl Game<'_> {
                 self.world.modified.insert((p.pos[0] >> 4, p.pos[2] >> 4));
                 continue;
             }
-            self.paintings[i].check_interval += 1;
-            if self.paintings[i].check_interval >= 100 {
-                self.paintings[i].check_interval = 0;
+            if painting_check_due(&self.world, &mut self.paintings[i]) {
                 let p = self.paintings[i].clone();
                 if !self.painting_survives(&p) && self.discard_painting(i) {
                     continue;
@@ -831,6 +850,45 @@ impl Game<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn maxless_painting_waits_for_every_row_of_its_wall() {
+        use horizon_world::registry::BlockStateId;
+
+        let mut world = horizon_client::world::World::new(BlockStateId(0), 0);
+        world.shape = horizon_client::maxless::SHAPE;
+        let mut p = Painting {
+            attachment_lifetime: Default::default(),
+            join: Default::default(),
+            id: 1,
+            pos: [0, -193, 0],
+            facing: 0,
+            variant: Arc::from("minecraft:graham"),
+            width: 1,
+            height: 2,
+            check_interval: 99,
+            size_answer: None,
+        };
+        assert!(painting_check_due(&world, &mut p));
+        world.vertical_window = true;
+        // Center at the floor, bottom row in the previous slab.
+        assert!(!(0..200).any(|_| painting_check_due(&world, &mut p)));
+        p.pos[1] += 128;
+        assert!(!(0..99).any(|_| painting_check_due(&world, &mut p)));
+        assert!(painting_check_due(&world, &mut p));
+
+        // A four-row painting centered at 447 reaches into row 448.
+        p.height = 4;
+        p.pos[1] = 446;
+        p.check_interval = 99;
+        assert!(!painting_check_due(&world, &mut p));
+        // Merely touching the ceiling or floor is sufficient coverage.
+        for y in [445, -191] {
+            p.pos[1] = y;
+            p.check_interval = 99;
+            assert!(painting_check_due(&world, &mut p));
+        }
+    }
 
     #[test]
     fn hanging_entities_block_overlapping_other_types() {

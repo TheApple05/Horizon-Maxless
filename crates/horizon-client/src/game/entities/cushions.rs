@@ -29,6 +29,17 @@ fn aabb(bounds: ([f64; 3], [f64; 3])) -> Aabb {
 fn overlaps(a: Aabb, b: Aabb) -> bool {
     a.intersects(b)
 }
+
+fn cushion_support_covered(world: &horizon_client::world::World, c: &Cushion) -> bool {
+    if !world.vertical_window {
+        return true;
+    }
+    let (mut lo, hi) = c.bounds();
+    // Match the 1/64 anchor and extra 1/8 outline scan in cushion::survives.
+    lo[1] -= 1.0 / 64.0 + 1.0 / 8.0;
+    super::paintings::hanging_in_window(world.shape, (lo, hi))
+}
+
 use horizon_client::cushion::blocks_in;
 
 struct PlacementWorld<'a, 'r>(&'a Game<'r>);
@@ -625,7 +636,7 @@ impl Game<'_> {
             return true;
         }
         // BlockAttachedEntity.tick: `discard()` then `dropItem(level, null)`.
-        if !self.cushion_survives(&c) {
+        if cushion_support_covered(&self.world, &c) && !self.cushion_survives(&c) {
             self.discard_cushion(i);
             return true;
         }
@@ -845,6 +856,24 @@ impl Game<'_> {
 mod tests {
     use super::*;
     use horizon_core::nbt::Tag;
+
+    #[test]
+    fn maxless_cushion_waits_for_the_floor_but_can_check_a_visible_slab() {
+        use horizon_world::registry::BlockStateId;
+
+        let mut world = horizon_client::world::World::new(BlockStateId(0), 0);
+        world.shape = horizon_client::maxless::SHAPE;
+        let d = |v: f64| Tag::Double(v.to_bits());
+        let raw = Tag::compound([("Pos", Tag::List(vec![d(0.5), d(-192.0), d(0.5)]))]);
+        let mut c = horizon_client::entity_nbt::cushion_from_nbt(&raw, 1).unwrap();
+        assert!(cushion_support_covered(&world, &c));
+        world.vertical_window = true;
+        assert!(!cushion_support_covered(&world, &c));
+        c.position.y = -191.5;
+        assert!(cushion_support_covered(&world, &c));
+        c.position.y = -64.0;
+        assert!(cushion_support_covered(&world, &c));
+    }
 
     /// `Entity.saveWithoutId` writes `OnGround` and `fall_distance`; a
     /// cushion never moves, so a save keeps what it was loaded with.

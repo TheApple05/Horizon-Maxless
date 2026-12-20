@@ -268,6 +268,19 @@ fn visual_rotation_y_degrees(f: &ItemFrame) -> f32 {
         180.0 + (two_d * 90) as f32 + f32::from(f.rotation) * 45.0 + correction as f32,
     )
 }
+
+fn frame_check_due(world: &horizon_client::world::World, f: &mut ItemFrame) -> bool {
+    f.check_interval = f.check_interval.wrapping_add(1);
+    if !f.check_interval.is_multiple_of(100) {
+        return false;
+    }
+    // A frame can fit exactly against a floor or ceiling whose backing
+    // block belongs to the next slab. Wait until we can check that block.
+    !world.vertical_window
+        || (world.shape.contains_y(f.pos[1].saturating_sub(f.step()[1]))
+            && super::paintings::hanging_in_window(world.shape, f.bounds()))
+}
+
 impl Game<'_> {
     /// `ItemFrame.survives` (not fixed): no collision, a solid block behind
     /// (or a diode for wall frames), no overlapping hanging entity.
@@ -957,8 +970,7 @@ impl Game<'_> {
                 }
                 continue;
             }
-            self.item_frames[i].check_interval = self.item_frames[i].check_interval.wrapping_add(1);
-            if self.item_frames[i].check_interval.is_multiple_of(100) {
+            if frame_check_due(&self.world, &mut self.item_frames[i]) {
                 let mut f = self.item_frames[i].clone();
                 if !self.frame_survives(&f) && !self.hanging_break_cancelled(f.kind(), f.pos, false)
                 {
@@ -1669,6 +1681,36 @@ mod game_event_tests {
     }
     fn reset() {
         super::super::sculk::TEST_POSTED_EVENTS.with(|e| *e.borrow_mut() = Some(Vec::new()));
+    }
+
+    #[test]
+    fn maxless_frames_keep_their_items_until_the_backing_block_is_visible() {
+        use horizon_client::entity_nbt::{item_frame_from_nbt, item_frame_to_nbt};
+        use horizon_world::registry::BlockStateId;
+
+        let mut world = horizon_client::world::World::new(BlockStateId(0), 0);
+        world.shape = horizon_client::maxless::SHAPE;
+        for (y, facing, shift) in [(447, 0, -128), (-192, 1, 128)] {
+            let mut f = frame(1, [4, y, 7], Some(ItemStack::new("minecraft:diamond", 1)));
+            f.facing = facing;
+            f.check_interval = 99;
+            world.vertical_window = false;
+            assert!(frame_check_due(&world, &mut f));
+
+            world.vertical_window = true;
+            let saved = item_frame_to_nbt(&f, [1, 2, 3, 4], None);
+            let mut f = item_frame_from_nbt(&saved, 1).unwrap();
+            assert!(!(0..200).any(|_| frame_check_due(&world, &mut f)));
+            assert_eq!(&*f.item.as_ref().unwrap().item, "minecraft:diamond");
+            f.pos[1] += shift;
+            assert!(!(0..99).any(|_| frame_check_due(&world, &mut f)));
+            assert!(frame_check_due(&world, &mut f));
+
+            // A wall frame in the very same edge cell has visible support.
+            let mut wall = frame(2, [4, y, 7], None);
+            wall.check_interval = 99;
+            assert!(frame_check_due(&world, &mut wall));
+        }
     }
 
     /// `ItemFrame.interact`: putting an item in and turning it each post
