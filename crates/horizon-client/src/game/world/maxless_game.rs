@@ -842,11 +842,12 @@ impl Game<'_> {
         let captured = elapsed_ms();
         let mut fresh = self.open_level_in_frame(Dim::Overworld, Some(&next), handoff)?;
         let opened = elapsed_ms();
-        let chunks: Vec<_> = self.world.chunks.values().cloned().collect();
-        self.native_chunks_unloaded(&chunks);
         // Release the temporary observer list before the old level retires.
-        // The handoff can then own unshared sections when workers restart.
-        drop(chunks);
+        let column_count = {
+            let chunks: Vec<_> = self.world.chunks.values().cloned().collect();
+            self.native_chunks_unloaded(&chunks);
+            chunks.len()
+        };
         for id in self.persist.uuids.keys() {
             self.entity_attachments.remove(id);
         }
@@ -879,7 +880,7 @@ impl Game<'_> {
         log::info!(
             "Maxless: frame origin {} after {} columns in {total:.2} ms ({reused} overlapping columns retained, save {saved:.2}, capture {:.2}, open {:.2}, retire {:.2}, resume {:.2} ms)",
             origin,
-            chunks.len(),
+            column_count,
             captured - saved,
             opened - captured,
             retired - opened,

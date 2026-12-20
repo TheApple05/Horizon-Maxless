@@ -171,13 +171,21 @@ fn native_pack_sky_keeps_sunrise_helpers_private() {
     let own = "fn sunrise_weight(d: vec3<f32>) -> f32 { return d.x; }\n\
                fn sunrise_weight_full(d: vec3<f32>) -> f32 { return d.y; }\n\
                fn sunrise_triangle_weight(d: vec3<f32>, i: u32) -> f32 { return d.z + f32(i); }\n";
-    let module = naga::front::wgsl::parse_str(&format!("{own}\n{sky}")).unwrap();
-    naga::valid::Validator::new(
-        naga::valid::ValidationFlags::all(),
-        naga::valid::Capabilities::all(),
-    )
-    .validate(&module)
-    .unwrap();
+    // Distant terrain uses the same sunrise helpers to end fog at the sky
+    // colour on this ray. A pack can use its own names in either stage.
+    let terrain = horizon_client_render::gfx::world_warp::with_warp(&prefixed(
+        &wgsl_prefix::terrain_stage(),
+        "horizon_terrain_",
+    ));
+    for stage in [sky, terrain] {
+        let module = naga::front::wgsl::parse_str(&format!("{own}\n{stage}")).unwrap();
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        )
+        .validate(&module)
+        .unwrap();
+    }
 }
 
 #[test]
