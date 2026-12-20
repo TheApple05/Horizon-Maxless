@@ -1,0 +1,390 @@
+#!/usr/bin/env python3
+"""Check a Maxless dedicated server and a native guest across a clean restart.
+
+Run from a checkout with prepared resources and prebuilt binaries.
+
+  python tools/maxless_server_e2e.py --bins target/fast --resources PATH --out NEW_DIR --agree-eula
+
+--agree-eula records the operator's agreement to https://aka.ms/MinecraftEULA
+only inside the disposable test server directory. Both processes use loopback,
+offline test identities, private control endpoints and isolated homes. Only the
+report and optional F3 captures survive the test.
+"""
+
+import argparse
+import copy
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+from contextlib import contextmanager
+from decimal import Decimal
+from pathlib import Path
+
+from maxless_lan_e2e import (
+    FAR,
+    HEIGHT,
+    MARKER,
+    NAMES,
+    Client,
+    Failure,
+    Report,
+    check,
+    isolated_environment,
+    launch,
+    markers,
+    positions,
+    ready,
+    wait_for,
+)
+
+LOOPBACK = "127.0.0.1"
+LEVEL = "MaxlessQA"
+PEER = NAMES[1]
+TARGET = FAR[0]
+BLOCK = "emerald_block"
+
+
+class ServerReport(Report):
+    def __init__(self, args):
+        super().__init__(args)
+        self.data["players"] = [PEER]
+        self.data["level_type"] = "maxless:terrain"
+
+    def record(self, name, **values):
+        # Raw runtime logs and chat stay in the disposable test root.
+        values.pop("log", None)
+        if isinstance(values.get("diagnostics"), dict):
+            values["diagnostics"].pop("chat", None)
+        super().record(name, **values)
+
+
+def configure(game, args):
+    check(args.agree_eula is True, "The dedicated test requires --agree-eula")
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind((LOOPBACK, 0))
+        port = sock.getsockname()[1]
+    # No caller-supplied overrides for the listener or the management services.
+    settings = {
+        "server-ip": LOOPBACK,
+        "server-port": port,
+        "online-mode": "false",
+        "enforce-secure-profile": "false",
+        "enable-query": "false",
+        "enable-rcon": "false",
+        "management-server-enabled": "false",
+        "log-ips": "false",
+        "max-players": 1,
+        "spawn-protection": 0,
+        "allow-flight": "true",
+        "force-gamemode": "false",
+        "gamemode": "creative",
+        "pause-when-empty-seconds": -1,
+        "view-distance": args.distance,
+        "simulation-distance": args.distance,
+        "sync-chunk-writes": "true",
+        "level-name": LEVEL,
+        "level-seed": args.seed,
+        "level-type": "maxless:terrain",
+        "generator-settings": '{"spacing":512,"floor":null,"ceiling":null}',
+        "generate-structures": "false",
+    }
+    properties = game / "server.properties"
+    text = "".join(f"{key}={value}\n" for key, value in settings.items())
+    properties.write_text(text, encoding="ascii")
+    check(properties.read_text(encoding="ascii") == text, "Incomplete server.properties")
+    (game / "eula.txt").write_text("eula=true\n", encoding="ascii")
+    return port
+
+
+class Dedicated(Client):
+    """Use the same authenticated ctl transport as a client, with server commands."""
+
+    def __init__(self, report, run):
+        self.report, self.args = report, report.args
+        self.label = f"{run}-server"
+        self.game = self.args.out / "server"
+        self.game.mkdir(exist_ok=True)
+        self.env = isolated_environment(self.args.out / self.label)
+        self.endpoint = self.args.out / f"{self.label}.json"
+        self.log = self.args.out / f"{self.label}.log"
+        self.last = None
+
+    def status(self):
+        status = self.call("server-status", timeout=10)
+        players = status.get("players")
+        check(isinstance(players, list), "Dedicated server did not report a roster")
+        check(
+            all(player.get("address") == LOOPBACK for player in players),
+            "A dedicated connection did not use loopback",
+        )
+        self.last = {
+            "online": len(players),
+            "peer": any(player.get("name") == PEER for player in players),
+            "chunks": status.get("chunks"),
+        }
+        return self.last
+
+    def ready(self):
+        check(self.process.poll() is None, f"{self.label} exited during startup")
+        if not self.endpoint.is_file():
+            return False
+        try:
+            return self.status()["online"] == 0
+        except Failure:
+            # StartupControl exposes the endpoint before the world is ready.
+            return False
+
+    def console(self, command, timeout=45):
+        self.report.record("console", server=self.label, command=command)
+        lines = self.call("console", command, timeout=timeout).get("output")
+        check(isinstance(lines, list), "Dedicated console returned an invalid response")
+        return lines
+
+    def diagnostics(self):
+        # Report known milestones and errors, never raw logs, status or endpoints.
+        try:
+            with self.log.open("rb") as log:
+                log.seek(max(0, self.log.stat().st_size - 65536))
+                tail = log.read()
+        except OSError:
+            tail = b""
+        hints = {
+            "bind-failed": b"FAILED TO BIND TO PORT",
+            "eula-required": b"agree to the EULA",
+            "world-loading": b"Preparing level",
+            "ready": b"For help, type",
+            "rebase": b"Maxless: frame origin",
+            "stopping": b"Stopping server",
+        }
+        return {
+            "exit": self.process.poll(),
+            "last": self.last,
+            "log_events": [name for name, text in hints.items() if text in tail],
+        }
+
+    def close(self):
+        clean = False
+        try:
+            if self.process.poll() is None and self.endpoint.is_file():
+                self.console("stop", timeout=30)
+                clean = self.process.wait(timeout=120) == 0
+        except (Failure, OSError, subprocess.TimeoutExpired):
+            pass
+        finally:
+            if self.process.poll() is None:
+                self.process.terminate()
+                try:
+                    self.process.wait(timeout=15)
+                except subprocess.TimeoutExpired:
+                    self.process.kill()
+                    self.process.wait(timeout=15)
+        self.report.record(
+            "server-shutdown", server=self.label, clean=clean, diagnostics=self.diagnostics()
+        )
+        check(clean, f"{self.label} did not stop cleanly")
+
+
+@contextmanager
+def server(report, run):
+    host = Dedicated(report, run)
+    host.port = configure(host.game, report.args)
+    # All engine flags precede --dedicated. No --maxless flag: the only
+    # generator selection being exercised is server.properties.
+    cmd = [
+        host.args.client,
+        "--resources",
+        host.args.resources,
+        "--game-dir",
+        host.game,
+        "--control-socket",
+        host.endpoint,
+        "--dedicated",
+        "--nogui",
+    ]
+    check(host.env["HORIZON_TEST_LOOPBACK"] == "1", "Missing loopback protection")
+    with host.log.open("wb") as log:
+        host.process = subprocess.Popen(
+            cmd,
+            cwd=host.game,
+            env=host.env,
+            stdin=subprocess.DEVNULL,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+        )
+    try:
+        report.record("server-launch", server=host.label, pid=host.process.pid, port=host.port)
+        wait_for(host.label + " readiness", host.ready, bool, host.args.startup_timeout)
+        report.record("server-ready", server=host.label, status=host.last)
+        yield host
+    finally:
+        failing = sys.exc_info()[0] is not None
+        try:
+            host.close()
+        except Failure:
+            if not failing:
+                raise
+
+
+def check_permissions(peer):
+    # The ctl command returns when queued. Wait for the remote server's actual
+    # unknown-command reply to the non-operator before judging the position.
+    def denied():
+        return any(
+            "Unknown or incomplete command" in line or "command.unknown.command" in line
+            for line in peer.call("chat-log", 10).get("chat", [])
+            if isinstance(line, str)
+        )
+
+    before = wait_for("initial frame", peer.snapshot, ready, peer.args.timeout)
+    check(not denied(), "Unexpected command denial before the peer's request")
+    peer.teleport(FAR[1])
+    wait_for("non-operator teleport denial", denied, bool, peer.args.timeout)
+    peer.call("wait", 4)
+    after = peer.snapshot()
+    origin = before["origin_y"]
+    check(
+        after["origin_y"] == origin and -64 <= Decimal(after["global_y"]) - Decimal(origin) < 320,
+        "An unprivileged teleport moved the guest outside its original frame",
+    )
+    peer.report.record(
+        "non-operator-teleport-denied",
+        origin_y=origin,
+        before_y=before["global_y"],
+        after_y=after["global_y"],
+    )
+
+
+def visit(report, run):
+    timeout = report.args.timeout
+    with server(report, run) as host:
+        with launch(report, run, port=host.port) as peer:
+            try:
+                wait_for(
+                    "dedicated login",
+                    host.status,
+                    lambda s: s["online"] == 1 and s["peer"],
+                    timeout,
+                )
+                if run == "first":
+                    check_permissions(peer)
+                    host.console(f"gamemode spectator {peer.name}")
+                    wait_for(
+                        "spectator",
+                        lambda: peer.call("state").get("gamemode"),
+                        lambda mode: mode == "spectator",
+                        timeout,
+                    )
+                    host.console(f"tp {peer.name} {peer.x} {TARGET} 0.5")
+
+                # On restart, no teleport or mutation can mask lost player data.
+                row = positions((peer,), run + "-position", (TARGET,))[0]
+                check(Decimal(row["global_y"]) == Decimal(TARGET), "Teleport lost its fractional Y")
+                if run == "first":
+                    before = peer.probe(HEIGHT)
+                    check(
+                        before["loaded"]
+                        and before["stable"]
+                        and before["block"] != "minecraft:" + BLOCK,
+                        "Marker site not fresh",
+                    )
+                    report.record("before-edit", read=before)
+                    host.console(f"setblock {MARKER[0]} {HEIGHT} {MARKER[1]} minecraft:{BLOCK}")
+                markers((peer,), [(HEIGHT, BLOCK)])
+                peer.capture("marker")
+                if run == "first":
+                    lines = host.console("save-all flush", timeout=120)
+                    check(any("Saved the game" in line for line in lines), "Save was not confirmed")
+                    report.record("save-confirmed")
+            except Failure:
+                report.record("failed-observation", client=peer.last, server=host.diagnostics())
+                raise
+        wait_for("dedicated logout", host.status, lambda s: s["online"] == 0, timeout)
+    # Inspect the files only after the engine has flushed SQLite and exited.
+    world = host.game / LEVEL
+    database = world / "maxless" / "terrain.sqlite3"
+    check((world / "level.dat").is_file() and database.is_file(), "Incomplete Maxless save")
+    check(database.stat().st_size > 0, "Empty Maxless database")
+    report.record("closed-save", run=run, database_bytes=database.stat().st_size)
+
+
+def run(args):
+    check(args.agree_eula is True, "The dedicated test requires --agree-eula")
+    args.out.mkdir(parents=True, exist_ok=False)
+    report = ServerReport(args)
+    report.record("start", seed=args.seed, distance=args.distance)
+    phase = "first"
+    try:
+        # server.properties can acquire generated secrets on startup. Retain
+        # neither that file nor the server, client, control or home directories.
+        with tempfile.TemporaryDirectory(prefix="instance-", dir=args.out) as temporary:
+            report.args = copy.copy(args)
+            report.args.out = Path(temporary)
+            for phase in ("first", "restart"):
+                visit(report, phase)
+                report.data["stages"][phase] = "passed"
+                if not args.no_screenshots:
+                    image = report.args.out / f"{phase}-{PEER}-marker.png"
+                    shutil.copyfile(image, args.out / image.name)
+                report.record(phase, result="passed")
+            phase = "cleanup"
+    except (
+        Failure,
+        OSError,
+        ValueError,
+        KeyError,
+        subprocess.SubprocessError,
+        KeyboardInterrupt,
+    ) as err:
+        report.data["stages"][phase] = "failed"
+        report.data["result"] = "failed"
+        # Native errors can contain profile paths. Only harness-generated errors
+        # name the observation that failed.
+        reason = str(err).split(", see ", 1)[0] if isinstance(err, Failure) else type(err).__name__
+        report.record("complete", result="failed", phase=phase, error=reason)
+        return 1
+    report.data["result"] = "passed"
+    report.record("complete", result="passed")
+    return 0
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        allow_abbrev=False,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument(
+        "--agree-eula",
+        action="store_true",
+        required=True,
+        help="record your Minecraft EULA agreement for this disposable server",
+    )
+    for flag in ("bins", "resources", "out"):
+        parser.add_argument("--" + flag, type=Path, required=True)
+    parser.add_argument("--seed", type=int, default=671233)
+    parser.add_argument("--distance", type=int, choices=range(2, 33), metavar="2..32", default=3)
+    parser.add_argument("--startup-timeout", type=int, default=480)
+    parser.add_argument("--timeout", type=int, default=60)
+    parser.add_argument("--no-screenshots", action="store_true")
+    args = parser.parse_args()
+    if min(args.startup_timeout, args.timeout) < 1:
+        parser.error("timeouts must be positive")
+    args.out = args.out.resolve()
+    if args.out.exists():
+        parser.error("--out must be a new directory")
+    args.resources = args.resources.resolve()
+    suffix = ".exe" if os.name == "nt" else ""
+    args.client = args.bins.resolve() / ("horizon-client" + suffix)
+    args.ctl = args.bins.resolve() / ("horizon-ctl" + suffix)
+    for path in (args.client, args.ctl, args.resources / "horizon-resources.json"):
+        if not path.is_file():
+            parser.error(f"missing {path}")
+    args.scenario = "dedicated"
+    return run(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
