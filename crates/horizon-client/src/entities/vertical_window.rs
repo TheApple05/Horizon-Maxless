@@ -42,11 +42,21 @@ impl VerticalWindow {
     #[inline]
     pub fn clip(self, body: Aabb, mut movement: Vec3) -> Vec3 {
         let feet = body.min_position().y;
+        // A displacement spanning most of a window can have less
+        // precision than either endpoint. Check the actual sum before
+        // committing it so its floor still belongs to this writer.
         if movement.y < 0.0 {
             movement.y = movement.y.max((self.bottom - feet).min(0.0));
+            if movement.y < 0.0 && feet + movement.y < self.bottom {
+                movement.y = movement.y.next_up();
+            }
         } else if movement.y > 0.0 {
-            let room = (self.top - body.max_position().y).min(self.top.next_down() - feet);
+            let high = body.max_position().y;
+            let room = (self.top - high).min(self.top.next_down() - feet);
             movement.y = movement.y.min(room.max(0.0));
+            if movement.y > 0.0 && (feet + movement.y >= self.top || high + movement.y > self.top) {
+                movement.y = movement.y.next_down();
+            }
         }
         movement
     }
@@ -121,5 +131,20 @@ mod tests {
         let clipped = marker.move_by(view.clip(marker, up));
         assert!(clipped.min_position().y < 448.0);
         assert!(view.paused(clipped, up.y));
+    }
+
+    #[test]
+    fn a_long_move_cannot_round_into_the_next_writers_slab() {
+        let view = VerticalWindow {
+            bottom: -192.0,
+            top: 448.0,
+        };
+        let low = body(view.bottom, 0.0);
+        let high = body(f64::from_bits(340_f64.to_bits() + 3), 0.25);
+        for (start, dy) in [(low, 800.0), (high, -800.0)] {
+            let clipped = view.clip(start, Vec3::new(0.0, dy, 0.0));
+            let foot = start.move_by(clipped).min_position().y;
+            assert!(crate::maxless::covers(foot));
+        }
     }
 }

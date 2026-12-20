@@ -334,6 +334,7 @@ impl Game<'_> {
                     if window.is_some_and(|w| {
                         let block = &self.falling[i];
                         w.paused(block.bounds(), block.velocity.y)
+                            && !self.res.facts().is_air(block.state)
                     }) {
                         if self.falling[i].previous != at {
                             self.falling.update(i, |block| block.previous = at);
