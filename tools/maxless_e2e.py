@@ -876,11 +876,16 @@ def run(args):
             record("recovered-inventory", slot=slots[0])
             call("key", "esc", "tap")
             call("wait", 5)
+            call("command", "gamemode spectator")
+            teleport("84", "death-site")
+            call("command", "fill -1 80 -1 1 80 1 stone")
+            call("command", "fill -1 81 -1 1 85 1 air")
+            block(0, 80, 0, "stone")
             call("command", "gamemode survival")
-            call("command", "tp @s 0.5 79 0.5")
-            settle(call)
-            away = call("status")["player"]
-            assert abs(Decimal(away["global_y"])) < 200, away
+            call("wait", 30)
+            away = settle(call)["player"]
+            assert away["on_ground"] and Decimal(away["global_y"]) == 81, away
+            assert away["recovery_target"] is None, away
             call("command", "kill @s")
             call("wait", 30)
             assert call("status")["screen"] == "dead"
@@ -888,10 +893,19 @@ def run(args):
             call("wait", 30)
             respawned = settle(call)["player"]
             assert Decimal(respawned["global_y"]) == h and respawned["health"] > 0, respawned
+            assert respawned["recovery_target"] is None, respawned
             record("global-respawn", player=respawned)
+
+        def compass(player, label):
+            expected = [0, 81 - int(player["origin_y"]), 0]
+            assert player["recovery_target"] == expected, (label, expected, player)
+            record(label, target=expected, origin=player["origin_y"])
+
         call("command", "gamemode spectator")
         call("wait", 8)
-        teleport("210.25", "return-home")
+        home = teleport("210.25", "return-home")
+        if args.gameplay:
+            compass(home, "return-after-death")
         block(1, 210, 0, "gold_block")
         teleport("100", "center")
         start = teleport("222.5", "below-threshold")
@@ -906,6 +920,8 @@ def run(args):
         assert int(shifted["origin_y"]) == 128 and Decimal(shifted["global_y"]) > 224, shifted
         block(1, 210, 0, "gold_block")
         record("flight", player=shifted)
+        if args.gameplay:
+            compass(shifted, "compass-after-flight")
         call("command", "tp @s 0.5 161.5 0.5")
         call("wait", 20)
         call("key", "shift", "down")
@@ -918,6 +934,19 @@ def run(args):
         assert int(descended["origin_y"]) == 0 and Decimal(descended["global_y"]) < 160, descended
         block(1, 210, 0, "gold_block")
         record("descent", player=descended)
+        if args.gameplay:
+            compass(descended, "compass-after-descent")
+            distant = teleport(h, "compass-out-of-view")
+            assert distant["recovery_target"] is None, distant
+            call("save")
+    if args.gameplay:
+        with launch("compass") as (call, process, _sample):
+            player = settle(call)["player"]
+            assert Decimal(player["global_y"]) == h and player["recovery_target"] is None, player
+            call("command", "gamemode spectator")
+            call("wait", 8)
+            compass(teleport("100", "revisit-after-restart"), "compass-after-restart")
+            block(0, 80, 0, "stone")
 
 
 def main():

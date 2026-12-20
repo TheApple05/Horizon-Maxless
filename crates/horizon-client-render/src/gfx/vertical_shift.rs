@@ -107,7 +107,7 @@ mod tests {
     #[test]
     fn transfer_requires_both_halos_and_preserves_world_positions() {
         for count in [24, 40] {
-            for stride in [-8, 8] {
+            for stride in [-32i32, -24, -16, -8, 8, 16, 24, 32] {
                 let mut moved = 0;
                 for y in 0..count {
                     let old = (-2, y, 3);
@@ -120,7 +120,7 @@ mod tests {
                         moved += 1;
                     }
                 }
-                assert_eq!(moved, count - 10);
+                assert_eq!(moved, (count - 2 - stride.abs()).max(0));
             }
         }
         assert!(destination((0, 8, 0), 8, 24).is_none());

@@ -943,8 +943,194 @@ def tower(report):
         report.data["stages"]["slot-reuse"] = "passed"
 
 
+def stability(report):
+    """One player at a barrel while a second crosses a placement tie by a few blocks."""
+    with connected(report, "first") as pair:
+        host, peer = pair
+        prepare(pair)
+        travel(pair, ("80", "445.5"), "tie")
+        host.command("fill -1 79 -1 1 79 1 stone")
+        host.command("fill -1 80 -1 1 83 1 air")
+        host.write(80, "barrel")
+        host.command("item replace block 1 80 0 container.0 with minecraft:diamond 7")
+        host.command("gamemode survival")
+        host.call("wait", 24)
+        before = positions(pair, "at-barrel", ("80", "445.5"))
+        markers(pair, [(80, "barrel")] * 2)
+        host.call("interact", 1, 80 - int(before[0]["origin_y"]), 0)
+        host.call("wait", 8)
+
+        def contents():
+            return any(
+                slot.get("slot") == 300
+                and slot.get("item") == "minecraft:diamond"
+                and slot.get("count") == 7
+                for slot in host.call("screen").get("slots", [])
+            )
+
+        check(contents(), "Could not open the barrel before the peer moved")
+        samples = []
+        for i, key in enumerate(("space", "shift", "space", "shift")):
+            peer.move(key)
+            rows = [g.snapshot() for g in pair]
+            y = Decimal(rows[1]["global_y"])
+            check(Decimal(rows[0]["global_y"]) == 80, "Stationary player moved")
+            check((y >= 448) == (key == "space"), f"Peer missed the tie on {key} at {y}")
+            sample = {
+                "key": key,
+                "height": str(y),
+                "origins": [row["origin_y"] for row in rows],
+                "barrel_open": contents(),
+                "chunks": [row["chunks"] for row in rows],
+            }
+            samples.append(sample)
+            report.record("cross-tie", **sample)
+            if i == 0 and not report.args.no_screenshots:
+                host.call("screenshot", report.args.out / "barrel.png")
+        initial = [row["origin_y"] for row in before]
+        stable = all(s["barrel_open"] and s["origins"] == initial for s in samples)
+        if contents():
+            host.call("key", "esc", "tap")
+        # Beyond the tie, a genuine separation must still proceed. Return
+        # under keyboard input and verify the shared writer becomes visible.
+        peer.call("key", "space", "down")
+        try:
+            peer.call("wait", 82)
+        finally:
+            peer.call("key", "space", "up")
+        peer.call("wait", 25)
+        split = [g.snapshot() for g in pair]
+        report.record("beyond-tie", states=split)
+        check(split[0]["origin_y"] != split[1]["origin_y"], "No split on a long ascent")
+        peer.call("key", "shift", "down")
+        try:
+            peer.call("wait", 149)
+        finally:
+            peer.call("key", "shift", "up")
+        peer.call("wait", 25)
+        back = [g.snapshot() for g in pair]
+        report.record("rejoin", states=back)
+        check(back[0]["origin_y"] == back[1]["origin_y"], "Players stayed separated")
+        markers(pair, [(80, "barrel")] * 2)
+        check(stable, "Small movements changed the stationary player's window or closed the barrel")
+        report.data["stages"]["stable-near-tie"] = "passed"
+
+
+def redirects(report):
+    """The same local block coordinates belong to two independent writers."""
+    with connected(report, "first") as pair:
+        host, peer = pair
+        prepare(pair)
+        y = 85
+        high = HEIGHT + y
+        travel(pair, (str(y), str(high)), "redirect-targets")
+        wrong = []
+        cases = [
+            (host, f"at {peer.name} run setblock 1 {y} 0 gold_block", None, "lapis_block"),
+            (
+                peer,
+                f"in minecraft:overworld run setblock 1 {high} 0 gold_block",
+                "diamond_block",
+                "gold_block",
+            ),
+            (host, f"at {peer.name} run setblock 1 ~ 0 gold_block", "diamond_block", "gold_block"),
+            (peer, f"at {host.name} run setblock 1 {high} 0 gold_block", "diamond_block", None),
+            (
+                host,
+                f"positioned as {peer.name} run setblock 1 ~ 0 gold_block",
+                "diamond_block",
+                "gold_block",
+            ),
+            (
+                peer,
+                f"if dimension minecraft:overworld run setblock 1 {high} 0 gold_block",
+                "diamond_block",
+                "gold_block",
+            ),
+        ]
+        for actor, command, low_expected, high_expected in cases:
+            host.write(y, "diamond_block")
+            peer.write(high, "lapis_block")
+            markers(pair, [(y, "diamond_block"), (high, "lapis_block")])
+            actor.command("execute " + command)
+            actor.call("wait", 20)
+            reads = [host.probe(y), peer.probe(high)]
+            check(all(r["loaded"] and r["stable"] for r in reads), "Unstable block probe")
+            blocks = [r["block"].removeprefix("minecraft:") for r in reads]
+            expected = (low_expected, high_expected)
+            correct = all(
+                actual == want if want is not None else actual in (initial, "gold_block")
+                for actual, want, initial in zip(blocks, expected, ("diamond_block", "lapis_block"))
+            )
+            report.record("redirect", command=command, reads=reads, correct=correct)
+            if not correct:
+                wrong.append(command)
+        # Both public dimension arguments must select the caller's writer.
+        for client, layer, material in [(host, y, "diamond_block"), (peer, high, "lapis_block")]:
+            client.write(layer, material)
+            client.command(f"setblock 2 {layer} 0 redstone_block")
+            client.call("wait", 8)
+        markers(pair, [(y, "diamond_block"), (high, "lapis_block")])
+        peer.command(
+            f"clone from minecraft:overworld 1 {high} 0 1 {high} 0 "
+            f"to minecraft:overworld 2 {high} 0"
+        )
+        peer.call("wait", 16)
+        cloned = [
+            who.call("block", 2, h - int(who.snapshot()["origin_y"]), 0)["block"]
+            for who, h in zip(pair, (y, high))
+        ]
+        report.record("clone", blocks=cloned)
+        if cloned != ["minecraft:redstone_block", "minecraft:lapis_block"]:
+            wrong.append("clone")
+
+        # Store captures a callback target *before* the later execute at.
+        # Distinct inventory contents let us verify the actual save owner.
+        for client, layer, count in [(host, y, 7), (peer, high, 9)]:
+            client.command(f"fill -1 {layer - 1} -1 4 {layer - 1} 1 stone")
+            client.command(f"fill -1 {layer} -1 4 {layer + 2} 1 air")
+            client.write(layer, "barrel")
+            client.command(
+                f"item replace block 1 {layer} 0 container.0 with minecraft:diamond {count}"
+            )
+            client.call("wait", 12)
+        markers(pair, [(y, "barrel"), (high, "barrel")])
+        host.command(
+            f"execute store success block 1 {y} 0 Items[0].count int 1 "
+            f"at {peer.name} run setblock 2 ~ 0 gold_block"
+        )
+        host.call("wait", 16)
+        counts = []
+        for client, layer in zip(pair, (y, high)):
+            client.command("gamemode creative")
+            client.call("wait", 8)
+            client.call("interact", 1, layer - int(client.snapshot()["origin_y"]), 0)
+            client.call("wait", 8)
+            items = client.call("screen").get("slots", [])
+            counts.append(
+                next(
+                    (
+                        s["count"]
+                        for s in items
+                        if s.get("slot") == 300 and s.get("item") == "minecraft:diamond"
+                    ),
+                    0,
+                )
+            )
+            client.call("key", "esc", "tap")
+        report.record("callback", diamond_counts=counts)
+        if counts != [1, 9]:
+            wrong.append("store success before at")
+        check(not wrong, f"Incorrect cross-window block edits for {wrong}")
+        report.data["stages"]["command-origins"] = "passed"
+
+
 def exercise(report):
     chosen = report.args.scenario
+    if chosen == "stability":
+        return stability(report)
+    if chosen == "redirects":
+        return redirects(report)
     if chosen == "tower":
         return tower(report)
     if chosen == "lighting":
@@ -1008,11 +1194,21 @@ def main():
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument(
         "--scenario",
-        choices=("all", "nearby", "split", "portals", "lighting", "tower"),
+        choices=(
+            "all",
+            "nearby",
+            "split",
+            "portals",
+            "lighting",
+            "tower",
+            "stability",
+            "redirects",
+        ),
         default="all",
         help="nearby checks joint flight, split checks distant edits and reunion. "
         "Portals pins one player at spawn during a second player's Nether and End trips. "
-        "Lighting tests a roof in a separate vertical frame. Tower runs four headless players.",
+        "Lighting tests a roof in a separate vertical frame. Tower runs four headless players. "
+        "Stability checks a shared inventory at a placement tie. Redirects checks execute targets.",
     )
     parser.add_argument("--seed", type=int, default=671233)
     parser.add_argument("--distance", type=int, default=3)

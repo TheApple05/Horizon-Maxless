@@ -475,23 +475,29 @@ impl Game<'_> {
                 ));
             }
         }
-        let origins = maxless::placement::arrange(&points);
-        if occupants.len() == origins.len()
-            && occupants.iter().zip(&origins).all(|(guest, origin)| {
+        let plan = maxless::placement::arrange(&points);
+        // Keep only complete, already valid assignments. A new connection,
+        // portal, clamp, respawn or teleport always gets a fresh placement.
+        if occupants.len() == plan.origins.len()
+            && occupants.iter().all(|guest| {
                 guest.keep
-                    && &guest.old == origin
                     && self
                         .maxless_frame(guest.dim)
-                        .is_some_and(|w| &w.origin == origin)
+                        .is_some_and(|w| w.origin == guest.old)
             })
             && self.levels.maxless_windows.len() + 1
-                == origins
+                == occupants
                     .iter()
+                    .map(|g| &g.old)
                     .collect::<std::collections::BTreeSet<_>>()
                     .len()
+            && (occupants.iter().map(|g| &g.old).eq(&plan.origins)
+                || (occupants.iter().all(|g| g.placed)
+                    && plan.can_stay(occupants.iter().map(|g| g.position[1].floor() as i32))))
         {
             return Ok(());
         }
+        let origins = plan.origins;
         let back = self.dim;
         // A reader which becomes the primary cursor has a new simulation
         // even when its own numeric origin did not change. Close menus in
@@ -942,7 +948,8 @@ mod recovery_tests {
         let origins = maxless::placement::arrange(&[
             (&primary + 100, primary.clone()),
             (BigInt::from(80), spawn.clone()),
-        ]);
+        ])
+        .origins;
         let slot = Dim::Extra(mod_api::__private::dimension_key("maxless:frame/2"));
         let windows = [(Dim::Overworld, &origins[0]), (slot, &origins[1])];
         assert_eq!(projection(&spawn, 80.0, windows), Some((slot, 0)));

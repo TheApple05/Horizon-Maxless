@@ -130,7 +130,11 @@ impl Game<'_> {
             .as_ref()
             .filter(|_| matches!(change, Change::Rebase | Change::Remount))
             .and_then(|old| i32::try_from(&origin - old).ok())
-            .filter(|dy| dy.unsigned_abs() == STRIDE as u32);
+            // A multiplayer split or merge can shift a stationary player by
+            // several slabs. Keep the confirmed overlap for every such move.
+            .filter(|dy| {
+                *dy != 0 && dy % STRIDE == 0 && dy.unsigned_abs() < self.world.shape.height as u32
+            });
         let overlap = stride.map_or_else(Vec::new, |dy| self.maxless_overlap(center, dy));
         let continuity = if change == Change::Rebase
             && !self.replay.playing()
@@ -259,7 +263,7 @@ impl Game<'_> {
         Ok(())
     }
 
-    /// Keep the collision scene around the player during a one-stride rebase.
+    /// Keep the collision scene around the player during an overlapping rebase.
     /// Only share immutable sections; cached absolute heights and entity positions
     /// belong to the old window. Bound the temporary view to a nearby
     /// neighborhood even at very large render distances.
@@ -456,6 +460,14 @@ mod tests {
         assert_eq!(down.get(9, 64, 15), 1);
         assert_eq!(down.get(9, 191, 15), 2);
         assert_eq!(down.get(9, 319, 15), 4);
+        let split = translate(&old, 384);
+        assert_eq!(split.get(9, -192, 15), 5);
+        assert_eq!(split.get(9, 63, 15), 12);
+        assert_eq!(split.get(9, 64, 15), 0);
+        let rejoined = translate(&split, -384);
+        assert_eq!(rejoined.get(9, 192, 15), 5);
+        assert_eq!(rejoined.get(9, 447, 15), 12);
+        assert_eq!(rejoined.get(9, 191, 15), 0);
         up.set(9, 64, 15, 7);
         assert_eq!(old.get(9, 192, 15), 5);
     }

@@ -49,6 +49,7 @@ def run(args):
         ("payload", "corrupt Maxless slab", []),
         ("identity", "Maxless world ID", []),
         ("version", "unsupported or damaged Maxless store", []),
+        ("v2", "Maxless storage v2 cannot open", []),
         ("options", "Maxless terrain settings", ["--maxless-spacing", "1024"]),
         ("convert", "uses Maxless section storage", None),
         ("convert-no-store", "uses Maxless section storage", None),
@@ -75,7 +76,7 @@ def run(args):
                     raise ValueError("Expected one generator version")
                 at = header.index(field) + len(field)
                 path.write_bytes(gzip.compress(header[:at] + bytes(4) + header[at + 4 :]))
-        if name in {"identity", "version", "payload"}:
+        if name in {"identity", "version", "v2", "payload"}:
             db = sqlite3.connect(
                 (save / "maxless" / "terrain.sqlite3").as_uri() + "?mode=rw", uri=True
             )
@@ -104,6 +105,9 @@ def run(args):
                         )
                         if cursor.rowcount != 1:
                             raise ValueError("Expected one world identity")
+                    elif name == "v2":
+                        # Version 2 retained a smaller simulation layout.
+                        db.execute("PRAGMA user_version = 2")
                     else:
                         db.execute("PRAGMA user_version = 999")
             finally:

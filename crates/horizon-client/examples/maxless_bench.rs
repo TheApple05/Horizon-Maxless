@@ -54,6 +54,11 @@ fn main() -> Result<()> {
         ))
     };
     let mut stats = Vec::new();
+    // Include the first natural carry past command input and addresses near
+    // both ends of the save decoder's budget. Leave room for the next frame.
+    let carry = BigInt::from(10u8).pow(4096);
+    let extreme =
+        BigInt::from(10u8).pow(horizon_client_lib::maxless::MAX_WIRE_DIGITS as u32) - 512i32;
     let origins = [
         BigInt::default(),
         (-4096).into(),
@@ -64,6 +69,10 @@ fn main() -> Result<()> {
         BigInt::from(1) << 64usize,
         -(BigInt::from(1) << 207usize),
         BigInt::from(1) << 207usize,
+        -&carry,
+        carry,
+        -&extreme,
+        extreme,
     ];
     for (i, origin) in origins.iter().enumerate() {
         let start = Instant::now();
@@ -143,7 +152,11 @@ fn main() -> Result<()> {
             "open_and_write_ms": write_ms,
             "open_and_overlap_read_ms": read_ms
         });
-        eprintln!("{row}");
+        eprintln!(
+            "sample {i}: {}-bit address, {:.1} columns per second",
+            origin.bits(),
+            f64::from(count) * 1000. / timings[2]
+        );
         stats.push(row);
     }
     let db = root.path().join("maxless/terrain.sqlite3");

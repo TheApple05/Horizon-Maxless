@@ -87,13 +87,34 @@ fn advance<T: Ord + Copy>(
     })
 }
 
+pub struct Plan {
+    pub origins: Vec<BigInt>,
+    minimum: i32,
+}
+
+impl Plan {
+    /// Only for live owners that still cover the entire group. Small changes in
+    /// vertical separation can swap a shared writer with two disjoint writers
+    /// every tick. Retain the current assignment within one section of optimum,
+    /// preserving the safety margin and never delaying a normal solo step.
+    pub fn can_stay(&self, mut local: impl ExactSizeIterator<Item = i32>) -> bool {
+        self.origins.len() > 1
+            && local.len() == self.origins.len()
+            && (SAFETY..TARGET).contains(&self.minimum)
+            && local.all(|y| depth(y) >= (self.minimum - 16).max(SAFETY))
+    }
+}
+
 /// Each input is (absolute block Y, preferred origin). The first pass
 /// maximizes the minimum available headroom up to TARGET. With that bound
 /// fixed, every remaining cost is additive, so the second pass can find the
 /// cheapest complete assignment without sacrificing anyone's minimum.
-pub fn arrange(positions: &[(BigInt, BigInt)]) -> Vec<BigInt> {
+pub fn arrange(positions: &[(BigInt, BigInt)]) -> Plan {
     if positions.is_empty() {
-        return Vec::new();
+        return Plan {
+            origins: Vec::new(),
+            minimum: 0,
+        };
     }
     let mut order: Vec<_> = (0..positions.len()).collect();
     order.sort_unstable_by(|&a, &b| positions[a].0.cmp(&positions[b].0).then(a.cmp(&b)));
@@ -158,7 +179,10 @@ pub fn arrange(positions: &[(BigInt, BigInt)]) -> Vec<BigInt> {
         answer[player.index] = player.top - k as i32 * STRIDE;
         k = usize::from(row[k]);
     }
-    answer
+    Plan {
+        origins: answer,
+        minimum,
+    }
 }
 
 #[cfg(test)]
@@ -170,7 +194,7 @@ mod tests {
             .iter()
             .map(|&y| (offset + y, offset.clone()))
             .collect();
-        let origins = arrange(&points);
+        let origins = arrange(&points).origins;
         for ((height, _), origin) in points.iter().zip(&origins) {
             assert_eq!(origin % STRIDE, BigInt::default());
             let local = i32::try_from(height - origin).unwrap();
@@ -292,11 +316,33 @@ mod tests {
                 best = Some(best.map_or(score, |current| current.min(score)));
             });
             let found: Vec<_> = arrange(&points)
+                .origins
                 .into_iter()
                 .map(|v| i32::try_from(v).unwrap())
                 .collect();
             assert_eq!(Some(evaluate(&found)), best, "{heights:?}");
         }
+    }
+
+    #[test]
+    fn reversing_across_a_shared_split_tie_retains_both_valid_incumbents() {
+        // At 447 a shared writer wins by one. At 448 two disjoint writers
+        // win by one. The stationary player's menu must survive that change.
+        let plan = |y: i32| arrange(&[(80.into(), 128.into()), (y.into(), 128.into())]);
+        assert_eq!(plan(447).origins, [128, 128].map(BigInt::from));
+        assert_eq!(plan(448).origins, [-128, 512].map(BigInt::from));
+        for y in 445..=451 {
+            assert!(plan(y).can_stay([80 - 128, y - 128].into_iter()));
+            assert!(plan(y).can_stay([80 + 128, y - 512].into_iter()));
+        }
+        assert!(!plan(476).can_stay([80 - 128, 476 - 128].into_iter()));
+        assert!(!plan(420).can_stay([80 + 128, 420 - 512].into_iter()));
+        // Safety comes first. A preferred move and a tightly packed
+        // four-person tower cannot lose any of their guaranteed margin.
+        let near = arrange(&[(210.into(), 0.into()), (224.into(), 0.into())]);
+        assert!(!near.can_stay([210, 224].into_iter()));
+        let tower = arrange(&[-192, -128, 0, 256].map(|y| (y.into(), 0.into())));
+        assert!(!tower.can_stay([-192, -128, 0, 256].into_iter()));
     }
 
     #[test]
@@ -318,6 +364,6 @@ mod tests {
     fn no_dependence_on_intervening_slabs_or_floating_point() {
         let high = BigInt::from(1) << 32768usize;
         let positions = vec![(&high + 127i32, high.clone()), (-&high + 128i32, -&high)];
-        assert_eq!(arrange(&positions), vec![high.clone(), -high]);
+        assert_eq!(arrange(&positions).origins, vec![high.clone(), -high]);
     }
 }
