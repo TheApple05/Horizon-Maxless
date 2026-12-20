@@ -235,6 +235,26 @@ fn shift_global_pos(value: &mut Tag, delta: i32) -> Result<()> {
     Ok(())
 }
 
+// A spawner's optional explicit spawn spot is a world-space Vec3. A
+// missing spot uses the spawner block itself and must stay absent.
+fn shift_spawn_spot(data: Option<&mut Tag>, delta: i32) {
+    if let Some(pos) = data
+        .and_then(|data| data.get_mut("entity"))
+        .and_then(|entity| entity.get_mut("Pos"))
+        && let Some([x, y, z]) = crate::mobs::spawner::read_pos(Some(pos))
+    {
+        *pos = save::doubles(&[x, y + f64::from(delta), z]);
+    }
+}
+
+fn shift_spawn_options(options: Option<&mut Tag>, delta: i32) {
+    if let Some(Tag::List(options)) = options {
+        for option in options {
+            shift_spawn_spot(option.get_mut("data"), delta);
+        }
+    }
+}
+
 fn shift_anchors(fields: &mut Compound, delta: i32) -> Result<()> {
     for key in [
         "block_pos",
@@ -257,6 +277,21 @@ fn shift_anchors(fields: &mut Compound, delta: i32) -> Result<()> {
         if let Some(Tag::Int(y)) = fields.get_mut(&key.into()) {
             *y = y.checked_add(delta).ok_or("entity anchor overflow")?;
         }
+    }
+    match save::text(fields.get(&"id".into())).as_deref() {
+        Some("minecraft:mob_spawner" | "minecraft:spawner" | "minecraft:spawner_minecart") => {
+            shift_spawn_spot(fields.get_mut(&"SpawnData".into()), delta);
+            shift_spawn_options(fields.get_mut(&"SpawnPotentials".into()), delta);
+        }
+        Some("minecraft:trial_spawner") => {
+            shift_spawn_spot(fields.get_mut(&"spawn_data".into()), delta);
+            for key in ["normal_config", "ominous_config"] {
+                if let Some(config) = fields.get_mut(&key.into()) {
+                    shift_spawn_options(config.get_mut("spawn_potentials"), delta);
+                }
+            }
+        }
+        _ => {}
     }
     // Vanilla global-position memories can refer to another dimension.
     if let Some(Tag::Compound(brain)) = fields.get_mut(&"Brain".into())
