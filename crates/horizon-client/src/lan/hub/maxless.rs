@@ -16,7 +16,7 @@ use horizon_protocol::packets::custom_payload::{
 mod death;
 pub use death::decode_death;
 
-/// Version 4 of the optional, clientbound play channel. A rebase is continuous
+/// Version 5 of the optional, clientbound play channel. A rebase is continuous
 /// travel; a jump can be any distance, including within the current window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -76,6 +76,16 @@ pub fn decode(data: &[u8]) -> Option<(Change, BigInt)> {
 }
 
 impl Guest {
+    /// The LOD offer alone does not tell a peer when to retire its tiles.
+    /// Wait for a live placement in this exact window and origin support.
+    pub fn can_receive_maxless_lod(&self, dimension: &str, origin: &BigInt) -> bool {
+        self.placed_in(dimension)
+            && !self.disconnect_pending
+            && !self.credits_pending
+            && self.maxless_origin.as_ref() == Some(origin)
+            && negotiated(self)
+    }
+
     /// The client can release a held item or predict a drop while a save
     /// drains. Placement may still be waiting for light after the ack.
     pub(super) fn maxless_item_hold(&self) -> bool {
@@ -346,6 +356,29 @@ pub(super) mod tests {
             g.sender = PlayerSender::new_with_payload_transport(tx, Arc::default(), transport);
         });
         rx
+    }
+
+    #[test]
+    fn maxless_lod_requires_negotiation_and_matching_placement() {
+        let (mut hub, _rx) = hub_with_a_guest();
+        let slot = "maxless:frame/3";
+        let origin = (BigInt::from(1) << 128usize) + 16_i32;
+        hub.guests.update(0, |g| {
+            g.dimension = slot.into();
+            g.maxless_origin = Some(origin.clone());
+        });
+        let _legacy = peer(&mut hub, 0, &[MAXLESS_DEATH_CHANNEL]);
+        assert!(!hub.guests[0].can_receive_maxless_lod(slot, &origin));
+        let _current = peer(&mut hub, 0, &[MAXLESS_ORIGIN_CHANNEL]);
+        let guest = &hub.guests[0];
+        assert!(guest.can_receive_maxless_lod(slot, &origin));
+        assert!(!guest.can_receive_maxless_lod("minecraft:overworld", &origin));
+        assert!(!guest.can_receive_maxless_lod(slot, &(&origin + 128_i32)));
+        hub.guests.update(0, |g| g.credits_pending = true);
+        assert!(!hub.guests[0].can_receive_maxless_lod(slot, &origin));
+        hub.guests.update(0, |g| g.credits_pending = false);
+        hub.guests.update(0, |g| g.placed = false);
+        assert!(!hub.guests[0].can_receive_maxless_lod(slot, &origin));
     }
 
     #[test]

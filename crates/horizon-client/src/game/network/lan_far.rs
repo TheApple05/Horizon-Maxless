@@ -23,20 +23,21 @@ impl Game<'_> {
             .iter()
             .filter_map(|g| {
                 let seat = g.sender.far_seat()?;
-                let protected = hub.terrain_protected(g.conn, &g.dimension);
-                Some((seat, g.position, Dim::from_name(g.dimension), protected))
+                let dim = Dim::from_name(g.dimension);
+                // A pending login can name the primary slot before its
+                // actual frame opens. Wait for the matching placement.
+                let blocked = hub.terrain_protected(g.conn, &g.dimension)
+                    || self
+                        .maxless_frame(dim)
+                        .is_some_and(|window| !g.can_receive_maxless_lod(dim.id(), &window.origin));
+                Some((seat, g.position, dim, blocked))
             })
             .collect();
-        for (seat, position, dim, protected) in players {
-            let source = if protected {
-                None
+        for (seat, position, dim, blocked) in players {
+            let (source, save) = if blocked {
+                (None, None)
             } else {
-                self.lod_source_in(dim)
-            };
-            let save = if protected {
-                None
-            } else {
-                self.save_in(dim)
+                (self.lod_source_in(dim), self.save_in(dim))
             };
             seat.settle(position, dim.id(), source, save);
         }
