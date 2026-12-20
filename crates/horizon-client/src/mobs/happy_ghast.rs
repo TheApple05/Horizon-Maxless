@@ -990,6 +990,39 @@ mod cloud_heal_tests {
         );
     }
 
+    #[test]
+    #[ignore = "daily"]
+    fn maxless_happy_ghast_heals_in_the_same_cloud_after_a_shift() {
+        let dim = cloudy(0.8);
+        let clear = cloudy(0.0);
+        // Global Y 376 is the next deck above the one at 120.
+        for (origin, deck) in [(0, 120), (128, -8), (144, -24), (128, 248), (256, 120)] {
+            let ran = with_built_test_world(
+                &[],
+                |world, _| {
+                    world.vertical_window = true;
+                    world.vertical_climate = Some(crate::maxless::climate(&origin.into(), 513));
+                },
+                |world, types| {
+                    let mut w = MobWorld::clone(world);
+                    w.dimension_type = dim;
+                    let y = f64::from(deck);
+                    for edge in [y - 4.0, y + 4.0] {
+                        let mut ghast = hurt_ghast(types, edge);
+                        assert_eq!(health_after(&mut ghast, &w, 20), 5.0);
+                    }
+                    assert!(!w.in_clouds(y + 4.25, 4.0));
+                    assert!(!w.in_clouds(y - 4.25, 4.0));
+                    w.dimension_type = clear;
+                    assert!(!w.in_clouds(y, 4.0));
+                },
+            );
+            if !ran {
+                return;
+            }
+        }
+    }
+
     /// The band runs from `visual/cloud_height` to four blocks above it, and
     /// the box counts, not the feet: a four-block box whose top only touches
     /// the bottom is in (`getY() + getBbHeight() < cloudBottom` is false), and

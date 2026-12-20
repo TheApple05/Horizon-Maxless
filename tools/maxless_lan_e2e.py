@@ -893,6 +893,44 @@ def lighting(report):
             markers((pair[1],), [(896, block)])
             sample(pair, "readmitted-" + block, sky)
 
+        # Air and glass have identical direct sky light. A weather-only
+        # edit from the other writer still has to reach the lower player.
+        low = pair[0]
+        for command in (
+            "gamerule random_tick_speed 0",
+            "setblock 0 407 0 smooth_stone",
+            "fillbiome -4 404 -4 3 415 3 minecraft:plains",
+            "gamemode creative",
+            "item replace entity @s weapon.mainhand with minecraft:trident",
+            "enchant @s minecraft:riptide 3",
+            "weather rain 12000",
+        ):
+            low.command(command)
+            low.call("wait", 8)
+        low.call("wait", 112)
+        for index, block in enumerate(("air", "glass", "air")):
+            if index:
+                roof(pair, block)
+            low.call("wait", 50)
+            sample(pair, f"weather-sun-{index}", "f")
+            check(low.call("status")["weather"]["raining"], "lost the test storm")
+            low.call("mouse", "right", "down")
+            try:
+                low.call("wait", 4)
+                client = bool(low.call("status")["using"])
+                players = low.call("lan", "status")["guests"]
+                guest = next(g for g in players if g.get("name") == low.name)
+                server = bool(guest["using"])
+                # Switching items cancels the charge without launching.
+                low.call("key", "2", "tap")
+            finally:
+                low.call("mouse", "right", "up")
+            low.call("wait", 8)
+            low.call("key", "1", "tap")
+            low.call("wait", 8)
+            report.record("live-rain", upper=block, client=client, server=server)
+            check(client == server == (block == "air"), "incorrect shelter under " + block)
+
 
 def gravity(report):
     """Exercise a cover which used to put a player's support outside the simulation."""

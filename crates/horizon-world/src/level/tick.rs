@@ -2084,7 +2084,16 @@ impl Behaviours {
         for _ in 0..speed {
             if level.random().next_int_bound(48).unwrap_or(1) == 0 {
                 let pos = ticks.block_random_pos(min_x, 0, min_z, 15);
-                if let Some(info) = level.precipitation(pos) {
+                if let Some(bands) = level.weather_bands(pos.x, pos.z) {
+                    // One draw per column, just as in a normal level. Check each
+                    // sky separately so a higher island cannot hide a lower one.
+                    for band in bands {
+                        let p = BlockPos::new(pos.x, band.start, pos.z);
+                        if let Some(info) = level.precipitation(p) {
+                            self.sim(level, ticks).precipitation_tick(info);
+                        }
+                    }
+                } else if let Some(info) = level.precipitation(pos) {
                     self.sim(level, ticks).precipitation_tick(info);
                 }
             }

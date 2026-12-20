@@ -59,7 +59,7 @@ impl Recovery {
     }
 
     fn origin(&mut self, change: Change, id: i32) {
-        *self = if *self == Self::Spawned && change == Change::Join {
+        *self = if *self == Self::Spawned && matches!(change, Change::Join(_)) {
             Self::Joined(id)
         } else {
             Self::Closed
@@ -172,7 +172,7 @@ impl Game<'_> {
         if remote.maxless_pending.is_some() {
             return Err("second Maxless origin before teleport".into());
         }
-        let Some(data) = remote.maxless_parts.push(false, data, ADDRESS_BYTES + 5)? else {
+        let Some(data) = remote.maxless_parts.push(false, data, ADDRESS_BYTES + 7)? else {
             return Ok(());
         };
         let Marker { change, id, origin } =
@@ -182,7 +182,14 @@ impl Game<'_> {
             remote.maxless_hold = 80;
             return Ok(());
         }
-        if change == Change::Join {
+        if let Change::Join(spacing) = change {
+            if self
+                .world
+                .vertical_climate
+                .is_some_and(|v| v.spacing != spacing)
+            {
+                return Err("Maxless spacing changed within a level".into());
+            }
             if remote
                 .maxless_origin
                 .as_ref()
@@ -202,6 +209,8 @@ impl Game<'_> {
                 self.level.maxless_death_origin = Some(origin.clone());
             }
             let first = remote.maxless_origin.is_none();
+            self.world.vertical_climate =
+                Some(horizon_client::maxless::climate(&origin, spacing.into()));
             remote.set_maxless_origin(Some(origin));
             // The login body can appear a frame before its height message.
             // Discard a request made without a frame and try the exact slot.
@@ -230,6 +239,11 @@ impl Game<'_> {
         let Some(remote) = self.remote.as_ref() else {
             return Ok(());
         };
+        let spacing = self
+            .world
+            .vertical_climate
+            .ok_or("Maxless move before join")?
+            .spacing;
         let [x, y, z] = teleport.position;
         let center = (x.floor() as i32 >> 4, z.floor() as i32 >> 4);
         let stride = remote
@@ -316,6 +330,8 @@ impl Game<'_> {
             }
         }
         if let Some(remote) = self.remote.as_mut() {
+            self.world.vertical_climate =
+                Some(horizon_client::maxless::climate(&origin, spacing.into()));
             remote.set_maxless_origin(Some(origin));
             self.world.vertical_window = true;
             remote.maxless_hold = 0;

@@ -97,14 +97,77 @@ fn last_writable_windows_accept_the_whole_interval_and_allow_turning_back() {
 }
 
 #[test]
+fn weather_is_invariant_under_every_section_phase_at_both_integer_edges() {
+    let mut before = crate::world::World::new(horizon_world::registry::BlockStateId(0), 0);
+    let mut after = crate::world::World::new(horizon_world::registry::BlockStateId(0), 0);
+    for base in [
+        BigInt::ZERO,
+        256.into(),
+        (-256).into(),
+        BigInt::from(1) << 31usize,
+        -(BigInt::from(1) << 31usize),
+        BigInt::from(1) << 207usize,
+        -(BigInt::from(1) << 207usize),
+    ] {
+        for spacing in [128, 129, 256, 513, 4096] {
+            let a = climate(&base, spacing);
+            before.vertical_climate = Some(a);
+            for dy in (-256_i32..=256).step_by(16) {
+                let b = climate(&(&base + dy), spacing);
+                after.vertical_climate = Some(b);
+                let lo = SHAPE.min_y + dy.max(0);
+                let hi = SHAPE.max_y() + dy.min(0);
+                for y in lo..hi {
+                    assert_eq!(before.weather_y(y), after.weather_y(y - dy));
+                    // Compare intersections. The two frames need not
+                    // contain identical portions of the end bands.
+                    let old = a.bands.at(y).map(|s| s.start.max(lo)..s.end.min(hi));
+                    let new = b
+                        .bands
+                        .at(y - dy)
+                        .map(|s| (s.start + dy).max(lo)..(s.end + dy).min(hi));
+                    assert_eq!(old, new);
+                }
+            }
+        }
+    }
+    for spacing in 128..=4096 {
+        let distant = (BigInt::from(1) << 207usize) * spacing;
+        after.vertical_climate = Some(climate(&distant, spacing));
+        // Each sky island near its nominal elevation has the same snow
+        // line as the corresponding biome in the first archipelago.
+        for y in [193, 230, 270] {
+            assert_eq!(after.weather_y(y), y);
+        }
+        let plane = 230 + spacing as i32 / 2;
+        assert_eq!(after.weather_y(plane), plane);
+        assert_eq!(after.weather_y(plane + 1), plane + 1 - spacing as i32);
+    }
+    let deep = climate(&-(BigInt::from(1) << 120usize), 512);
+    assert!(deep.bands.at(190).is_none());
+    assert!(deep.cloud_deck(193.0, 192.0).0 > 448.0);
+}
+
+#[test]
+fn a_roof_in_another_sky_cannot_stop_rain_here() {
+    let first = climate(&BigInt::ZERO, 256).bands.sheltered();
+    assert_eq!(first.at(193), Some(-192..359));
+    assert_eq!(first.at(358), Some(-192..359));
+    assert!(first.at(359).is_none());
+    let one = climate(&BigInt::ZERO, 4096).bands;
+    assert_eq!(one.at(193), Some(-192..448));
+    assert!(one.sheltered().at(193).is_none());
+}
+
+#[test]
 fn clouds_and_cave_fog_ignore_the_choice_of_origin() {
     for base in [BigInt::from(0), BigInt::from(1) << 207usize] {
         for y in -64..448 {
             let local = f64::from(y) + 0.25;
-            let a = cloud_deck(&base, local, 192.25);
+            let a = climate(&base, 256).cloud_deck(local, 192.25);
             for shift in (-256..=256).step_by(16) {
                 let dy = f64::from(shift);
-                let b = cloud_deck(&(&base + shift), local - dy, 192.25);
+                let b = climate(&(&base + shift), 256).cloud_deck(local - dy, 192.25);
                 assert_eq!(a, (b.0 + dy as f32, b.1));
             }
         }

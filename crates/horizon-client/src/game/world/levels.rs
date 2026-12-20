@@ -1073,6 +1073,8 @@ impl Game<'_> {
         world.attachments = save.load_attachments();
         world.shape = self.level_shapes.get(dim.id());
         world.vertical_window = window.is_some();
+        world.vertical_climate =
+            window.map(|w| horizon_client::maxless::climate(&w.origin, w.settings.spacing));
         world.editable_y = window.and_then(|w| w.editable_layers());
         world.set_alias(horizon_core::chunk_alias::LevelAlias::new(
             super::chunk_alias::level_chunk_alias_for(dim.id(), seed),

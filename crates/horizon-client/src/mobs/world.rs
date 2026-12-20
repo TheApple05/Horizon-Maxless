@@ -739,7 +739,19 @@ impl MobWorld<'_> {
     /// blocking above, then the biome's precipitation at the position:
     /// `Some(true)` rain, `Some(false)` snow, `None` nothing.
     pub fn precipitation_at(&self, x: i32, y: i32, z: i32) -> Option<bool> {
-        if !self.raining || !self.can_see_sky(x, y, z) || self.motion_blocking_height(x, z) > y {
+        if !self.raining || !self.can_see_sky(x, y, z) {
+            return None;
+        }
+        if self.world.vertical_climate.is_some() {
+            let span = self.world.rain_span(x, y, z, |state| {
+                let f = self.facts.get(state);
+                f.fluid != crate::blocks::Fluid::None
+                    || self.has_tag("minecraft:blocks_motion_in_heightmap", &f.name)
+            })?;
+            if !span.contains(&y) {
+                return None;
+            }
+        } else if self.motion_blocking_height(x, z) > y {
             return None;
         }
         let chunk = self.world.chunks.get(&(x >> 4, z >> 4))?;
@@ -747,7 +759,10 @@ impl MobWorld<'_> {
         if !biome.precipitation {
             return None;
         }
-        Some(biome.temperature_at(BlockPos::new(x, y, z), self.sea_level) >= 0.15)
+        Some(
+            biome.temperature_at(BlockPos::new(x, self.world.weather_y(y), z), self.sea_level)
+                >= 0.15,
+        )
     }
     /// `Entity.isInClouds`: a dimension whose `visual/cloud_color` is
     /// transparent has no clouds, else the cloud band is the four blocks from
@@ -757,7 +772,12 @@ impl MobWorld<'_> {
         if dimension.cloud_color_alpha == 0.0 {
             return false;
         }
-        let bottom = dimension.cloud_height;
+        let bottom = self
+            .world
+            .vertical_climate
+            .map_or(dimension.cloud_height, |climate| {
+                climate.cloud_deck(y, dimension.cloud_height).0
+            });
         if y + height < f64::from(bottom) {
             return false;
         }

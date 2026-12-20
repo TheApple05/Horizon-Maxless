@@ -9,6 +9,9 @@ pub struct SkyFrame {
     /// State immediately above the frame when a direct ray reaches that
     /// cell. None means the ray was blocked before it reached the frame.
     incoming: Incoming,
+    /// Transparent motion-blocking surfaces between the upper face of
+    /// this frame and its sky. Opaque lanes already stop the light.
+    rain_shelter: [u64; 4],
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -28,6 +31,7 @@ impl SkyFrame {
             planes,
             min_direct,
             incoming,
+            rain_shelter: [0; 4],
         }
     }
 
@@ -37,6 +41,16 @@ impl SkyFrame {
             Incoming::Uniform(state) => *state,
             Incoming::Columns(states) => states[((z & 15) * 16 + (x & 15)) as usize],
         }
+    }
+
+    pub fn with_rain_shelter(mut self, mask: [u64; 4]) -> Self {
+        self.rain_shelter = mask;
+        self
+    }
+
+    pub fn admits_rain(&self, x: i32, z: i32) -> bool {
+        let i = ((z & 15) * 16 + (x & 15)) as usize;
+        self.above(x, z).is_some() && self.rain_shelter[i / 64] & (1u64 << (i % 64)) == 0
     }
 
     pub(crate) fn clear_without_planes(&self, min_y: i32) -> bool {

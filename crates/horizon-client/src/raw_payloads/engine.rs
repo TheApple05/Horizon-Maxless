@@ -54,8 +54,8 @@ pub(super) const DECLARATIONS: &[Declaration] = &[
         phase: Phase::Play,
         id: horizon_protocol::packets::custom_payload::MAXLESS_ORIGIN_CHANNEL,
         flow: Flow::ToClient,
-        // Absolute snapshots and teleport-bound deltas on an ordered stream.
-        version: "6",
+        // Join includes sky spacing. Later deltas remain teleport-bound.
+        version: "7",
     },
     Declaration {
         phase: Phase::Play,

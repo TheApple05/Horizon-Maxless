@@ -288,6 +288,7 @@ horizon-client-lib mobs::guardian_tests::a_displaced_elder_guardian_swims_back_t
 horizon-client-lib mobs::guardian_tests::a_still_guardian_spikes_whoever_hits_it lib daily resources
 horizon-client-lib mobs::happy_ghast::cloud_heal_tests::a_dimension_without_clouds_never_counts_as_in_them lib daily resources
 horizon-client-lib mobs::happy_ghast::cloud_heal_tests::a_happy_ghast_in_the_clouds_heals_every_second lib daily resources
+horizon-client-lib mobs::happy_ghast::cloud_heal_tests::maxless_happy_ghast_heals_in_the_same_cloud_after_a_shift lib daily resources
 horizon-client-lib mobs::happy_ghast::cloud_heal_tests::the_cloud_band_is_the_four_blocks_over_its_bottom lib daily resources
 horizon-client-lib mobs::happy_ghast::still_float_tests::a_happy_ghast_on_a_still_timeout_stops_floating lib daily resources
 horizon-client-lib mobs::hidden_speed_mob_tick_tests::ai_full_mob_tick_promotes_speed lib daily resources

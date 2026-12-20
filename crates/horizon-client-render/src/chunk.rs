@@ -1341,6 +1341,17 @@ impl Chunk {
     pub fn motion_blocking(&self, x: i32, z: i32, blocks: impl Fn(u32) -> bool) -> i32 {
         self.height(&self.motion_blocking, x, z, blocks)
     }
+    /// Only a subset of this column can block weather from a particular
+    /// sky. A whole-column heightmap can include an unrelated island.
+    pub(crate) fn height_in_band(
+        &self,
+        x: i32,
+        z: i32,
+        span: std::ops::Range<i32>,
+        blocks: impl Fn(u32) -> bool,
+    ) -> i32 {
+        self.column_height_below(column(x, z), span.end, &blocks, span.start)
+    }
     /// One column's height in `map`: the whole map built on its first read, a column a write
     /// marked found again down that column alone.
     fn height(&self, map: &Heights, x: i32, z: i32, counts: impl Fn(u32) -> bool) -> i32 {

@@ -4083,11 +4083,11 @@ impl Game<'_> {
         };
         host.hub.place_new_player_with(conn, &mut ctx, !defer);
         let joined = host.hub.guests.iter().position(|guest| guest.conn == conn);
-        if self.level.maxless.is_some()
+        if let Some(window) = &self.level.maxless
             && let Some(i) = joined
             && let Some(origin) = &host.hub.guests[i].maxless_origin
         {
-            host.hub.maxless_origin(i, origin);
+            host.hub.maxless_origin(i, origin, window.settings.spacing);
         }
         self.send_or_hold_initial_tree(conn, defer);
         self.bind_player_attachments(conn, false);

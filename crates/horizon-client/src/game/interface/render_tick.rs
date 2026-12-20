@@ -67,24 +67,33 @@ pub(super) fn mob_tracking_body(mob: &Mob) -> TrackingBody {
     }
 }
 
-/// `getHeight(Heightmap.Types.MOTION_BLOCKING, x, z)` from the chunk's
-/// heightmap: one above the highest block in `blocks_motion_in_heightmap` or
-/// holding a fluid, however far above the camera it is.
-pub(super) fn motion_blocking_height(
+/// Range of precipitation above the motion-blocking surface. Ordinary
+/// worlds have only one sky and keep the native cached heightmap.
+pub(super) fn rain_span(
     world: &World,
     properties: &Properties,
     x: i32,
+    y: i32,
     z: i32,
-) -> i32 {
-    world.motion_blocking(x, z, |s| {
-        HeightmapType::MotionBlocking.is_opaque(properties.heightmap_state(s))
-    })
+) -> Option<std::ops::Range<i32>> {
+    let blocks = |s| HeightmapType::MotionBlocking.is_opaque(properties.heightmap_state(s));
+    if world.vertical_climate.is_some() {
+        world.rain_span(x, y, z, blocks)
+    } else {
+        Some(world.motion_blocking(x, z, blocks)..i32::MAX)
+    }
 }
 /// `ClientLevel.tickWeatherEffects`: the MOTION_BLOCKING height of the column
 /// `x`, `z` when a rain splash may land on it for a camera in block row `y`,
 /// that is above the world's bottom and within 10 blocks of the camera.
 fn splash_height(world: &World, properties: &Properties, x: i32, y: i32, z: i32) -> Option<i32> {
-    let top = motion_blocking_height(world, properties, x, z);
+    let top = rain_span(world, properties, x, y, z)?.start;
+    if let Some(bands) = world.weather_bands(x, z)
+        && bands.at(y)?.start == top
+    {
+        // The bottom of an empty sky band is not a block to splash on.
+        return None;
+    }
     (top > world.bottom_y() && (y - 10..=y + 10).contains(&top)).then_some(top)
 }
 /// The first block at or below `from` that blocks motion (leaves only when
@@ -119,7 +128,10 @@ fn rains_at(world: &World, biomes: &Biomes, x: i32, y: i32, z: i32) -> bool {
     let Some(chunk) = world.chunks.get(&(x >> 4, z >> 4)) else {
         return false;
     };
-    biomes.get(chunk.biome(x, y, z)).snows_at(x, y, z) == Some(false)
+    biomes
+        .get(chunk.biome(x, y, z))
+        .snows_at(x, world.weather_y(y), z)
+        == Some(false)
 }
 
 impl Game<'_> {
@@ -749,7 +761,8 @@ impl Game<'_> {
         let raining = rain > 0.2;
         let raining_at = |p: [i32; 3]| {
             raining
-                && motion_blocking_height(world, properties, p[0], p[2]) <= p[1]
+                && rain_span(world, properties, p[0], p[1], p[2])
+                    .is_some_and(|span| span.contains(&p[1]))
                 && rains_at(world, biomes, p[0], p[1], p[2])
         };
         let height_no_leaves =
@@ -878,7 +891,8 @@ impl Game<'_> {
                     self.rain_sound_time += 1;
                     if random.next_int_bound(3).unwrap_or(0) < waited {
                         self.rain_sound_time = 0;
-                        let roof = motion_blocking_height(world, properties, block[0], block[2]);
+                        let roof = rain_span(world, properties, block[0], block[1], block[2])
+                            .map_or(i32::MAX, |span| span.start);
                         let (name, volume, pitch) = if at[1] > block[1] + 1 && roof > block[1] {
                             ("minecraft:weather.rain.above", 0.1, 0.5)
                         } else {

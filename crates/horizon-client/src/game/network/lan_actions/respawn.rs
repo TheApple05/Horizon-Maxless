@@ -256,8 +256,8 @@ impl Game<'_> {
                 .guests
                 .update(i, |g| g.maxless_origin.clone_from(&respawn_frame));
             host.hub.respawn_with(i, spawn, rotation, &ctx, !defer);
-            if let Some(origin) = respawn_frame {
-                host.hub.maxless_origin(i, &origin);
+            if let (Some(origin), Some(window)) = (respawn_frame, &self.level.maxless) {
+                host.hub.maxless_origin(i, &origin, window.settings.spacing);
             }
         }
         let Some(i) = self

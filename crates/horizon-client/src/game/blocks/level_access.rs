@@ -860,6 +860,12 @@ impl LevelAccess for GameLevel<'_> {
     fn world_surface(&self, x: i32, z: i32) -> i32 {
         self.world.world_surface(x, z, |s| self.facts.is_air(s))
     }
+    fn weather_bands(&self, x: i32, z: i32) -> Option<horizon_world::level::WeatherBands> {
+        self.world.weather_bands(x, z)
+    }
+    fn weather_y(&self, y: i32) -> i32 {
+        self.world.weather_y(y)
+    }
     fn precipitation(&self, pos: BlockPos) -> Option<horizon_world::level::Precipitation> {
         self.behaviours.precipitation_info(self, pos)
     }

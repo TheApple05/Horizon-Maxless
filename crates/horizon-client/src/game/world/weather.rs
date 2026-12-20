@@ -56,7 +56,7 @@ impl Game<'_> {
         self.res
             .biomes()
             .get(chunk.biome(x, y, z))
-            .snows_at(x, y, z)
+            .snows_at(x, self.world.weather_y(y), z)
     }
 
     /// `Level.isRainingAt`: it rains, the sky light is 15, nothing that stops
@@ -64,14 +64,14 @@ impl Game<'_> {
     pub(super) fn raining_at(&self, p: BlockPos) -> bool {
         self.weather_levels(1.0).0 > 0.2
             && self.world.light(p.x, p.y, p.z) >> 4 == 15
-            && self.rain_height(p.x, p.z) <= p.y
+            && self
+                .rain_span(p.x, p.y, p.z)
+                .is_some_and(|span| span.contains(&p.y))
             && self.precipitation(p.x, p.y, p.z) == Some(false)
     }
 
-    /// `getHeight(Heightmap.Types.MOTION_BLOCKING, x, z)`: one above the
-    /// highest block in `blocks_motion_in_heightmap` or holding a fluid.
-    pub(super) fn rain_height(&self, x: i32, z: i32) -> i32 {
-        render_tick::motion_blocking_height(&self.world, &self.pack.assets.properties, x, z)
+    pub(super) fn rain_span(&self, x: i32, y: i32, z: i32) -> Option<std::ops::Range<i32>> {
+        render_tick::rain_span(&self.world, &self.pack.assets.properties, x, y, z)
     }
 
     pub(super) fn tick_weather_effects(&mut self) {

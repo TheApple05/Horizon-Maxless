@@ -8,6 +8,71 @@ use crate::{
 };
 use horizon_core::{geometry::Direction, position::BlockPos};
 
+/// Consecutive precipitation volumes inside one column. Each contains
+/// its own inclusive source plane. An offscreen roof can only close the
+/// last, incomplete volume. Positions are always local, even on the wire.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WeatherBands {
+    start: i32,
+    end: i32,
+    plane: i32,
+    spacing: i32,
+}
+
+impl WeatherBands {
+    /// The first plane controls the lowest exposed block in the column.
+    pub fn new(start: i32, end: i32, plane: i32, spacing: i32) -> Self {
+        debug_assert!(plane >= start || start >= end);
+        debug_assert!(spacing > 0);
+        Self {
+            start,
+            end,
+            plane: plane.max(start),
+            spacing: spacing.max(1),
+        }
+    }
+
+    /// A solid or transparent barrier above the active column cannot
+    /// block a lower sky which originates inside the column.
+    pub fn sheltered(mut self) -> Self {
+        if self.plane >= self.end {
+            self.end = self.start;
+        } else {
+            let extra = (i64::from(self.end) - 1 - i64::from(self.plane)) % i64::from(self.spacing);
+            self.end -= extra as i32;
+        }
+        self
+    }
+
+    /// Distance below the source, for positions in the repeating belts.
+    pub fn below_sky(&self, y: i32) -> i32 {
+        (i64::from(self.plane) - i64::from(y)).rem_euclid(i64::from(self.spacing)) as i32
+    }
+
+    pub fn at(mut self, y: i32) -> Option<std::ops::Range<i32>> {
+        self.find(|span| span.contains(&y))
+    }
+}
+
+impl Iterator for WeatherBands {
+    type Item = std::ops::Range<i32>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.start >= self.end {
+            return None;
+        }
+        let end = self.end.min(self.plane.saturating_add(1));
+        let range = self.start..end;
+        self.start = end;
+        self.plane = self.plane.saturating_add(self.spacing);
+        Some(range)
+    }
+}
+
+fn climate<L: LevelAccess + ?Sized>(level: &L, pos: BlockPos) -> BlockPos {
+    BlockPos::new(pos.x, level.weather_y(pos.y), pos.z)
+}
+
 fn sea_level<L: LevelAccess + ?Sized>(level: &L) -> i32 {
     level.sea_level()
 }
@@ -47,16 +112,25 @@ impl Behaviours {
         if !(pos.x >= -30000000 && pos.z >= -30000000 && pos.x < 30000000 && pos.z < 30000000) {
             return BlockPos::new(pos.x, sea_level(level).wrapping_add(1), pos.z);
         }
+        self.motion_top_in(level, pos, level.min_y()..level.max_y())
+    }
+
+    fn motion_top_in<L: LevelAccess + ?Sized>(
+        &self,
+        level: &L,
+        pos: BlockPos,
+        band: std::ops::Range<i32>,
+    ) -> BlockPos {
         let blocks = self.tag("minecraft:blocks_motion_in_heightmap");
-        let top = level.world_surface(pos.x, pos.z).min(level.max_y());
-        for y in (level.min_y()..top).rev() {
+        let top = level.world_surface(pos.x, pos.z).min(band.end);
+        for y in (band.start..top).rev() {
             let state = level.block_state(BlockPos::new(pos.x, y, pos.z));
             let fluid = self.fluid(state).kind() != FluidKind::Empty;
             if fluid || blocks.is_some_and(|t| t.contains(self.block(state))) {
                 return BlockPos::new(pos.x, y + 1, pos.z);
             }
         }
-        BlockPos::new(pos.x, level.min_y(), pos.z)
+        BlockPos::new(pos.x, band.start, pos.z)
     }
     /// Answers for one `ServerLevel.tickPrecipitation` at the column of `pos`;
     /// None without live features or a biome.
@@ -65,13 +139,24 @@ impl Behaviours {
         level: &L,
         pos: BlockPos,
     ) -> Option<Precipitation> {
-        let top = self.motion_blocking_top(level, pos);
+        let top = if let Some(bands) = level.weather_bands(pos.x, pos.z) {
+            let band = bands.at(pos.y)?;
+            let top = self.motion_top_in(level, pos, band.clone());
+            // Do not freeze, fill or place snow outside this sky or inside
+            // a cave just because its actual roof is in the next window.
+            if top.y <= band.start || top.y >= band.end || level.sky_light(top) < 15 {
+                return None;
+            }
+            top
+        } else {
+            self.motion_blocking_top(level, pos)
+        };
         let below = BlockPos::new(top.x, top.y - 1, top.z);
         let settings = self.biome_settings(level, top)?;
         let sea = sea_level(level);
         let inside = |p: BlockPos| p.y >= level.min_y() && p.y < level.max_y();
         // Biome.shouldFreeze(level, below, true)
-        let freezes_below = settings.height_adjusted(below, sea) < 0.15
+        let freezes_below = settings.height_adjusted(climate(level, below), sea) < 0.15
             && inside(below)
             && level.block_light(below) < 10
             && {
@@ -90,7 +175,8 @@ impl Behaviours {
                 !self.is_water_fluid(self.fluid(level.block_state(n)).kind())
             });
         // Biome.shouldSnow(level, top)
-        let snows_at_top = Self::precipitation_kind(settings, top, sea) == BiomePrecipitation::Snow
+        let snows_at_top = Self::precipitation_kind(settings, climate(level, top), sea)
+            == BiomePrecipitation::Snow
             && inside(top)
             && level.block_light(top) < 10
             && {
@@ -98,7 +184,7 @@ impl Behaviours {
                 (self.is_air(state) || self.block(state) == self.named.snow)
                     && self.snow_survives(level, top)
             };
-        let kind = match Self::precipitation_kind(settings, below, sea) {
+        let kind = match Self::precipitation_kind(settings, climate(level, below), sea) {
             BiomePrecipitation::None => PrecipitationKind::None,
             BiomePrecipitation::Rain => PrecipitationKind::Rain,
             BiomePrecipitation::Snow => PrecipitationKind::Snow,
@@ -128,11 +214,20 @@ impl Behaviours {
         if !level.is_raining() || level.sky_light(pos) < 15 {
             return false;
         }
-        if self.motion_blocking_top(level, pos).y > pos.y {
+        let top = if let Some(bands) = level.weather_bands(pos.x, pos.z) {
+            let Some(band) = bands.at(pos.y) else {
+                return false;
+            };
+            self.motion_top_in(level, pos, band)
+        } else {
+            self.motion_blocking_top(level, pos)
+        };
+        if top.y > pos.y {
             return false;
         }
         self.biome_settings(level, pos).is_some_and(|s| {
-            Self::precipitation_kind(s, pos, sea_level(level)) == BiomePrecipitation::Rain
+            Self::precipitation_kind(s, climate(level, pos), sea_level(level))
+                == BiomePrecipitation::Rain
         })
     }
 }

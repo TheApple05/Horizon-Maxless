@@ -9006,8 +9006,12 @@ impl Game<'_> {
             && let Some(origin) = self.remote_y_origin()
         {
             let sun = horizon_client::maxless::sky_visibility(origin, camera.y);
-            let (height, fade) =
-                horizon_client::maxless::cloud_deck(origin, camera.y, sky.cloud_height);
+            let (height, fade) = self
+                .world
+                .vertical_climate
+                .map_or((sky.cloud_height, 1.0), |weather| {
+                    weather.cloud_deck(camera.y, sky.cloud_height)
+                });
             sky.cloud_height = height;
             sky.cloud_color[3] *= fade * sun;
             sky.sunrise_color[3] *= sun;

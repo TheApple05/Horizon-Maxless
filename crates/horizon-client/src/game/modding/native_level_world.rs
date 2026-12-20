@@ -105,6 +105,12 @@ impl LevelAccess for RainView<'_> {
     fn max_y(&self) -> i32 {
         self.world.shape.max_y()
     }
+    fn weather_bands(&self, x: i32, z: i32) -> Option<horizon_world::level::WeatherBands> {
+        self.world.weather_bands(x, z)
+    }
+    fn weather_y(&self, y: i32) -> i32 {
+        self.world.weather_y(y)
+    }
     fn sky_light(&self, pos: BlockPos) -> i32 {
         i32::from(self.world.light(pos.x, pos.y, pos.z) >> 4)
     }

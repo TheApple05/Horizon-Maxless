@@ -17,6 +17,27 @@ pub(super) struct Daylight {
     above: Vec<(i32, Terrain)>,
 }
 
+/// Lowest possible direct sky and the first source plane at or above the
+/// window bottom. Weather and light must always agree on the same grid.
+pub(crate) fn sky_grid(origin: &BigInt, spacing: i32) -> (i32, i32) {
+    let first = FIRST_ISLAND + spacing / 2;
+    let zero = i32::try_from(origin)
+        .map(|y| -y.clamp(-1_000_000, 1_000_000))
+        .unwrap_or_else(|_| {
+            if origin.sign() == Sign::Minus {
+                1_000_000
+            } else {
+                -1_000_000
+            }
+        });
+    let plane = if zero + first >= MIN {
+        zero + first
+    } else {
+        MIN + (first - MIN - sky_phase(origin, spacing)).rem_euclid(spacing)
+    };
+    (zero + LOWEST_SUN, plane)
+}
+
 impl Daylight {
     pub(super) fn new(
         seed: i64,
@@ -25,8 +46,7 @@ impl Daylight {
         terrain: &Terrain,
     ) -> Self {
         let spacing = settings.spacing as i32;
-        let first = FIRST_ISLAND + spacing / 2;
-        let floor = local(&BigInt::from(LOWEST_SUN), origin);
+        let (floor, mut plane) = sky_grid(origin, spacing);
         if floor > MAX {
             return Self {
                 floor,
@@ -34,16 +54,6 @@ impl Daylight {
                 ..Self::default()
             };
         }
-        let (band, remainder) = split(&(origin + MIN - first), spacing);
-        // First plane at/above this window's bottom, including the special
-        // mainland slab that extends down from the very first island belt.
-        let mut plane = if band.sign() == Sign::Minus {
-            local(&BigInt::from(first), origin)
-        } else if remainder == 0 {
-            MIN
-        } else {
-            MIN + spacing - remainder
-        };
         let mut planes = Vec::new();
         while plane < MAX {
             planes.push(plane);
@@ -107,9 +117,12 @@ impl Terrain {
     /// Rebuild the transient daylight boundary after constructing a column
     /// from absolute saved sections, using the untouched procedural terrain.
     pub fn attach_sky(&self, chunk: &mut Chunk) {
-        self.install_sky(chunk, std::iter::empty(), |above, below| {
-            self.stops_generated_sky(above, below)
-        });
+        self.install_sky(
+            chunk,
+            std::iter::empty(),
+            |above, below| self.stops_generated_sky(above, below),
+            |_| false,
+        );
     }
 
     /// Saved sections are complete replacements (including excavated air)
@@ -120,8 +133,14 @@ impl Terrain {
         chunk: &mut Chunk,
         tables: &LightTables,
         overrides: impl IntoIterator<Item = (i32, Arc<Section>)>,
+        blocks_rain: impl Fn(u32) -> bool,
     ) {
-        self.install_sky(chunk, overrides, |a, b| tables.stops_sky_ray(a, b));
+        self.install_sky(
+            chunk,
+            overrides,
+            |a, b| tables.stops_sky_ray(a, b),
+            blocks_rain,
+        );
     }
 
     fn install_sky(
@@ -129,10 +148,26 @@ impl Terrain {
         chunk: &mut Chunk,
         overrides: impl IntoIterator<Item = (i32, Arc<Section>)>,
         occludes: impl Fn(u32, u32) -> bool,
+        blocks_rain: impl Fn(u32) -> bool,
     ) {
         let d = &self.daylight;
-        let incoming = d.incoming(chunk.x, chunk.z, overrides, occludes);
-        chunk.sky_frame = Some(Arc::new(SkyFrame::new(d.planes.clone(), d.floor, incoming)));
+        // Test motion during the same bounded scan as sunlight. A solid
+        // glass roof transmits light but must still keep the player dry.
+        let mut shelter = [0u64; 4];
+        let incoming = d.incoming(chunk.x, chunk.z, overrides, occludes, |i, state| {
+            if state != 0 && blocks_rain(state) {
+                shelter[i / 64] |= 1u64 << (i % 64);
+            }
+        });
+        if shelter != [0; 4] {
+            for (i, lane) in incoming.iter().enumerate() {
+                if lane.is_none() {
+                    shelter[i / 64] &= !(1u64 << (i % 64));
+                }
+            }
+        }
+        let frame = SkyFrame::new(d.planes.clone(), d.floor, incoming).with_rain_shelter(shelter);
+        chunk.sky_frame = Some(Arc::new(frame));
     }
 }
 
@@ -143,6 +178,7 @@ impl Daylight {
         cz: i32,
         overrides: impl IntoIterator<Item = (i32, Arc<Section>)>,
         occludes: impl Fn(u32, u32) -> bool,
+        weather: impl FnMut(usize, u32),
     ) -> [Option<u32>; 256] {
         if self.floor > MAX || self.scan_top == MAX {
             return [None; 256];
@@ -173,7 +209,7 @@ impl Daylight {
                 }
             }
         }
-        above_frame(&sections, self.scan_top, occludes)
+        above_frame(&sections, self.scan_top, occludes, weather)
     }
 
     /// Every lane must contain an actual blocked downward edge between the
@@ -224,16 +260,20 @@ fn above_frame(
     sections: &BTreeMap<i32, Arc<Section>>,
     top: i32,
     occludes: impl Fn(u32, u32) -> bool,
+    mut weather: impl FnMut(usize, u32),
 ) -> [Option<u32>; 256] {
     let mut lanes = [Some(0); 256];
     let mut next = top;
-    let row = |lanes: &mut [Option<u32>; 256], block: &dyn Fn(usize) -> u32| {
+    let mut row = |lanes: &mut [Option<u32>; 256], block: &dyn Fn(usize) -> u32| {
         let mut any = false;
         for (i, lane) in lanes.iter_mut().enumerate() {
             if let Some(prev) = *lane {
                 let b = block(i);
                 *lane = (!occludes(prev, b)).then_some(b);
-                any |= lane.is_some();
+                if lane.is_some() {
+                    weather(i, b);
+                    any = true;
+                }
             }
         }
         any
@@ -292,7 +332,7 @@ mod tests {
         let mut roof = Section::default();
         let y = 336 - origin;
         roof.set(crate::chunk::index(8, y, 8), 1);
-        t.install_sky(&mut c, [(y / 16, Arc::new(roof))], |_, b| b != 0);
+        t.install_sky(&mut c, [(y / 16, Arc::new(roof))], |_, b| b != 0, |_| false);
         let frame = c.sky_frame.as_ref().unwrap();
         assert_eq!(frame.above(8, 8), None);
         assert_eq!(frame.above(9, 8), Some(0));
@@ -324,6 +364,7 @@ mod tests {
             &mut c,
             ((MAX + 1) / 16..=t.sky_probe_end() / 16).map(|sy| (sy, Arc::clone(&air))),
             |_, b| b != 0,
+            |_| false,
         );
         assert_eq!(c.sky_frame.as_ref().unwrap().above(x, z), Some(0));
     }
@@ -362,7 +403,7 @@ mod tests {
         replacements.push(((640 - 64) / 16, Arc::new(roof)));
         let rays = t
             .daylight
-            .incoming(0, 0, replacements, |a, b| a != 0 && b != 0);
+            .incoming(0, 0, replacements, |a, b| a != 0 && b != 0, |_, _| {});
         for (i, value) in rays.into_iter().enumerate() {
             assert_eq!(value, (i != 7 * 16 + 3).then_some(0));
         }

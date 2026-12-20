@@ -579,25 +579,28 @@ pub fn sky_visibility(origin: &BigInt, local: f64) -> f32 {
     ((atmosphere_y(origin, local) + 128.0) / 128.0).clamp(0.0, 1.0) as f32
 }
 
-/// Keep clouds in world space while the native column moves. The renderer
-/// draws one deck, so cross-fade to empty before changing to the next one.
-/// The first deck keeps the resource pack's cloud height. Weather layers
-/// repeat every 256 blocks, independently of the terrain spacing.
-pub fn cloud_deck(origin: &BigInt, local: f64, base: f32) -> (f32, f32) {
-    let base = f64::from(base);
-    if let Some(y) = origin.to_i32()
-        && f64::from(y) + local < base
-    {
-        return ((base - f64::from(y)) as f32, 1.0);
+/// Cached once per active frame. All weather lookups are then independent
+/// of the byte length of the absolute address.
+pub fn climate(origin: &BigInt, spacing: u32) -> crate::world::VerticalClimate {
+    let (floor, first) = terrain::sky_grid(origin, spacing as i32);
+    crate::world::VerticalClimate {
+        origin: origin.to_i64().unwrap_or_else(|| {
+            if origin.sign() == num_bigint::Sign::Minus {
+                i64::MIN
+            } else {
+                i64::MAX
+            }
+        }),
+        phase: compact::low16(origin) as u8,
+        spacing: spacing as u16,
+        first_sky: terrain::FIRST_ISLAND + spacing as i32 / 2,
+        bands: horizon_world::level::WeatherBands::new(
+            SHAPE.min_y.max(floor),
+            SHAPE.max_y(),
+            first,
+            spacing as i32,
+        ),
     }
-    // The window need only be section aligned. Query the low bits without
-    // converting (or copying) an entire high-altitude coordinate.
-    let phase = f64::from(compact::low16(origin) & 0xf0);
-    let delta = (base - phase - local + 128.0).rem_euclid(256.0) - 128.0;
-    (
-        (local + delta) as f32,
-        ((128.0 - delta.abs()) / 20.0).clamp(0.0, 1.0) as f32,
-    )
 }
 
 #[cfg(test)]

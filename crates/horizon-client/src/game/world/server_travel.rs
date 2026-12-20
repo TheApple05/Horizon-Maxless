@@ -1535,8 +1535,8 @@ impl Game<'_> {
             if let Some(host) = self.lan.as_mut() {
                 host.hub
                     .change_level_with(i, at, yaw, None, true, PLAYER_DELAY, &ctx, !defer);
-                if let Some(origin) = frame {
-                    host.hub.maxless_origin(i, &origin);
+                if let (Some(origin), Some(window)) = (frame, &self.level.maxless) {
+                    host.hub.maxless_origin(i, &origin, window.settings.spacing);
                 }
             }
             if defer {
@@ -2328,8 +2328,10 @@ impl Game<'_> {
                     host.hub.respawn_with(i, at, Some(rotation), &ctx, !defer);
                     // The client was still in the End during the spawn search.
                     // Only now can it accept an Overworld origin.
-                    if let Some(origin) = &host.hub.guests[i].maxless_origin {
-                        host.hub.maxless_origin(i, origin);
+                    if let (Some(origin), Some(window)) =
+                        (&host.hub.guests[i].maxless_origin, &self.level.maxless)
+                    {
+                        host.hub.maxless_origin(i, origin, window.settings.spacing);
                     }
                 }
                 if defer {
@@ -2627,8 +2629,8 @@ impl Game<'_> {
                     &ctx,
                     !defer,
                 );
-                if let Some(origin) = frame {
-                    host.hub.maxless_origin(i, &origin);
+                if let (Some(origin), Some(window)) = (frame, &self.level.maxless) {
+                    host.hub.maxless_origin(i, &origin, window.settings.spacing);
                 }
                 host.hub.guests.update(i, |g| {
                     g.vehicle = t.vehicle;

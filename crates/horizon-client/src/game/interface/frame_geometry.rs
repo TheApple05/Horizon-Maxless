@@ -651,54 +651,70 @@ impl Game<'_> {
         // Saturation keeps extreme camera coordinates from overflowing the loop.
         for z in cz.saturating_sub(radius)..=cz.saturating_add(radius) {
             for x in cx.saturating_sub(radius)..=cx.saturating_add(radius) {
-                let top = self.rain_height(x, z);
-                let y0 = cy.saturating_sub(radius).max(top);
-                let y1 = cy.saturating_add(radius).max(top);
-                if y1 == y0 {
-                    continue;
-                }
-                if let Some(view) = view {
-                    let (lo, hi) = weather::column_bounds(x, y0, y1, z, eye);
-                    if !view.intersects(glam::Vec3::from_array(lo), glam::Vec3::from_array(hi)) {
+                let low = cy.saturating_sub(radius);
+                let high = cy.saturating_add(radius);
+                // A single column can cross the boundary between two skies.
+                // Keep both independently clipped pieces on screen.
+                let bands = self.world.weather_bands(x, z);
+                let samples = bands
+                    .into_iter()
+                    .flatten()
+                    .filter(|band| band.start < high && band.end > low)
+                    .map(|band| cy.clamp(band.start, band.end - 1))
+                    .chain(bands.is_none().then_some(cy));
+                for sample_y in samples {
+                    let Some(span) = self.rain_span(x, sample_y, z) else {
+                        continue;
+                    };
+                    let y0 = low.max(span.start);
+                    let y1 = high.min(span.end);
+                    if y1 <= y0 {
                         continue;
                     }
-                }
-                let Some(snow) = self.precipitation(x, cy, z) else {
-                    continue;
-                };
-                let parameters = self.weather_parameters.get(x, z);
-                let light = self.world.light(x, top.max(cy), z);
-                let coords = i32::from(light & 15) << 4 | i32::from(light >> 4) << 20;
-                // Only light brightening is needed here; UV phases stay zero.
-                let lc = if snow {
-                    let (block, sky) = (coords >> 4 & 15, coords >> 20 & 15);
-                    ((block * 3 + 15) / 4) << 4 | ((sky * 3 + 15) / 4) << 20
-                } else {
-                    coords
-                };
-                let column = weather::Column {
-                    x,
-                    z,
-                    bottom_y: y0,
-                    top_y: y1,
-                    u_offset: 0.0,
-                    v_offset: 0.0,
-                    light_coords: lc,
-                };
-                let r = if snow { snow_tex } else { rain_tex };
-                let vertices = weather::vertices(
-                    &column,
-                    parameters,
-                    snow,
-                    eye,
-                    radius,
-                    intensity,
-                    [r.u0, r.v0, r.u1 - r.u0, r.v1 - r.v0],
-                );
-                if snow {
-                    snow_vertices.extend(vertices);
-                } else {
-                    rain.extend(vertices);
+                    if let Some(view) = view {
+                        let (lo, hi) = weather::column_bounds(x, y0, y1, z, eye);
+                        if !view.intersects(glam::Vec3::from_array(lo), glam::Vec3::from_array(hi))
+                        {
+                            continue;
+                        }
+                    }
+                    let Some(snow) = self.precipitation(x, sample_y, z) else {
+                        continue;
+                    };
+                    let parameters = self.weather_parameters.get(x, z);
+                    let light = self.world.light(x, span.start.max(sample_y), z);
+                    let coords = i32::from(light & 15) << 4 | i32::from(light >> 4) << 20;
+                    // Only light brightening is needed here; UV phases stay zero.
+                    let lc = if snow {
+                        let (block, sky) = (coords >> 4 & 15, coords >> 20 & 15);
+                        ((block * 3 + 15) / 4) << 4 | ((sky * 3 + 15) / 4) << 20
+                    } else {
+                        coords
+                    };
+                    let column = weather::Column {
+                        x,
+                        z,
+                        bottom_y: y0,
+                        top_y: y1,
+                        u_offset: 0.0,
+                        v_offset: 0.0,
+                        light_coords: lc,
+                    };
+                    let r = if snow { snow_tex } else { rain_tex };
+                    let vertices = weather::vertices(
+                        &column,
+                        parameters,
+                        snow,
+                        eye,
+                        radius,
+                        intensity,
+                        [r.u0, r.v0, r.u1 - r.u0, r.v1 - r.v0],
+                    );
+                    if snow {
+                        snow_vertices.extend(vertices);
+                    } else {
+                        rain.extend(vertices);
+                    }
                 }
             }
         }

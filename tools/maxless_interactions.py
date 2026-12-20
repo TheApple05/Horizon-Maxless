@@ -22,6 +22,8 @@ def waterfall(launch, settle, record, capture):
 
     with launch("start", "--maxless", "--maxless-spacing", "4096") as (call, _, _):
         cmd("gamemode spectator")
+        # Isolate the entering scheduled flow from random ice formation.
+        cmd("gamerule random_tick_speed 0")
         cmd("tp @s 4.5 1130 -5.5", 27)
         assert settle(call)["player"]["origin_y"] == "1024"
         cmd("fill -1 832 -1 1 842 1 glass")
@@ -954,7 +956,201 @@ def exact_return(launch, settle, record, capture):
             assert call("block", 2, here, 0)["block"] == "minecraft:" + material
 
 
+def pearls(launch, settle, record, capture):
+    """Throw a real pearl at a 10,020-digit height and restart while it is stationary."""
+    import gzip
+    from pathlib import Path
+
+    target = "7" * 10020
+
+    def cmd(line, ticks=8):
+        call("command", line)
+        call("wait", ticks)
+
+    def sample(name):
+        p = call("status")["player"]
+        s = call("simulation")
+        pearls = [v for v in s.get("projectiles", []) if v["kind"] == "EnderPearl"]
+        chat = [line[:102] for line in call("chat-log", 3)["chat"]]
+        record(
+            name,
+            at=p["position"],
+            delta=str(Decimal(p["global_y"]) - Decimal(target)),
+            pearls=[v["position"] for v in pearls],
+            messages=chat,
+        )
+        return p, pearls
+
+    with launch("start", "--maxless", "--maxless-spacing", "4096") as (call, process, _):
+        game = Path(process.args[process.args.index("--game-dir") + 1])
+        cmd("gamemode spectator")
+        cmd(f"tp @s 0.5 {target} 0.5 -90 -8", 30)
+        p = settle(call)["player"]
+        assert Decimal(p["global_y"]) == Decimal(target)
+        cmd("fill ~-4 ~ ~-4 ~30 ~12 ~4 air")
+        cmd("fill ~-4 ~-1 ~-4 ~30 ~-1 ~4 smooth_stone")
+        cmd("gamemode creative", 14)
+        cmd("item replace entity @s weapon.mainhand with ender_pearl 3")
+        call("look", -90, -8)
+        call("wait", 7)
+        call("mouse", "right", "click")
+        call("wait", 3)
+        cmd("tick freeze", 4)
+        _, first = sample("throw")
+        assert len(first) == 1
+        cmd(
+            "data merge entity @e[type=ender_pearl,limit=1] {NoGravity:1b,Motion:[0.0d,0.0d,0.0d]}",
+            7,
+        )
+        _, held = sample("frozen")
+        assert len(held) == 1
+        cmd("tick unfreeze", 22)
+        _, waiting = sample("waiting")
+        assert len(waiting) == 1
+        call("wait", 25)
+        _, later = sample("stationary")
+        assert len(later) == 1 and later[0]["position"] == waiting[0]["position"]
+        capture(call, "thrown")
+        call("save")
+    (player,) = (game / "saves" / "Test" / "players" / "data").glob("*.dat")
+    data = gzip.decompress(player.read_bytes())
+    record(
+        "tag",
+        raw_bytes=len(data),
+        disk_bytes=player.stat().st_size,
+        anchors=data.count(b"MaxlessPearlOrigin"),
+        refs=data.count(b"BlockV1"),
+    )
+    assert data.count(b"MaxlessPearlOrigin") == data.count(b"BlockV1") == 1
+    with launch("restart") as (call, _, _):
+        settle(call)
+        call("wait", 28)
+        _, reopened = sample("reopened")
+        assert len(reopened) == 1 and reopened[0]["position"] == later[0]["position"]
+        capture(call, "reloaded")
+        cmd(
+            "data merge entity @e[type=ender_pearl,limit=1] {NoGravity:0b,Motion:[0.0d,-0.25d,0.0d]}",
+            40,
+        )
+        final, pearls = sample("arrived")
+        assert not pearls
+        assert final["position"][0] > 2
+        assert abs(Decimal(final["global_y"]) - Decimal(target)) < 1
+        call("save")
+
+
+def weather(launch, settle, record, capture):
+    """Glass and stone within one sky must still block rain across a window change."""
+    _weather_station(launch, settle, record, capture, spacing=4096)
+
+
+def weather_belts(launch, settle, record, capture):
+    """Roofs above the source of a lower sky cannot stop that sky's precipitation."""
+    _weather_station(launch, settle, record, capture, spacing=256)
+
+
+def _weather_station(launch, settle, record, capture, spacing):
+    failures = []
+
+    def cmd(line, n=7):
+        call("command", line)
+        call("wait", n)
+
+    def move(origin):
+        cmd("gamemode spectator")
+        y = 225 if origin else 159
+        cmd(f"tp @s 0.5 {y} 0.5 0 0", 24)
+        cmd("tp @s 0.5 193 0.5 0 0", 19)
+        p = settle(call)["player"]
+        assert int(p["origin_y"]) == origin and float(p["global_y"]) == 193, p
+
+    def check(name, expected):
+        cmd("gamemode creative", 13)
+        cmd("item replace entity @s weapon.mainhand with minecraft:trident")
+        cmd("enchant @s minecraft:riptide 3", 14)
+        call("look", 0, 0)
+        call("wait", 7)
+        s = settle(call)
+        local = int(s["player"]["position"][1])
+        assert float(s["player"]["global_y"]) == 193
+        light = call("light", 0, local, 0, 0, local, 0)
+        capture(call, name)
+        # Actual Riptide use checks whether both sides report rain at this block.
+        call("mouse", "right", "down")
+        try:
+            call("wait", 5)
+            using = bool(call("status")["using"])
+            (guest,) = call("lan", "status")["guests"]
+            active = bool(guest["using"])
+        finally:
+            call("mouse", "right", "up")
+        call("wait", 12)
+        record(
+            name,
+            local=local,
+            position=193,
+            spacing=spacing,
+            client=using,
+            server=active,
+            expected=expected,
+            light=light,
+            weather=s["weather"],
+            chat=call("chat-log", 2)["chat"],
+        )
+        if using != expected or active != expected or not s["weather"]["raining"]:
+            failures.append(name)
+
+    with launch("station", "--maxless", "--maxless-spacing", str(spacing)) as (call, _, _):
+        call("key", "f1", "tap")
+        call("lan", "open", 0, "commands")
+        call("wait", 18)
+        for s in (
+            "gamemode spectator",
+            "gamerule random_tick_speed 0",
+            "gamerule advance_time false",
+            "time set 3800",
+        ):
+            cmd(s)
+        move(0)
+        cmd("fill -4 193 -4 4 447 4 air", 32)
+        cmd("fill -6 192 -6 6 192 6 smooth_stone", 14)
+        cmd("fillbiome -8 184 -8 7 207 7 minecraft:taiga", 14)
+        # Duration in ticks. Maintain a storm for the entire series of visits.
+        cmd("weather rain 12000", 128)
+        check("snow-before", False)
+        move(128)
+        check("snow-after", False)
+        move(128)
+        cmd("fillbiome -8 184 -8 7 207 7 minecraft:plains", 20)
+        check("exposed", True)
+        for marker in ["glass", "smooth_stone"]:
+            move(128)
+            cmd("fill -4 500 -4 4 500 4 " + marker, 40)
+            assert call("block", 0, 372, 0)["block"] == "minecraft:" + marker
+            check(marker + "-resident", spacing == 256)
+            move(0)
+            check(marker + "-above", spacing == 256)
+        call("save")
+    with launch("return") as (call, _, _):
+        call("key", "f1", "tap")
+        call("lan", "open", 0, "commands")
+        call("wait", 20)
+        move(0)
+        cmd("weather rain 12000", 120)
+        check("reopened", spacing == 256)
+        move(128)
+        cmd("fill -4 500 -4 4 500 4 air", 42)
+        move(0)
+        check("reopened-clear", True)
+        call("save")
+    record("results", failures=failures)
+    assert not failures, failures
+
+
 CHECKS = {
+    "weather": weather,
+    "weather-belts": weather_belts,
+    "pearls": pearls,
     "exact-return": exact_return,
     "vertical-view": vertical_view,
     "far-flight": far_flight,

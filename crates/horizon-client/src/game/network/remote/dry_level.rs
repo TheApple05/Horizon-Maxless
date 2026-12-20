@@ -304,6 +304,12 @@ impl horizon_world::level::LevelAccess for DryLevel<'_> {
     fn world_surface(&self, x: i32, z: i32) -> i32 {
         self.base.world_surface(x, z)
     }
+    fn weather_bands(&self, x: i32, z: i32) -> Option<horizon_world::level::WeatherBands> {
+        self.base.weather_bands(x, z)
+    }
+    fn weather_y(&self, y: i32) -> i32 {
+        self.base.weather_y(y)
+    }
     fn precipitation(
         &self,
         pos: horizon_core::position::BlockPos,

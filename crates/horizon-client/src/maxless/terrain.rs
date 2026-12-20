@@ -3,6 +3,7 @@
 //! resident slice of the world.
 mod caves;
 mod daylight;
+pub(super) use daylight::sky_grid;
 mod features;
 mod handoff;
 pub use handoff::Handoff;
@@ -35,7 +36,7 @@ const MAX: i32 = MIN + SHAPE.height - 1;
 const SECTION_GRID: i32 = MIN - 16;
 const GEODE_GRID: i32 = MIN - 64;
 const MAINLAND_REACH: i32 = 200;
-const FIRST_ISLAND: i32 = 230;
+pub(super) const FIRST_ISLAND: i32 = 230;
 const CAVE_GROWTH: i32 = 6;
 // Includes the keel below an island and the trees and biome halo above it.
 const ISLAND_REACH: i32 = 130;
@@ -49,6 +50,14 @@ fn terrain_seed(seed: i64) -> u64 {
     mix(seed as u64 ^ 0x6d61_786c_6573_7301)
 }
 
+fn sky_phase(origin: &BigInt, spacing: i32) -> i32 {
+    if spacing.count_ones() == 1 {
+        i32::from(low16(origin)) & (spacing - 1)
+    } else {
+        i32::try_from(origin % spacing).expect("remainder fits its divisor")
+    }
+}
+
 fn sky_layers(seed: u64, origin: &BigInt, zero: i32, spacing: i32) -> Vec<SkyLayer> {
     let drift = (spacing / 16).min(24);
     let reach = ISLAND_REACH + drift;
@@ -59,11 +68,7 @@ fn sky_layers(seed: u64, origin: &BigInt, zero: i32, spacing: i32) -> Vec<SkyLay
     if low > high {
         return Vec::new();
     }
-    let phase = if spacing.count_ones() == 1 {
-        i32::from(low16(origin)) & (spacing - 1)
-    } else {
-        i32::try_from(origin % spacing).expect("remainder fits its divisor")
-    };
+    let phase = sky_phase(origin, spacing);
     let mut nominal = low + (FIRST_ISLAND - low - phase).rem_euclid(spacing);
     if nominal > high {
         // In a sky gap even a very large origin needs no belt address or hash.

@@ -472,6 +472,10 @@ impl WorldRequest {
         world.shape = shape;
         if dim == Dim::Overworld {
             world.vertical_window = level.maxless.is_some();
+            world.vertical_climate = level
+                .maxless
+                .as_ref()
+                .map(|w| horizon_client::maxless::climate(&w.origin, w.settings.spacing));
             world.editable_y = level.maxless.as_ref().and_then(|w| w.editable_layers());
         }
         world.set_alias(horizon_core::chunk_alias::LevelAlias::new(
@@ -1411,6 +1415,7 @@ pub(super) fn make_streaming(
             window,
             terrain.clone(),
             pack.context.light.clone(),
+            pack.assets.properties.clone(),
         )?;
         maxless = Some(terrain);
         SaveDir::with_backend(window.auxiliary_dir(world_root), shape, Arc::new(store))

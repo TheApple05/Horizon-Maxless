@@ -377,7 +377,8 @@ impl Game<'_> {
                 (Some(window), None) => {
                     host.hub
                         .update_guest(conn, |g| g.maxless_origin = Some(window.origin.clone()));
-                    host.hub.maxless_origin(i, &window.origin);
+                    host.hub
+                        .maxless_origin(i, &window.origin, window.settings.spacing);
                 }
                 (None, Some(_)) => {
                     host.hub.update_guest(conn, |g| g.maxless_origin = None);

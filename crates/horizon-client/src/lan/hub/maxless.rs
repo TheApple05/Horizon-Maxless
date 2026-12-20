@@ -17,18 +17,19 @@ mod parts;
 pub use death::decode_death;
 pub use parts::Assembly;
 
-/// Version 6 of the optional, clientbound play channel. A rebase is continuous
+/// Version 7 of the optional, clientbound play channel. A rebase is continuous
 /// travel; a jump can be any distance, including within the current window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
 pub enum Change {
-    Join = 0,
-    Rebase = 1,
-    Jump = 2,
+    /// The immutable island spacing determines which weather layers can
+    /// reach a column. Only a join needs to send it.
+    Join(u16),
+    Rebase,
+    Jump,
     /// Do not predict a fall between the old seat and its replacement.
-    Remount = 3,
+    Remount,
     /// The old window has stopped taking input while its writer drains.
-    Hold = 4,
+    Hold,
 }
 
 fn negotiated(g: &Guest) -> bool {
@@ -53,12 +54,21 @@ fn check(origin: &BigInt) -> [u8; 4] {
 /// preserves the numeric origin. A jump has no distance restriction.
 /// The checksum detects a lost base, never identifies stored terrain.
 fn encode(change: Change, id: i32, origin: &BigInt, shift: Option<i32>) -> Vec<u8> {
-    let mut data = vec![change as u8];
+    let mut data = match change {
+        Change::Join(spacing) => {
+            let [hi, lo] = spacing.to_be_bytes();
+            vec![0, hi, lo]
+        }
+        Change::Rebase => vec![1],
+        Change::Jump => vec![2],
+        Change::Remount => vec![3],
+        Change::Hold => vec![4],
+    };
     if change != Change::Hold {
         data.extend_from_slice(&id.to_be_bytes());
     }
     match change {
-        Change::Join | Change::Jump => data.extend(origin.to_signed_bytes_be()),
+        Change::Join(_) | Change::Jump => data.extend(origin.to_signed_bytes_be()),
         Change::Hold => data.extend(check(origin)),
         Change::Rebase | Change::Remount => {
             data.extend(
@@ -74,9 +84,17 @@ fn encode(change: Change, id: i32, origin: &BigInt, shift: Option<i32>) -> Vec<u
 
 pub fn decode(data: &[u8], current: Option<&BigInt>) -> Option<Marker> {
     use crate::maxless::{SLAB_HEIGHT, check_frame, signed_value};
-    let (&kind, tail) = data.split_first()?;
+    let (&kind, mut tail) = data.split_first()?;
     let change = match kind {
-        0 => Change::Join,
+        0 => {
+            let (&word, rest) = tail.split_first_chunk::<2>()?;
+            let spacing = u16::from_be_bytes(word);
+            if !(128..=4096).contains(&spacing) {
+                return None;
+            }
+            tail = rest;
+            Change::Join(spacing)
+        }
         1 => Change::Rebase,
         2 => Change::Jump,
         3 => Change::Remount,
@@ -211,12 +229,17 @@ impl Hub {
     }
 
     /// Announce an already-entered overworld without invalidating its chunks.
-    pub fn maxless_origin(&self, i: usize, origin: &BigInt) {
+    pub fn maxless_origin(&self, i: usize, origin: &BigInt, spacing: u32) {
         let g = &self.guests[i];
         if !g.receives_packets() || !negotiated(g) {
             return;
         }
-        let join = encode(Change::Join, g.teleport_counter, origin, None);
+        let join = encode(
+            Change::Join(spacing as u16),
+            g.teleport_counter,
+            origin,
+            None,
+        );
         let marker = raw_payloads::negotiated(g.sender.payload_transport(), MAXLESS_DEATH_CHANNEL)
             .then(|| death::packet(g))
             .flatten();
@@ -468,15 +491,15 @@ pub(super) mod tests {
         let observer = peer(&mut hub, 1, &both);
         assert!(hub.spawn_info(0, 0, 63).last_death.is_none());
         let missing_origin = peer(&mut hub, 0, &[MAXLESS_DEATH_CHANNEL]);
-        hub.maxless_origin(0, &BigInt::ZERO);
+        hub.maxless_origin(0, &BigInt::ZERO, 513);
         assert!(missing_origin.try_recv().is_err());
         let old = peer(&mut hub, 0, &[MAXLESS_ORIGIN_CHANNEL]);
-        hub.maxless_origin(0, &BigInt::ZERO);
+        hub.maxless_origin(0, &BigInt::ZERO, 513);
         assert!(matches!(next(&old), C::CustomPayload(p) if p.channel == MAXLESS_ORIGIN_CHANNEL));
         assert!(old.try_recv().is_err());
 
         let owner = peer(&mut hub, 0, &both);
-        hub.maxless_origin(0, &BigInt::ZERO);
+        hub.maxless_origin(0, &BigInt::ZERO, 513);
         assert!(matches!(next(&owner), C::CustomPayload(p) if p.channel == MAXLESS_ORIGIN_CHANNEL));
         let C::CustomPayload(marker) = next(&owner) else {
             panic!("expected private marker");
@@ -492,7 +515,7 @@ pub(super) mod tests {
         );
         assert!(owner.try_recv().is_err());
         assert!(observer.try_recv().is_err());
-        hub.maxless_origin(1, &BigInt::ZERO);
+        hub.maxless_origin(1, &BigInt::ZERO, 513);
         assert!(
             matches!(next(&observer), C::CustomPayload(p) if p.channel == MAXLESS_ORIGIN_CHANNEL)
         );
@@ -509,7 +532,7 @@ pub(super) mod tests {
                 g.last_death = Some((dimension.into(), [1, 100, -3]));
             });
             assert!(hub.spawn_info(0, 0, 63).last_death.is_some());
-            hub.maxless_origin(0, &BigInt::ZERO);
+            hub.maxless_origin(0, &BigInt::ZERO, 513);
             assert!(
                 matches!(next(&owner), C::CustomPayload(p) if p.channel == MAXLESS_ORIGIN_CHANNEL)
             );
@@ -531,14 +554,14 @@ pub(super) mod tests {
             g.sent_chunks.insert((0, 0));
             g.position = [0.5, 230.125, 0.5];
         });
-        hub.maxless_origin(0, &BigInt::from(1u128 << 64));
+        hub.maxless_origin(0, &BigInt::from(1u128 << 64), 513);
         let C::CustomPayload(join) = next(&rx) else {
             panic!("no origin")
         };
         assert_eq!(join.channel, MAXLESS_ORIGIN_CHANNEL);
         let base = BigInt::from(1u128 << 64);
         let marker = decode(&join.data, None).unwrap();
-        assert_eq!(marker.change, Change::Join);
+        assert_eq!(marker.change, Change::Join(513));
         assert_eq!(marker.id, hub.guests[0].teleport_counter);
         assert_eq!(marker.origin, base);
         assert!(hub.guests[0].sent_chunks.contains(&(0, 0)));
@@ -613,7 +636,7 @@ pub(super) mod tests {
         hub.guests.update(0, |g| {
             g.sent_chunks.insert((-2, 3));
         });
-        hub.maxless_origin(0, &BigInt::ZERO);
+        hub.maxless_origin(0, &BigInt::ZERO, 513);
         hub.maxless_shift(0, [0.5, 72.0, 0.5], &(-128).into(), None);
         assert!(matches!(next(&rx), C::ForgetLevelChunk(p) if p.pos == [-2, 3]));
         assert!(matches!(next(&rx), C::PlayerPosition(p) if p.relatives == 0));
@@ -693,34 +716,34 @@ pub(super) mod tests {
         let (mut hub, _old) = hub_with_a_guest();
         let rx = peer(&mut hub, 0, &[MAXLESS_ORIGIN_CHANNEL]);
         let mut assembly = Assembly::default();
-        for size in [2, 4091, PART - 6, PART - 5, PART - 4, PART * 2] {
+        for size in [2, 4091, PART - 8, PART - 7, PART - 6, PART * 2] {
             let mut bytes: Vec<u8> = (0..size).map(|v| (v * 131 + 97) as u8).collect();
             *bytes.last_mut().unwrap() &= 0xf0;
             let y = BigInt::from_signed_bytes_be(&bytes);
             for origin in [y.clone(), -y] {
-                hub.maxless_origin(0, &origin);
+                hub.maxless_origin(0, &origin, 513);
                 let data = loop {
                     let C::CustomPayload(join) = next(&rx) else {
                         panic!("missing origin part");
                     };
                     assert_eq!(join.channel, MAXLESS_ORIGIN_CHANNEL);
                     assert!(join.data.len() <= PART);
-                    if let Some(data) = assembly.push(false, &join.data, ADDRESS_BYTES + 5).unwrap()
+                    if let Some(data) = assembly.push(false, &join.data, ADDRESS_BYTES + 7).unwrap()
                     {
                         break data;
                     }
                 };
                 assert!(rx.try_recv().is_err());
-                assert_eq!(data.len(), 5 + size);
+                assert_eq!(data.len(), 7 + size);
                 let marker = decode(&data, None).unwrap();
-                assert_eq!(marker.change, Change::Join);
+                assert_eq!(marker.change, Change::Join(513));
                 assert_eq!(marker.origin, origin);
                 let jump = encode(Change::Jump, 17, &origin, None);
                 let marker = decode(&jump, None).unwrap();
                 assert_eq!((marker.change, marker.id), (Change::Jump, 17));
                 assert_eq!(marker.origin, origin);
                 let mut redundant = data;
-                redundant.insert(5, if origin < BigInt::ZERO { 0xff } else { 0 });
+                redundant.insert(7, if origin < BigInt::ZERO { 0xff } else { 0 });
                 assert!(decode(&redundant, None).is_none());
             }
         }
@@ -741,8 +764,12 @@ pub(super) mod tests {
         ] {
             assert!(decode(invalid, Some(&BigInt::ZERO)).is_none());
         }
-        let mut too_long = vec![0; crate::maxless::ADDRESS_BYTES + 6];
-        too_long[5] = 1;
+        for bad in [0, 127, 4097, u16::MAX] {
+            assert!(decode(&encode(Change::Join(bad), 8, &BigInt::ZERO, None), None).is_none());
+        }
+        let mut too_long = vec![0; crate::maxless::ADDRESS_BYTES + 8];
+        too_long[1] = 1;
+        too_long[7] = 1;
         assert!(decode(&too_long, None).is_none());
         for change in [Change::Hold, Change::Rebase, Change::Remount] {
             let mut data = encode(change, 0, &BigInt::ZERO, Some(0));

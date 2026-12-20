@@ -164,6 +164,7 @@ mod tick;
 mod timeline;
 mod update;
 mod weather;
+pub use weather::WeatherBands;
 
 #[cfg(test)]
 mod client_write_tests;
@@ -1367,6 +1368,16 @@ pub trait LevelAccess: BlockEntityNeighbors {
         _direction: Direction,
     ) -> i32 {
         0
+    }
+    /// Weather in a vertically windowed level can have several independent
+    /// sky sources. Other levels use the ordinary full-column query.
+    fn weather_bands(&self, _x: i32, _z: i32) -> Option<WeatherBands> {
+        None
+    }
+    /// The altitude used only for the temperature sample. All block lookups
+    /// and effects continue to use the local position.
+    fn weather_y(&self, y: i32) -> i32 {
+        y
     }
     /// Biome answers for a precipitation tick at the column of `pos` (see
     /// [`Precipitation`]); None skips snow/ice formation and cauldron filling.

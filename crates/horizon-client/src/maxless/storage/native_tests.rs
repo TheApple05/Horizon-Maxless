@@ -670,6 +670,7 @@ fn live_upper_roof_overrides_saved_sky_until_removal_is_durable() {
     let facts = crate::blocks::BlockFacts::load(&assets, &registry).unwrap();
     let tables = Arc::new(LightTables::load(&assets, &registry, &facts).unwrap());
     let (_, biomes) = resources();
+    let properties = crate::assets::Assets::load(&assets).unwrap().properties;
     let seed = 147;
     let mut lower = test_window(256.into());
     lower.settings.spacing = 4096;
@@ -688,7 +689,15 @@ fn live_upper_roof_overrides_saved_sky_until_removal_is_durable() {
             &window.settings,
         )
         .unwrap();
-        Store::open(root.path(), seed, window, Arc::new(t), tables.clone()).unwrap()
+        Store::open(
+            root.path(),
+            seed,
+            window,
+            Arc::new(t),
+            tables.clone(),
+            properties.clone(),
+        )
+        .unwrap()
     };
     let context = || BackendContext {
         registry: &registry,
@@ -741,6 +750,8 @@ fn live_upper_roof_overrides_saved_sky_until_removal_is_durable() {
             )
             .unwrap();
         assert_eq!(boundary.above(8, 8).is_some(), open);
+        // Ordinary glass is clear to direct light but shelters the player.
+        assert!(!boundary.admits_rain(8, 8));
         assert_eq!(boundary.above(9, 8), None);
         assert_eq!(top_sky(&boundary) == 15, open);
     };
@@ -775,6 +786,7 @@ fn live_upper_roof_overrides_saved_sky_until_removal_is_durable() {
         )
         .unwrap();
     assert_eq!(live_clear.above(8, 8), Some(0));
+    assert!(live_clear.admits_rain(8, 8));
     assert_eq!(top_sky(&live_clear), 15);
     assert_eq!(stored.above(8, 8), None); // an in-flight snapshot remains immutable
     write(&open(&upper), &cleared);

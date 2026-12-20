@@ -232,20 +232,30 @@ fn nibble_slice(slice: &[u8], i: usize) -> u8 {
 }
 
 /// The server solves daylight. The only extra input the mesher needs is
-/// which lanes receive direct sun immediately above this frame. The
-/// above-world sky layer encodes that row, with absent meaning clear sky.
+/// which lanes receive direct sun immediately above this frame. The first
+/// padding row encodes sunlight, the second rain. Absent means clear sky.
 fn remote_sky_frame(light: &LightData, sections: usize) -> SkyFrame {
     let top = sections + 1;
+    let mut shelter = [0u64; 4];
     let lanes = if bit(&light.sky_mask, top) {
         let index = (0..top).filter(|&i| bit(&light.sky_mask, i)).count();
         let layer = light.sky.get(index).filter(|a| a.len() >= 128);
-        std::array::from_fn(|i| layer.is_some_and(|a| nibble_slice(a, i) == 15).then_some(0))
+        std::array::from_fn(|i| {
+            let a = layer?;
+            if nibble_slice(a, i) != 15 {
+                return None;
+            }
+            if a.len() >= 256 && nibble_slice(a, i + 256) != 15 {
+                shelter[i / 64] |= 1u64 << (i % 64);
+            }
+            Some(0)
+        })
     } else if bit(&light.empty_sky_mask, top) {
         [None; 256]
     } else {
         [Some(0); 256]
     };
-    SkyFrame::new(Box::new([]), i32::MAX, lanes)
+    SkyFrame::new(Box::new([]), i32::MAX, lanes).with_rain_shelter(shelter)
 }
 
 /// Update packets omit unchanged layers. Only an explicit top layer may
@@ -1508,6 +1518,41 @@ mod tests {
                 );
             }
         }
+        // Glass above the frame changes only precipitation. Both a full
+        // column and a padding-only update must preserve the sunshine.
+        let shelter = [1u64 << 42, 0, 0, 0];
+        source.sky_frame = Some(Arc::new(
+            SkyFrame::new(Box::new([]), i32::MAX, [Some(0); 256]).with_rain_shelter(shelter),
+        ));
+        let world = horizon_client::world::World::new(horizon_world::registry::BlockStateId(0), 0);
+        let body = encoder.body_in(&source, &world);
+        let mut reader = Reader::new(&body);
+        let id = reader.varint().unwrap();
+        let C::LevelChunkWithLight(full) = C::decode(id, reader.rest()).unwrap() else {
+            panic!("expected full sky padding")
+        };
+        let fresh = remote_sky_frame(&full.light, n);
+        assert!(update_sky_padding(
+            &mut receiver,
+            &packet(&source, n - 1),
+            n
+        ));
+        for frame in [&fresh, receiver.sky_frame.as_deref().unwrap()] {
+            assert_eq!(frame.above(10, 2), Some(0));
+            assert!(!frame.admits_rain(10, 2));
+            assert!(frame.admits_rain(11, 2));
+        }
+        source.sky_frame = Some(Arc::new(SkyFrame::new(
+            Box::new([]),
+            i32::MAX,
+            [Some(0); 256],
+        )));
+        assert!(update_sky_padding(
+            &mut receiver,
+            &packet(&source, n - 1),
+            n
+        ));
+        assert!(receiver.sky_frame.as_ref().unwrap().admits_rain(10, 2));
     }
 
     #[test]

@@ -47,7 +47,14 @@ fn main() -> Result<()> {
     let open = |origin: BigInt| -> Result<SaveDir> {
         let mut frame = window.clone();
         frame.origin.clone_from(&origin);
-        let store = Store::open(root.path(), 671233, &frame, terrain(origin)?, light.clone())?;
+        let store = Store::open(
+            root.path(),
+            671233,
+            &frame,
+            terrain(origin)?,
+            light.clone(),
+            assets.properties.clone(),
+        )?;
         let save = SaveDir::with_backend(
             root.path().to_path_buf(),
             horizon_client_lib::maxless::SHAPE,

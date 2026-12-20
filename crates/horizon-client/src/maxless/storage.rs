@@ -286,6 +286,7 @@ impl Store {
         window: &Window,
         terrain: Arc<Terrain>,
         tables: Arc<LightTables>,
+        properties: crate::assets::Properties,
     ) -> Result<Self> {
         Self::with_loader(
             world_root,
@@ -294,7 +295,14 @@ impl Store {
             terrain.sky_probe_end(),
             move |chunk, missing, above| {
                 terrain.fill_missing_slabs(chunk, missing);
-                terrain.attach_sky_with(chunk, &tables, above);
+                terrain.attach_sky_with(chunk, &tables, above, |state| {
+                    use horizon_world::{
+                        heightmap::HeightmapType, registry::BlockStateId,
+                        worldgen::terrain::TerrainBlockStates,
+                    };
+                    HeightmapType::MotionBlocking
+                        .is_opaque(properties.heightmap_state(BlockStateId(state)))
+                });
                 Ok(())
             },
         )

@@ -2564,24 +2564,30 @@ enum SectionLight {
     Of(Arc<Section>, bool, bool),
     /// Sky light in the high nibble, block light in the low one.
     Uniform(u8),
-    /// Mixed incoming sunlight at a frame's top, repeated vertically in
-    /// the above-world sky layer. A dark or clear sky uses Uniform instead.
-    SkyRow(Box<[u8; 128]>),
+    /// Maxless above-world sky padding. Row zero supplies the direct
+    /// light consumed by the mesh. Row one supplies rain exposure. They
+    /// agree except for a transparent roof. Neither is a playable block.
+    SkyRow(Box<[[u8; 128]; 2]>),
 }
 impl SectionLight {
     fn above(frame: &SkyFrame) -> Self {
-        let mut row = [0_u8; 128];
+        let mut rows = [[0u8; 128]; 2];
         for i in 0..256 {
-            if frame.above((i & 15) as i32, (i >> 4) as i32).is_some() {
-                row[i >> 1] |= 15 << ((i & 1) * 4);
+            let (x, z) = ((i & 15) as i32, (i >> 4) as i32);
+            if frame.above(x, z).is_some() {
+                let mask = 15 << ((i & 1) * 4);
+                rows[0][i >> 1] |= mask;
+                if frame.admits_rain(x, z) {
+                    rows[1][i >> 1] |= mask;
+                }
             }
         }
-        if row == [0; 128] {
+        if rows[0] == [0; 128] {
             Self::Uniform(0)
-        } else if row == [255; 128] {
+        } else if rows == [[255; 128]; 2] {
             Self::Uniform(0xf0)
         } else {
-            Self::SkyRow(Box::new(row))
+            Self::SkyRow(Box::new(rows))
         }
     }
     fn of(section: &Arc<Section>) -> Self {
@@ -2604,10 +2610,10 @@ impl SectionLight {
         match self {
             Self::Uniform(v) => fill(out, if sky { v >> 4 } else { v & 15 }),
             Self::Of(section, ..) => section.light.extend_layer(sky, out),
-            Self::SkyRow(row) => {
+            Self::SkyRow(rows) => {
                 debug_assert!(sky);
-                for _ in 0..16 {
-                    out.extend_from_slice(row.as_ref());
+                for y in 0..16 {
+                    out.extend_from_slice(&rows[usize::from(y == 1)]);
                 }
             }
         }

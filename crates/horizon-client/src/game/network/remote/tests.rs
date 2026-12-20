@@ -3088,7 +3088,7 @@ fn maxless_recovery_compass_finds_an_unreachable_login_marker_after_travel() {
             ],
         )
     };
-    let join = || packet(MAXLESS_ORIGIN_CHANNEL, &[0, 0, 0, 0, 8, 0]);
+    let join = || packet(MAXLESS_ORIGIN_CHANNEL, &[0, 1, 0, 0, 0, 0, 8, 0]);
     with_client_game(|game| {
         let (client, _server) = Pipe::pair();
         game.connect_local(client, "CompassLogin").unwrap();
