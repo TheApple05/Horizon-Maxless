@@ -8015,6 +8015,16 @@ fn decode_lod_surfaces(
     let Tag::List(sections) = root.tag.get("sections")? else {
         return None;
     };
+    decode_lod_sections(sections, assets, biomes, layout, sky_light)
+}
+
+fn decode_lod_sections(
+    sections: &[Tag],
+    assets: &crate::assets::Assets,
+    biomes: &Biomes,
+    layout: ColumnLayout,
+    sky_light: bool,
+) -> Option<LodSurfaces> {
     let water_state = assets.registry.default_state("minecraft:water");
     let mut sections: Vec<_> = sections
         .iter()
@@ -8194,19 +8204,27 @@ impl<G: ChunkGenerator> ChunkGenerator for Persistent<G> {
     }
     fn lod_sampler(self: Arc<Self>) -> Box<dyn crate::streaming::LodSampler> {
         let inner = ChunkGenerator::lod_sampler(self.inner.clone());
-        let generated = Arc::new(crate::lod::cache::DiskCache::new(
-            self.save.root.join("data/horizon_far_terrain"),
-            crate::lod::cache::build_key(self.registry.registry.len(), self.biomes.list.len()),
-        ));
-        let bake = crate::lod::bake::LodBake::open(
-            &self.save.root,
-            self.save.shape,
-            self.registry.registry.len(),
-            self.biomes.list.len(),
-            || self.save.world_generation(),
-            crate::lod_net::caches().disk,
-        );
-        self.save.keep_far_summaries(&self.registry, &self.biomes);
+        // Each Maxless origin has its own auxiliary directory. Don't create
+        // a new disk cache and budget on every shift. Overlapping windows
+        // share terrain pages, not Anvil timestamps or saved summaries.
+        let (generated, bake) = if self.save.maxless_store().is_some() {
+            (None, None)
+        } else {
+            let generated = Arc::new(crate::lod::cache::DiskCache::new(
+                self.save.root.join("data/horizon_far_terrain"),
+                crate::lod::cache::build_key(self.registry.registry.len(), self.biomes.list.len()),
+            ));
+            let bake = crate::lod::bake::LodBake::open(
+                &self.save.root,
+                self.save.shape,
+                self.registry.registry.len(),
+                self.biomes.list.len(),
+                || self.save.world_generation(),
+                crate::lod_net::caches().disk,
+            );
+            self.save.keep_far_summaries(&self.registry, &self.biomes);
+            (Some(generated), bake)
+        };
         Box::new(SavedLodSampler {
             seen: self.save.far_changes().end(),
             generator: self,
