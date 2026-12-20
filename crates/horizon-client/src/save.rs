@@ -1885,15 +1885,47 @@ fn encode_with_palette_cache(
     shape: LevelShape,
     caches: SaveCaches<'_>,
 ) -> NamedTag {
-    let sections = encode_sections(chunk, registry, biomes, tables, shape, caches.palettes);
+    let sections = encode_sections(
+        chunk,
+        registry,
+        biomes,
+        tables,
+        shape,
+        caches.palettes,
+        chunk.lit,
+    );
     encode_root(
         chunk,
         sections,
         registry,
         tables,
         shape,
-        true,
+        ChunkLists::Full,
         caches.block_entities,
+    )
+}
+
+/// A Maxless slab retains every palette, tick and root field. The rolling
+/// window recomputes lighting and heightmaps after stitching its slabs, so
+/// never build those transient arrays just to discard them in the splitter.
+pub(crate) fn encode_maxless(chunk: &Chunk, ctx: &BackendContext<'_>) -> NamedTag {
+    let sections = encode_sections(
+        chunk,
+        ctx.registry,
+        ctx.biomes,
+        ctx.tables,
+        ctx.shape,
+        None,
+        false,
+    );
+    encode_root(
+        chunk,
+        sections,
+        ctx.registry,
+        ctx.tables,
+        ctx.shape,
+        ChunkLists::Ticks,
+        None,
     )
 }
 
@@ -1906,7 +1938,15 @@ pub fn encode_rest(
     tables: Option<&SaveTables>,
     shape: LevelShape,
 ) -> NamedTag {
-    encode_root(chunk, Vec::new(), registry, tables, shape, false, None)
+    encode_root(
+        chunk,
+        Vec::new(),
+        registry,
+        tables,
+        shape,
+        ChunkLists::None,
+        None,
+    )
 }
 
 /// [`encode_rest`] with the old chunk's calculated blending data, as [`encode_saved`] does.
@@ -1948,7 +1988,15 @@ fn encode_rest_with_cache(
     blending: Option<&BlendingData>,
     cache: Option<&BlockEntityCache>,
 ) -> NamedTag {
-    let mut root = encode_root(chunk, Vec::new(), registry, tables, shape, false, cache);
+    let mut root = encode_root(
+        chunk,
+        Vec::new(),
+        registry,
+        tables,
+        shape,
+        ChunkLists::None,
+        cache,
+    );
     if let Some(data) = blending {
         put_calculated_blending(&mut root, data);
     }
@@ -1962,16 +2010,20 @@ fn encode_sections(
     tables: Option<&SaveTables>,
     shape: LevelShape,
     palette_cache: Option<&Arc<SavedPaletteBudget>>,
+    save_light: bool,
 ) -> Vec<Tag> {
-    let sky_light = shape.sky_light;
-    let mut sections = Vec::new();
+    let mut sections = Vec::with_capacity(chunk.sections.len());
     // Sky layers below the highest section with light other than 15 are
     // written (even all-zero ones): vanilla derives missing layers from the
     // layer above them.
-    let top_sky = chunk
-        .sections
-        .iter()
-        .rposition(|s| s.light.any_not(0xF0, 0xF0));
+    let top_sky = if save_light && shape.sky_light {
+        chunk
+            .sections
+            .iter()
+            .rposition(|s| s.light.any_not(0xF0, 0xF0))
+    } else {
+        None
+    };
     for (si, section) in chunk.sections.iter().enumerate() {
         let y = (chunk.min_y() >> 4) + si as i32;
         if !shape.has_section(y) {
@@ -1984,12 +2036,12 @@ fn encode_sections(
             ("block_states", block_states),
             ("biomes", biomes_tag),
         ];
-        if chunk.lit {
+        if save_light {
             let block_lit = section.light.any(15);
             if block_lit {
                 entries.push(("BlockLight", Tag::ByteArray(nibbles(&section.light, false))));
             }
-            if sky_light && top_sky.is_some_and(|top| si <= top + 1) {
+            if top_sky.is_some_and(|top| si <= top + 1) {
                 entries.push(("SkyLight", Tag::ByteArray(nibbles(&section.light, true))));
             }
         }
@@ -1998,13 +2050,19 @@ fn encode_sections(
     sections
 }
 
+enum ChunkLists {
+    None,
+    Ticks,
+    Full,
+}
+
 fn encode_root(
     chunk: &Chunk,
     sections: Vec<Tag>,
     registry: &BlockRegistry,
     tables: Option<&SaveTables>,
     shape: LevelShape,
-    lists: bool,
+    lists: ChunkLists,
     block_entity_cache: Option<&block_entity_cache::BlockEntityCache>,
 ) -> NamedTag {
     let extras = chunk.saved.as_deref();
@@ -2177,8 +2235,10 @@ fn encode_root(
         map.entry("PostProcessing".into())
             .or_insert_with(|| Tag::List(vec![Tag::List(Vec::new()); shape.section_count()]));
     }
-    if let Some(t) = tables.filter(|_| lists) {
-        put(&mut root, "Heightmaps", heightmaps(chunk, t, shape));
+    if let Some(t) = tables.filter(|_| !matches!(lists, ChunkLists::None)) {
+        if matches!(lists, ChunkLists::Full) {
+            put(&mut root, "Heightmaps", heightmaps(chunk, t, shape));
+        }
         let names = |k: u32| t.block_names.get(k as usize).cloned();
         let (blocks, fluids) = extras.map_or((&[][..], &[][..]), |e| {
             (&e.block_ticks[..], &e.fluid_ticks[..])
