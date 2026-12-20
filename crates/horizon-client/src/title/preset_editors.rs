@@ -202,7 +202,7 @@ impl WorldOptions {
         };
         // Keep explicit pack registry entries intact. The built-in Maxless
         // type uses normal dimension stems and supplies its own terrain.
-        if crate::maxless::REGISTER_PRESET.get().is_some()
+        if self.native_maxless_available
             && !self
                 .preset_order
                 .iter()

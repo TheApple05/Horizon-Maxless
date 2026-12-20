@@ -50,6 +50,8 @@ pub struct WorldOptions {
     /// The world preset the world is created with.
     pub world_type: crate::save::WorldPreset,
     pub maxless: crate::maxless::Settings,
+    /// The local build registered the native generator and can create this world.
+    pub native_maxless_available: bool,
     /// The biome the single-biome preset fixes (`CreateBuffetWorldScreen`'s
     /// choice), `minecraft:plains` until another is picked.
     pub single_biome: String,
@@ -120,6 +122,7 @@ impl Default for WorldOptions {
             commands: None,
             world_type: crate::save::WorldPreset::Normal,
             maxless: Default::default(),
+            native_maxless_available: crate::maxless::REGISTER_PRESET.get().is_some(),
             single_biome: "minecraft:plains".into(),
             flat_settings: None,
             structures: true,
@@ -419,8 +422,11 @@ impl WorldOptions {
         !self.hardcore && self.bonus_chest
     }
     pub fn is_maxless(&self) -> bool {
+        self.native_maxless_available && self.selected_native_maxless()
+    }
+
+    pub(super) fn selected_native_maxless(&self) -> bool {
         self.preset_id() == crate::maxless::PRESET
-            && crate::maxless::REGISTER_PRESET.get().is_some()
             && !self.presets.contains_key(crate::maxless::PRESET)
     }
 
@@ -643,6 +649,15 @@ fn game_mode(creative: bool, hardcore: bool) -> &'static str {
     }
 }
 
+/// Short Maxless forms share one row for the two switches to leave the footer clear.
+fn compact_maxless(h: f32, o: &WorldOptions) -> bool {
+    h < 208. && o.is_maxless()
+}
+
+fn bounds_offset(h: f32) -> f32 {
+    if h < 208. { 91. } else { 125. }
+}
+
 /// The open tab's buttons and the footer's.
 pub(super) fn buttons(
     w: f32,
@@ -665,6 +680,7 @@ pub(super) fn buttons(
         action: None,
     };
     let (gx, gy) = grid(w, h, o.tab);
+    let compact = compact_maxless(h, o);
     let mut buttons = match o.tab {
         0 => vec![
             b(
@@ -717,7 +733,7 @@ pub(super) fn buttons(
             b(
                 gx + 160.0,
                 gy,
-                150.0,
+                if o.is_maxless() { 104.0 } else { 150.0 },
                 if o.is_maxless() {
                     labelled("horizon.maxless.spacing", o.maxless.spacing.to_string())
                 } else {
@@ -735,13 +751,28 @@ pub(super) fn buttons(
             )
             .identified("customize"),
             // SwitchGrid: 44-wide value-only buttons at the grid's right.
-            b(gx + 266.0, gy + 73.0, 44.0, on_off(o.structures), true, 27)
-                .identified("generate-structures"),
+            if compact {
+                b(
+                    gx,
+                    gy + 67.,
+                    150.,
+                    labelled("selectWorld.mapFeatures", on_off(o.structures)),
+                    true,
+                    27,
+                )
+            } else {
+                b(gx + 266., gy + 73., 44., on_off(o.structures), true, 27)
+            }
+            .identified("generate-structures"),
             b(
-                gx + 266.0,
-                gy + 97.0,
-                44.0,
-                on_off(o.bonus_chest()),
+                gx + if compact { 160. } else { 266. },
+                gy + if compact { 67. } else { 97. },
+                if compact { 150. } else { 44. },
+                if compact {
+                    labelled("selectWorld.bonusItems", on_off(o.bonus_chest()))
+                } else {
+                    on_off(o.bonus_chest())
+                },
                 !o.hardcore,
                 28,
             )
@@ -762,10 +793,22 @@ pub(super) fn buttons(
         .collect(),
     };
     if o.tab == 1 && o.is_maxless() {
+        buttons.insert(
+            2,
+            b(
+                gx + 268.0,
+                gy,
+                42.0,
+                tr("horizon.maxless.editor.open"),
+                true,
+                super::maxless_editor::OPEN,
+            )
+            .identified("maxless-edit"),
+        );
         buttons.push(
             b(
                 gx,
-                gy + 125.0,
+                gy + bounds_offset(h),
                 150.0,
                 labelled(
                     "horizon.maxless.floor",
@@ -779,7 +822,7 @@ pub(super) fn buttons(
         buttons.push(
             b(
                 gx + 160.0,
-                gy + 125.0,
+                gy + bounds_offset(h),
                 150.0,
                 labelled(
                     "horizon.maxless.ceiling",
@@ -910,7 +953,7 @@ pub(super) fn button_narration(
     // The World tab adds its type and Customize row before the seed box,
     // which Horizon draws first; the footer is tab order group 1.
     narratable.order(match b.id {
-        25 | 26 => -1,
+        25 | 26 | super::maxless_editor::OPEN => -1,
         21 | 22 => 1,
         _ => 0,
     })
@@ -1063,8 +1106,10 @@ impl Title {
                     Some("selectWorld.seedInfo"),
                 );
                 // SwitchGrid labels, centred on their switch rows.
-                label(batch, "selectWorld.mapFeatures", gx, gy + 78.0);
-                label(batch, "selectWorld.bonusItems", gx, gy + 102.0);
+                if !compact_maxless(h, o) {
+                    label(batch, "selectWorld.mapFeatures", gx, gy + 78.0);
+                    label(batch, "selectWorld.bonusItems", gx, gy + 102.0);
+                }
             }
             _ => {}
         }
@@ -1157,13 +1202,16 @@ impl Title {
             1 if o.is_maxless() && over(gx, gy, 150.0) => {
                 Some(Text::translate("generator.maxless.terrain.info", &[]))
             }
-            1 if o.is_maxless() && over(gx + 160., gy, 150.) => {
+            1 if o.is_maxless() && over(gx + 268., gy, 42.) => {
+                Some(Text::translate("horizon.maxless.editor.title", &[]))
+            }
+            1 if o.is_maxless() && over(gx + 160., gy, 104.) => {
                 Some(Text::translate("horizon.maxless.spacing.info", &[]))
             }
-            1 if o.is_maxless() && over(gx, gy + 125.0, 150.0) => {
+            1 if o.is_maxless() && over(gx, gy + bounds_offset(h), 150.0) => {
                 Some(Text::translate("horizon.maxless.floor.info", &[]))
             }
-            1 if o.is_maxless() && over(gx + 160.0, gy + 125.0, 150.0) => {
+            1 if o.is_maxless() && over(gx + 160.0, gy + bounds_offset(h), 150.0) => {
                 Some(Text::translate("horizon.maxless.ceiling.info", &[]))
             }
             // WorldTab: the Amplified preset's help text on the type button.
@@ -1173,7 +1221,9 @@ impl Title {
             {
                 Some(Text::translate("generator.minecraft.amplified.info", &[]))
             }
-            1 if over(gx + 266.0, gy + 73.0, 44.0) => {
+            1 if (compact_maxless(h, o) && over(gx, gy + 67., 150.))
+                || (!compact_maxless(h, o) && over(gx + 266.0, gy + 73.0, 44.0)) =>
+            {
                 Some(Text::translate("selectWorld.mapFeatures.info", &[]))
             }
             _ => None,

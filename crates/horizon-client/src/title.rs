@@ -27,6 +27,7 @@ mod draw;
 mod edit_world;
 mod experiments;
 mod flat;
+mod maxless_editor;
 mod missing_biome_regions;
 mod missing_mods;
 mod onboarding;
@@ -44,6 +45,7 @@ mod world_toast;
 pub use buffet::State as BuffetEditor;
 pub use create_world::{DIFFICULTIES, WorldOptions};
 pub use flat::{FlatLayer, FlatSettings, State as FlatEditor};
+pub use maxless_editor::MaxlessEditor;
 pub use onboarding::Onboarding;
 use world_toast::WorldToast;
 
@@ -453,6 +455,11 @@ pub enum Mode {
         focus: u8,
         options: WorldOptions,
         buffet: buffet::State,
+    },
+    /// Typed Maxless terrain settings over the unchanged Create World form.
+    CreateMaxless {
+        parent: Box<Mode>,
+        draft: MaxlessEditor,
     },
     /// A registered preset editor over an unchanged copy of Create World.
     CreatePreset {
@@ -970,6 +977,7 @@ impl Mode {
             Self::Create { .. } => "world_create",
             Self::CreateFlat { .. } => "world_create_flat",
             Self::CreateBuffet { .. } => "world_create_buffet",
+            Self::CreateMaxless { .. } => "world_create_maxless",
             Self::CreatePreset { .. } => "world_preset_editor",
             Self::Edit { .. } => "world_edit",
             Self::Backup { .. } => "world_backup",
@@ -1087,6 +1095,11 @@ impl Title {
     /// settling the gated request); a veto leaves `realms_create`, the
     /// Create form's resources and any upload worker untouched.
     fn set_mode_with_pending(&mut self, mut mode: Mode, pending: Option<PendingRealmsCreate>) {
+        if matches!(pending, Some(PendingRealmsCreate::Install(_)))
+            && let Mode::Create { options, .. } = &mut mode
+        {
+            options.native_maxless_available = false;
+        }
         self.prepare_mode(&mut mode);
         if self.gated && mode.id() != self.mode.id() {
             self.requested = Some(mode);
@@ -1150,6 +1163,13 @@ impl Title {
     pub fn apply_mode(&mut self, mode: Mode) {
         self.requested = None;
         self.pending_realms_create = None;
+        if matches!(mode, Mode::CreateMaxless { .. }) {
+            self.focused_button = None;
+        } else if matches!(self.mode, Mode::CreateMaxless { .. })
+            && matches!(mode, Mode::Create { .. })
+        {
+            self.focused_button = Some(maxless_editor::OPEN);
+        }
         if mode.id() != self.mode.id() {
             self.clear_removed_children();
         }
@@ -1249,7 +1269,9 @@ impl Title {
                 | Mode::CreateBuffet { options, .. } => {
                     options.rules.rebind_registry(registry.clone())
                 }
-                Mode::CreatePreset { parent, .. } => rebind(parent, registry),
+                Mode::CreatePreset { parent, .. } | Mode::CreateMaxless { parent, .. } => {
+                    rebind(parent, registry)
+                }
                 Mode::Error { return_to, .. } => rebind(return_to, registry),
                 _ => {}
             }
@@ -2749,6 +2771,10 @@ impl Title {
         else {
             return Action::None;
         };
+        if options.selected_native_maxless() {
+            self.failed(lang::get("horizon.maxless.realms"));
+            return Action::None;
+        }
         let (name, seed, creative, options) =
             (name.clone(), seed.clone(), *creative, options.clone());
         let enabled_features = options.enabled_features(&self.resources);
@@ -2841,6 +2867,10 @@ impl Title {
             Mode::CreatePreset { .. } => ScreenInfo::new(
                 "world_preset_editor",
                 lang::get("selectWorld.customizeType"),
+            ),
+            Mode::CreateMaxless { .. } => ScreenInfo::new(
+                "create_world/maxless",
+                lang::get("horizon.maxless.editor.title"),
             ),
             // PresetFlatWorldScreen over CreateFlatWorldScreen.
             Mode::CreateFlat { flat, .. } if flat.page == flat::Page::Presets => ScreenInfo::new(
@@ -3320,6 +3350,24 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
         }
     }
     fn click_action(&mut self, x: f32, y: f32, (w, h): (f32, f32), hit: Option<u8>) -> Action {
+        if matches!(self.mode, Mode::CreateMaxless { .. }) {
+            self.maxless_editor_click((x, y), (w, h), hit);
+            return Action::None;
+        }
+        if hit == Some(maxless_editor::OPEN)
+            && let Mode::Create { options, .. } = &self.mode
+            && options.is_maxless()
+        {
+            let mut parent = Box::new(self.mode.clone());
+            if let Mode::Create { focus, .. } = parent.as_mut() {
+                *focus = 2;
+            }
+            self.set_mode(Mode::CreateMaxless {
+                parent,
+                draft: MaxlessEditor::new(&options.maxless),
+            });
+            return Action::None;
+        }
         if matches!(self.mode, Mode::CreatePreset { .. }) {
             if let Some(94 | 95) = hit {
                 self.close_preset_editor(hit == Some(94));
@@ -3329,6 +3377,7 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
         if hit == Some(26)
             && self.preset_data.is_some()
             && let Mode::Create { options, .. } = &self.mode
+            && !options.is_maxless()
             && let Some(editor) = preset_editors::editor(options.preset_id())
             && let Some(dimensions) = options.editor_dimensions()
         {
@@ -3951,6 +4000,7 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
         match &self.mode {
             Mode::Select { .. } if self.search_focused => Some([x, 21.0, 200.0, 20.0]),
             Mode::Edit { focused: true, .. } => Some([x, edit_top(h) + 39.0, 200.0, 20.0]),
+            Mode::CreateMaxless { draft, .. } => draft.focused_rect(w, h),
             Mode::Create { focus, options, .. } => create_world::field_rect(w, h, options.tab)
                 .filter(|(id, _)| id == focus)
                 .map(|(_, rect)| rect),
@@ -4030,6 +4080,16 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
         }
         if self.rules.get_mut().is_some() {
             return (Action::None, false);
+        }
+        if self.focused_button.is_none() && matches!(self.mode, Mode::CreateMaxless { .. }) {
+            let can_apply = self
+                .buttons(size.0, size.1)
+                .iter()
+                .any(|b| b.id == maxless_editor::DONE && b.enabled);
+            if can_apply {
+                self.close_maxless_editor(true);
+            }
+            return (Action::None, can_apply);
         }
         if matches!(self.mode, Mode::Edit { .. }) && self.focused_button.is_none() {
             self.confirm_edit();
@@ -4188,6 +4248,9 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
         let enabled: Vec<u8> = buttons.iter().filter(|b| b.enabled).map(|b| b.id).collect();
 
         match &mut self.mode {
+            Mode::CreateMaxless { draft, .. } => {
+                draft.tab(reverse, &enabled, &mut self.focused_button);
+            }
             Mode::Select { .. } => {
                 if self.search_focused {
                     // Tab leaves the search box for the world list, where the
@@ -4459,6 +4522,7 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
             Mode::Select { .. } => self.search_focused = false,
             Mode::Edit { focused, .. } => *focused = false,
             Mode::Create { focus, .. } => *focus = 2,
+            Mode::CreateMaxless { draft, .. } => draft.blur(),
             _ => {}
         }
     }
@@ -4781,6 +4845,7 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
             }
             Mode::CreateBuffet { .. } => self.close_buffet(false),
             Mode::CreatePreset { .. } => self.close_preset_editor(false),
+            Mode::CreateMaxless { .. } => self.close_maxless_editor(false),
             Mode::Create { .. } => self.cancel_create(),
             // ConfirmScreen.keyPressed: Escape answers no, back to Create New World.
             Mode::ConfirmCreation { create } => self.set_mode((**create).clone()),
@@ -4903,6 +4968,7 @@ fn caret_field<'a>(
 ) -> Option<(crate::clipboard::FieldId, &'a mut String, usize)> {
     match mode {
         Mode::Select { .. } if search_focused => Some((SEARCH, search, 50)),
+        Mode::CreateMaxless { draft, .. } => draft.focused_field(),
         Mode::Edit {
             name,
             focused: true,

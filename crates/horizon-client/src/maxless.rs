@@ -49,7 +49,7 @@ pub fn covers(y: f64) -> bool {
 
 /// Decimal decoder budget. A carry out of the text range moves to signed bytes.
 pub const MAX_WIRE_DIGITS: usize = horizon_protocol::packets::custom_payload::MAXLESS_WIRE_DIGITS;
-const INPUT_DIGITS: usize = MAX_WIRE_DIGITS / 2;
+pub(crate) const INPUT_DIGITS: usize = MAX_WIRE_DIGITS / 2;
 pub use horizon_protocol::packets::custom_payload::MAXLESS_SIGNED_BYTES as ADDRESS_BYTES;
 
 /// Keep common addresses in the existing human-readable format. At the text

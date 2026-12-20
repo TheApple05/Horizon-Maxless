@@ -1310,6 +1310,8 @@ fn delete_removes_links_without_following_them() {
 
 #[path = "draw_cursor_tests.rs"]
 mod draw_cursor_tests;
+#[path = "maxless_menu_tests.rs"]
+mod maxless_menu_tests;
 
 /// 26.3's en_us strings for the buttons' tooltips, standing in for the
 /// prepared resources.
