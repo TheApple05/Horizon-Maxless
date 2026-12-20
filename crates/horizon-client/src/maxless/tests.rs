@@ -1,6 +1,49 @@
 use super::*;
 
 #[test]
+fn crossing_the_decimal_boundary_produces_a_reopenable_world_on_both_sides() {
+    let limit = BigInt::from(10u8).pow(MAX_WIRE_DIGITS as u32);
+    for (sign, feet, expected) in [(1, 224.125, 96.125), (-1, 31.75, 159.75)] {
+        let mut world = Window::new(Default::default()).unwrap();
+        world.origin = (&limit - 128i32) * sign;
+        let previous = world.to_tag();
+        assert!(matches!(previous.get("Origin"), Some(Tag::String(_))));
+        let (next, local) = Window::from_tag(&previous).unwrap().recenter(feet).unwrap();
+        assert_eq!(next, &limit * sign);
+        assert_eq!(local, expected);
+        world.origin = next.clone();
+        world.spawn_origin = -next;
+        let saved = world.to_tag();
+        assert!(matches!(saved.get("Origin"), Some(Tag::ByteArray(_))));
+        assert_eq!(Window::from_tag(&saved).unwrap(), world);
+    }
+}
+
+#[test]
+fn packed_origin_admission_leaves_the_entire_active_column_representable() {
+    let limit = BigInt::from(1u8) << (8 * ADDRESS_BYTES - 1);
+    for (origin, outside) in [
+        (&limit - 512i32, &limit - 384i32),
+        (-&limit + 256i32, -&limit + 128i32),
+    ] {
+        assert_eq!(decode_origin(&encode_y(&origin)).unwrap(), origin);
+        for offset in [SHAPE.min_y, SHAPE.max_y() - 1] {
+            let y = &origin + offset;
+            assert_eq!(decode_y(&encode_y(&y)).unwrap(), y);
+        }
+        assert!(decode_origin(&encode_y(&outside)).is_err());
+    }
+    for bytes in [
+        vec![],
+        vec![0],
+        vec![0; ADDRESS_BYTES + 1],
+        vec![0xff; ADDRESS_BYTES],
+    ] {
+        assert!(decode_y(&Tag::ByteArray(bytes)).is_err());
+    }
+}
+
+#[test]
 fn clouds_and_cave_fog_ignore_the_choice_of_origin() {
     for base in [BigInt::from(0), BigInt::from(1) << 207usize] {
         for y in -64..448 {

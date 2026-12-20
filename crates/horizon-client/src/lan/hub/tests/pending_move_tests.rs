@@ -271,7 +271,12 @@ fn maxless_shift_drops_stale_digs_only_until_its_ack() {
     let mut hub = standing(false, vec![dig(1)]);
     hub.guests.update(0, |g| g.loaded = true);
     // The new window happens to put the player at the same local position.
-    hub.maxless_shift(0, [0.0, 64.0, 0.0], "4294967296", false);
+    hub.maxless_shift(
+        0,
+        [0.0, 64.0, 0.0],
+        &crate::maxless::BigInt::from(1u64 << 32),
+        false,
+    );
     assert!(!drain(&mut hub).iter().any(|event| matches!(event,
         HostEvent::Packet(_, p) if matches!(&**p, S::PlayerAction(_)))));
     assert_eq!(hub.guests[0].ack_up_to.get(), 1);
@@ -311,7 +316,7 @@ fn maxless_item_shift(keep: bool) -> Hub {
         });
     });
     let y = if keep { 96.0 } else { 224.0 };
-    hub.maxless_shift(0, [0.0, y, 0.0], &origin.to_string(), keep);
+    hub.maxless_shift(0, [0.0, y, 0.0], &origin, keep);
     hub
 }
 
@@ -441,7 +446,7 @@ fn maxless_refused_drops_correct_the_authoritative_hotbar_once_per_tick() {
         g.inventory[3] = Some(ItemStack::new("minecraft:stone", 17));
         g.told_selected();
     });
-    hub.maxless_shift(0, [0.5, 96.0, 0.5], &origin.to_string(), true);
+    hub.maxless_shift(0, [0.5, 96.0, 0.5], &origin, true);
     for (action, count) in [(5, 17), (4, 23)] {
         hub.guests.update(0, |g| {
             for _ in 0..2 {

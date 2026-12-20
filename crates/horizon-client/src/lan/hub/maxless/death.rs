@@ -1,18 +1,10 @@
 //! The vanilla spawn block is absent if the death is outside the receiving
 //! window. Carry the original local block and its exact anchor in that case.
 //! Prefix with the receiving frame so a delayed marker can't cross a shift.
-use super::{BigInt, C, CustomPayload, Guest, MAXLESS_DEATH_CHANNEL, MAXLESS_WIRE_DIGITS};
-use crate::maxless::{SHAPE, STRIDE, projected_death};
+use super::{BigInt, C, CustomPayload, Guest, MAXLESS_DEATH_CHANNEL};
+use crate::maxless::{SHAPE, check_frame, projected_death};
 use horizon_protocol::packets::custom_payload::{MAXLESS_DEATH_LIMIT, MAXLESS_SIGNED_BYTES};
-use std::sync::LazyLock;
-
 const HEADER: usize = 2 + 3 * 4;
-
-fn valid_origin(origin: &BigInt) -> bool {
-    static LIMIT: LazyLock<BigInt> =
-        LazyLock::new(|| BigInt::from(10u8).pow(MAXLESS_WIRE_DIGITS as u32));
-    origin.magnitude() < LIMIT.magnitude() && (origin % STRIDE) == BigInt::default()
-}
 
 pub(super) fn packet(g: &Guest) -> Option<C> {
     let frame = g.maxless_origin.as_ref()?;
@@ -33,7 +25,7 @@ pub(super) fn packet(g: &Guest) -> Option<C> {
 // Big-endian u16 frame length, three big-endian i32 coordinates, then two
 // minimal signed two's-complement integers. No decimal expansion on the wire.
 fn encode(frame: &BigInt, origin: &BigInt, pos: [i32; 3]) -> Option<Vec<u8>> {
-    if !valid_origin(frame) || !valid_origin(origin) {
+    if check_frame(frame).is_err() || check_frame(origin).is_err() {
         return None;
     }
     let frame = frame.to_signed_bytes_be();
@@ -55,7 +47,7 @@ fn encode(frame: &BigInt, origin: &BigInt, pos: [i32; 3]) -> Option<Vec<u8>> {
 /// Accept only the exact frame just announced by Join, and only a block
 /// that could not already have been supplied through vanilla SpawnInfo.
 pub fn decode_death(data: &[u8], frame: &BigInt) -> Option<(BigInt, [i32; 3])> {
-    if data.len() > MAXLESS_DEATH_LIMIT || !valid_origin(frame) {
+    if data.len() > MAXLESS_DEATH_LIMIT || check_frame(frame).is_err() {
         return None;
     }
     let (header, integers) = data.split_first_chunk::<HEADER>()?;
@@ -65,7 +57,7 @@ pub fn decode_death(data: &[u8], frame: &BigInt) -> Option<(BigInt, [i32; 3])> {
         return None;
     }
     let origin = BigInt::from_signed_bytes_be(source);
-    if !valid_origin(&origin) || source != origin.to_signed_bytes_be() {
+    if check_frame(&origin).is_err() || source != origin.to_signed_bytes_be() {
         return None;
     }
     let mut pos = [0; 3];
@@ -88,12 +80,12 @@ mod tests {
 
     #[test]
     fn two_full_width_origins_fit_without_losing_either_sign_or_the_low_bits() {
-        let limit = BigInt::from(10u8).pow(MAXLESS_WIRE_DIGITS as u32);
-        let frame = &limit - 128;
+        let limit = BigInt::from(1u8) << (8 * MAXLESS_SIGNED_BYTES - 1);
+        let frame = &limit - 512;
         let death = -&limit + 256;
         let pos = [-29_999_999, 447, 6];
         let data = encode(&frame, &death, pos).unwrap();
-        assert!(data.len() <= MAXLESS_WIRE_DIGITS + 2);
+        assert_eq!(data.len(), MAXLESS_DEATH_LIMIT);
         let (origin, block) = decode_death(&data, &frame).unwrap();
         assert_eq!((&origin, block), (&death, pos));
         assert_eq!(
@@ -108,11 +100,11 @@ mod tests {
         );
         assert!(encode(&limit, &death, pos).is_none());
         assert!(encode(&frame, &-&limit, pos).is_none());
-        // The extra digit still fits the byte budget. The receiver must
-        // independently reject it, including on replay.
+        // The most negative signed value fits the byte budget but cannot
+        // anchor a complete column. Reject it even on replay.
         let mut oversized = data;
         oversized.truncate(HEADER + frame.to_signed_bytes_be().len());
-        oversized.extend_from_slice(&limit.to_signed_bytes_be());
+        oversized.extend_from_slice(&(-limit).to_signed_bytes_be());
         assert!(oversized.len() <= MAXLESS_DEATH_LIMIT);
         assert!(decode_death(&oversized, &frame).is_none());
     }

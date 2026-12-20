@@ -5196,13 +5196,12 @@ pub fn read_player_dat(path: &Path) -> Option<Tag> {
         crate::maxless::NETHER_RETURN,
     ] {
         if let Some(value) = tag.get(key)
-            && text(Some(value)).is_none_or(|s| {
-                if key == crate::maxless::NETHER_RETURN {
-                    crate::maxless::read_block_y(&s).is_err()
-                } else {
-                    crate::maxless::read_origin(&s).is_err()
-                }
+            && (if key == crate::maxless::NETHER_RETURN {
+                crate::maxless::decode_y(value)
+            } else {
+                crate::maxless::decode_origin(value)
             })
+            .is_err()
             && path
                 .ancestors()
                 .nth(3)
@@ -7028,12 +7027,15 @@ impl Level {
         Some(level)
     }
     pub fn read_player(&mut self, p: &Tag) {
-        self.maxless_respawn_origin =
-            text(p.get("MaxlessRespawnOrigin")).and_then(|s| crate::maxless::read_origin(&s).ok());
-        self.maxless_nether_return = text(p.get(crate::maxless::NETHER_RETURN))
-            .and_then(|s| crate::maxless::read_block_y(&s).ok());
-        self.maxless_player_origin = text(p.get(crate::maxless::PLAYER_TAG))
-            .and_then(|s| crate::maxless::read_origin(&s).ok());
+        self.maxless_respawn_origin = p
+            .get("MaxlessRespawnOrigin")
+            .and_then(|v| crate::maxless::decode_origin(v).ok());
+        self.maxless_nether_return = p
+            .get(crate::maxless::NETHER_RETURN)
+            .and_then(|v| crate::maxless::decode_y(v).ok());
+        self.maxless_player_origin = p
+            .get(crate::maxless::PLAYER_TAG)
+            .and_then(|v| crate::maxless::decode_origin(v).ok());
         self.player_impulse = None;
         let n = |k: &str| number(p.get(k));
         let f = |k: &str| float(p.get(k));
@@ -7092,7 +7094,7 @@ impl Level {
             {
                 // An invalid optional marker loses the compass target only.
                 // The player's inventory and position remain recoverable.
-                let origin = crate::maxless::read_origin(&text(Some(value))?).ok()?;
+                let origin = crate::maxless::decode_origin(value).ok()?;
                 self.maxless_death_origin = Some(origin);
                 dimension = "minecraft:overworld".to_owned();
             }
@@ -7219,17 +7221,21 @@ impl Level {
             put(
                 &mut p,
                 crate::maxless::NETHER_RETURN,
-                string(&y.to_string()),
+                crate::maxless::encode_y(y),
             );
         }
         if let Some(origin) = &self.maxless_respawn_origin {
-            put(&mut p, "MaxlessRespawnOrigin", string(&origin.to_string()));
+            put(
+                &mut p,
+                "MaxlessRespawnOrigin",
+                crate::maxless::encode_y(origin),
+            );
         }
         if let Some(origin) = &self.maxless_player_origin {
             put(
                 &mut p,
                 crate::maxless::PLAYER_TAG,
-                string(&origin.to_string()),
+                crate::maxless::encode_y(origin),
             );
         }
         let mut inventory = Vec::new();
@@ -7444,7 +7450,10 @@ impl Level {
             let dimension = if let Some(origin) = &self.maxless_death_origin
                 && (dimension == "minecraft:overworld" || crate::maxless::slot_name(dimension))
             {
-                entries.push((crate::maxless::DEATH_ORIGIN, string(&origin.to_string())));
+                entries.push((
+                    crate::maxless::DEATH_ORIGIN,
+                    crate::maxless::encode_y(origin),
+                ));
                 "minecraft:overworld"
             } else {
                 dimension.as_str()

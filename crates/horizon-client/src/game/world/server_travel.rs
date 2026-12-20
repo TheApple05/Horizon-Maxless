@@ -400,12 +400,8 @@ impl Game<'_> {
             // origin must follow the single Respawn at the final landing.
             host.hub.begin_credits_respawn(i, point.position);
         } else {
-            host.hub.maxless_shift(
-                i,
-                point.position,
-                &point.origin.to_string(),
-                shift.is_some(),
-            );
+            host.hub
+                .maxless_shift(i, point.position, &point.origin, shift.is_some());
         }
         if !resumed {
             self.hold_for_placement(conn, target, shift.is_some() && !credits);
@@ -1540,7 +1536,7 @@ impl Game<'_> {
                 host.hub
                     .change_level_with(i, at, yaw, None, true, PLAYER_DELAY, &ctx, !defer);
                 if let Some(origin) = frame {
-                    host.hub.maxless_origin(i, &origin.to_string());
+                    host.hub.maxless_origin(i, &origin);
                 }
             }
             if defer {
@@ -2333,7 +2329,7 @@ impl Game<'_> {
                     // The client was still in the End during the spawn search.
                     // Only now can it accept an Overworld origin.
                     if let Some(origin) = &host.hub.guests[i].maxless_origin {
-                        host.hub.maxless_origin(i, &origin.to_string());
+                        host.hub.maxless_origin(i, origin);
                     }
                 }
                 if defer {
@@ -2625,7 +2621,7 @@ impl Game<'_> {
                     !defer,
                 );
                 if let Some(origin) = frame {
-                    host.hub.maxless_origin(i, &origin.to_string());
+                    host.hub.maxless_origin(i, &origin);
                 }
                 host.hub.guests.update(i, |g| {
                     g.vehicle = t.vehicle;

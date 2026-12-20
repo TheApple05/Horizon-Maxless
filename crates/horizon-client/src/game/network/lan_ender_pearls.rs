@@ -52,10 +52,7 @@ impl WaitingPearl {
 fn saved_pearl(mut tag: Tag, dim: Dim, origin: Option<&BigInt>) -> Tag {
     if let Tag::Compound(map) = &mut tag {
         if let Some(origin) = origin {
-            map.insert(
-                ORIGIN.into(),
-                Tag::String(origin.to_string().as_str().into()),
-            );
+            map.insert(ORIGIN.into(), maxless::encode_y(origin));
         }
         let saved = if map.contains_key(&ORIGIN.into()) {
             Dim::Overworld
@@ -73,10 +70,7 @@ fn project_pearl<'a>(
     tag: &mut Tag,
     windows: impl IntoIterator<Item = (Dim, &'a BigInt)>,
 ) -> Option<Dim> {
-    let Tag::String(source) = tag.get(ORIGIN)? else {
-        return None;
-    };
-    let source = maxless::read_origin(&source.to_string_lossy()).ok()?;
+    let source = maxless::decode_origin(tag.get(ORIGIN)?).ok()?;
     let Tag::List(pos) = tag.get_mut("Pos")? else {
         return None;
     };
@@ -91,10 +85,7 @@ fn project_pearl<'a>(
     *y = placed.to_bits();
     if let Tag::Compound(fields) = tag {
         fields.remove(&DIMENSION.into());
-        fields.insert(
-            ORIGIN.into(),
-            Tag::String(origin.to_string().as_str().into()),
-        );
+        fields.insert(ORIGIN.into(), maxless::encode_y(origin));
     }
     Some(dim)
 }

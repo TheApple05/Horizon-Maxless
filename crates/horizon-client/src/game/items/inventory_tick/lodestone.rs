@@ -11,10 +11,9 @@ const TRACKER: &str = "minecraft:lodestone_tracker";
 const CUSTOM: &str = "minecraft:custom_data";
 const REMOVED_CUSTOM: &str = "!minecraft:custom_data";
 const ADDRESS: &str = "horizon:maxless_lodestone";
-// This permits more than 19,000 decimal digits, including a carry beyond
-// an 8,192-digit origin. Item models may inspect many equipped or shelved
-// stacks per frame, so never expand an arbitrarily large modded byte array.
-const MAX_BYTES: usize = 8192;
+// A bound block always fits the same signed address budget as the frame.
+// Do not expand arbitrarily large modded byte arrays in item model rendering.
+const MAX_BYTES: usize = horizon_client::maxless::ADDRESS_BYTES;
 
 /// Borrow just the level metadata while a player's or mob's stacks are mutable.
 pub(in crate::game) fn origin<'a>(

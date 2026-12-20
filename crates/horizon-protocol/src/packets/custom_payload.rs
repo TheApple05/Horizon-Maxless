@@ -52,15 +52,14 @@ pub const SERVERBOUND_LIMIT: usize = 32_767;
 /// ClientboundCustomPayloadPacket.MAX_PAYLOAD_SIZE in vanilla 26.3.
 pub const CLIENTBOUND_LIMIT: usize = 1_048_576;
 
-/// Column-window origins are exact decimal integers. Bound them before copying the payload,
-/// even for a negotiated engine channel (whose general-purpose discard cap does not apply).
+/// Bound each play payload before copying. V4 can also carry a signed big-endian
+/// origin when a decimal carry no longer fits the original text representation.
 pub const MAXLESS_ORIGIN_CHANNEL: &str = "horizon:maxless_origin";
 pub const MAXLESS_WIRE_DIGITS: usize = 8192;
-/// Optional owner-only supplement to a Maxless Join. Two signed origins,
-/// one length and three local block coordinates fit below the v3 byte cap.
+/// Optional owner-only supplement to a Maxless Join. Two independent signed
+/// origins, one length and three local coordinates must fit the same envelope.
 pub const MAXLESS_DEATH_CHANNEL: &str = "horizon:maxless_death";
-// 10^3 < 2^10. The decoder also enforces the exact decimal digit limit.
-pub const MAXLESS_SIGNED_BYTES: usize = MAXLESS_WIRE_DIGITS * 10 / 24 + 1;
+pub const MAXLESS_SIGNED_BYTES: usize = (2 + MAXLESS_WIRE_DIGITS - (2 + 3 * 4)) / 2;
 pub const MAXLESS_DEATH_LIMIT: usize = 2 + 3 * 4 + 2 * MAXLESS_SIGNED_BYTES;
 const _: () = assert!(MAXLESS_DEATH_LIMIT <= 2 + MAXLESS_WIRE_DIGITS);
 

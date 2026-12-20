@@ -1,5 +1,7 @@
+horizon-client game::frames::lodestone_compass_tests::maxless_rolling_window_checks_only_the_bound_lodestone lib daily resources
 horizon-client game::lan_actions::crack_feedback_tests::maxless_rebase_forgets_dig_targets_and_clocks_but_keeps_player_time lib daily resources
 horizon-client game::native_player_death::tests::maxless_last_death_follows_the_guests_window_across_turns lib daily resources
+horizon-client game::nether_portal::exit_search_tests::maxless_portals_are_found_in_both_extensions_of_the_active_column lib daily resources
 horizon-client game::regions::tests::maxless_nether_death_waits_on_server_until_world_spawn_is_covered lib daily resources
 horizon-client game::remote::tests::maxless_recovery_compass_finds_an_unreachable_login_marker_after_travel lib daily resources
 horizon-client game::remote::tests::maxless_recovery_compass_follows_rebases_and_loses_distant_targets lib daily resources

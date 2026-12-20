@@ -4045,7 +4045,7 @@ impl Game<'_> {
             && let Some(i) = joined
             && let Some(origin) = &host.hub.guests[i].maxless_origin
         {
-            host.hub.maxless_origin(i, &origin.to_string());
+            host.hub.maxless_origin(i, origin);
         }
         self.send_or_hold_initial_tree(conn, defer);
         self.bind_player_attachments(conn, false);

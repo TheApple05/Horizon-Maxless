@@ -293,7 +293,7 @@ impl Game<'_> {
                 (Some(window), None) => {
                     host.hub
                         .update_guest(conn, |g| g.maxless_origin = Some(window.origin.clone()));
-                    host.hub.maxless_origin(i, &window.origin.to_string());
+                    host.hub.maxless_origin(i, &window.origin);
                 }
                 (None, Some(_)) => {
                     host.hub.update_guest(conn, |g| g.maxless_origin = None);
@@ -498,6 +498,9 @@ impl Game<'_> {
             return Ok(());
         }
         let origins = plan.origins;
+        for origin in &origins {
+            maxless::check_frame(origin)?;
+        }
         let back = self.dim;
         // A reader which becomes the primary cursor has a new simulation
         // even when its own numeric origin did not change. Close menus in

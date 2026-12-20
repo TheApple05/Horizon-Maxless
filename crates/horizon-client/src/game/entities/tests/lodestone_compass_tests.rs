@@ -175,7 +175,7 @@ fn only_a_compass_ticks_its_lodestone_tracker() {
 
 #[test]
 #[ignore = "daily"]
-fn a_rolling_window_checks_only_the_bound_lodestone() {
+fn maxless_rolling_window_checks_only_the_bound_lodestone() {
     use crate::game::inventory_tick::lodestone::Binding;
     use horizon_client::maxless::{BigInt, Window};
 

@@ -266,9 +266,7 @@ impl Store {
         restore: impl Fn(&mut Chunk, [bool; COUNT], Overrides) -> Result<()> + Send + Sync + 'static,
     ) -> Result<Self> {
         let origin = &window.origin;
-        if origin % HEIGHT != BigInt::ZERO {
-            return Err("misaligned Maxless window origin".into());
-        }
+        super::check_frame(origin)?;
         let path = world_root.join(DIRECTORY).join(FILE);
         let writer = verified_connection(&path, seed, window)?;
         // Bind these BigInts once per window. The reader needs only the

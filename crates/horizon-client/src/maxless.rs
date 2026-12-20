@@ -44,9 +44,76 @@ pub fn covers(y: f64) -> bool {
     (f64::from(SHAPE.min_y)..f64::from(SHAPE.max_y())).contains(&y)
 }
 
-/// Decoder budget for an untrusted origin packet or save tag, not a dense extent.
+/// Decimal decoder budget. A carry out of the text range moves to signed bytes.
 pub const MAX_WIRE_DIGITS: usize = horizon_protocol::packets::custom_payload::MAXLESS_WIRE_DIGITS;
 const INPUT_DIGITS: usize = MAX_WIRE_DIGITS / 2;
+pub use horizon_protocol::packets::custom_payload::MAXLESS_SIGNED_BYTES as ADDRESS_BYTES;
+
+/// Keep common addresses in the existing human-readable format. At the text
+/// boundary, switch to the same minimal signed bytes used by slab keys. The
+/// comparison need not format a very large number on each movement update.
+pub(crate) fn binary_address(y: &BigInt) -> bool {
+    use std::sync::LazyLock;
+    static TEXT_END: LazyLock<BigInt> =
+        LazyLock::new(|| BigInt::from(10u8).pow(MAX_WIRE_DIGITS as u32));
+    y.bits() > MAX_WIRE_DIGITS as u64 * 3 && y.magnitude() >= TEXT_END.magnitude()
+}
+
+pub fn encode_y(y: &BigInt) -> Tag {
+    if binary_address(y) {
+        Tag::ByteArray(y.to_signed_bytes_be())
+    } else {
+        string(&y.to_string())
+    }
+}
+
+fn read_binary(bytes: &[u8]) -> Result<BigInt> {
+    if bytes.is_empty() || bytes.len() > ADDRESS_BYTES {
+        return Err("Invalid Maxless address length".into());
+    }
+    let y = BigInt::from_signed_bytes_be(bytes);
+    if !binary_address(&y) || y.to_signed_bytes_be() != bytes {
+        return Err("Noncanonical Maxless address".into());
+    }
+    Ok(y)
+}
+
+pub fn decode_y(tag: &Tag) -> Result<BigInt> {
+    match tag {
+        Tag::ByteArray(bytes) => read_binary(bytes),
+        Tag::String(s) => read_block_y(&s.to_string_lossy()),
+        _ => Err("Missing Maxless address".into()),
+    }
+}
+
+/// Every address an active frame can commit must fit the save and both
+/// negotiated channels. Reject exhausted transport capacity before changing
+/// any writer, never after recording a position the decoder cannot restore.
+pub fn check_frame(origin: &BigInt) -> Result<()> {
+    if origin.bits() >= (ADDRESS_BYTES * 8 - 1) as u64
+        && [SHAPE.min_y, SHAPE.max_y() - 1]
+            .iter()
+            .any(|&y| (origin + y).to_signed_bytes_be().len() > ADDRESS_BYTES)
+    {
+        return Err("Maxless position exceeds the signed address payload budget".into());
+    }
+    if origin % STRIDE != BigInt::ZERO {
+        return Err("Misaligned Maxless origin".into());
+    }
+    Ok(())
+}
+
+pub fn decode_origin(tag: &Tag) -> Result<BigInt> {
+    let y = decode_y(tag)?;
+    check_frame(&y)?;
+    Ok(y)
+}
+
+pub(crate) fn read_binary_origin(bytes: &[u8]) -> Result<BigInt> {
+    let y = read_binary(bytes)?;
+    check_frame(&y)?;
+    Ok(y)
+}
 
 /// The generator recipe is immutable once any section has been generated.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -121,8 +188,8 @@ impl Window {
         Tag::compound([
             ("Generator", Tag::Int(GENERATOR_VERSION)),
             ("WorldId", Tag::ByteArray(self.world_id.to_vec())),
-            ("Origin", string(&self.origin.to_string())),
-            ("SpawnOrigin", string(&self.spawn_origin.to_string())),
+            ("Origin", encode_y(&self.origin)),
+            ("SpawnOrigin", encode_y(&self.spawn_origin)),
             ("Floor", option(&self.settings.floor)),
             ("Ceiling", option(&self.settings.ceiling)),
             ("Spacing", Tag::Int(self.settings.spacing as i32)),
@@ -161,8 +228,11 @@ impl Window {
                 .try_into()
                 .map_err(|_| "Invalid Maxless world ID")?,
             settings,
-            origin: read_origin(&field("Origin")?)?,
-            spawn_origin: read_origin(&field("SpawnOrigin")?)?,
+            origin: decode_origin(tag.get("Origin").ok_or("Missing Maxless origin")?)?,
+            spawn_origin: decode_origin(
+                tag.get("SpawnOrigin")
+                    .ok_or("Missing Maxless spawn origin")?,
+            )?,
         })
     }
 
@@ -190,6 +260,7 @@ impl Window {
             return Ok((self.origin.clone(), v));
         }
         let origin: BigInt = ((y - 64i32) >> 7usize) << 7usize;
+        check_frame(&origin)?;
         let local = (y - &origin).to_i32().expect("destination within one slab");
         Ok((origin, local))
     }
@@ -301,9 +372,7 @@ pub(crate) fn read_block_y(s: &str) -> Result<BigInt> {
 
 pub fn read_origin(s: &str) -> Result<BigInt> {
     let origin = read_block_y(s)?;
-    if (&origin % STRIDE) != BigInt::default() {
-        return Err("Misaligned Maxless origin".into());
-    }
+    check_frame(&origin)?;
     Ok(origin)
 }
 
