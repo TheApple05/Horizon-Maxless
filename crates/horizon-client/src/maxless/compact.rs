@@ -3,6 +3,7 @@
 //! the authoritative prefix dictionary can turn a stored address into a jump.
 use super::{BigInt, returns};
 use sha2::{Digest, Sha256};
+use std::sync::OnceLock;
 
 /// Before storage v7 no durable address was longer than this.
 pub const INLINE_BYTES: usize = 4090;
@@ -121,6 +122,73 @@ impl Prefix {
             },
             tail,
         ))
+    }
+}
+
+/// The canonical high bytes change at most once across the signed 16-bit
+/// projection range. Keep both digests with the active origin rather than
+/// encoding and hashing its full address for each tracked item.
+pub struct FramePrefixes {
+    first_low: u16,
+    first: Option<[u8; 32]>,
+    second: Option<[u8; 32]>,
+}
+
+impl FramePrefixes {
+    fn new(origin: &BigInt, low: u16) -> Self {
+        let first_low = low.wrapping_add(1 << 15);
+        let first = Prefix::for_block(&(origin + i32::from(i16::MIN))).map(|prefix| prefix.digest);
+        let second = if first_low == 0 {
+            None
+        } else {
+            Prefix::for_block(&(origin + i32::from(i16::MAX))).map(|prefix| prefix.digest)
+        };
+        Self {
+            first_low,
+            first,
+            second,
+        }
+    }
+}
+
+/// Borrows a frame and, when provided, a cache owned by that exact frame.
+#[derive(Clone, Copy)]
+pub struct Projection<'a> {
+    origin: &'a BigInt,
+    prefixes: Option<&'a OnceLock<FramePrefixes>>,
+}
+
+impl<'a> Projection<'a> {
+    pub fn cached(origin: &'a BigInt, prefixes: &'a OnceLock<FramePrefixes>) -> Self {
+        Self {
+            origin,
+            prefixes: Some(prefixes),
+        }
+    }
+
+    pub fn uncached(origin: &'a BigInt) -> Self {
+        Self {
+            origin,
+            prefixes: None,
+        }
+    }
+
+    pub fn origin(self) -> &'a BigInt {
+        self.origin
+    }
+
+    pub fn project(self, prefix: Prefix) -> Option<i32> {
+        let Some(cache) = self.prefixes else {
+            return prefix.project(self.origin);
+        };
+        let low = low16(self.origin);
+        let keys = cache.get_or_init(|| FramePrefixes::new(self.origin, low));
+        let digest = if prefix.low >= keys.first_low {
+            keys.first
+        } else {
+            keys.second
+        };
+        (digest == Some(prefix.digest)).then_some(i32::from(prefix.low.wrapping_sub(low) as i16))
     }
 }
 
@@ -371,6 +439,30 @@ mod tests {
         let b = &a - 128;
         assert!(super::log_y(&a).len() < 40);
         assert_ne!(super::log_y(&a), super::log_y(&b));
+    }
+
+    #[test]
+    fn maxless_cached_projection_checks_exact_signed_prefixes() {
+        let wide = BigInt::from(1u8) << (crate::maxless::ADDRESS_BYTES * 8 - 2);
+        // Just above the signed-byte width threshold, one side of a frame
+        // can still hold inline addresses.
+        let threshold = BigInt::from(1u8) << (INLINE_BYTES * 8 - 1);
+        for base in [wide.clone(), -wide, threshold.clone(), -threshold] {
+            for origin_offset in [0i32, 32768] {
+                let origin = &base + origin_offset;
+                let cache = OnceLock::new();
+                let frame = Projection::cached(&origin, &cache);
+                for dy in [i16::MIN as i32, -1, 0, 1, i16::MAX as i32] {
+                    let absolute = &origin + dy;
+                    if let Some(prefix) = Prefix::for_block(&absolute) {
+                        assert_eq!(frame.project(prefix), Some(dy));
+                    }
+                    if let Some(distant) = Prefix::for_block(&(&absolute + 65536i32)) {
+                        assert_eq!(frame.project(distant), None);
+                    }
+                }
+            }
+        }
     }
 
     #[test]

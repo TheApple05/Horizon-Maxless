@@ -1626,7 +1626,12 @@ impl Game<'_> {
             &self.world,
             self.res.facts(),
             self.dim.id(),
-            super::inventory_tick::lodestone::origin(self.dim, &self.level, &self.levels),
+            super::inventory_tick::lodestone::frame(
+                self.dim,
+                &self.level,
+                &self.levels,
+                &self.save,
+            ),
             &mut a.equipment,
         );
         let (water_height, lava_height) =

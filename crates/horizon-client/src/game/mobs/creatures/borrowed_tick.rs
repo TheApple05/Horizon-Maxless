@@ -458,10 +458,11 @@ impl Game<'_> {
                                 &self.world,
                                 self.res.facts(),
                                 level_id,
-                                super::super::inventory_tick::lodestone::origin(
+                                super::super::inventory_tick::lodestone::frame(
                                     self.dim,
                                     &self.level,
                                     &self.levels,
+                                    &self.save,
                                 ),
                                 &mut m.extra.equipment,
                             );
@@ -695,10 +696,11 @@ impl Game<'_> {
                             &self.world,
                             self.res.facts(),
                             level_id,
-                            super::super::inventory_tick::lodestone::origin(
+                            super::super::inventory_tick::lodestone::frame(
                                 self.dim,
                                 &self.level,
                                 &self.levels,
+                                &self.save,
                             ),
                             &mut m.extra.equipment,
                         );

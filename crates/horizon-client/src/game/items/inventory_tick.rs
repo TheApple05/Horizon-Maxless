@@ -2,7 +2,7 @@
 //! `EntityEquipment.tick` (`LivingEntity.aiStep`) and a player's `Inventory.tick`.
 //! In 26.3 only `CompassItem` and `MapItem` override it, and `MapItem.update`
 //! draws for players only (`game/blocks/maps`), so the compass is the rule here.
-use horizon_client::maxless::BigInt;
+use horizon_client::maxless::compact::Projection;
 use horizon_client::{blocks::BlockFacts, items::ItemStack, world::World};
 use horizon_core::nbt::Tag;
 use horizon_items::equipment::Equipment;
@@ -19,11 +19,11 @@ pub(super) fn compass_inventory_tick(
     world: &World,
     facts: &BlockFacts,
     dim: &str,
-    origin: Option<&BigInt>,
+    frame: Option<Projection<'_>>,
     stack: &mut ItemStack,
 ) {
     if stack.item.as_ref() == "minecraft:compass"
-        && lodestone_target_gone(world, facts, dim, origin, stack)
+        && lodestone_target_gone(world, facts, dim, frame, stack)
     {
         stack.data_mut().set_other(
             "minecraft:lodestone_tracker",
@@ -39,12 +39,12 @@ pub(super) fn equipment_inventory_tick(
     world: &World,
     facts: &BlockFacts,
     dim: &str,
-    origin: Option<&BigInt>,
+    frame: Option<Projection<'_>>,
     equipment: &mut Equipment,
 ) {
     for slot in 0..horizon_items::equipment::SLOT_NAMES.len() {
         if let Some(stack) = &mut equipment[slot] {
-            compass_inventory_tick(world, facts, dim, origin, stack);
+            compass_inventory_tick(world, facts, dim, frame, stack);
         }
     }
 }
@@ -55,7 +55,7 @@ fn lodestone_target_gone(
     world: &World,
     facts: &BlockFacts,
     dim: &str,
-    origin: Option<&BigInt>,
+    frame: Option<Projection<'_>>,
     stack: &ItemStack,
 ) -> bool {
     let Some(tracker) = stack
@@ -77,7 +77,7 @@ fn lodestone_target_gone(
     }) else {
         return false;
     };
-    let dimension = if origin.is_some() {
+    let dimension = if frame.is_some() {
         "minecraft:overworld"
     } else {
         dim
@@ -87,10 +87,10 @@ fn lodestone_target_gone(
     {
         return false;
     }
-    let y = if let Some(origin) = origin {
+    let y = if let Some(frame) = frame {
         // An old tracker has no record of the window it was bound in. A player
         // can rebind it at the lodestone; a different window cannot erase it.
-        let Some(y) = lodestone::local_y(stack, [x, y, z], origin) else {
+        let Some(y) = lodestone::local_y(stack, [x, y, z], frame) else {
             return false;
         };
         if !world.shape.contains_y(y) {

@@ -1650,10 +1650,15 @@ impl Game<'_> {
     /// lodestone is gone loses its target (`inventory_tick`).
     pub(super) fn tick_lodestone_compasses(&mut self) {
         let (world, facts, dim) = (&self.world, self.res.facts(), self.dim.id());
-        let origin = super::inventory_tick::lodestone::origin(self.dim, &self.level, &self.levels);
+        let frame = super::inventory_tick::lodestone::frame(
+            self.dim,
+            &self.level,
+            &self.levels,
+            &self.save,
+        );
         let stacks = self.inventory.iter_mut().chain([&mut self.offhand]);
         for stack in stacks.chain(self.armor.iter_mut()).flatten() {
-            super::inventory_tick::compass_inventory_tick(world, facts, dim, origin, stack);
+            super::inventory_tick::compass_inventory_tick(world, facts, dim, frame, stack);
         }
     }
     fn give_or_drop_stack(&mut self, stack: ItemStack) {

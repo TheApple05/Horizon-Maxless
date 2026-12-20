@@ -88,8 +88,12 @@ impl ItemEnv for Env<'_, '_> {
         custom_data: Option<&Value>,
     ) -> Option<GlobalPos> {
         let game = self.game;
-        let origin = game.lodestone_y_origin();
-        super::inventory_tick::lodestone::render_target(target, custom_data, origin, game.dim.id())
+        let frame = if game.remote.is_some() {
+            game.remote_compass_frame()
+        } else {
+            super::inventory_tick::lodestone::frame(game.dim, &game.level, &game.levels, &game.save)
+        };
+        super::inventory_tick::lodestone::render_target(target, custom_data, frame, game.dim.id())
     }
 
     fn item_model_property(&self, property: &str, stack: &StackView) -> bool {
