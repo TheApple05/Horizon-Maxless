@@ -26,7 +26,7 @@ A literal self-teleport in a Maxless Overworld also accepts a power of two as Y.
 
 Use `#2^N` or `#-2^N` and optionally add or subtract an offset. N is a whole number from 0 through 8,388,606. Offsets have a whole part from 0 through 65,535 and up to twelve digits after a decimal point. Write each integer without leading zeroes. Use absolute X and Z and the literal form `/tp @s X Y Z` with an optional pair of angles. The Overworld return wrapper shown below is also accepted. Other targets and arbitrary expressions are excluded.
 
-This syntax is independent of the world’s saved return references. The server verifies the complete command, checks permission and applies any creator-selected bounds. Completion checks the short token without expanding it. A single shift constructs the exact integer when the command runs. At the largest exponent it takes one MiB. Gigantic jumps can be slow and add a new interval to the world database. Back up a world before extreme experiments.
+This syntax is independent of the world’s saved return references. A successful jump repeats your signed expression in green. Click it to copy the same destination height. The server verifies the complete command, checks permission and applies any creator-selected bounds. Completion checks the short token without expanding it. A single shift constructs the exact integer when the command runs. At the largest exponent it takes one MiB. Gigantic jumps can be slow and add a new interval to the world database. Back up a world before extreme experiments.
 
 For a quick test with commands enabled, enter `/gamemode spectator`, then `/tp @s 0.5 -9223372036854775808.25 0.5` or `/tp @s 0.5 18446744073709551616.125 0.5`. An arbitrary destination may contain rock or open air. Find solid ground before returning to Survival. To see distant terrain in singleplayer, raise **LOD Distance** in Video Settings. Try 32 chunks. This is optional and can take several seconds to fill.
 
@@ -69,6 +69,12 @@ generator-settings={"spacing":512}
 generate-structures=true
 ```
 
+The client executable also runs as a dedicated server. Give the server a separate game directory with compatible resources. Replace the example paths before launching it. For a private same-machine test set `server-ip=127.0.0.1` in the file. The owner must read and accept the [Minecraft EULA](https://www.minecraft.net/en-us/eula) before operating a server.
+
+```powershell
+& '.\horizon-client.exe' --resources 'D:\Game\resources\26.3' --game-dir 'D:\Game\TestServer' --dedicated --nogui
+```
+
 When using the separate Horizon supervisor, put the equivalent values in the existing `[world]` section of `server.toml`. That supervisor regenerates `server.properties` when it starts.
 
 ```toml
@@ -96,6 +102,8 @@ SQLite's [write-ahead log](https://www.sqlite.org/wal.html) and transactions pro
 
 A lodestone compass bound in a Maxless Overworld records its block address on the item. Large anchors use an interval reference to keep the item small. The compass can pass to another player or be stored in a barrel. The game only checks for a missing stone once the owning area is loaded. Rebind compasses from early development builds that stored only a local position by using them on their lodestones again.
 
+Map banner and frame records have an optional `horizon_maxless_y` field. This keeps a marker attached to its physical height when another block uses the same local position. A map is still a two-dimensional view, so two marks can appear on top of each other. Use the banner again at its actual location to toggle the marker. An older banner record with no altitude can be removed explicitly. Scanning another frame alone cannot prove that banner has disappeared.
+
 A sleeping ender pearl has its own position, which may be far from its owner. When an anchor would require more than 4,090 signed bytes, the player file can instead hold a [world ID, interval reference and block offset](../crates/horizon-client/src/game/network/lan_ender_pearls/references.rs) with the fraction in the pearl's local position. A window touches at most two intervals. The game checks a matching interval against the current world once per batch of pearls. A missing, foreign or damaged reference stays dormant. The earlier decimal and binary pearl records can still be read.
 
 ### Movement across a boundary
@@ -103,6 +111,16 @@ A sleeping ender pearl has its own position, which may be far from its owner. Wh
 A one-step vertical move shares 512 of 640 blocks of height with the old view. The client can transfer confirmed sections and their render buffers in that overlap, discard stale jobs and continue moving while the server supplies fresh chunks. It clears unconfirmed data on a correction. Before waiting on disk the server tells the client to hold motion in the old view. A timeout prevents a lost update from freezing input indefinitely. For ordinary flight a small history of sent positions lets the client recognize a server position sampled before a slow save. The client still acknowledges the actual authoritative teleport. The server then validates subsequent movement. Explicit jumps, missing matches and large discrepancies use the new server position. For mounted crossings, a short grace period allows the replacement entity and seat to arrive.
 
 The server checks outward from the players for up to 841 columns in a 14-chunk radius. That covers the 12-chunk view and two streaming rings for a solo player. All players in the primary frame share one 64 MiB allowance for retained section data. This keeps existing section references alive until a worker consumes them or the frame is dropped. Complex or heavily edited columns can exhaust the allowance before reaching the outside ring. It reuses the overlap only after the outgoing writer saves. Saved edits take priority over the generated base, including air. The server can still pause on a busy disk. A larger view, slow storage or many active players can make that pause visible.
+
+### Updates when a section returns
+
+A water elevator may be taller than every loaded column. Maxless checks the faces between sections when they join the simulation. If a source and a water block disagree about the current, the server queues a normal block tick for the upper one. Existing scheduled delays take precedence. This also lets a reversed or removed source propagate upward. A missing support below the floor of the active window cannot drain the working part of a tube. A gap that never enters simulation can still interrupt a current.
+
+There are 39 joins in a 40-section column, with 256 pairs of cells per join. A pair can produce at most one new tick on registration. The server skips faces where the palettes exclude both the source and the current. Every frame boundary lies on a section face. This checks all former boundaries now inside the active volume and leaves the two outer faces alone.
+
+[Freezing the game clock](https://www.minecraft.net/en-us/article/minecraft-java-edition-1-20-3) permits players and their mounts to travel. Pending piston and other block events remain in the [logical Overworld queue](../crates/horizon-client/src/maxless/storage/events.rs) when a writer closes. They use the same physical keys and slots as terrain, keep insertion order and rejoin the block-event phase before newer events. The block must still match and the local area must be ready. This queue lasts for the session. Restarting the server loses unprocessed block events as in ordinary Horizon. Scheduled block and fluid ticks and the moving-piston block entities have separate save records.
+
+The [position translator](../crates/horizon-client/src/maxless/storage/slabs.rs) includes pending vibrations, sculk spread positions and flower targets of bees in active hives. It changes coordinates only where the record type defines a world-space location. Timings, velocity, attachments to other dimensions and unrelated item data retain their meanings.
 
 ### Looking above and below the simulation
 
@@ -114,6 +132,8 @@ The planner covers the open ball of radius min(LOD Distance, 64) × 16 around th
 
 For a continuous, confirmed solo shift the renderer can keep a single old view while replacement tiles arrive. The old camera is the new local camera plus the exact origin change. That adjustment also applies to the light and transparent surfaces. New and retained geometry keep separate occlusion slots. The view switches when both groups have been sampled, uploads have finished and the normal 600 ms fade has had time to complete. A six-second deadline, motion more than one horizontal chunk away from the original camera chunk, or an accumulated vertical shift over 256 blocks retires the old view. Another shift cannot extend its deadline. Views over 8,192 tiles or 128 MiB of resident vertex data cannot be retained. This allowance includes stand-ins but excludes arena slack, indices and the new scene. Jumps, speculative edits at transfer, split view, sharing, recording a render capture and world changes require fresh views.
 
+For a continuous solo shift, one [cleanup thread](../crates/horizon-client-render/src/lod/retirement.rs) can retire a previous terrain reader. The renderer first signals both queues to stop. The previous view can remain visible until the old reader finishes and the next one starts. World exit and resets wait for the cleanup to finish. An explicit jump or shutdown can still stall.
+
 [Geometry clipmaps](https://hhoppe.com/proj/geomclipmap/) and the [GPU Gems implementation](https://developer.nvidia.com/gpugems/gpugems2/part-i-geometric-complexity/chapter-2-terrain-rendering-using-gpu-based-geometry) reuse view-centered regular grids. A single elevation per horizontal sample cannot represent stacked islands and overhangs. Here each sample can hold several solid or liquid intervals. [Transvoxel](https://transvoxel.org/) addresses joins between smooth isosurfaces at different resolutions. Horizon already meshes discrete block faces, so Maxless uses its material and lighting pipeline. [Voxel Tools](https://voxel-tools.readthedocs.io/en/latest/api/VoxelLodTerrain/) separates distant and detailed terrain. [Cesium’s tile selection](https://cesium.com/learn/cesium-native/ref-doc/selection-algorithm-details.html) describes keeping renderable tiles while children load. Both suggested preserving the previous scene until a replacement is ready.
 
 ## Players at different heights
@@ -123,6 +143,8 @@ The server chooses windows from absolute positions. The local player record and 
 A block belongs to forty possible windows. Sort players by absolute Y. Two consecutive players must either use the same origin or use increasing origins at least 640 apart. These constraints suffice because the windows are ordered. The first pass maximizes the minimum margin up to 224, preserving the solo movement thresholds. The second pass restricts choices to that minimum, then minimizes squared shortfalls below 64, the number of windows, the number outside the preferred band, changes from preferred origins and distance from center. The remaining costs are additive.
 
 For a player let T be the largest aligned origin that contains their block. Candidate k is T − 16k. For consecutive players let the increase in T be 16g. A predecessor j and current candidate k are compatible exactly when g + j − k is zero or at least forty. The first case has at most one predecessor. The second is a suffix of the previous choices, so storing one suffix minimum for each choice yields linear work per row. The two passes cost O(n × k) operations after sorting n players with k choices each. Big integer operations also depend on address width. The [independent complete-cover tests](../crates/horizon-client/src/maxless/placement.rs) compare this recurrence with a direct search on six-player fixtures.
+
+For ordinary movement the same first pass can certify a stationary layout without rebuilding every global position. It uses sorted origins, a local height and the exact gap between consecutive occupied writers. A gap of 3 × 640 or more keeps all candidates apart even after accounting for both local offsets. For small gaps the low 16 bits supply a possible difference. The [test](../crates/horizon-client/src/maxless/placement.rs) verifies the whole carry and all remaining high words before using a small result. It falls back to normal assignment whenever a pending trip, an unplaced guest or an insufficient margin needs consideration.
 
 ### The best guaranteed clearance for this layout
 
@@ -153,6 +175,8 @@ This is a bound for a particular aligned layout with one writer per section. Phy
 
 A secondary window uses a temporary internal server level name. The allocator reuses small slot numbers and never interns a decimal altitude. Public player data and the client still use the Overworld name. Every departing writer drains before an incoming reader can overlap its sections. Raid records use their center's owning section. Window-specific tickets live below the save's `maxless/windows` directory.
 
+The Overworld has a single sleep vote even when several writers are busy. Each player wakes next to their own bed when that location becomes available. Spectators are excluded. Nether portals use the entrance height to distinguish stacked gates. A shared vehicle uses a common return destination for its riders. When a respawn retires the old level, its final writes precede the player checkpoint for the new body and inventory.
+
 ## Alternatives and evidence
 
 | Approach | What it does well | Constraint in Horizon |
@@ -166,6 +190,12 @@ A secondary window uses a temporary internal server level name. The allocator re
 [Cubic Chunks' generator contract](https://raw.githubusercontent.com/OpenCubicChunks/CubicChunks/MC_1.12/CubicChunksAPI/src/main/java/io/github/opencubicchunks/cubicchunks/api/worldgen/ICubeGenerator.java) and [RegionLib's signed addressing](https://raw.githubusercontent.com/OpenCubicChunks/RegionLib/master/src/main/java/cubicchunks/regionlib/impl/EntryLocation3D.java) informed the storage split. [Voxel Tools' feature boundary discussion](https://voxel-tools.readthedocs.io/en/latest/procedural_generation/#handling-block-boundaries-with-voxel-structures) explains why a tree or structure needs a bounded source neighborhood, including anchors outside the volume being filled. Maxless derives its lattice seeds from all signed coordinate limbs, evaluates only local noise fractions, and clips features into each requested volume. The generator has no dependency on the order neighboring frames were visited. The 64-bit terrain hash can collide, so arbitrary coordinate precision does not imply globally unique content.
 
 [Laine and Karras](https://pubmed.ncbi.nlm.nih.gov/21041879/) analyze sparse voxel traversal. [GPU Gems 3](https://developer.nvidia.com/gpugems/gpugems3/part-i-geometry/chapter-1-generating-complex-procedural-terrains-using-gpu) describes density-based terrain blocks and their construction. Both are relevant to acceleration. Neither supplies a drop-in mutable simulation and packet format for the existing game. The table is an engineering comparison. Only implementations with recorded timings should be read as measured results.
+
+### Reusing work across lattice rows
+
+Horizon fixes the terrain recipe in the world save. To accelerate setup while preserving it, the [sampler](../crates/horizon-client/src/maxless/terrain/noise.rs) folds the sign and every magnitude word in the same order as the scalar version. Neighboring rows have consecutive magnitudes until zero or a carry. For a large coordinate, at most one carry or borrow occurs in these short batches. Split there, seed each row from its own low word, then read each shared higher word once for all of those rows. Small coordinates use the scalar path. Power-of-two grids use an arithmetic shift and an unsigned low-bit mask. Other spacings use [floor division with remainder](https://docs.rs/num-integer/latest/num_integer/trait.Integer.html#method.div_mod_floor).
+
+For a fixed word length and sign, changing any single free word changes the folded seed if the other words stay fixed. XOR by a constant, XOR with a right shift of the same word and multiplication by an odd integer are all permutations on 64-bit words. Each later step therefore preserves the difference. An exact scalar evaluator with no prior summary must inspect every free word in the worst case. This gives a linear lower bound on input reads for that hash. Batching can share the reads, but each row still advances its own chain. Changing several words can yield a collision.
 
 ## Daylight
 
@@ -282,6 +312,10 @@ Use a new output directory for each additional scenario. For the optional damage
 | Singleplayer | `--mode capacity` | Fly at least 2,048 blocks through each former 4,090-byte endpoint. Inspect a 4,091-byte saved origin, restart, recover a marker and fly back across the old boundary |
 | Singleplayer | `--mode pillars` | Hold jump and use to build a sixteen-block pillar in Survival near each of ±2²⁰⁷, then verify every block after reloading |
 | [Interaction scenarios](../tools/maxless_interactions.py) | `--mode waterfall` or `--mode frame` | Falling water at a loaded edge or an item frame just below an unloaded support, then restart and return |
+| Singleplayer | `--mode currents` | Two 873-block water columns, Survival ascent and descent, reversing and removing the sources, and two restarts |
+| Singleplayer | `--mode circuits` | Frozen pistons, a delayed repeater, the same local position at an unrelated height, a step mid-movement and a restart |
+| Singleplayer | `--mode map` or `--mode nested` | Real banner marking and removal, or stored sculk, vibration and bee positions across two shifts and a restart |
+| Singleplayer | `--mode revive-keep` or `--mode revive-drop` | Interrupt only the test process after a respawn and check the surviving inventory or dropped items |
 | Singleplayer | `--mode eyes` or `--mode progression` | Survival throws from three altitudes or collecting lava, making obsidian, inserting twelve Eyes into a generated ring and entering the End after reopening |
 | Singleplayer | `--mode biomes` or `--mode return-command` | Absolute biome coordinates, waypoints or exact fractional returns from both other dimensions |
 | Singleplayer | `--mode crosshair` | Complete both corners of a fill with Tab on an actual block. Includes ±2³⁸⁰, 2³³⁰⁰⁸ and an ordinary coordinate |
@@ -306,6 +340,8 @@ Use a new output directory for each additional scenario. For the optional damage
 | [Multiplayer](../tools/maxless_lan_e2e.py) | `--scenario tower` or `--scenario stability` | Four writers, a shared inventory, split and rejoin |
 | Multiplayer | `--scenario gravity` | Five players on a tight layout, a real Survival floor, restart and shared edit |
 | Multiplayer | `--scenario lighting`, `portals` or `redirects` | Live overhead edits, dimension travel or command ownership |
+| Multiplayer | `--scenario sleep` | Sleep percentages with a player in a different interval, a bed changing frames and wake-up positions |
+| Multiplayer | `--scenario portal-stack`, `portal-boat` or `portal-empty` | Stacked portal choices, a shared vehicle and a newly created exit |
 | Multiplayer | `--scenario power-anchors` | Opposite one MiB origins, local tracking and death-marker isolation over loopback with a full restart |
 | Multiplayer | `--scenario wide-anchors` or `--scenario far-terrain` | Separate huge signed positions, death and recovery, or the owner-specific far view |
 | [Dedicated](../tools/maxless_server_e2e.py) | `--address-digits 4096` | Loopback permission checks, natural decimal carry and full process restart |

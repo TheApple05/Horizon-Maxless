@@ -1,4 +1,5 @@
 horizon-client game::boats::below_world::tests::maxless_vehicle_motion_resumes_after_the_window_moves lib daily resources
+horizon-client game::first_tick_registration_tests::maxless_bubble_currents_rejoin_without_polling_or_replacing_a_pending_tick lib daily resources
 horizon-client game::first_tick_registration_tests::maxless_water_and_lava_resume_at_both_edges_after_a_window_save lib daily resources
 horizon-client game::frames::lodestone_compass_tests::maxless_rolling_window_checks_only_the_bound_lodestone lib daily resources
 horizon-client game::item_void_tests::maxless_drops_pause_at_both_faces_survive_restart_and_land_once lib daily resources
