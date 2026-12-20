@@ -1165,6 +1165,8 @@ struct Game<'a> {
     /// `world_biomes` as the biome files made it, before `native_biome_colors`.
     world_biomes_base: Option<Arc<Biomes>>,
     streaming: Streaming,
+    // Dropped before the save and the integrated server, even on an early exit.
+    lod_retirement: horizon_client::lod::Retirement,
     lod: Option<horizon_client::lod::Lod>,
     lod_source_attempted: bool,
     lod_view: Option<std::sync::Arc<maxless_game::ViewRequest>>,
@@ -11753,6 +11755,7 @@ impl<'a> Game<'a> {
             panorama_rotation: Default::default(),
             world,
             streaming,
+            lod_retirement: Default::default(),
             lod: None,
             lod_source_attempted: false,
             lod_view: None,

@@ -5,6 +5,10 @@ impl Game<'_> {
     /// leaving a world, and on quitting the game from one. Once per
     /// connection, whichever way out runs first.
     pub(in crate::game) fn client_logging_out(&mut self) {
+        // Drop any pending single-player view and join its retiring
+        // readers before the integrated server releases the save.
+        self.lod_view = None;
+        self.lod_retirement.finish();
         let Some(remote) = self.remote.as_mut().filter(|r| !r.logged_out) else {
             return;
         };

@@ -15,6 +15,8 @@ mod mesh;
 #[cfg(test)]
 pub(crate) use mesh::{far_look, far_top_vertex};
 pub mod packed;
+mod retirement;
+pub use retirement::Retirement;
 mod samples;
 mod vertical;
 use horizon_world::registry::BlockStateId;
@@ -5398,8 +5400,11 @@ impl Snapshot {
         }
     }
 }
-impl Drop for Lod {
-    fn drop(&mut self) {
+impl Lod {
+    fn stop_workers(&mut self) {
+        if let Some(vertical) = &mut self.vertical {
+            vertical.stop();
+        }
         // Under each pool's own lock: a worker between its stop check and its
         // wait must not miss the wake, or join() hangs.
         let jobs = self.shared.jobs.lock();
@@ -5409,6 +5414,11 @@ impl Drop for Lod {
         drop(jobs);
         self.shared.wake.notify_all();
         self.shared.mesh_wake.notify_all();
+    }
+}
+impl Drop for Lod {
+    fn drop(&mut self) {
+        self.stop_workers();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }

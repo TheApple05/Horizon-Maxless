@@ -207,12 +207,16 @@ impl Worker {
             handle: Some(handle),
         })
     }
+
+    fn stop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        self.jobs.take();
+    }
 }
 
 impl Drop for Worker {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        self.jobs.take();
+        self.stop();
         if let Some(thread) = self.handle.take() {
             let _ = thread.join();
         }
@@ -248,6 +252,12 @@ pub(super) struct Vertical {
 }
 
 impl Vertical {
+    pub(super) fn stop(&mut self) {
+        if let Some(worker) = self.worker.as_mut() {
+            worker.stop();
+        }
+    }
+
     pub(super) fn new(
         shape: LevelShape,
         source: VerticalSource,

@@ -112,16 +112,28 @@ impl Game<'_> {
         self.reset_lod(None);
     }
 
+    fn waiting_for_lod(&self) -> bool {
+        self.lod_retirement.pending() || self.lod_view.is_some()
+    }
+
     pub(super) fn reset_lod(&mut self, shift: Option<(i32, (i32, i32))>) {
         let had_lod = self.lod.is_some();
-        let keep = shift.filter(|_| {
-            self.lod
+        let private = shift.filter(|_| {
+            self.integrated
                 .as_ref()
-                .is_some_and(|lod| lod.vertical_progress().is_some())
-                && self
-                    .integrated
-                    .as_ref()
-                    .is_some_and(|s| s.published().is_none() && !s.has_split_players())
+                .is_some_and(|s| s.published().is_none() && !s.has_split_players())
+        });
+        let keep = private.filter(|_| {
+            self.lod.as_ref().map_or_else(
+                || {
+                    self.waiting_for_lod()
+                        && self
+                            .renderer
+                            .as_ref()
+                            .is_some_and(|r| r.lod_handoff().is_some())
+                },
+                |lod| lod.vertical_progress().is_some(),
+            )
         });
         // The samplers waiting on the server stop first: dropping the far
         // terrain joins them.
@@ -129,7 +141,20 @@ impl Game<'_> {
             remote.session.cancel_far_terrain();
         }
         self.lod_view = None;
-        horizon_client::spans::time("lod_drop", || self.lod = None);
+        horizon_client::spans::time("lod_drop", || {
+            if keep.is_some()
+                && let Some(old) = self.lod.take()
+            {
+                self.lod_retirement.start(old);
+            } else {
+                // Rapid shifts reuse the same pending retirement. A reset,
+                // change of world or disabled view must drain it now.
+                if private.is_none() {
+                    self.lod_retirement.finish();
+                }
+                self.lod = None;
+            }
+        });
         self.lod_source_attempted = false;
         self.lod_observe.clear();
         self.far_beacons.clear();
@@ -168,7 +193,7 @@ impl Game<'_> {
         if !enabled {
             if self.lod.is_some()
                 || self.lod_source_attempted
-                || self.lod_view.is_some()
+                || self.waiting_for_lod()
                 || self
                     .renderer
                     .as_ref()
@@ -203,6 +228,11 @@ impl Game<'_> {
             self.clear_lod_for_world_entry();
         }
         if self.lod_source_attempted || self.export_server_calls_blocked() {
+            return;
+        }
+        // Keep only the latest frame. A rapid second shift does not
+        // allocate a sampler or a pending save for the skipped origin.
+        if !self.lod_retirement.ready() {
             return;
         }
         self.lod_source_attempted = true;
@@ -367,7 +397,7 @@ impl Game<'_> {
     /// while a new frame source is pending. A wrong-frame change is rejected
     /// by take_changed. The server itself never consumes these edits.
     fn apply_handoff_lod_edits(&mut self) {
-        if self.remote.is_some() && self.lod_view.is_none() {
+        if self.remote.is_some() && !self.waiting_for_lod() {
             let changed = horizon_client::lan::handoff::take_changed(self.remote_y_origin());
             if let Some(lod) = &mut self.lod {
                 for chunk in changed {
@@ -809,7 +839,8 @@ impl Game<'_> {
             .as_ref()
             .map(|p| [p.position.x, p.position.y, p.position.z])
             .and_then(|camera| self.lod_aim(camera));
-        let solo = (self.lod.is_some() || self.lod_view.is_some())
+        let waiting = self.waiting_for_lod();
+        let solo = (self.lod.is_some() || waiting)
             && self
                 .integrated
                 .as_ref()
@@ -982,7 +1013,7 @@ impl Game<'_> {
                 }
             } else if renderer.lod_handoff().is_some() {
                 if solo
-                    && self.lod_view.is_some()
+                    && waiting
                     && let Some(p) = &self.player
                 {
                     renderer.present_lods([p.position.x, p.position.y, p.position.z], false);
