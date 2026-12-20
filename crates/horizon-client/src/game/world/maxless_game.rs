@@ -829,6 +829,7 @@ impl Game<'_> {
         fresh.world.weather = self.world.weather;
         fresh.world.health_rules = self.world.health_rules;
         fresh.world.watched = std::mem::take(&mut self.world.watched);
+        self.remember_retiring_sky();
         self.swap_level(&mut fresh);
         // This replaces the data of an already-open dimension. There is no
         // LevelEvent.Load to bind the new lists. Retire the old producers

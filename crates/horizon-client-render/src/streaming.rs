@@ -1786,6 +1786,7 @@ mod queue_census;
 pub use queue_census::QueueCensus;
 mod forced_cover;
 mod forced_ring;
+mod frame_sky;
 pub mod immediate_mesh;
 mod mesh_job;
 mod regenerate;
@@ -2496,7 +2497,7 @@ impl Streaming {
         z: i32,
         proto: Proto,
         view: Option<Chunk>,
-        world: &World,
+        world: &mut World,
     ) {
         self.viewing.remove(&(x, z));
         if world.chunks.contains_key(&(x, z)) {
@@ -2505,6 +2506,9 @@ impl Streaming {
         }
         self.protos.insert((x, z), Some(proto));
         if let Some(view) = view {
+            if let Some(sky) = &mut world.chunks.frame_sky_changes {
+                sky.columns.insert((x, z));
+            }
             self.light_views.insert((x, z), Arc::new(view));
         }
     }
@@ -9036,6 +9040,46 @@ mod reload_tests {
             part_tables: Default::default(),
         });
         (scratch, Streaming::new(Arc::new(NoopGen), context, 1))
+    }
+
+    #[test]
+    fn new_upper_shadow_cancels_stale_solves_and_marks_top_padding_and_halo() {
+        use crate::chunk::sky_frame::SkyFrame;
+        let (_scratch, mut stream) = noop_streaming();
+        let mut world = World::new(horizon_world::registry::BlockStateId(0), 0);
+        let sky = |open| Arc::new(SkyFrame::new(Box::new([]), -64, [open; 256]));
+        let (bright, dark) = (sky(Some(0)), sky(None));
+        world.light_log = Some(Default::default());
+        for x in 0..3 {
+            let mut chunk = Chunk::empty(x, 0);
+            chunk.sky_frame = Some(bright.clone());
+            Arc::make_mut(chunk.sections.last_mut().unwrap()).light =
+                crate::chunk::Light::Uniform(0);
+            world.chunks.insert((x, 0), Arc::new(chunk));
+            stream.lighting.insert((x, 0), x as u64);
+            stream.light_snapshots.insert((x, 0), x as u64);
+        }
+        stream.replace_frame_sky(&mut world, (0, 0), &bright, dark.clone());
+        assert!(stream.lighting.contains_key(&(2, 0)));
+        for x in 0..2 {
+            assert!(!stream.lighting.contains_key(&(x, 0)));
+            assert!(!stream.light_snapshots.contains_key(&(x, 0)));
+            assert!(world.dirty_light.contains(&(x, 0)));
+        }
+        assert!(world.light_log.as_ref().unwrap()[&(0, 0)].contains(23));
+        assert!(world.modified.is_empty());
+        // A second result for the old read cannot undo the newer dark input.
+        stream.replace_frame_sky(&mut world, (0, 0), &bright, sky(Some(1)));
+        assert_eq!(world.chunks[&(0, 0)].light(0, 320, 0), 0);
+
+        let mut halo = Chunk::empty(-1, 0);
+        halo.sky_frame = Some(bright.clone());
+        stream.light_views.insert((-1, 0), Arc::new(halo));
+        world.dirty_light.clear();
+        stream.replace_frame_sky(&mut world, (-1, 0), &bright, dark);
+        assert_eq!(stream.frame_sky(&world, (-1, 0)).unwrap().above(0, 0), None);
+        assert!(world.dirty_light.contains(&(0, 0)));
+        assert!(!world.chunks.contains_key(&(-1, 0)));
     }
 
     #[test]

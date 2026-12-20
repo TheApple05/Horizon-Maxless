@@ -285,6 +285,29 @@ impl Store {
         })
     }
 
+    pub fn sky_probe_end(&self) -> i32 {
+        self.sky_end
+    }
+
+    /// Reproject just a receiver's daylight. Resident or queued sections of an
+    /// upper owner supersede complete saved sections, including excavated air.
+    pub fn project_sky(
+        &self,
+        key: (i32, i32),
+        registry: &BlockRegistry,
+        live: Vec<(i32, Arc<Section>)>,
+    ) -> Result<Arc<crate::chunk::sky_frame::SkyFrame>> {
+        self.guard(|| {
+            let (_, mut sections) = self.read("region", key, Projection::Sky(registry))?;
+            sections.extend(live);
+            let mut scratch = Chunk::empty(key.0, key.1);
+            (self.restore)(&mut scratch, [false; COUNT], sections)?;
+            scratch
+                .sky_frame
+                .ok_or_else(|| "missing Maxless daylight boundary".into())
+        })
+    }
+
     /// A pending SaveDir snapshot already holds the authoritative blocks.
     /// Only the daylight boundary must come from the surrounding world.
     pub fn attach_to_pending(&self, chunk: &mut Chunk, ctx: &BackendContext<'_>) -> Result<()> {
@@ -450,6 +473,10 @@ impl Store {
 }
 
 impl Backend for Store {
+    fn maxless_store(&self) -> Option<&Store> {
+        Some(self)
+    }
+
     fn procedural_base(&self) -> bool {
         true
     }

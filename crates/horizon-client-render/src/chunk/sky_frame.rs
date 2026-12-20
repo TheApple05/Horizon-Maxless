@@ -1,6 +1,6 @@
 //! Daylight entering a bounded slice of a larger world. The generator owns
 //! the absolute source planes; the light engine only sees local block Ys.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct SkyFrame {
     /// Inclusive top of each daylight band inside this frame, in ascending order.
     pub planes: Box<[i32]>,
@@ -11,7 +11,7 @@ pub struct SkyFrame {
     incoming: Incoming,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 enum Incoming {
     Uniform(Option<u32>),
     Columns(Box<[Option<u32>; 256]>),

@@ -126,6 +126,9 @@ macro_rules! entity_count_view {
 }
 pub(super) use entity_count_view;
 
+#[path = "levels/frame_sky.rs"]
+mod frame_sky;
+
 /// Server passes an unused extra level stays open before its save and close.
 /// A built-in level loses its chunks, not the level itself.
 const IDLE_TICKS: u32 = 300;
@@ -574,6 +577,7 @@ pub(super) struct Levels {
     pub(super) parked: HashMap<Dim, Parked>,
     /// Active secondary Overworld windows. Each owns three disjoint slabs.
     pub(super) maxless_windows: HashMap<Dim, horizon_client::maxless::Window>,
+    frame_sky: frame_sky::Projection,
     /// One final destination per connection. Concurrent commands and deaths
     /// share one assignment, so no player observes a temporary empty level.
     pub(super) maxless_trips: std::collections::BTreeMap<u32, super::maxless_game::Trip>,
@@ -705,6 +709,7 @@ impl Levels {
         for (dim, _) in self.maxless_windows.drain() {
             Dim::remove_extra(dim.id());
         }
+        self.frame_sky = Default::default();
         self.maxless_trips.clear();
         self.maxless_respawns.clear();
         self.maxless_portals.clear();
@@ -1854,6 +1859,7 @@ impl Game<'_> {
         self.apply_runtime_levels();
         if server && running == Some(true) && self.level.maxless.is_some() {
             self.tick_maxless()?;
+            self.tick_frame_sky()?;
         }
         let closed = {
             let _span = horizon_client::spans::guard("close_idle_levels");
@@ -2378,6 +2384,7 @@ impl Game<'_> {
         self.native_chunks_loaded();
         let chunks: Vec<_> = self.world.chunks.values().cloned().collect();
         self.native_chunks_unloaded(&chunks);
+        self.remember_retiring_sky();
         let census = self
             .collect_chunk_provenance(chunks.iter().map(|c| (c.x, c.z)))
             .map(|mut census| {
