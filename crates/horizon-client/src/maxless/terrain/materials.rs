@@ -70,6 +70,22 @@ impl Tree {
 }
 
 impl Materials {
+    /// Adjacent bands share the renderer's immutable registry. Keep one
+    /// resolved palette, replacing it if a subsequent world uses another.
+    pub(super) fn for_lod(registry: &'static BlockRegistry) -> crate::Result<Self> {
+        type Entry = Option<(&'static BlockRegistry, Materials)>;
+        static LAST: std::sync::Mutex<Entry> = std::sync::Mutex::new(None);
+        let mut last = LAST.lock().expect("Maxless material palette");
+        if let Some((previous, palette)) = &*last
+            && std::ptr::eq(*previous, registry)
+        {
+            return Ok(palette.clone());
+        }
+        let palette = Self::load(registry)?;
+        *last = Some((registry, palette.clone()));
+        Ok(palette)
+    }
+
     pub fn load(registry: &BlockRegistry) -> crate::Result<Self> {
         let mut states = [0; TOKEN_COUNT];
         let (blocks, leaves) = states[1..].split_at_mut(NAMES.len());

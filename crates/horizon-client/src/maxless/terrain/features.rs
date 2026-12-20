@@ -125,7 +125,7 @@ impl Terrain {
         // Even the highest ruin corner is within four blocks of the
         // slice. The cave halo includes both it and the lowest tree root.
         debug_assert!((super::caves::FIRST..=super::caves::LAST).contains(&land.top));
-        !self.caves.open_at_surface(x, z, land.top)
+        !self.caves().open_at_surface(x, z, land.top)
     }
 
     fn tree(&self, buf: &mut Buffer, x: i64, base: i32, z: i64, species: Tree, h: u64) {
@@ -265,7 +265,8 @@ impl Terrain {
     /// Hollow geodes can intersect existing cave passages. A narrow fracture
     /// opens the shell on one side; floor crystals always point upward.
     pub(super) fn geodes(&self, buf: &mut Buffer, low: i32, high: i32) {
-        for (i, &seed) in self.geode_seeds.iter().enumerate() {
+        let deposits = self.deposits();
+        for (i, &seed) in deposits.geode_seeds.iter().enumerate() {
             for gz in (buf.z - 8).div_euclid(64)..=(buf.z + 23).div_euclid(64) {
                 for gx in (buf.x - 8).div_euclid(64)..=(buf.x + 23).div_euclid(64) {
                     let h = at(seed, gx, gz);
@@ -274,7 +275,7 @@ impl Terrain {
                     }
                     let x = gx * 64 + ((h >> 6) & 63) as i64;
                     let z = gz * 64 + ((h >> 16) & 63) as i64;
-                    let y = self.geode_min + i as i32 * 64 + ((h >> 26) & 63) as i32;
+                    let y = deposits.geode_min + i as i32 * 64 + ((h >> 26) & 63) as i32;
                     let radius: i32 = 5 + ((h >> 36) % 4) as i32;
                     if !buf.near(x, z, i64::from(radius))
                         || y + radius + super::CAVE_GROWTH < low
@@ -338,7 +339,7 @@ impl Terrain {
     /// Each 16Â³ cell owns a short, slanted vein. Neighbor cells are queried
     /// when the vein crosses a face, edge or corner of the requested volume.
     pub(super) fn ores(&self, buf: &mut Buffer, cx: i32, cz: i32, low: i32, high: i32) {
-        for (section, seed) in self.section_seeds.iter().copied().enumerate() {
+        for (section, seed) in self.deposits().section_seeds.iter().copied().enumerate() {
             let y0 = SECTION_GRID + section as i32 * 16;
             if y0 + 19 < low || y0 - 3 > high {
                 continue;
