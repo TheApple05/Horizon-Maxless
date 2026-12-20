@@ -492,7 +492,12 @@ impl Game<'_> {
     pub(super) fn source_level(&self) -> Dim {
         match self.command_source.and_then(|s| s.level) {
             Some(level) => level,
-            None if self.source_entity().is_none() => Dim::Overworld,
+            None if self.source_entity().is_none() => {
+                self.command_source.map_or(Dim::Overworld, |s| {
+                    self.levels
+                        .entityless_command_level(s.dimension, s.block.is_some())
+                })
+            }
             None => self.dim,
         }
     }
@@ -1829,6 +1834,23 @@ mod execute_facing_tests;
 mod tests {
     use super::is_player_in_place;
     use horizon_client::lan::playerdata::ints_uuid;
+
+    #[test]
+    fn maxless_command_block_owns_its_position_but_console_stays_primary() {
+        use crate::game::{Dim, levels::Levels};
+        use horizon_client::maxless::Window;
+        let slot = Dim::Extra(mod_api::__private::dimension_key(
+            "maxless:frame/4000000003",
+        ));
+        let mut levels = Levels::default();
+        levels
+            .maxless_windows
+            .insert(slot, Window::new(Default::default()).unwrap());
+        assert_eq!(levels.entityless_command_level(slot, true), slot);
+        assert_eq!(levels.entityless_command_level(slot, false), Dim::Overworld);
+        levels.maxless_windows.clear();
+        assert_eq!(levels.entityless_command_level(slot, true), Dim::Overworld);
+    }
 
     #[test]
     fn maxless_public_overworld_resolves_to_each_callers_own_slot() {

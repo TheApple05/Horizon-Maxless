@@ -83,6 +83,16 @@ impl super::levels::Levels {
         }
         Some(named)
     }
+
+    /// A command block has no executing entity, but it still owns a
+    /// position in its slot. The console always starts in the primary level.
+    fn entityless_command_level(&self, source: Dim, command_block: bool) -> Dim {
+        if command_block && self.maxless_windows.contains_key(&source) {
+            source
+        } else {
+            Dim::Overworld
+        }
+    }
 }
 
 /// One execution of a guest's `/save-all`, deferred to the end of their turn:
