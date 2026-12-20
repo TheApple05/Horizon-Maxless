@@ -67,7 +67,11 @@ class Report:
             "seed": args.seed,
             "render_distance": args.distance,
             "transport": "127.0.0.1",
-            "players": TOWER if args.scenario == "tower" else NAMES,
+            "players": TOWER
+            if args.scenario == "tower"
+            else NAMES[:1]
+            if args.scenario == "visibility"
+            else NAMES,
             "result": "running",
             "stages": {},
             "observations": [],
@@ -149,7 +153,13 @@ class Client:
         self.game.mkdir(parents=True, exist_ok=True)
         if run == "first":
             (self.game / "options.txt").write_text(
-                "version:5023\nmaxFps:30\ntutorialStep:none\n", encoding="utf8"
+                "version:5023\nmaxFps:30\ntutorialStep:none\n"
+                + (
+                    'renderClouds:"false"\nsimulationDistance:5\n'
+                    if self.args.scenario == "visibility"
+                    else ""
+                ),
+                encoding="utf8",
             )
         self.env = isolated_environment(self.args.out / self.name / run)
         self.endpoint = endpoint
@@ -358,7 +368,7 @@ def launch(report, run, port=None, peer_index=1):
             cmd += ["--world", "MaxlessLAN", "--seed", str(args.seed), "--creative"]
             if run == "first":
                 cmd += ["--maxless"]
-                if args.scenario == "lighting":
+                if args.scenario in ("lighting", "visibility"):
                     cmd += ["--maxless-spacing", "4096"]
         else:
             cmd += ["--server", f"127.0.0.1:{port}"]
@@ -1125,8 +1135,112 @@ def redirects(report):
         report.data["stages"]["command-origins"] = "passed"
 
 
+def visibility(report):
+    """Inspect every fixed-clock native frame without waiting for meshes at a shift."""
+    try:
+        from PIL import Image
+    except ImportError as err:
+        raise Failure("The visibility scenario needs Pillow for reading PNGs") from err
+
+    def coverage(path, channel):
+        with Image.open(path) as image:
+            check(image.size == (960, 540), "Unexpected export dimensions")
+            pixels = image.convert("RGB")
+            visible = 0
+            for y in range(250, 290):
+                for x in range(460, 500):
+                    red, green, blue = pixels.getpixel((x, y))
+                    primary, other = (red, blue) if channel == "red" else (blue, red)
+                    second = max(other, green)
+                    visible += primary > second + 22 and primary > 1.45 * second
+            return visible / 1600
+
+    with launch(report, "first") as game:
+
+        def pose(y, pitch=0):
+            game.command(f"tp @s 0.5 {y} 0.5 0 {pitch}")
+            game.call("wait", 26)
+            game.call("wait-for", "loaded", "--timeout", 100, timeout=110)
+            p = game.snapshot()
+            check(Decimal(p["global_y"]) == Decimal(str(y)), f"Wrong camera height at {y}")
+            return p
+
+        def key_state(key, action):
+            # The integrated server may still be finishing the first held tick.
+            for attempt in range(8):
+                try:
+                    game.call("key", key, action)
+                    return
+                except Failure as err:
+                    if attempt == 7 or "control rejected" not in str(err):
+                        raise
+                    time.sleep(0.12)
+
+        for command in [
+            "gamemode spectator",
+            "effect give @s night_vision 1800 0 true",
+            "weather clear",
+            "time set noon",
+        ]:
+            game.command(command)
+            game.call("wait", 5)
+        for base, y, color in [(2048, 2116, "red"), (1792, 1724, "blue")]:
+            p = pose(base)
+            game.command(f"fill -18 {y} -18 18 {y} 18 {color}_concrete")
+            game.call("wait", 20)
+            block = game.call("block", 0, y - int(p["origin_y"]), 0)
+            check(block["block"] == f"minecraft:{color}_concrete", f"Missing {color} platform")
+        game.call("save", timeout=90)
+        game.call("key", "f1", "tap")
+        for label, key, pitch, y, finish, color in [
+            ("Up", "space", -90, 2014.5, 1920, "red"),
+            ("Down", "shift", 90, 1825.5, 1664, "blue"),
+        ]:
+            pose(1920)
+            start = pose(y, pitch)
+            check(start["origin_y"] == "1792", f"Unexpected starting window for {label}")
+            seq = game.call("events", "--limit", 1)["last"]
+            n = 66
+            export = game.call(
+                "export",
+                "start",
+                label,
+                "--size",
+                "960x540",
+                "--fps",
+                30,
+                "--frames",
+                n,
+                "--hold",
+                "--no-settle",
+                timeout=65,
+            )
+            check(export["active"] and export["held"], "Could not start fixed-clock export")
+            key_state(key, "down")
+            try:
+                game.call("export", "step", n, timeout=90)
+                game.call(
+                    "wait-for", "event", "export", "--since", seq, "--timeout", 180, timeout=195
+                )
+            finally:
+                key_state(key, "up")
+            end = game.snapshot()
+            check(end["origin_y"] == str(finish), f"Did not cross the expected boundary on {label}")
+            folder = game.game / "exports" / label
+            meta = json.loads((folder / "export.json").read_text(encoding="utf8"))
+            check(meta["state"] == "finished" and meta["frames_written"] == n, "Incomplete export")
+            scores = [coverage(folder / f"frame_{i:06d}.png", color) for i in range(n)]
+            visible = sum(fraction >= 0.99 for fraction in scores)
+            report.record(
+                label, start=start, finish=end, visible=visible, frames=n, coverage=scores
+            )
+            report.data["stages"][label] = "passed" if visible == n else "failed"
+
+
 def exercise(report):
     chosen = report.args.scenario
+    if chosen == "visibility":
+        return visibility(report)
     if chosen == "stability":
         return stability(report)
     if chosen == "redirects":
@@ -1203,12 +1317,14 @@ def main():
             "tower",
             "stability",
             "redirects",
+            "visibility",
         ),
         default="all",
         help="nearby checks joint flight, split checks distant edits and reunion. "
         "Portals pins one player at spawn during a second player's Nether and End trips. "
         "Lighting tests a roof in a separate vertical frame. Tower runs four headless players. "
-        "Stability checks a shared inventory at a placement tie. Redirects checks execute targets.",
+        "Stability checks a shared inventory at a placement tie. Redirects checks execute targets. "
+        "Visibility records solo flights across a saved platform at distance 8 or 12 (requires Pillow).",
     )
     parser.add_argument("--seed", type=int, default=671233)
     parser.add_argument("--distance", type=int, default=3)
@@ -1223,6 +1339,8 @@ def main():
     )
     args = parser.parse_args()
     getcontext().prec = 128
+    if args.scenario == "visibility" and args.distance < 8:
+        parser.error("visibility needs --distance 8 or higher")
     if min(args.timeout, args.startup_timeout) < 1 or args.distance < 2:
         parser.error("timeouts must be positive and render distance must be at least two")
     args.out = args.out.resolve()
