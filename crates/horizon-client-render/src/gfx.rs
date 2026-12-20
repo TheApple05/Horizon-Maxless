@@ -7494,6 +7494,8 @@ impl Renderer {
         self.sections.shrink_to_fit();
         self.ray_clear();
         self.lods = lod::Tiles::default();
+        self.lod_cull_free.clear();
+        self.lod_cull_next = 0;
         self.lod_cutout.clear();
         self.lod_retiring.clear();
         self.lod_leaving.clear();
@@ -7880,7 +7882,7 @@ impl Renderer {
         // columns): a pass over each store instead of a lookup per section key, which
         // took 10 ms of one frame. Far terrain fades the sections out instead.
         let keys = columns.len() * self.layout.sections();
-        if self.lods.is_empty()
+        if self.lods.base_is_empty()
             && self.lod_cutout.is_empty()
             && keys >= self.sections.len().max(BULK_REMOVAL_KEYS)
         {
@@ -7906,7 +7908,7 @@ impl Renderer {
                 }
                 self.section_uploaded.remove(&key);
                 // A column retained over far terrain no longer fades in.
-                if (retiring || !self.lods.is_empty())
+                if (retiring || !self.lods.base_is_empty())
                     && let Some(section) = self.sections.find_mut(key)
                 {
                     section.uploaded = None;
@@ -7917,7 +7919,7 @@ impl Renderer {
                     if let Some(gpu) = &mut self.gpu_culling {
                         hold_fading(&mut self.sections, &mut gpu.records, key);
                     }
-                } else if !self.lods.is_empty() && self.sections.contains(key) {
+                } else if !self.lods.base_is_empty() && self.sections.contains(key) {
                     // Far terrain draws the column: it fades out over it.
                     self.leave_section(key);
                 } else if let Some(section) = self.sections.remove(key) {
@@ -10945,8 +10947,8 @@ impl Renderer {
             // Far tiles cast within the shadow camera's box (the pack's map distance).
             shadow_lods.extend(
                 self.lods
-                    .iter()
-                    .filter_map(|(&key, tile)| tile.shadow_caster(key, camera, &light, now)),
+                    .draw_tiles()
+                    .filter_map(|(key, tile)| tile.shadow_caster(key, camera, &light, now)),
             );
             shadow_lods.sort_unstable_by_key(|v| v.key);
         }
@@ -10996,7 +10998,7 @@ impl Renderer {
                         }
                     }
                     for v in visible_lods.iter().chain(shadow_lods.iter()) {
-                        if let Some(tile) = self.lods.get(&v.key) {
+                        if let Some(tile) = self.lods.get_drawn(&v.key) {
                             for &layer in &*tile.drawn().animated_layers {
                                 let layer = layer as usize;
                                 self.active_animated_layers[layer / u64::BITS as usize] |=
@@ -11576,7 +11578,10 @@ impl Renderer {
         let section_translucent = self.translucent_draws.len();
         for (i, v) in visible_lods.iter().enumerate() {
             let instance = visible.len() + i;
-            let tile = self.lods.get_mut(&v.key).expect("visible resident tile");
+            let tile = self
+                .lods
+                .get_drawn_mut(&v.key)
+                .expect("visible resident tile");
             let s = tile.drawn_mut();
             if let Some((index_page, index_start)) = s.sorted_indices {
                 any_opaque_translucent |= s.has_opaque_translucent;
@@ -15357,9 +15362,7 @@ impl Renderer {
                 use std::hash::{Hash, Hasher};
                 let mut hasher = std::collections::hash_map::DefaultHasher::new();
                 for v in &shadow_lods {
-                    v.key.x.hash(&mut hasher);
-                    v.key.z.hash(&mut hasher);
-                    v.key.level.hash(&mut hasher);
+                    v.key.hash(&mut hasher);
                     v.fade.hash(&mut hasher);
                     v.old.hash(&mut hasher);
                 }

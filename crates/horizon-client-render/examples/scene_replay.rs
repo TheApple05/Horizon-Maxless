@@ -323,12 +323,7 @@ fn replay(window: Arc<Window>) -> Result<(), Box<dyn std::error::Error>> {
         }
     })?;
     let mut tiles: Vec<(TileKey, SectionMesh)> = Vec::new();
-    capture::read_meshes(&o.dir, "tiles", |[x, z, level], mesh| {
-        let key = TileKey {
-            x,
-            z,
-            level: level as u8,
-        };
+    capture::read_tiles(&o.dir, |key, dy, mesh| {
         let [ox, _, oz] = key.origin();
         let half = f64::from(key.size()) / 2.0;
         let (dx, dz) = (
@@ -339,10 +334,14 @@ fn replay(window: Arc<Window>) -> Result<(), Box<dyn std::error::Error>> {
             .lod_distance
             .is_none_or(|d| (dx * dx + dz * dz).sqrt() <= f64::from(d) * 16.0);
         if near {
-            tiles.push((key, mesh));
+            if dy == 0 {
+                tiles.push((key, mesh));
+            } else {
+                renderer.upload_vertical_lod(key, dy, &mesh);
+            }
         }
     })?;
-    let tile_count = tiles.len();
+    let tile_count = tiles.len() + renderer.vertical_lod_stats().0;
     if !tiles.is_empty() {
         let cutout: FxHashSet<(i32, i32)> = scene.lod_cutout.iter().copied().collect();
         renderer.queue_lods(tiles, Vec::new(), Some(cutout));

@@ -11,7 +11,7 @@
 //! Files: `scene.json` (`Scene`), `sections.json` and `tiles.json` (one `MeshRecord` per mesh,
 //! in order), `sections.bin` and `tiles.bin` (each mesh's solid then translucent
 //! `TerrainVertex`es), `celestial.bin` (the sun and moon `Vertex`es).
-use super::{Frame, Renderer, SectionKey};
+use super::{Frame, Renderer, SectionKey, lod::DrawKey};
 use crate::{
     Result,
     environment::Sky,
@@ -34,7 +34,7 @@ use std::{
 #[derive(Default)]
 pub(super) struct Copies {
     sections: FxHashMap<SectionKey, SectionMesh>,
-    tiles: FxHashMap<TileKey, SectionMesh>,
+    tiles: FxHashMap<DrawKey, SectionMesh>,
 }
 
 impl Copies {
@@ -55,14 +55,30 @@ impl Copies {
         self.sections
             .retain(|&(x, _, z), _| !gone.contains(&(x, z)));
     }
-    pub(super) fn tile(&mut self, key: TileKey, mesh: &SectionMesh) {
+    pub(super) fn tile(&mut self, key: DrawKey, mesh: &SectionMesh) {
         self.tiles.insert(key, copy(mesh));
     }
-    pub(super) fn forget_tile(&mut self, key: TileKey) {
+    pub(super) fn forget_tile(&mut self, key: DrawKey) {
         self.tiles.remove(&key);
+    }
+    pub(super) fn clear_vertical_tiles(&mut self) {
+        self.tiles.retain(|key, _| key.dy == 0);
     }
     pub(super) fn clear_tiles(&mut self) {
         self.tiles.clear();
+    }
+    fn write_tiles(&self, dir: &Path, standing: &FxHashSet<DrawKey>) -> Result<(usize, u64)> {
+        write_meshes(
+            dir,
+            "tiles",
+            self.tiles
+                .iter()
+                .filter(|(key, _)| standing.contains(*key))
+                .map(|(key, mesh)| {
+                    let TileKey { x, z, level } = key.tile;
+                    ([x, z, i32::from(level)], key.dy, mesh)
+                }),
+        )
     }
 }
 
@@ -255,6 +271,9 @@ pub struct Scene {
 #[derive(Serialize, Deserialize)]
 struct MeshRecord {
     key: [i32; 3],
+    /// Vertical tile translation in blocks. Old captures used only the base layer.
+    #[serde(default, skip_serializing_if = "is_zero_offset")]
+    dy: i32,
     solid: usize,
     translucent: usize,
     sides: Sides,
@@ -266,16 +285,32 @@ struct MeshRecord {
     keep: bool,
 }
 
+fn is_zero_offset(dy: &i32) -> bool {
+    *dy == 0
+}
+
+impl MeshRecord {
+    fn tile_key(&self) -> Result<DrawKey> {
+        let [x, z, level] = self.key;
+        let tile = TileKey {
+            x,
+            z,
+            level: u8::try_from(level)?,
+        };
+        DrawKey::checked(tile, self.dy).ok_or_else(|| "invalid captured tile address".into())
+    }
+}
+
 /// Writes `name.json` and `name.bin`: (meshes, vertex bytes).
 fn write_meshes<'m>(
     dir: &Path,
     name: &str,
-    meshes: impl Iterator<Item = ([i32; 3], &'m SectionMesh)>,
+    meshes: impl Iterator<Item = ([i32; 3], i32, &'m SectionMesh)>,
 ) -> Result<(usize, u64)> {
     let mut blob = BufWriter::new(File::create(dir.join(format!("{name}.bin")))?);
     let mut records = Vec::new();
     let mut bytes = 0u64;
-    for (key, mesh) in meshes {
+    for (key, dy, mesh) in meshes {
         for part in [&mesh.solid, &mesh.translucent] {
             let raw: &[u8] = bytemuck::cast_slice(part.as_slice());
             blob.write_all(raw)?;
@@ -283,6 +318,7 @@ fn write_meshes<'m>(
         }
         records.push(MeshRecord {
             key,
+            dy,
             solid: mesh.solid.len(),
             translucent: mesh.translucent.len(),
             sides: mesh.sides,
@@ -304,16 +340,55 @@ fn write_meshes<'m>(
 }
 
 /// Reads `name.json` and `name.bin`, handing each mesh to `each` as it is read.
-pub fn read_meshes(
+/// Use [`read_tiles`] for terrain with translated layers.
+pub fn read_meshes(dir: &Path, name: &str, each: impl FnMut([i32; 3], SectionMesh)) -> Result<()> {
+    read_records(
+        dir,
+        name,
+        |record| {
+            if record.dy != 0 {
+                return Err("unexpected vertical mesh offset".into());
+            }
+            if name == "tiles" {
+                record.tile_key()?;
+            }
+            Ok(record.key)
+        },
+        each,
+    )
+}
+
+/// Reads the far tiles, including the translation of each donor mesh.
+pub fn read_tiles(dir: &Path, mut each: impl FnMut(TileKey, i32, SectionMesh)) -> Result<()> {
+    read_records(dir, "tiles", MeshRecord::tile_key, |key, mesh| {
+        each(key.tile, key.dy, mesh)
+    })
+}
+
+fn read_records<K>(
     dir: &Path,
     name: &str,
-    mut each: impl FnMut([i32; 3], SectionMesh),
+    decode: impl Fn(&MeshRecord) -> Result<K>,
+    mut each: impl FnMut(K, SectionMesh),
 ) -> Result<()> {
     let records: Vec<MeshRecord> = serde_json::from_reader(BufReader::new(File::open(
         dir.join(format!("{name}.json")),
     )?))?;
     let mut blob = BufReader::new(File::open(dir.join(format!("{name}.bin")))?);
+    let mut remaining = blob.get_ref().metadata()?.len();
     for record in records {
+        let key = decode(&record)?;
+        let bytes = record
+            .solid
+            .checked_add(record.translucent)
+            .and_then(|count| count.checked_mul(size_of::<TerrainVertex>()))
+            .ok_or("captured mesh too large")?;
+        if !record.solid.is_multiple_of(4) || !record.translucent.is_multiple_of(4) {
+            return Err("captured mesh has incomplete quads".into());
+        }
+        remaining = remaining
+            .checked_sub(bytes as u64)
+            .ok_or("truncated mesh capture")?;
         let mut solid = vec![<TerrainVertex as bytemuck::Zeroable>::zeroed(); record.solid];
         blob.read_exact(bytemuck::cast_slice_mut::<TerrainVertex, u8>(
             solid.as_mut_slice(),
@@ -324,7 +399,7 @@ pub fn read_meshes(
             translucent.as_mut_slice(),
         ))?;
         each(
-            record.key,
+            key,
             SectionMesh {
                 solid,
                 sides: record.sides,
@@ -374,18 +449,9 @@ impl Renderer {
             copies
                 .sections
                 .iter()
-                .map(|(&(x, y, z), mesh)| ([x, y, z], mesh)),
+                .map(|(&(x, y, z), mesh)| ([x, y, z], 0, mesh)),
         )?;
-        let standing = self.standing_lods();
-        let (tiles, tile_bytes) = write_meshes(
-            dir,
-            "tiles",
-            copies
-                .tiles
-                .iter()
-                .filter(|(key, _)| standing.contains(*key))
-                .map(|(key, mesh)| ([key.x, key.z, i32::from(key.level)], mesh)),
-        )?;
+        let (tiles, tile_bytes) = copies.write_tiles(dir, &self.standing_lods())?;
         fs::write(
             dir.join("celestial.bin"),
             bytemuck::cast_slice::<Vertex, u8>(frame.celestial),
@@ -482,7 +548,7 @@ impl Renderer {
 }
 
 impl Scene {
-    /// Reads `scene.json` and `celestial.bin` (the meshes: `read_meshes`).
+    /// Reads `scene.json` and `celestial.bin`. See [`read_meshes`] and [`read_tiles`] for geometry.
     pub fn read(dir: &Path) -> Result<Self> {
         let mut scene: Scene =
             serde_json::from_reader(BufReader::new(File::open(dir.join("scene.json"))?))?;
@@ -597,5 +663,87 @@ impl Scene {
             post_effects: crate::post_chain::Request::none(),
             menu_blur: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maxless_capture_preserves_distinct_layers_and_legacy_tiles() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path();
+        let tile = TileKey {
+            x: -1,
+            z: 2,
+            level: 3,
+        };
+        let mut copies = Copies::default();
+        let mut standing = FxHashSet::default();
+        for (dy, layer) in [(-640, 1), (0, 2), (640, 3), (1280, 4)] {
+            let draw = DrawKey::checked(tile, dy).unwrap();
+            let vertex = TerrainVertex::tiled([4.0, 100.0, 8.0], [0.0; 2], layer, 0, 0);
+            copies.tile(
+                draw,
+                &SectionMesh {
+                    solid: vec![vertex; 4],
+                    translucent: vec![vertex; 4],
+                    bounds: Some([Vec3::ZERO, Vec3::splat(128.0)]),
+                    ..Default::default()
+                },
+            );
+            if dy != 1280 {
+                standing.insert(draw);
+            }
+        }
+        assert_eq!(copies.write_tiles(dir, &standing)?.0, 3);
+        let mut found = Vec::new();
+        read_tiles(dir, |key, dy, mesh| {
+            assert_eq!(key, tile);
+            assert_eq!(mesh.solid[0].pos, [4.0, 100.0, 8.0]);
+            found.push((dy, mesh.translucent[0].layer));
+        })?;
+        found.sort_unstable();
+        assert_eq!(found, [(-640, 1), (0, 2), (640, 3)]);
+        assert!(read_meshes(dir, "tiles", |_, _| {}).is_err());
+
+        copies.clear_vertical_tiles();
+        assert_eq!(copies.write_tiles(dir, &standing)?.0, 1);
+        assert!(!fs::read_to_string(dir.join("tiles.json"))?.contains("\"dy\""));
+        read_tiles(dir, |key, dy, _| assert_eq!((key, dy), (tile, 0)))?;
+        read_meshes(dir, "tiles", |key, _| assert_eq!(key, [-1, 2, 3]))?;
+        Ok(())
+    }
+
+    #[test]
+    fn maxless_capture_rejects_invalid_tile_addresses_before_replay() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path();
+        let mesh = SectionMesh::default();
+        for (key, dy) in [
+            ([0, 0, 1], 128),
+            ([0, 0, -1], 0),
+            ([0, 0, 256], 640),
+            ([i32::MAX, 0, 2], -640),
+        ] {
+            write_meshes(dir, "tiles", std::iter::once((key, dy, &mesh)))?;
+            assert!(read_tiles(dir, |_, _, _| panic!("invalid tile delivered")).is_err());
+        }
+        write_meshes(dir, "sections", std::iter::once(([0, 0, 0], 640, &mesh)))?;
+        assert!(read_meshes(dir, "sections", |_, _| panic!("invalid section delivered")).is_err());
+        let vertex = TerrainVertex::tiled([0.0; 3], [0.0; 2], 1, 0, 0);
+        for count in [3, 4] {
+            let broken = SectionMesh {
+                solid: vec![vertex; count],
+                ..Default::default()
+            };
+            write_meshes(dir, "tiles", std::iter::once(([0, 0, 0], 640, &broken)))?;
+            if count == 4 {
+                File::create(dir.join("tiles.bin"))?;
+            }
+            assert!(read_tiles(dir, |_, _, _| panic!("incomplete mesh delivered")).is_err());
+        }
+        Ok(())
     }
 }

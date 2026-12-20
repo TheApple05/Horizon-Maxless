@@ -39,8 +39,8 @@ impl Renderer {
     /// Tiles and quads of the far terrain tiles with GPU buffers, by level.
     pub fn lod_levels(&self) -> Vec<[u64; 2]> {
         let mut levels = Vec::new();
-        for (key, tile) in self.lods.iter() {
-            let level = usize::from(key.level);
+        for (key, tile) in self.lods.draw_tiles() {
+            let level = usize::from(key.tile.level);
             if levels.len() <= level {
                 levels.resize(level + 1, [0, 0]);
             }
