@@ -28,6 +28,7 @@ pub static REGISTER_PRESET: std::sync::OnceLock<()> = std::sync::OnceLock::new()
 pub const WORLD_TAG: &str = "HorizonMaxless";
 pub const PLAYER_TAG: &str = "MaxlessOrigin";
 pub(crate) const NETHER_RETURN: &str = "MaxlessNetherReturnY";
+pub(crate) const DEATH_ORIGIN: &str = "MaxlessDeathOrigin";
 pub const STRIDE: i32 = 128;
 /// Decoder budget for an untrusted origin packet or save tag, not a dense extent.
 pub const MAX_WIRE_DIGITS: usize = horizon_protocol::packets::custom_payload::MAXLESS_WIRE_DIGITS;
@@ -285,6 +286,30 @@ pub fn read_origin(s: &str) -> Result<BigInt> {
         return Err("Misaligned Maxless origin".into());
     }
     Ok(origin)
+}
+
+/// Project a saved death block into the current native Overworld window.
+/// A missing origin in a Maxless world is ambiguous. Never interpret an
+/// old local block or a retired private slot as the player's current layer.
+pub fn projected_death(
+    point: Option<&(String, [i32; 3])>,
+    recorded: Option<&BigInt>,
+    current: Option<&BigInt>,
+) -> Option<(String, [i32; 3])> {
+    let (dimension, pos) = point?;
+    if (recorded.is_none() && current.is_none())
+        || (dimension != "minecraft:overworld" && !slot_name(dimension))
+    {
+        return Some((dimension.clone(), *pos));
+    }
+    let (from, to) = (recorded?, current?);
+    let mut block = *pos;
+    if from != to {
+        block[1] = i32::try_from(from - to + block[1]).ok()?;
+    }
+    (-64..320)
+        .contains(&block[1])
+        .then(|| ("minecraft:overworld".to_owned(), block))
 }
 
 /// Parse the whole part separately. In particular, -0.25 is block -1 with

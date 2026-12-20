@@ -76,12 +76,8 @@ impl Hub {
             flat: self.flat_world,
             // Player.getLastDeathLocation.
             last_death: g
-                .last_death
-                .as_ref()
-                .map(|(dimension, pos)| play::GlobalPos {
-                    dimension: dimension.clone(),
-                    pos: *pos,
-                }),
+                .projected_last_death()
+                .map(|(dimension, pos)| play::GlobalPos { dimension, pos }),
             portal_cooldown,
             sea_level,
         }

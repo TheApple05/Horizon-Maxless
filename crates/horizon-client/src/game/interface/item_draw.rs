@@ -500,9 +500,7 @@ impl Game<'_> {
         owner.is_local_player = true;
         owner.is_view_entity = true;
         owner.last_death_location = self
-            .level
-            .last_death
-            .clone()
+            .local_last_death()
             .map(|(dimension, pos)| GlobalPos { dimension, pos });
         if let (Some((slot, ticks)), Some(stack)) = (self.using, stack)
             && self.stack_in(slot) == Some(stack)

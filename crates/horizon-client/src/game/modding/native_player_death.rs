@@ -15,6 +15,20 @@ use horizon_core::position::BlockPos;
 use mod_api::{GlobalPos, Identifier, PlayerRef};
 
 impl Game<'_> {
+    /// Both the compass and the native GlobalPos API consume local blocks.
+    /// Keep the original marker intact while its layer is out of range.
+    pub(super) fn local_last_death(&self) -> Option<(String, [i32; 3])> {
+        let current = match &self.remote {
+            Some(remote) => remote.maxless_origin.as_ref(),
+            None => self.maxless_frame(self.dim).map(|w| &w.origin),
+        };
+        horizon_client::maxless::projected_death(
+            self.level.last_death.as_ref(),
+            self.level.maxless_death_origin.as_ref(),
+            current,
+        )
+    }
+
     /// The dimension and block of the player's last death
     /// (`Player.getLastDeathLocation`).
     pub(super) fn player_last_death_location(&self, player: PlayerRef) -> Option<GlobalPos> {
@@ -34,12 +48,27 @@ impl Game<'_> {
         if self.player(player.uuid()) != Some(player) {
             return false;
         }
-        let stored = location.map(|l| {
+        let mut stored = location.map(|l| {
             let p = l.pos();
             (l.dimension().to_string(), [p.x, p.y, p.z])
         });
         let mut done = false;
         self.native_as_player(player.uuid(), |game| {
+            let window = stored.as_ref().and_then(|(dimension, _)| {
+                if dimension == "minecraft:overworld" {
+                    game.maxless_frame(game.dim).or(game.level.maxless.as_ref())
+                } else if horizon_client::maxless::slot_name(dimension) {
+                    super::Dim::extra(dimension).and_then(|slot| game.maxless_frame(slot))
+                } else {
+                    None
+                }
+            });
+            game.level.maxless_death_origin = window.map(|w| w.origin.clone());
+            if game.level.maxless_death_origin.is_some()
+                && let Some((dimension, _)) = &mut stored
+            {
+                *dimension = "minecraft:overworld".to_owned();
+            }
             game.level.last_death = stored;
             done = true;
         }) && done
@@ -263,6 +292,52 @@ pub(in crate::game) mod tests {
             game.lan.as_mut().unwrap().hub.guests.replace(0, fresh);
             assert_eq!(player.last_death_location(&*game), Some(at([4, 70, -9])));
             std::fs::remove_dir_all(&world).unwrap();
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn maxless_last_death_follows_the_guests_window_across_turns() {
+        use horizon_client::maxless::{BigInt, Window};
+
+        with_game(|game| {
+            let player = add_guest(game);
+            let base = BigInt::from(1) << 300usize;
+            let mut frame = Window::new(Default::default()).unwrap();
+            frame.origin = base.clone();
+            game.level.maxless = Some(frame);
+            game.lan.as_mut().unwrap().hub.guests.update(0, |g| {
+                g.maxless_origin = Some(base.clone());
+            });
+            assert!(player.set_last_death_location(game, Some(at([4, 100, -9]))));
+            game.level.maxless.as_mut().unwrap().origin += 128;
+            game.lan.as_mut().unwrap().hub.guests.update(0, |g| {
+                g.maxless_origin = Some(&base + 128);
+            });
+            assert_eq!(player.last_death_location(&*game), Some(at([4, -28, -9])));
+            game.as_guest(1, |game| {
+                assert_eq!(player.last_death_location(&*game), Some(at([4, -28, -9])));
+                assert!(player.set_last_death_location(game, None));
+            })
+            .unwrap();
+            assert!(
+                game.lan.as_ref().unwrap().hub.guests[0]
+                    .maxless_death_origin
+                    .is_none()
+            );
+
+            game.lan.as_mut().unwrap().hub.guests.update(0, |g| {
+                g.dimension = "maxless:frame/5".into();
+                g.position = [-1.2, 64.9, 7.1];
+                g.health = 0.0;
+            });
+            game.guest_die(0, 1);
+            let guest = &game.lan.as_ref().unwrap().hub.guests[0];
+            assert_eq!(guest.maxless_death_origin, Some(base + 128));
+            assert_eq!(
+                guest.last_death,
+                Some(("minecraft:overworld".into(), [-2, 64, 7]))
+            );
         });
     }
 

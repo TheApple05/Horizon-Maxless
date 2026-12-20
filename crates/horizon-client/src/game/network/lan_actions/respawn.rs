@@ -429,10 +429,20 @@ impl Game<'_> {
             let loaded_before_death = g.client_loaded();
             host.hub.guests.update(gi, |g| {
                 g.dead = true;
-                g.last_death = Some((
-                    g.dimension.to_string(),
-                    g.position.map(|v| v.floor() as i32),
-                ));
+                let level = g.dimension.as_str();
+                g.maxless_death_origin = g
+                    .maxless_origin
+                    .as_ref()
+                    .filter(|_| {
+                        level == "minecraft:overworld" || horizon_client::maxless::slot_name(level)
+                    })
+                    .cloned();
+                let dimension = if g.maxless_death_origin.is_some() {
+                    "minecraft:overworld"
+                } else {
+                    level
+                };
+                g.last_death = Some((dimension.to_owned(), g.position.map(|v| v.floor() as i32)));
             });
             let g = &host.hub.guests[gi];
             let is_vop = g.is_virtual_operator();

@@ -2977,6 +2977,61 @@ fn client_handles_reach_a_custom_level() {
     });
 }
 
+#[test]
+#[ignore = "daily"]
+fn maxless_recovery_compass_follows_rebases_and_loses_distant_targets() {
+    use super::super::native_entity_refs::tests::with_client_game;
+    use horizon_client::level_loading::Reason;
+    use horizon_protocol::{
+        connection::Pipe,
+        packets::play::{self, Clientbound as C},
+    };
+
+    with_client_game(|game| {
+        let (client, _server) = Pipe::pair();
+        game.connect_local(client, "RecoveryCompass").unwrap();
+        let mut spawn = play::SpawnInfo {
+            dimension_type: 0,
+            dimension: "minecraft:overworld".into(),
+            seed: 0,
+            game_type: 1,
+            previous_game_type: None,
+            debug: false,
+            flat: false,
+            last_death: Some(play::GlobalPos {
+                dimension: "minecraft:overworld".into(),
+                pos: [1, 100, -3],
+            }),
+            portal_cooldown: 0,
+            sea_level: 63,
+        };
+        game.enter_remote_dimension(&spawn, false, Reason::Other);
+        game.remote.as_mut().unwrap().logged_in = true;
+        game.receive_maxless_origin(b"\x000").unwrap();
+        for (teleport, marker, expected) in [
+            (1, b"\x01128".as_slice(), Some([1, -28, -3])),
+            (2, b"\x02256".as_slice(), None),
+            (3, b"\x020".as_slice(), Some([1, 100, -3])),
+        ] {
+            game.receive_maxless_origin(marker).unwrap();
+            game.apply_packet(C::PlayerPosition(play::PlayerPosition {
+                teleport,
+                position: [0.5, 80.0, 0.5],
+                delta: [0.0; 3],
+                yaw: 0.0,
+                pitch: 0.0,
+                relatives: 0,
+            }))
+            .unwrap();
+            let target = game.player_owner(None).last_death_location;
+            assert_eq!(target.map(|d| d.pos), expected);
+        }
+        spawn.last_death = None;
+        game.enter_remote_dimension(&spawn, true, Reason::Other);
+        assert!(game.player_owner(None).last_death_location.is_none());
+    });
+}
+
 /// The `both` handle reads answer on a client from its own copy: the local
 /// player's health, effects, equipment and last death, the blocks and time
 /// of day of the level it shows and the entities it tracks.

@@ -100,21 +100,11 @@ pub(super) enum PlayerRead<'a> {
         body: Option<&'a PlayerMotion>,
         /// The player's stored abilities, when it is a server player's turn.
         abilities: Option<PlayerAbilities>,
-        /// Where the player last died: the acting guest's record, swapped
-        /// into the level for their turn.
-        last_death: Option<&'a (String, [i32; 3])>,
     },
     Guest(&'a Guest),
 }
 
 impl PlayerRead<'_> {
-    fn last_death(&self) -> Option<&(String, [i32; 3])> {
-        match self {
-            Self::Acting { last_death, .. } => *last_death,
-            Self::Guest(guest) => guest.last_death.as_ref(),
-        }
-    }
-
     fn mode(&self) -> i32 {
         match self {
             Self::Acting { mode, .. } => *mode,
@@ -667,7 +657,6 @@ impl Game<'_> {
                 mode: self.mode_id(),
                 body: self.player.as_ref(),
                 abilities: self.acting_abilities,
-                last_death: self.level.last_death.as_ref(),
             },
             id,
         ))
@@ -682,10 +671,13 @@ impl Game<'_> {
         if !self.is_logical_server() {
             // A client's copy: what the login and respawn packets carried.
             return (self.local_player()? == player)
-                .then(|| self.level.last_death.clone())
+                .then(|| self.local_last_death())
                 .flatten();
         }
-        self.player_handle_read(player)?.last_death().cloned()
+        match self.player_handle_read(player)? {
+            PlayerRead::Acting { .. } => self.local_last_death(),
+            PlayerRead::Guest(guest) => guest.projected_last_death(),
+        }
     }
 
     /// `player_handle_read` for the reads that work on both sides. On a
@@ -701,7 +693,6 @@ impl Game<'_> {
             mode: self.mode_id(),
             body: self.player.as_ref(),
             abilities: Some(self.client_abilities()),
-            last_death: self.level.last_death.as_ref(),
         })
     }
     /// The local player's `Abilities` on a client: what its game mode gives
@@ -736,7 +727,6 @@ impl Game<'_> {
                 mode: self.mode_id(),
                 body: self.player.as_ref(),
                 abilities: self.acting_abilities,
-                last_death: self.level.last_death.as_ref(),
             });
         }
         if let Some((read, id)) = self.player_lookup(player.fields().uuid)
