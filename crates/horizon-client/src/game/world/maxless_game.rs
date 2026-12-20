@@ -796,6 +796,8 @@ impl Game<'_> {
                 })
             {
                 self.wake_guest(i, true, true);
+                // This writer may close before another ordinary bed pass.
+                self.free_left_beds();
             }
             // A pending destroy can otherwise act on identical local XYZ
             // in the newly assigned frame, long after the miner released it.
@@ -821,6 +823,7 @@ impl Game<'_> {
         // source. Exactly one writer must own each in-flight boost.
         let mut boosts = self.take_maxless_boosts(gliding, &staying)?;
         let assignments = self.assign_maxless_windows(&origins, &occupants, promote)?;
+        let mut moved_beds = std::collections::HashMap::new();
         for ((guest, (y, _)), origin) in occupants.into_iter().zip(points).zip(origins) {
             let Occupant {
                 conn,
@@ -850,12 +853,16 @@ impl Game<'_> {
             // can put the two origins arbitrarily far apart.
             let shift = keep.then(|| i32::try_from(&old - &origin)).transpose()?;
             if let Some(delta) = shift
-                && delta != 0
+                && (delta != 0 || dim != target)
                 && let Some(host) = self.lan.as_mut()
             {
                 host.hub.update_guest(conn, |g| {
-                    if let Some([_, bed_y, _]) = &mut g.bed {
-                        *bed_y = bed_y.saturating_add(delta);
+                    if let Some(head) = &mut g.bed {
+                        let before = *head;
+                        head[1] = head[1].saturating_add(delta);
+                        if placed {
+                            moved_beds.insert((dim, before), (target, *head));
+                        }
                         g.sent_bed = None;
                     }
                 });
@@ -896,6 +903,13 @@ impl Game<'_> {
             )?;
             if let Some(active) = boosts.remove(&conn) {
                 self.resume_maxless_boosts(conn, active)?;
+            }
+        }
+        // Apply simultaneous slot swaps once. A vacant local coordinate
+        // after a rebase can already belong to a different bed.
+        for registered in &mut self.player_beds {
+            if let Some(&next) = moved_beds.get(registered) {
+                *registered = next;
             }
         }
         self.enter_level(if Dim::exists(back.id()) {
@@ -1092,7 +1106,10 @@ impl Game<'_> {
         fresh.world.health_rules = self.world.health_rules;
         fresh.world.watched = std::mem::take(&mut self.world.watched);
         self.remember_retiring_sky();
+        // The primary owns the logical Overworld's last sleep announcement.
+        let sleep_seen = self.sleep_seen;
         self.swap_level(&mut fresh);
+        self.sleep_seen = sleep_seen;
         // This replaces the data of an already-open dimension. There is no
         // LevelEvent.Load to bind the new lists. Retire the old producers
         // before publishing UUIDs for the arriving entities and their riders.
