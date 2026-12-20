@@ -485,13 +485,31 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         border: &BorderBounds,
         logical_height: i32,
     ) -> Option<FoundRectangle> {
+        let min_y = self.level.min_y();
+        let max_y = (self.level.max_y() - 1).min(min_y + logical_height - 1);
+        self.place_portal(
+            origin,
+            x_axis,
+            border,
+            min_y..=max_y,
+            (min_y + 1).max(70)..=max_y - 9,
+        )
+    }
+
+    fn place_portal(
+        &mut self,
+        origin: BlockPos,
+        x_axis: bool,
+        border: &BorderBounds,
+        search: std::ops::RangeInclusive<i32>,
+        fallback: std::ops::RangeInclusive<i32>,
+    ) -> Option<FoundRectangle> {
         let direction = if x_axis {
             Direction::East
         } else {
             Direction::South
         };
-        let (min_y, max_y) = (self.level.min_y(), self.level.max_y() - 1);
-        let max_placeable = max_y.min(min_y + logical_height - 1);
+        let (min_y, max_placeable) = search.into_inner();
         let distance = |a: BlockPos, b: BlockPos| {
             let (dx, dy, dz) = (
                 f64::from(a.x) - f64::from(b.x),
@@ -546,8 +564,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         let spot = match full.or(partial) {
             Some((_, spot)) => spot,
             None => {
-                let min_start = (min_y + 1).max(70);
-                let max_start = max_placeable - 9;
+                let (min_start, max_start) = fallback.into_inner();
                 if max_start < min_start {
                     return None;
                 }
@@ -630,6 +647,33 @@ impl Behaviours {
         self.sim(level, ticks)
             .create_portal(origin, x_axis, border, logical_height)
     }
+    /// An exit in a sliding window cannot use a frame-relative sea level
+    /// as the fallback. Place it at the projected entry height in air,
+    /// reserving room inside the writable layers for the entire frame.
+    pub fn create_portal_in_window<L: LevelAccess + ?Sized>(
+        &self,
+        level: &mut L,
+        ticks: &mut Ticks,
+        origin: BlockPos,
+        x_axis: bool,
+        border: &BorderBounds,
+        layers: std::ops::Range<i32>,
+    ) -> Option<FoundRectangle> {
+        let bottom = layers.start.max(level.min_y());
+        let end = layers.end.min(level.max_y());
+        if end.saturating_sub(bottom) < 5 {
+            return None;
+        }
+        // The frame extends from one below to three above the exit.
+        self.sim(level, ticks).place_portal(
+            origin,
+            x_axis,
+            border,
+            bottom + 1..=end - 1,
+            bottom + 1..=end - 4,
+        )
+    }
+
     /// The axis of a nether portal state: Some(true) for X, Some(false) for
     /// Z, None for other blocks.
     pub fn portal_axis(&self, state: BlockStateId) -> Option<bool> {

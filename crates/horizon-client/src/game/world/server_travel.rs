@@ -1226,7 +1226,7 @@ impl Game<'_> {
                 continue;
             }
             let plan = rider_plan;
-            for conn in riders {
+            for &conn in &riders {
                 if !self
                     .lan
                     .as_ref()
@@ -1239,6 +1239,9 @@ impl Game<'_> {
                     continue;
                 }
                 self.start_server_trip(conn, target, plan, false);
+            }
+            if target == Dim::Overworld && self.dim == Dim::Nether {
+                self.link_maxless_riders(vehicle, &riders);
             }
         }
     }

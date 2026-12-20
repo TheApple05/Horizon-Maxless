@@ -385,7 +385,10 @@ def launch(report, run, port=None, peer_index=1):
             args.resources,
             "--headless"
             if args.scenario == "tower"
-            or (args.scenario == "lighting" and args.no_screenshots)
+            or (
+                (args.scenario == "lighting" or args.scenario.startswith("portal-"))
+                and args.no_screenshots
+            )
             or (args.scenario == "gravity" and (port is not None or args.no_screenshots))
             else "--offscreen",
             "--no-pause",
@@ -404,7 +407,11 @@ def launch(report, run, port=None, peer_index=1):
             cmd += ["--world", "MaxlessLAN", "--seed", str(args.seed), "--creative"]
             if run == "first":
                 cmd += ["--maxless"]
-                if args.scenario in ("lighting", "visibility", "far-terrain"):
+                if args.scenario in (
+                    "lighting",
+                    "visibility",
+                    "far-terrain",
+                ) or args.scenario.startswith("portal-"):
                     cmd += ["--maxless-spacing", "4096"]
         else:
             cmd += ["--server", f"127.0.0.1:{port}"]
@@ -1665,6 +1672,10 @@ def exercise(report):
         return tower(report)
     if chosen == "lighting":
         return lighting(report)
+    if chosen.startswith("portal-"):
+        import maxless_portal_cases
+
+        return maxless_portal_cases.exercise(report, connected, wait_for, check)
     if chosen == "portals":
         return portal_travel(report)
     with connected(report, "first") as pair:
@@ -1729,6 +1740,9 @@ def main():
             "nearby",
             "split",
             "portals",
+            "portal-stack",
+            "portal-boat",
+            "portal-empty",
             "lighting",
             "tower",
             "gravity",
@@ -1742,6 +1756,8 @@ def main():
         default="all",
         help="nearby checks joint flight, split checks distant edits and reunion. "
         "Portals pins one player at spawn during a second player's Nether and End trips. "
+        "Portal-stack checks stacked exits and two riders. Portal-boat retires the last rider's source. "
+        "Portal-empty builds a new gate near a low local height. "
         "Lighting tests a roof in a separate vertical frame. Tower runs four headless players. "
         "Stability checks a shared inventory at a placement tie. Redirects checks execute targets. "
         "Far-terrain checks mainland, void, cave and slot reuse across two heights. "

@@ -4,7 +4,7 @@ use super::{Dim, Game, Result, Trip};
 use crate::game::{nether_portal::Plan, respawn_anchor::RespawnConfig};
 use horizon_client::maxless::BigInt;
 use horizon_core::geometry::Vec3;
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
 pub(in crate::game) struct Return {
     source: Dim,
@@ -16,6 +16,7 @@ enum Arrival {
         plan: Option<Plan>,
         credits: bool,
         respawn: Option<RespawnConfig>,
+        shared_y: Option<Arc<BigInt>>,
     },
     Command(Trip),
 }
@@ -52,6 +53,7 @@ impl Game<'_> {
                     plan,
                     credits,
                     respawn: None,
+                    shared_y: None,
                 },
             },
         );
@@ -71,6 +73,59 @@ impl Game<'_> {
         );
     }
 
+    /// A single vehicle tree can arrive only once. Snapshot the leading
+    /// rider's anchor after admission, before anyone is placed. An unrelated
+    /// portal, a command or a passenger refused by a mod keeps its own route.
+    pub(in crate::game) fn link_maxless_riders(&mut self, vehicle: u32, riders: &[u32]) {
+        if riders.len() < 2 || self.level.maxless.is_none() {
+            return;
+        }
+        let Some(host) = &self.lan else { return };
+        let accepted = |conn: &u32| {
+            let g = host.hub.guest(*conn)?;
+            let mount = g.vehicle?;
+            let route = self.levels.maxless_portals.get(conn)?;
+            let Arrival::Portal {
+                plan: Some(plan), ..
+            } = &route.via
+            else {
+                return None;
+            };
+            (route.source == Dim::Nether
+                && g.placed
+                && !g.dead
+                && !g.disconnect_pending
+                && g.dimension == route.source.id()
+                && self.vehicle_tree_contains_mount(vehicle, mount))
+            .then_some((g, plan.approximate.y))
+        };
+        let Some((front, fallback)) = riders
+            .iter()
+            .filter_map(accepted)
+            .min_by_key(|(g, _)| (g.vehicle != Some(vehicle), g.vehicle_order))
+        else {
+            return;
+        };
+        let anchor = Arc::new(
+            front
+                .maxless_nether_return
+                .clone()
+                .unwrap_or_else(|| BigInt::from(fallback)),
+        );
+        for conn in riders {
+            if let Some(route) = self.levels.maxless_portals.get_mut(conn)
+                && route.source == Dim::Nether
+                && let Arrival::Portal {
+                    plan: Some(_),
+                    shared_y,
+                    ..
+                } = &mut route.via
+            {
+                *shared_y = Some(Arc::clone(&anchor));
+            }
+        }
+    }
+
     pub(in crate::game) fn maxless_return_point(&self, conn: u32, route: &Return) -> Option<Trip> {
         let guest = self.lan.as_ref()?.hub.guest(conn)?;
         if !guest.placed
@@ -80,14 +135,31 @@ impl Game<'_> {
         {
             return None;
         }
-        let plan = match &route.via {
+        let (plan, shared_y) = match &route.via {
             Arrival::Command(point) => return Some(point.clone()),
-            Arrival::Portal { plan, .. } => plan,
+            Arrival::Portal { plan, shared_y, .. } => (plan, shared_y.as_deref()),
         };
         if let Some(plan) = plan {
+            let window = self.level.maxless.as_ref()?;
             let fallback = BigInt::from(plan.approximate.y);
-            let absolute = guest.maxless_nether_return.as_ref().unwrap_or(&fallback);
-            let (origin, y) = self.level.maxless.as_ref()?.locate(absolute).ok()?;
+            let absolute = shared_y
+                .or(guest.maxless_nether_return.as_ref())
+                .unwrap_or(&fallback);
+            // Command travel into the Nether need not leave an Overworld
+            // anchor. A legal Nether Y can be outside the configured world.
+            let bounded;
+            let absolute = match (&window.settings.floor, &window.settings.ceiling) {
+                (Some(floor), _) if absolute <= floor => {
+                    bounded = floor + 1i32;
+                    &bounded
+                }
+                (_, Some(ceiling)) if absolute >= ceiling => {
+                    bounded = ceiling - 1i32;
+                    &bounded
+                }
+                _ => absolute,
+            };
+            let (origin, y) = window.locate(absolute).ok()?;
             let at = plan.approximate;
             return Some(Trip {
                 origin,
@@ -138,6 +210,7 @@ impl Game<'_> {
                 mut plan,
                 credits,
                 mut respawn,
+                ..
             } = route.via
             else {
                 // Reuse the normal command transition. Its callbacks must

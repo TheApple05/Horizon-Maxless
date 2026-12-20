@@ -472,6 +472,29 @@ pub(super) struct PortalSide<'a> {
     pub(super) border: BorderBounds,
 }
 
+/// Both the Nether POI search and its creation spiral reach 16 blocks
+/// on either horizontal axis. Beyond the nearest vertical edge by 256,
+/// one extra vertical block costs at least 513 squared units. Even going
+/// from a corner to the center saves at most 512. Clamping there keeps
+/// the same ordering (including ties) as the unbounded integer height.
+fn nether_search_y(
+    origin: &horizon_client::maxless::BigInt,
+    local: i32,
+    min_y: i32,
+    height: i32,
+) -> i32 {
+    const EXTENT: i32 = 16 * 16;
+    let low = min_y - EXTENT;
+    let high = min_y + height - 1 + EXTENT;
+    match i64::try_from(origin) {
+        Ok(base) => base
+            .saturating_add(i64::from(local))
+            .clamp(i64::from(low), i64::from(high)) as i32,
+        Err(_) if *origin < horizon_client::maxless::BigInt::ZERO => low,
+        Err(_) => high,
+    }
+}
+
 fn portal_rect_fits_i32(pos: BlockPos) -> bool {
     pos.x.checked_add(21).is_some()
         && pos.x.checked_sub(21).is_some()
@@ -589,12 +612,21 @@ impl Game<'_> {
             self.dimension_type_of(side.dim),
             self.dimension_type_of(target),
         );
+        // Preserve the local position within the entry rectangle. Only the
+        // destination search uses global Y, even for a parked private slot.
+        let mut approximate = self
+            .border_bounds_of(target)
+            .clamp(at.x * scale, at.y, at.z * scale);
+        if target == Dim::Nether
+            && let Some(frame) = self.maxless_frame(side.dim)
+        {
+            let bounds = self.dimension_type_of(target).height;
+            approximate.y =
+                nether_search_y(&frame.origin, approximate.y, bounds.min_y, bounds.height);
+        }
         Ok(Plan {
             dim: target,
-            // getPortalDestination clamps to the border of the level it leads to.
-            approximate: self
-                .border_bounds_of(target)
-                .clamp(at.x * scale, at.y, at.z * scale),
+            approximate,
             entry_x_axis,
             offset,
             width,
@@ -812,12 +844,27 @@ impl Game<'_> {
             self.levels.parked_world(target)?;
             self.enter_level(target).ok()?;
         }
-        let logical = self.world.shape.logical_height;
+        let shape = self.world.shape;
+        let writable = self
+            .maxless_frame(target)
+            .map(|w| w.editable_layers().unwrap_or(shape.min_y..shape.max_y()));
         let created = self.with_level(|b, level, ticks| {
             if level.debug && !level.client_side {
                 return None;
             }
-            b.create_portal(level, ticks, approximate, x_axis, &border, logical)
+            match writable {
+                Some(layers) => {
+                    b.create_portal_in_window(level, ticks, approximate, x_axis, &border, layers)
+                }
+                None => b.create_portal(
+                    level,
+                    ticks,
+                    approximate,
+                    x_axis,
+                    &border,
+                    shape.logical_height,
+                ),
+            }
         });
         let _ = self.process_level_events();
         if switched {
@@ -983,7 +1030,12 @@ impl Game<'_> {
             shape.min_section(),
             (shape.max_y() - 1) >> 4,
         );
-        let centre = found.unwrap_or(plan.approximate);
+        let mut centre = found.unwrap_or(plan.approximate);
+        if found.is_none() && to_nether && self.level.maxless.is_some() {
+            // The search point can be outside the destination. Keep the
+            // waiting player in the level while the exit chunks are loading.
+            centre.y = centre.y.clamp(shape.min_y, shape.max_y() - 1);
+        }
         Vec3::new(
             f64::from(centre.x) + 0.5,
             f64::from(centre.y),
