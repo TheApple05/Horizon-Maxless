@@ -54,7 +54,7 @@ impl Binding {
             let value = if let Some(prefix) = Prefix::for_block(&y) {
                 // Carry the same compact reference as F3+C, independent
                 // of the binder's slot and of the eventual receiver.
-                ("ref", Tag::String(prefix.to_string().into()))
+                ("ref", Tag::String(prefix.to_string().as_str().into()))
             } else {
                 ("y", Tag::ByteArray(y.to_signed_bytes_be()))
             };
