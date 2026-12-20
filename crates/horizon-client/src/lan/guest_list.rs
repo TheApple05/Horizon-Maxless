@@ -844,9 +844,9 @@ impl Drop for Edit<'_> {
         // The old name may already be unregistered. Resolving it again
         // can alias the Overworld even though the resident still belongs
         // to the retired level. Member::bind compares the installed owner.
-        let dimension_changed = self.dimension.is_some_and(|before| {
-            before != self.list.rows[self.index].dimension
-        });
+        let dimension_changed = self
+            .dimension
+            .is_some_and(|before| before != self.list.rows[self.index].dimension);
         if identity_changed
             || dimension_changed
             || self.list.rows[self.index].released != self.released

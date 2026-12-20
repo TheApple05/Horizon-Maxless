@@ -219,7 +219,12 @@ fn a_falling_maxless_player_keeps_the_first_move_after_acknowledgment() {
     let (mut game, _rx) = server(&mut resources);
     game.hold_for_placement(CONN, Vec3::new(FAR, 159.5, FAR), true);
     let dest = [FAR, 156.5, FAR];
-    game.lan.as_mut().unwrap().hub.guests.update(0, |g| g.position = dest);
+    game.lan
+        .as_mut()
+        .unwrap()
+        .hub
+        .guests
+        .update(0, |g| g.position = dest);
     game.tick_server_travel();
     assert!(landing(game.lan.as_ref().unwrap()));
     light(&mut game, (FAR as i32) >> 4);
@@ -227,7 +232,10 @@ fn a_falling_maxless_player_keeps_the_first_move_after_acknowledgment() {
     let guest = &game.lan.as_ref().unwrap().hub.guests[0];
     assert!(!guest.landing && !game.on_server_trip(CONN));
     assert_eq!(guest.position, dest);
-    assert!(guest.awaiting_teleport.is_none(), "the rebase already placed the player");
+    assert!(
+        guest.awaiting_teleport.is_none(),
+        "the rebase already placed the player"
+    );
 }
 
 #[test]

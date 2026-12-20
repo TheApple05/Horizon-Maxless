@@ -13,7 +13,10 @@ impl Game<'_> {
         if dimension != self.dim || !self.world.chunks.contains_key(&(p[0] >> 4, p[2] >> 4)) {
             return Err(err("argument.pos.unloaded", &[]));
         }
-        if p[1] < self.world.bottom_y() || p[1] >= self.world.top_y() || !self.world.allows_edit_at_y(p[1]) {
+        if p[1] < self.world.bottom_y()
+            || p[1] >= self.world.top_y()
+            || !self.world.allows_edit_at_y(p[1])
+        {
             return Err(err("argument.pos.outofworld", &[]));
         }
         Ok(p)

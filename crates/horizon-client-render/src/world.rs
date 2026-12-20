@@ -775,7 +775,9 @@ impl World {
     /// layout and each caller's usual reach and build-height checks still apply.
     #[inline]
     pub fn allows_edit_at_y(&self, y: i32) -> bool {
-        self.editable_y.as_ref().is_none_or(|range| range.contains(&y))
+        self.editable_y
+            .as_ref()
+            .is_none_or(|range| range.contains(&y))
     }
     /// The lowest block Y the level's chunks hold.
     pub fn bottom_y(&self) -> i32 {
@@ -2050,9 +2052,12 @@ mod region_stamp_tests {
         assert!(w.is_loaded_at(2, 70, 3));
         let before = w.region_stamp([2, 70, 3], [2, 70, 3]).unwrap();
         assert!(w.set(2, 70, 3, BlockStateId(0)).is_err());
-        assert!(w.set_with_notification(2, 100, 3, BlockStateId(1), false).is_err());
-        assert_eq!(w.block(2,70,3),BlockStateId(1));
-        assert_eq!(w.block(2,100,3),BlockStateId(0));
+        assert!(
+            w.set_with_notification(2, 100, 3, BlockStateId(1), false)
+                .is_err()
+        );
+        assert_eq!(w.block(2, 70, 3), BlockStateId(1));
+        assert_eq!(w.block(2, 100, 3), BlockStateId(0));
         assert_eq!(w.region_stamp([2, 70, 3], [2, 70, 3]).unwrap(), before);
         w.set(2, 71, 3, BlockStateId(1)).unwrap();
         w.set(2, 99, 3, BlockStateId(1)).unwrap();

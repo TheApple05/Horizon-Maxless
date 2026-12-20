@@ -608,9 +608,18 @@ impl Game<'_> {
             .as_ref()
             .is_some_and(|f| f.origin != primary)
         {
-            let centers: Vec<_> = occupants.iter().zip(origins)
-                .filter(|(guest, origin)| guest.placed && guest.dim == Dim::Overworld && *origin == &primary)
-                .map(|(guest, _)| ((guest.position[0].floor() as i32)>>4, (guest.position[2].floor() as i32)>>4))
+            let centers: Vec<_> = occupants
+                .iter()
+                .zip(origins)
+                .filter(|(guest, origin)| {
+                    guest.placed && guest.dim == Dim::Overworld && *origin == &primary
+                })
+                .map(|(guest, _)| {
+                    (
+                        (guest.position[0].floor() as i32) >> 4,
+                        (guest.position[2].floor() as i32) >> 4,
+                    )
+                })
                 .collect();
             self.replace_maxless_window(&primary, &centers)?;
         }
@@ -649,26 +658,39 @@ impl Game<'_> {
     /// Prefer each player's feet before increasingly distant rings. Cap the
     /// search independently of the horizontal view distance. The store still
     /// supplies edited layers before these generated sections are considered.
-    fn nearby_maxless_sections(&self, next: &Window, centers: &[(i32,i32)]) -> Option<maxless::terrain::Handoff> {
+    fn nearby_maxless_sections(
+        &self,
+        next: &Window,
+        centers: &[(i32, i32)],
+    ) -> Option<maxless::terrain::Handoff> {
         use maxless::terrain::Handoff;
         let old = self.level.maxless.as_ref()?;
-        if centers.is_empty() || i32::try_from(&next.origin - &old.origin).ok()?.unsigned_abs() != maxless::STRIDE as u32 {
+        if centers.is_empty()
+            || i32::try_from(&next.origin - &old.origin)
+                .ok()?
+                .unsigned_abs()
+                != maxless::STRIDE as u32
+        {
             return None;
         }
         let mut selected = Vec::with_capacity(Handoff::MAX_COLUMNS);
         let mut seen = std::collections::HashSet::with_capacity(Handoff::MAX_COLUMNS);
         'rings: for radius in 0i32..=6 {
-            for &(cx,cz) in centers {
+            for &(cx, cz) in centers {
                 for dz in -radius..=radius {
                     for dx in -radius..=radius {
                         if dx.abs().max(dz.abs()) != radius {
                             continue;
                         }
-                        let key=(cx+dx, cz+dz);
-                        if let Some(chunk)=self.world.chunks.get(&key)
-                            && chunk.lit && seen.insert(key) {
+                        let key = (cx + dx, cz + dz);
+                        if let Some(chunk) = self.world.chunks.get(&key)
+                            && chunk.lit
+                            && seen.insert(key)
+                        {
                             selected.push(chunk);
-                            if selected.len()==Handoff::MAX_COLUMNS { break 'rings; }
+                            if selected.len() == Handoff::MAX_COLUMNS {
+                                break 'rings;
+                            }
                         }
                     }
                 }
@@ -677,7 +699,7 @@ impl Game<'_> {
         Handoff::capture(old, next, selected)
     }
 
-    fn replace_maxless_window(&mut self, origin: &BigInt, centers: &[(i32,i32)]) -> Result<()> {
+    fn replace_maxless_window(&mut self, origin: &BigInt, centers: &[(i32, i32)]) -> Result<()> {
         let mut next = self
             .level
             .maxless

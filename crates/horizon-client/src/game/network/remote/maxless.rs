@@ -91,7 +91,11 @@ impl Game<'_> {
         self.native_camera_frame = None;
         self.riding = None;
         self.mining = None;
-        if self.remote.as_ref().is_some_and(|remote| remote.is_destroying) {
+        if self
+            .remote
+            .as_ref()
+            .is_some_and(|remote| remote.is_destroying)
+        {
             self.reset_attack_strength();
         }
         if let Some(body) = self.player.as_mut() {
