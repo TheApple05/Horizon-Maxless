@@ -220,7 +220,7 @@ impl Terrain {
 
     /// Hollow geodes can intersect existing cave passages. A narrow fracture
     /// opens the shell on one side; floor crystals always point upward.
-    pub(super) fn geodes(&self, buf: &mut Buffer) {
+    pub(super) fn geodes(&self, buf: &mut Buffer, low: i32, high: i32) {
         for (i, &seed) in self.geode_seeds.iter().enumerate() {
             for gz in (buf.z - 8).div_euclid(64)..=(buf.z + 23).div_euclid(64) {
                 for gx in (buf.x - 8).div_euclid(64)..=(buf.x + 23).div_euclid(64) {
@@ -233,8 +233,8 @@ impl Terrain {
                     let y = -128 + i as i32 * 64 + ((h >> 26) & 63) as i32;
                     let radius: i32 = 5 + ((h >> 36) % 4) as i32;
                     if !buf.near(x, z, i64::from(radius))
-                        || y + radius + super::CAVE_GROWTH < -64
-                        || y - radius - super::CAVE_GROWTH > 319
+                        || y + radius + super::CAVE_GROWTH < low
+                        || y - radius - super::CAVE_GROWTH > high
                     {
                         continue;
                     }
@@ -293,9 +293,12 @@ impl Terrain {
 
     /// Each 16Â³ cell owns a short, slanted vein. Neighbor cells are queried
     /// when the vein crosses a face, edge or corner of the requested volume.
-    pub(super) fn ores(&self, buf: &mut Buffer, cx: i32, cz: i32) {
+    pub(super) fn ores(&self, buf: &mut Buffer, cx: i32, cz: i32, low: i32, high: i32) {
         for (section, seed) in self.section_seeds.iter().copied().enumerate() {
             let y0 = -80 + section as i32 * 16;
+            if y0 + 19 < low || y0 - 3 > high {
+                continue;
+            }
             for uz in i64::from(cz) - 1..=i64::from(cz) + 1 {
                 for ux in i64::from(cx) - 1..=i64::from(cx) + 1 {
                     let h = at(seed ^ 4751, ux, uz);

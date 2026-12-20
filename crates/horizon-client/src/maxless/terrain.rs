@@ -4,6 +4,8 @@
 mod caves;
 mod daylight;
 mod features;
+mod handoff;
+pub use handoff::Handoff;
 mod land;
 mod materials;
 mod noise;
@@ -11,7 +13,7 @@ mod noise;
 mod tests;
 
 use crate::{
-    chunk::{BIOME_STRATEGY, Chunk, LevelShape, Section},
+    chunk::{BIOME_STRATEGY, Chunk, ColumnLayout, Section},
     lod::{Column, Span, Spans, Surface},
     streaming::{ChunkGenerator, LodSampler, Proto},
 };
@@ -35,6 +37,8 @@ const HEIGHT: usize = (MAX - MIN + 1) as usize;
 
 pub struct Terrain {
     seed: u64,
+    frame_origin: BigInt,
+    handoff: Option<handoff::Overlap>,
     /// Local height of absolute Y=0, saturated outside the generation halo.
     zero: i32,
     floor: i32,
@@ -115,13 +119,16 @@ impl Buffer {
         });
     }
 
-    fn into_chunk(self, cx: i32, cz: i32) -> Chunk {
+    fn into_chunk(self, cx: i32, cz: i32, layout: ColumnLayout) -> Chunk {
+        let skip = ((layout.min_y() - MIN) / 16) as usize;
         let mut sections = self
             .blocks
             .as_chunks::<4096>()
             .0
             .iter()
             .zip(self.biomes.as_chunks::<64>().0)
+            .skip(skip)
+            .take(layout.sections())
             .map(|(blocks, biomes)| {
                 let mut section = Section::default();
                 if !blocks.iter().all(|&v| v == 0) {
@@ -135,7 +142,7 @@ impl Buffer {
                 section
             })
             .collect();
-        Chunk::from_sections(cx, cz, LevelShape::OVERWORLD.column(), &mut sections)
+        Chunk::from_sections(cx, cz, layout, &mut sections)
     }
 }
 
@@ -228,6 +235,8 @@ impl Terrain {
             .collect();
         Self {
             seed,
+            frame_origin: origin.clone(),
+            handoff: None,
             zero,
             floor,
             ceiling,
@@ -294,10 +303,64 @@ impl Terrain {
     }
 
     pub(super) fn base_column(&self, cx: i32, cz: i32) -> Chunk {
+        self.generate_band::<false>(cx, cz, ColumnLayout::VANILLA)
+    }
+
+    /// Fills only procedural geometry in a freshly assembled, unlit window.
+    /// Each entry corresponds to eight sections, lowest first. Existing slabs
+    /// and all decoded simulation data remain owned by the caller. Install the
+    /// destination sky boundary after assembling the column.
+    pub(super) fn fill_missing_slabs(&self, chunk: &mut Chunk, missing: [bool; 3]) {
+        let missing = self
+            .handoff
+            .as_ref()
+            .map_or(missing, |previous| previous.fill(chunk, missing));
+        let Some(first) = missing.iter().position(|&m| m) else {
+            return;
+        };
+        // A hole in the middle of a saved column costs less as one full
+        // generation than repeating both edge bands' horizontal sampling.
+        let last = missing.iter().rposition(|&m| m).expect("missing slab") + 1;
+        let generated = if first == 0 && last == 3 {
+            self.base_column(chunk.x, chunk.z)
+        } else {
+            let layout = ColumnLayout::new(MIN + 128 * first as i32, 128 * (last - first) as i32)
+                .expect("aligned Maxless slab");
+            self.generate_band::<true>(chunk.x, chunk.z, layout)
+        };
+        if missing == [true; 3] {
+            chunk.sections = generated.sections;
+            return;
+        }
+        for (i, new) in generated.sections.into_iter().enumerate() {
+            let slot = first * 8 + i;
+            if missing[slot / 8] {
+                chunk.sections[slot] = new;
+            }
+        }
+    }
+
+    fn generate_band<const PARTIAL: bool>(&self, cx: i32, cz: i32, layout: ColumnLayout) -> Chunk {
+        let (low, high) = if PARTIAL {
+            (layout.min_y(), layout.max_y() - 1)
+        } else {
+            (MIN, MAX)
+        };
+        let layers = if PARTIAL {
+            let first = self
+                .layers
+                .partition_point(|l| l.datum + ISLAND_REACH < low);
+            let last = self
+                .layers
+                .partition_point(|l| l.datum - ISLAND_REACH <= high);
+            &self.layers[first..last]
+        } else {
+            self.layers.as_slice()
+        };
         // The continental climate extends through empty sky. Only its sixteen
         // biome sample columns can affect a frame above all mainland blocks.
-        let above_mainland = self.zero + MAINLAND_REACH < MIN;
-        if above_mainland && self.layers.is_empty() && self.floor < MIN && self.ceiling > MAX {
+        let above_mainland = self.zero + MAINLAND_REACH < low;
+        if above_mainland && layers.is_empty() && self.floor < low && self.ceiling > high {
             // Every section contains exactly the same air and climate. Share
             // that section until a later block or light edit takes a copy.
             let plane = self.sky_biomes(cx, cz);
@@ -308,7 +371,7 @@ impl Terrain {
             };
             let mut shared = [Arc::new(section)];
             crate::chunk::share_uniform(&mut shared);
-            let mut chunk = Chunk::empty(cx, cz);
+            let mut chunk = Chunk::with_layout(cx, cz, layout);
             let [section] = shared;
             chunk.sections.fill(section);
             return chunk;
@@ -329,37 +392,43 @@ impl Terrain {
                     let lane = iz * 16 + ix;
                     if !above_mainland {
                         let ground = mainland(self.seed, self.zero, x, z);
+                        // A neighboring geode may brush this band above a
+                        // slope. Keep the full frame's mainland eligibility.
                         has_rock |= ground.top >= MIN;
-                        let line = if ground.top >= MIN - 1 {
+                        let line = if ground.top >= low - 1 {
                             Some(&cave_row.get_or_insert_with(|| self.caves.row(buf.x, z))[ix])
                         } else {
                             None
                         };
                         if self.zero > MAX + 16 {
-                            self.ground_lane::<true>(&mut buf, lane, x, z, ground, line);
+                            self.ground_lane::<true, PARTIAL>(
+                                &mut buf, lane, x, z, ground, line, layout,
+                            );
                         } else {
-                            self.ground_lane::<false>(&mut buf, lane, x, z, ground, line);
+                            self.ground_lane::<false, PARTIAL>(
+                                &mut buf, lane, x, z, ground, line, layout,
+                            );
                         }
                     }
-                    for layer in &self.layers {
+                    for layer in layers {
                         if let Some(land) = layer.land(x, z) {
-                            has_rock |= land.top >= MIN && land.bottom <= MAX;
-                            self.island_lane(&mut buf, lane, x, z, land, layer.seed);
+                            has_rock |= land.top >= low && land.bottom <= high;
+                            self.island_lane(&mut buf, lane, x, z, land, layer.seed, layout);
                         }
                     }
                 }
             }
             if has_rock {
-                self.ores(&mut buf, cx, cz);
-                self.geodes(&mut buf);
+                self.ores(&mut buf, cx, cz, low, high);
+                self.geodes(&mut buf, low, high);
             }
-            if (MIN - 180..=MAX).contains(&self.zero) {
+            if (low - 180..=high).contains(&self.zero) {
                 self.features(&mut buf, None);
             }
-            for layer in &self.layers {
+            for layer in layers {
                 self.features(&mut buf, Some(*layer));
             }
-            for y in MIN..=MAX {
+            for y in low..=high {
                 if y < self.floor || y > self.ceiling || y == self.floor || y == self.ceiling {
                     let value = if y == self.floor || y == self.ceiling {
                         self.mat.id(Block::Bedrock)
@@ -371,7 +440,7 @@ impl Terrain {
                 }
             }
         }
-        buf.into_chunk(cx, cz)
+        buf.into_chunk(cx, cz, layout)
     }
 
     fn sky_biomes(&self, cx: i32, cz: i32) -> [u32; 16] {
@@ -382,7 +451,7 @@ impl Terrain {
         })
     }
 
-    fn ground_lane<const DEEP: bool>(
+    fn ground_lane<const DEEP: bool, const PARTIAL: bool>(
         &self,
         buf: &mut Buffer,
         lane: usize,
@@ -390,7 +459,13 @@ impl Terrain {
         z: i64,
         land: Land,
         line: Option<&caves::CaveLine>,
+        layout: ColumnLayout,
     ) {
+        let (low, high) = if PARTIAL {
+            (layout.min_y(), layout.max_y() - 1)
+        } else {
+            (MIN, MAX)
+        };
         let biome_lane = (lane % 16) % 4 == 2 && (lane / 16) % 4 == 2;
         let quart = (lane / 64) * 4 + (lane % 16) / 4;
         let entrance = !DEEP && self.entrances(land, x, z);
@@ -404,7 +479,17 @@ impl Terrain {
         } else {
             (land.top - 12 - caves::FIRST).clamp(0, caves::HEIGHT as i32) as usize
         };
-        let samples = line.map(|l| self.caves.deep_samples(l, deep_end));
+        let start = if PARTIAL {
+            (low - 2 * CAVE_GROWTH - 2 - caves::FIRST) as usize
+        } else {
+            0
+        };
+        let deep_end = if PARTIAL {
+            deep_end.min((high + 2 * CAVE_GROWTH + 3 - caves::FIRST) as usize)
+        } else {
+            deep_end
+        };
+        let samples = line.map(|l| self.caves.deep_samples(l, start.min(deep_end), deep_end));
         let sample_at = |line: &caves::CaveLine, y: i32| {
             let i = (y - caves::FIRST) as usize;
             if i < deep_end {
@@ -424,11 +509,11 @@ impl Terrain {
                 patch: noise::noise(self.seed ^ 0x6411, x, z, 31),
             };
             let mut open_run = 1;
-            for y in MIN - 2 * CAVE_GROWTH - 2..=land.top.min(MAX + CAVE_GROWTH) {
+            for y in low - 2 * CAVE_GROWTH - 2..=land.top.min(high + CAVE_GROWTH) {
                 let sample = sample_at(line, y);
                 if sample.open() {
                     if open_run == 0
-                        && y <= MAX + 1
+                        && y <= high + 1
                         && land.top - y > 8
                         && y - 1 > self.floor
                         && y < self.ceiling
@@ -467,20 +552,20 @@ impl Terrain {
             }
         }
         let sea = self.zero + SEA;
-        for y in (land.top + 1).max(MIN)..=sea.min(MAX) {
+        for y in (land.top + 1).max(low)..=sea.min(high) {
             buf.blocks[(y - MIN) as usize * 256 + lane] = self.mat.id(Block::Water);
         }
         if turf
             && land.top > sea
             && land.top > self.floor
             && land.top + 1 < self.ceiling
-            && (MIN..=MAX).contains(&(land.top + 1))
+            && (low..=high).contains(&(land.top + 1))
         {
             buf.blocks[(land.top + 1 - MIN) as usize * 256 + lane] =
                 self.mat.id(self.plant(self.seed, x, z, land.biome));
         }
         if biome_lane {
-            for y in (MIN + 2..=MAX).step_by(4) {
+            for y in (low + 2..=high).step_by(4) {
                 let biome = if y < land.top - 12 {
                     let sample = sample_at(line.expect("biome below the surface"), y);
                     if sample.lush() {
@@ -666,10 +751,20 @@ impl Terrain {
         at(seed ^ y.rem_euclid(16) as u64, x, z)
     }
 
-    fn island_lane(&self, buf: &mut Buffer, lane: usize, x: i64, z: i64, land: Land, seed: u64) {
+    fn island_lane(
+        &self,
+        buf: &mut Buffer,
+        lane: usize,
+        x: i64,
+        z: i64,
+        land: Land,
+        seed: u64,
+        layout: ColumnLayout,
+    ) {
+        let (low, high) = (layout.min_y(), layout.max_y() - 1);
         let bedding = noise::noise(seed ^ 7963, x, z, 47);
         let band = land.top - 11 - (5.0 * bedding) as i32;
-        for y in land.bottom.max(MIN)..=land.top.min(MAX) {
+        for y in land.bottom.max(low)..=land.top.min(high) {
             if land
                 .arch
                 .is_some_and(|(low, high)| (low..=high).contains(&y))
@@ -691,13 +786,13 @@ impl Terrain {
         }
         if land.top > self.floor
             && land.top + 1 < self.ceiling
-            && (MIN..=MAX).contains(&(land.top + 1))
+            && (low..=high).contains(&(land.top + 1))
         {
             buf.blocks[(land.top + 1 - MIN) as usize * 256 + lane] =
                 self.mat.id(self.plant(seed, x, z, land.biome));
         }
         if lane % 4 == 2 && (lane / 16) % 4 == 2 {
-            for y in (MIN + 2..=MAX).step_by(4) {
+            for y in (low + 2..=high).step_by(4) {
                 if (land.bottom - 3..=land.top + 18).contains(&y) {
                     buf.biomes[(y - MIN) as usize / 4 * 16 + lane / 64 * 4 + lane % 16 / 4] =
                         u32::from(self.biomes.id(land.biome));
@@ -711,7 +806,13 @@ impl ChunkGenerator for Terrain {
     type Worker = ();
     fn worker(&self) {}
     fn proto(&self, _: &mut (), cx: i32, cz: i32) -> Proto {
-        Box::new(self.column(cx, cz))
+        if !self.handoff.as_ref().is_some_and(handoff::Overlap::pending) {
+            return Box::new(self.column(cx, cz));
+        }
+        let mut chunk = Chunk::empty(cx, cz);
+        self.fill_missing_slabs(&mut chunk, [true; 3]);
+        self.attach_sky(&mut chunk);
+        Box::new(chunk)
     }
     fn finish(&self, proto: Proto) -> Chunk {
         *proto.downcast::<Chunk>().expect("Maxless terrain proto")

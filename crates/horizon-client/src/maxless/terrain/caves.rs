@@ -90,12 +90,16 @@ impl Axis {
 
     /// Each run has two fixed endpoints and contiguous interpolation weights.
     /// The inner loop can evaluate several adjacent heights together.
-    fn expand(&self, line: &[f32; MAX_ROWS], end: usize) -> [f32; HEIGHT] {
+    fn expand(&self, line: &[f32; MAX_ROWS], start: usize, end: usize) -> [f32; HEIGHT] {
         let mut out = [0.; HEIGHT];
         for (row, &(lo, hi)) in self.spans.iter().enumerate() {
             if lo >= end {
                 break;
             }
+            if hi <= start {
+                continue;
+            }
+            let lo = lo.max(start);
             let hi = hi.min(end);
             let a = line[row];
             let b = line[row + 1];
@@ -218,12 +222,12 @@ impl Caves {
     }
 
     /// Below the surface seal the entire lane uses the same cave thresholds.
-    pub fn deep_samples(&self, line: &CaveLine, end: usize) -> [StoneSample; HEIGHT] {
-        let tunnel = self.tunnel.expand(&line.tunnel, end);
-        let cross = self.cross.expand(&line.cross, end);
-        let chamber = self.chamber.expand(&line.chamber, end);
+    pub fn deep_samples(&self, line: &CaveLine, start: usize, end: usize) -> [StoneSample; HEIGHT] {
+        let tunnel = self.tunnel.expand(&line.tunnel, start, end);
+        let cross = self.cross.expand(&line.cross, start, end);
+        let chamber = self.chamber.expand(&line.chamber, start, end);
         let mut samples = [StoneSample(0); HEIGHT];
-        for i in 0..end {
+        for i in start..end {
             samples[i] = StoneSample::classify(tunnel[i], cross[i], chamber[i], 0., true);
         }
         samples
@@ -241,7 +245,7 @@ mod tests {
             for (x, z) in [(-81, 97), (0, 0), (127, -255)] {
                 let line = caves.line(x, z);
                 for end in [0, 31, 164, HEIGHT] {
-                    let batch = caves.deep_samples(&line, end);
+                    let batch = caves.deep_samples(&line, 0, end);
                     for (i, &sample) in batch.iter().take(end).enumerate() {
                         assert_eq!(sample, caves.sample(&line, FIRST + i as i32, 13, false));
                     }
