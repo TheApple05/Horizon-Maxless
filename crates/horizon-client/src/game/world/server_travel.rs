@@ -400,8 +400,19 @@ impl Game<'_> {
             // origin must follow the single Respawn at the final landing.
             host.hub.begin_credits_respawn(i, point.position);
         } else {
-            host.hub
-                .maxless_shift(i, point.position, &point.origin, shift);
+            let camera = self.cmds.guest_cameras.get_mut(&conn).filter(|camera| {
+                shift.is_some() && camera.follows_player(&host.hub, &host.hub.guests[i])
+            });
+            host.hub.maxless_shift_with_camera(
+                i,
+                point.position,
+                &point.origin,
+                shift,
+                camera.is_some(),
+            );
+            if let Some(camera) = camera {
+                camera.rebased(host.hub.guests[i].teleport_counter);
+            }
         }
         if !resumed {
             self.hold_for_placement(conn, target, shift.is_some() && !credits);
@@ -1440,6 +1451,39 @@ impl Game<'_> {
         self.start_server_trip_in_frame(conn, target, plan, credits_respawn, None);
     }
 
+    /// Bind the destination before spawn_info chooses the public dimension.
+    /// A Nether portal records the exact Overworld block before dropping its
+    /// frame. Commands and End travel leave that return address alone.
+    fn set_maxless_travel_frame(&mut self, i: usize, target: Dim, portal_y: Option<f64>) {
+        if self.level.maxless.is_none() {
+            return;
+        }
+        let frame = self
+            .maxless_frame(target)
+            .map(|window| window.origin.clone());
+        if let Some(host) = self.lan.as_mut() {
+            host.hub.guests.update(i, |g| {
+                if target == Dim::Nether
+                    && let Some(y) = portal_y
+                    && let Some(old) = g.maxless_origin.take()
+                {
+                    g.maxless_nether_return = Some(old + y.floor() as i64);
+                }
+                g.maxless_origin = frame;
+            });
+        }
+    }
+
+    /// Send the same bound address, only after the client's Respawn.
+    fn announce_maxless_travel_frame(&self, i: usize) {
+        if let Some(window) = &self.level.maxless
+            && let Some(host) = &self.lan
+            && let Some(origin) = &host.hub.guests[i].maxless_origin
+        {
+            host.hub.maxless_origin(i, origin, window.settings.spacing);
+        }
+    }
+
     /// The portal position has been projected into the selected Overworld
     /// frame, or the ordinary travel rules apply to the destination.
     pub(super) fn start_server_trip_in_frame(
@@ -1506,20 +1550,7 @@ impl Game<'_> {
             None => scaled,
         };
         let at = [destination.x, destination.y, destination.z];
-        let frame = self.maxless_frame(target).map(|frame| frame.origin.clone());
-        if self.level.maxless.is_some()
-            && let Some(host) = self.lan.as_mut()
-        {
-            host.hub.guests.update(i, |g| {
-                if target == Dim::Nether
-                    && plan.is_some()
-                    && let Some(old) = &g.maxless_origin
-                {
-                    g.maxless_nether_return = Some(old + from.y.floor() as i64);
-                }
-                g.maxless_origin.clone_from(&frame);
-            });
-        }
+        self.set_maxless_travel_frame(i, target, plan.map(|_| from.y));
         if credits_respawn {
             if let Some(host) = self.lan.as_mut() {
                 host.hub.begin_credits_respawn(i, at);
@@ -1538,10 +1569,8 @@ impl Game<'_> {
             if let Some(host) = self.lan.as_mut() {
                 host.hub
                     .change_level_with(i, at, yaw, None, true, PLAYER_DELAY, &ctx, !defer);
-                if let (Some(origin), Some(window)) = (frame, &self.level.maxless) {
-                    host.hub.maxless_origin(i, &origin, window.settings.spacing);
-                }
             }
+            self.announce_maxless_travel_frame(i);
             if defer {
                 self.send_tree_with_fresh_nodes(conn);
             }
@@ -2614,14 +2643,9 @@ impl Game<'_> {
             });
             let cooldown = host.play.get(&t.conn).map_or(0, |p| p.portal.cooldown);
             let defer = self.defers_command_tree();
-            let frame = self.maxless_frame(t.dim).map(|frame| frame.origin.clone());
+            self.set_maxless_travel_frame(i, t.dim, None);
             let ctx = server_ctx!(self);
             if let Some(host) = self.lan.as_mut() {
-                if self.level.maxless.is_some() {
-                    host.hub
-                        .guests
-                        .update(i, |g| g.maxless_origin.clone_from(&frame));
-                }
                 host.hub.change_level_with(
                     i,
                     t.at,
@@ -2632,9 +2656,6 @@ impl Game<'_> {
                     &ctx,
                     !defer,
                 );
-                if let (Some(origin), Some(window)) = (frame, &self.level.maxless) {
-                    host.hub.maxless_origin(i, &origin, window.settings.spacing);
-                }
                 host.hub.guests.update(i, |g| {
                     g.vehicle = t.vehicle;
                     if let Some(mut body) = passenger_body {
@@ -2643,6 +2664,7 @@ impl Game<'_> {
                     }
                 });
             }
+            self.announce_maxless_travel_frame(i);
             // A deferred tree: the permission nodes are asked with the player in the new level,
             // then its tree is sent.
             if defer {
