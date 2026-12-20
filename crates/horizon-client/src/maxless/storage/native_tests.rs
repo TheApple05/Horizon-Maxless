@@ -408,8 +408,7 @@ fn a_pending_snapshot_keeps_its_own_edits_but_loads_the_roof_from_disk() {
 #[test]
 #[ignore = "daily"]
 fn live_upper_roof_overrides_saved_sky_until_removal_is_durable() {
-    let assets =
-        std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
+    let assets = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
     let registry = horizon_world::level::data::load_registry(&assets).unwrap();
     let facts = crate::blocks::BlockFacts::load(&assets, &registry).unwrap();
     let tables = Arc::new(LightTables::load(&assets, &registry, &facts).unwrap());

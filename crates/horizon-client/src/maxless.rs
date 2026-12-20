@@ -366,7 +366,10 @@ pub fn global_y(origin: &BigInt, local: f64, decimals: usize) -> String {
 /// Maxless teleport. The overlay is free to use less precision.
 pub fn position_y(origin: &BigInt, local: f64) -> String {
     let mut result = global_y(origin, local, 12);
-    let keep = result.trim_end_matches('0').len().max(result.len().saturating_sub(7));
+    let keep = result
+        .trim_end_matches('0')
+        .len()
+        .max(result.len().saturating_sub(7));
     result.truncate(keep);
     result
 }

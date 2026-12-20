@@ -188,13 +188,11 @@ impl Game<'_> {
             // A durable save can take much longer than our movement history.
             // Keep rendering the old scene and polling the network, but do not
             // advance the body through terrain the server can no longer test.
-            super::maxless::wait_for_window(
-                &mut remote.maxless_hold,
-                self.screen == Screen::Dead,
-            ) || super::maxless::wait_for_window(
-                &mut remote.maxless_seat_wait,
-                self.riding.is_some() || self.screen == Screen::Dead,
-            )
+            super::maxless::wait_for_window(&mut remote.maxless_hold, self.screen == Screen::Dead)
+                || super::maxless::wait_for_window(
+                    &mut remote.maxless_seat_wait,
+                    self.riding.is_some() || self.screen == Screen::Dead,
+                )
         });
         if waiting_for_window
             || self.player.is_none()

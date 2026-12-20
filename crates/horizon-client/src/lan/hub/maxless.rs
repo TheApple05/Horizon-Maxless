@@ -270,12 +270,16 @@ mod tests {
             Some((Change::Join, BigInt::from(1u128 << 64)))
         );
         assert!(hub.guests[0].sent_chunks.contains(&(0, 0)));
-        hub.guests.update(0, |g| g.maxless_origin = Some(BigInt::from(1u128 << 64)));
+        hub.guests
+            .update(0, |g| g.maxless_origin = Some(BigInt::from(1u128 << 64)));
         hub.maxless_hold(hub.guests[0].conn);
         let C::CustomPayload(hold) = next(&rx) else {
             panic!("missing pre-save hold")
         };
-        assert_eq!(decode(&hold.data), Some((Change::Hold, BigInt::from(1u128 << 64))));
+        assert_eq!(
+            decode(&hold.data),
+            Some((Change::Hold, BigInt::from(1u128 << 64)))
+        );
         assert!(hub.guests[0].sent_chunks.contains(&(0, 0)));
         let destination = [0.5, 102.125, 0.5];
         hub.maxless_shift(0, destination, "18446744073709551744", true);
@@ -397,7 +401,10 @@ mod tests {
             decode(b"\x03-128"),
             Some((Change::Remount, BigInt::from(-128)))
         );
-        assert_eq!(decode(b"\x04-128"), Some((Change::Hold, BigInt::from(-128))));
+        assert_eq!(
+            decode(b"\x04-128"),
+            Some((Change::Hold, BigInt::from(-128)))
+        );
         assert!(decode(b"\x05-128").is_none());
         assert!(decode(b"\x00\xff").is_none());
         let large = format!("\x01-1{}", "0".repeat(MAXLESS_WIRE_DIGITS - 1));
