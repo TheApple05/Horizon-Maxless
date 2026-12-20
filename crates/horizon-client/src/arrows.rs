@@ -10,7 +10,7 @@ use crate::{
     collisions::SceneCollisions,
     mobs::Who,
     motion::{FluidResources, LAVA, WATER},
-    projectiles::{Hit, Projectile, ProjectileKind},
+    projectiles::{FlightPath, Hit, Projectile, ProjectileKind},
     world::World,
 };
 use horizon_core::nbt::Tag;
@@ -751,6 +751,13 @@ fn tick_with(
     // Entity.setOldPosAndRot: the renderer interpolates from here, in flight
     // and stuck alike; ServerLevel.tickNonPassenger counts the tick.
     p.set_old_pos_and_rot();
+    let window = crate::entities::VerticalWindow::of(scene.world);
+    if !st.in_ground && p.waits_at_window_edge(window) {
+        let keep = !st.removed;
+        p.arrow = Some(st);
+        return (keep, Hit::None);
+    }
+    let path = p.flight_path(window);
     p.age += 1;
     let hit = Ticker {
         p,
@@ -758,7 +765,7 @@ fn tick_with(
         scene,
         client,
     }
-    .tick(targets, impact);
+    .tick(targets, impact, path);
     p.stuck = st.in_ground;
     let keep = !st.removed && !matches!(hit, Hit::Entity { .. });
     p.arrow = Some(st);
@@ -832,7 +839,7 @@ pub fn finish_entity_hit(p: &mut Projectile, scene: &ArrowScene, outcome: Entity
             }
         }
     }
-    ticker.finish();
+    ticker.finish(false);
     p.stuck = st.in_ground;
     let keep = !st.removed;
     p.arrow = Some(st);
@@ -860,7 +867,7 @@ impl Ticker<'_, '_, '_, '_> {
     fn trident(&self) -> bool {
         matches!(self.p.kind, ProjectileKind::Trident { .. })
     }
-    fn tick(&mut self, targets: &[(Who, Aabb)], impact: bool) -> Hit {
+    fn tick(&mut self, targets: &[(Who, Aabb)], impact: bool, path: FlightPath) -> Hit {
         // ThrownTrident.tick.
         if self.trident() && self.st.in_ground_time > 4 {
             self.st.dealt_damage = true;
@@ -952,9 +959,9 @@ impl Ticker<'_, '_, '_, '_> {
                 self.st.events.push(ArrowEvent::Particle {
                     kind: ArrowParticle::Crit,
                     position: Vec3::new(
-                        original.x + movement.x * f,
-                        original.y + movement.y * f,
-                        original.z + movement.z * f,
+                        original.x + path.movement.x * f,
+                        original.y + path.movement.y * f,
+                        original.z + path.movement.z * f,
                     ),
                     velocity: Vec3::new(-movement.x, -movement.y + 0.2, -movement.z),
                 });
@@ -970,13 +977,9 @@ impl Ticker<'_, '_, '_, '_> {
         self.p.yaw = lerp_rotation(self.p.yaw, y_rot);
         self.check_left_owner(targets);
         let mut hit = Hit::None;
-        let end = Vec3::new(
-            original.x + movement.x,
-            original.y + movement.y,
-            original.z + movement.z,
-        );
+        let end = original.add_vector(path.movement);
         if physics && impact {
-            hit = self.step_move_and_hit(original, end, targets, impact);
+            hit = self.step_move_and_hit(original, path, targets, impact);
             if matches!(hit, Hit::Entity { .. }) {
                 return hit;
             }
@@ -987,17 +990,20 @@ impl Ticker<'_, '_, '_, '_> {
                 self.st.canceled_impact_inside = true;
             }
         }
-        self.finish();
+        // The ray has only flown part of this tick. Keep its direction and
+        // speed for the first sweep in the newly loaded terrain.
+        let partial = path.movement.y != movement.y && hit == Hit::None && self.p.position == end;
+        self.finish(partial);
         hit
     }
     /// The end of a tick in flight: drag and gravity, then `Projectile.tick`
     /// and `Entity.baseTick`'s fluid and fire phases.
-    fn finish(&mut self) {
+    fn finish(&mut self, partial: bool) {
         let physics = !self.st.no_physics;
-        if !self.st.was_touching_water {
+        if !partial && !self.st.was_touching_water {
             self.p.velocity = self.p.velocity.scale(f64::from(0.99f32));
         }
-        if physics && !self.st.in_ground {
+        if !partial && physics && !self.st.in_ground {
             // Entity.applyGravity: AbstractArrow.getDefaultGravity, none with NoGravity.
             self.add_velocity(-self.p.get_gravity());
         }
@@ -1075,7 +1081,7 @@ impl Ticker<'_, '_, '_, '_> {
     fn step_move_and_hit(
         &mut self,
         from: Vec3,
-        to: Vec3,
+        path: FlightPath,
         targets: &[(Who, Aabb)],
         impact: bool,
     ) -> Hit {
@@ -1083,6 +1089,7 @@ impl Ticker<'_, '_, '_, '_> {
             .st
             .canceled_impact_inside
             .then(|| self.block_position());
+        let to = from.add_vector(path.ray);
         let (block, border_hit) = self.scene.clip_including_border(from, to, ignored);
         let end = block.map_or(to, |b| b.0);
         // findHitEntities: ProjectileUtil.computeMargin and the search box.
@@ -1116,7 +1123,10 @@ impl Ticker<'_, '_, '_, '_> {
                 }
             }
         }
-        let next = best.map_or(end, |b| b.1);
+        let next = match (best, block) {
+            (Some((_, at, _)), _) | (None, Some((at, _, _))) => at,
+            (None, None) => from.add_vector(path.movement),
+        };
         self.p.position = next;
         self.apply_effects_from_blocks(from, next);
         if let Some((who, at, _)) = best {
