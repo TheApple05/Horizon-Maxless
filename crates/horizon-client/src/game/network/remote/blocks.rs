@@ -89,6 +89,7 @@ impl Game<'_> {
         let Some(r) = self.remote.as_mut() else {
             return;
         };
+        r.maxless_use.acknowledge(sequence);
         let last_teleport = r.last_teleport_sequence;
         let settled: Vec<_> = r
             .predictions

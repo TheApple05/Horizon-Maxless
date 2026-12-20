@@ -29,6 +29,12 @@ impl Game<'_> {
                     self.receive_maxless_death(&p.data);
                 }
             }
+            C::CustomPayload(p)
+                if p.channel
+                    == horizon_protocol::packets::custom_payload::MAXLESS_REJECT_USE_CHANNEL =>
+            {
+                self.receive_maxless_rejected_use(&p.data);
+            }
             // The server's next generation of mod registries: all of it or the connection.
             C::CustomPayload(p) if p.channel == horizon_client::datapack_net::CHANNEL => {
                 horizon_client::datapack_net::accept_chunk(&p.data)?;
@@ -1027,6 +1033,11 @@ impl Game<'_> {
                                 self.using = synced_local_use(using, *flags, selected, |slot| {
                                     self.stack_in(slot).is_some()
                                 });
+                                if using != self.using
+                                    && let Some(r) = self.remote.as_mut()
+                                {
+                                    r.maxless_use = Default::default();
+                                }
                                 // onSyncedDataUpdated's useItemRemaining: getUseDuration,
                                 // without startUsingItem's event.
                                 if using.is_none()

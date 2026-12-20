@@ -5836,12 +5836,12 @@ impl Hub {
                 }));
             }
         });
-        // A refused Q / Ctrl+Q changes no server stack, so the usual diff
-        // would miss it. A slot change just ahead of the drop may still be
-        // queued at receipt, so use the full correction for a cancelled drop.
-        if self.guests[i].maxless_restore_drop {
+        // A refused drop or use changes no server stack, so the usual diff
+        // misses it. The client can have predicted an armor swap, a placement
+        // or an offhand change, and a slot change may still be queued at receipt.
+        if self.guests[i].maxless_restore_inventory {
             self.guests
-                .update_nameless(i, |g| g.maxless_restore_drop = false);
+                .update_nameless(i, |g| g.maxless_restore_inventory = false);
             self.send_inventory(i);
             return;
         }
@@ -6265,15 +6265,16 @@ impl Hub {
                 {
                     if matches!(p.action, 0..=3) {
                         self.ack(conn, p.sequence);
-                    } else if matches!(p.action, 4 | 5) && self.guests[i].maxless_item_hold() {
-                        self.guests
-                            .update_nameless(i, |g| g.maxless_restore_drop = true);
+                    } else if matches!(p.action, 4 | 5) {
+                        self.maxless_refuse_item(i, None);
                     }
                 }
                 S::UseItemOn(p) if hold_actions => {
+                    self.maxless_refuse_item(i, Some(p.sequence));
                     self.ack(conn, p.sequence);
                 }
                 S::UseItem(p) if hold_actions => {
+                    self.maxless_refuse_item(i, Some(p.sequence));
                     self.ack(conn, p.sequence);
                 }
                 S::Attack(_) | S::Interact(_) | S::SpectatorAction(_) if hold_actions => {}

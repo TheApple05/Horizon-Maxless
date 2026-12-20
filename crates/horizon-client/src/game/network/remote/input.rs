@@ -420,7 +420,10 @@ impl Game<'_> {
             // The stack the use began with: a slot update may already have
             // replaced it, and the replacement must not take the release or
             // the stop notification (as on the player's own server).
-            let started = self.remote.as_mut().and_then(|r| r.use_item.take());
+            let started = self.remote.as_mut().and_then(|r| {
+                r.maxless_use = Default::default();
+                r.use_item.take()
+            });
             if let Some(hand) = hand
                 && let Some(stack) = self.stack_in(slot).cloned()
             {

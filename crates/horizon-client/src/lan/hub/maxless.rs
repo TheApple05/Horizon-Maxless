@@ -9,7 +9,8 @@ use crate::{
 };
 use horizon_core::geometry::Vec3;
 use horizon_protocol::packets::custom_payload::{
-    CustomPayload, MAXLESS_DEATH_CHANNEL, MAXLESS_ORIGIN_CHANNEL, MAXLESS_WIRE_DIGITS,
+    CustomPayload, MAXLESS_DEATH_CHANNEL, MAXLESS_ORIGIN_CHANNEL, MAXLESS_REJECT_USE_CHANNEL,
+    MAXLESS_WIRE_DIGITS,
 };
 
 mod death;
@@ -110,6 +111,31 @@ impl Guest {
 }
 
 impl Hub {
+    /// A block ack reconciles terrain only. Restore the inventory once at
+    /// player sync, and tell the owner exactly which predicted use failed
+    /// before acknowledging its sequence. Drops have no use sequence.
+    pub(super) fn maxless_refuse_item(&mut self, i: usize, use_sequence: Option<i32>) {
+        if !self.guests[i].maxless_item_hold() {
+            return;
+        }
+        self.guests.update_nameless(i, |g| {
+            g.maxless_restore_inventory = true;
+            if let Some(sequence) = use_sequence
+                && sequence > 0
+                && negotiated(g)
+                && raw_payloads::negotiated(
+                    g.sender.payload_transport(),
+                    MAXLESS_REJECT_USE_CHANNEL,
+                )
+            {
+                g.send(&C::CustomPayload(CustomPayload {
+                    channel: MAXLESS_REJECT_USE_CHANNEL.into(),
+                    data: sequence.to_be_bytes().to_vec(),
+                }));
+            }
+        });
+    }
+
     /// Announce an already-entered overworld without invalidating its chunks.
     pub fn maxless_origin(&self, i: usize, origin: &BigInt) {
         let g = &self.guests[i];
@@ -282,7 +308,7 @@ impl Hub {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::{
         lan::{Out, PlayerSender, hub::tests::hub_with_a_guest},
@@ -299,7 +325,11 @@ mod tests {
         C::decode(reader.varint().unwrap(), reader.rest()).unwrap()
     }
 
-    fn peer(hub: &mut Hub, i: usize, channels: &[&str]) -> mpsc::Receiver<Out> {
+    pub(in crate::lan::hub) fn peer(
+        hub: &mut Hub,
+        i: usize,
+        channels: &[&str],
+    ) -> mpsc::Receiver<Out> {
         let transport = Transport::capture(Side::Server).unwrap();
         let accepted = transport
             .local

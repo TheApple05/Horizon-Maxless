@@ -9,6 +9,35 @@ use horizon_client::{
 };
 use std::sync::Arc;
 
+/// At most one held item can be predicted. Its sequence survives an origin
+/// change, unlike local block positions, and ends at the normal block ack.
+#[derive(Default)]
+pub(super) struct UsePrediction(Option<(i32, usize)>);
+
+impl UsePrediction {
+    pub(super) fn started(&mut self, before: i32, sequence: i32, using: Option<(usize, u32)>) {
+        self.0 = using
+            .filter(|_| sequence > before)
+            .map(|(slot, _)| (sequence, slot));
+    }
+
+    pub(super) fn acknowledge(&mut self, through: i32) {
+        self.0 = self.0.filter(|(sequence, _)| *sequence > through);
+    }
+
+    fn reject(&mut self, data: &[u8], using: &mut Option<(usize, u32)>) -> bool {
+        let Some(sequence) =
+            horizon_protocol::packets::custom_payload::maxless_rejected_use_sequence(data)
+        else {
+            return false;
+        };
+        let Some((_, slot)) = self.0.take_if(|(pending, _)| *pending == sequence) else {
+            return false;
+        };
+        using.take_if(|(current, _)| *current == slot).is_some()
+    }
+}
+
 /// Vanilla SpawnInfo always wins. When its marker was absent, only the
 /// first Join can introduce the optional owner-only supplement. Close that
 /// opportunity on the next play packet, including an unrelated packet.
@@ -56,6 +85,23 @@ impl super::Remote {
 }
 
 impl Game<'_> {
+    /// Roll back only the denied start. Running the normal release would
+    /// send another action and could launch a trident. A key still held
+    /// retries through the ordinary click delay.
+    pub(super) fn receive_maxless_rejected_use(&mut self, data: &[u8]) {
+        let Some(remote) = self.remote.as_mut() else {
+            return;
+        };
+        if remote.logged_in
+            && remote.maxless_origin.is_some()
+            && remote.maxless_use.reject(data, &mut self.using)
+        {
+            remote.use_item = None;
+            self.use_start = Default::default();
+            self.end_mod_use();
+        }
+    }
+
     /// An invalid or stale supplement cannot replace a spawn marker, change
     /// the origin or affect teleport handling. It is safe to lose this hint.
     pub(super) fn receive_maxless_death(&mut self, data: &[u8]) {
@@ -387,6 +433,40 @@ fn translate(chunk: &Chunk, dy: i32) -> Chunk {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn denied_start_stops_only_the_matching_predicted_hand() {
+        let mut pending = UsePrediction::default();
+        // The block click passed, then the offhand shield started.
+        let mut using = Some((40, 0));
+        pending.started(7, 9, using);
+        using = Some((40, 59));
+        assert!(!pending.reject(&8_i32.to_be_bytes(), &mut using));
+        pending.acknowledge(8);
+        assert_eq!(using, Some((40, 59)));
+        assert!(pending.reject(&9_i32.to_be_bytes(), &mut using));
+        assert_eq!(using, None);
+
+        // A held key can now try again. A duplicate or delayed refusal must
+        // never cancel the new attempt, even in that same slot.
+        using = Some((40, 0));
+        pending.started(9, 10, using);
+        assert!(!pending.reject(&9_i32.to_be_bytes(), &mut using));
+        pending.acknowledge(10);
+        assert!(!pending.reject(&10_i32.to_be_bytes(), &mut using));
+        assert_eq!(using, Some((40, 0)));
+    }
+
+    #[test]
+    fn denied_start_does_not_release_a_replaced_or_locally_claimed_use() {
+        let mut pending = UsePrediction::default();
+        pending.started(1, 2, Some((0, 0)));
+        let mut current = Some((40, 5));
+        assert!(!pending.reject(&2_i32.to_be_bytes(), &mut current));
+        pending.started(2, 2, current);
+        assert!(!pending.reject(&2_i32.to_be_bytes(), &mut current));
+        assert_eq!(current, Some((40, 5)));
+    }
 
     #[test]
     fn maxless_shift_replays_only_the_last_matching_movement() {

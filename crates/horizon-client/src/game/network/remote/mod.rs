@@ -630,6 +630,8 @@ pub(super) struct Remote {
     maxless_seat_wait: u8,
     /// Old-frame movement pauses during server I/O, with a failsafe timeout.
     maxless_hold: u8,
+    /// A predicted held use may outlive a window swap until its reply arrives.
+    maxless_use: maxless::UsePrediction,
     /// Recent local endpoints awaiting a continuous coordinate translation.
     maxless_steps: std::collections::VecDeque<Vec3>,
     /// The origin marker and following absolute teleport can arrive in different frames.
