@@ -17,13 +17,23 @@ trait ChatSubmitHost {
 }
 
 fn finish_chat_submit<H: ChatSubmitHost>(host: &mut H, chat_box: H::ChatBox, message: &str) {
+    finish_chat_action(host, chat_box, |host| {
+        if !message.is_empty() {
+            host.handle_input(message);
+        }
+    });
+}
+
+fn finish_chat_action<H: ChatSubmitHost>(
+    host: &mut H,
+    chat_box: H::ChatBox,
+    action: impl FnOnce(&mut H),
+) {
     // ChatScreen.keyPressed handles the submitted line while chat is still
     // open, and only then closes it (or empties the box for InBedChatScreen
     // where `closeOnSubmit` is false).
     host.restore_chat_box(chat_box);
-    if !message.is_empty() {
-        host.handle_input(message);
-    }
+    action(host);
     if host.in_bed_chat_active() {
         if host.chat_screen_open() {
             host.clear_in_bed_chat_box();
@@ -85,6 +95,9 @@ impl ChatSubmitHost for Game<'_> {
 impl Game<'_> {
     pub(super) fn submit_chat_line(&mut self, screen: ChatScreen, message: &str) {
         finish_chat_submit(self, screen, message);
+    }
+    pub(super) fn submit_return_paste(&mut self, screen: ChatScreen, command: &str) {
+        finish_chat_action(self, screen, |game| game.dispatch_return_paste(command));
     }
 }
 

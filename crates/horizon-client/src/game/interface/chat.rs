@@ -1,5 +1,7 @@
 //! Chat, the command registries and the per-world state behind commands
 //! (game rules, the world clock, difficulty), bound to the game.
+#[path = "chat/return_paste.rs"]
+mod return_paste;
 #[path = "chat/submit.rs"]
 mod submit;
 #[cfg(test)]
@@ -10,7 +12,7 @@ use super::{Game, Screen};
 use horizon_client::{
     chat::{
         Chat, ChatAbilities, ChatAction, ChatQol, ChatScreen, ChatSource, ChatVisibility, Commands,
-        QUEUE_EXPAND_ID, SYSTEM_INDICATOR, normalize_chat_message,
+        QUEUE_EXPAND_ID, SYSTEM_INDICATOR, normalize_chat_submission,
     },
     command::{
         ArgType, Context, Dispatcher, MOD_COMMAND, Registries, Suggestion, SuggestionsBuilder,
@@ -1453,7 +1455,25 @@ impl Game<'_> {
     }
     /// Keys while the chat screen is open.
     pub(super) fn chat_key(&mut self, event: &KeyEvent) {
+        if event.repeat
+            && matches!(
+                event.physical_key,
+                PhysicalKey::Code(KeyCode::Enter | KeyCode::NumpadEnter)
+            )
+            && self
+                .ui
+                .chat_screen
+                .as_ref()
+                .is_some_and(|s| s.staged_preview().is_some())
+        {
+            // A key already held before the paste cannot confirm the preview.
+            return;
+        }
         if let Some(shortcut) = self.edit_shortcut(event) {
+            if shortcut == horizon_client::clipboard::EditShortcut::Paste {
+                self.paste_chat_clipboard();
+                return;
+            }
             let m = Measure(&self.gui.atlas.font);
             let c = Commands {
                 dispatcher: chat_tree(&self.remote),
@@ -1523,6 +1543,9 @@ impl Game<'_> {
             }
             ChatAction::Submit(message) => {
                 self.submit_chat_line(screen, &message);
+            }
+            ChatAction::SubmitStaged(command) => {
+                self.submit_return_paste(screen, &command);
             }
             ChatAction::None => {
                 // charTyped: the text the key typed.
@@ -1607,13 +1630,23 @@ impl Game<'_> {
     /// a chat line. The Chat option's restrictions stop the message here too,
     /// so a control-socket `chat` cannot send what the player's setting hides.
     pub(super) fn handle_chat_input(&mut self, message: &str) {
-        let message = normalize_chat_message(message);
+        let (message, clipped) = normalize_chat_submission(message);
+        if clipped && message.starts_with('/') && return_paste::teleport_input(&message) {
+            self.system_message_local(Text::literal(
+                "Open chat and paste the complete teleport to review it.",
+            ));
+            return;
+        }
         if message.is_empty() || !self.chat_abilities().allows(&message) {
             return;
         }
         self.ui.chat.add_recent(&message);
+        self.dispatch_chat_input(&message);
+    }
+
+    fn dispatch_chat_input(&mut self, message: &str) {
         if let Some(args) =
-            horizon_profiler_args(&message, self.remote.as_ref().map(|r| &r.chat_tree))
+            horizon_profiler_args(message, self.remote.as_ref().map(|r| &r.chat_tree))
         {
             self.profiler_chat(args);
             return;
@@ -1626,7 +1659,7 @@ impl Game<'_> {
             {
                 return;
             }
-            self.send_chat_from_screen(&message);
+            self.send_chat_from_screen(message);
             return;
         }
         if let Some(command) = message.strip_prefix('/') {
@@ -1637,10 +1670,7 @@ impl Game<'_> {
         } else {
             let line = Text::translate(
                 "chat.type.text",
-                &[
-                    self.player_display_name(),
-                    Text::untrusted(message.as_str()),
-                ],
+                &[self.player_display_name(), Text::untrusted(message)],
             );
             let focused = self.screen == Screen::Chat;
             self.ui.chat.add(
@@ -2079,7 +2109,7 @@ impl Game<'_> {
         horizon_client::widgets::begin_screen(|| {
             super::screen_info::chat(
                 in_bed,
-                screen.value(),
+                screen.staged_preview().unwrap_or_else(|| screen.value()),
                 screen.abilities.any_restriction(),
                 &super::screen_info::tr,
             )

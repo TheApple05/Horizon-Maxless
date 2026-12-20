@@ -7,6 +7,7 @@ impl Game<'_> {
     /// (a proxy's reconfiguration too), but the chat: joining clears it and a
     /// reconfiguration keeps it (`ChatComponent.storeState`).
     pub(super) fn hud_disconnected_body(&mut self) {
+        self.forget_return_paste();
         self.tab_list.reset();
         self.boss_overlay.reset();
         self.adv.toasts.clear();

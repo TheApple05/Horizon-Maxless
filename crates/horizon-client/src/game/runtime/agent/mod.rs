@@ -898,6 +898,9 @@ impl Game<'_> {
         });
         if let Some(chat) = &self.ui.chat_screen {
             v["chat_input"] = json!(chat.input.value);
+            if let Some(preview) = chat.staged_preview() {
+                v["chat_paste_preview"] = json!(preview);
+            }
             v["chat_suggestions"] = json!(chat.suggestions_visible());
         }
         if self.title.is_some() || self.split_profiles_open() || self.split_setup_open() {

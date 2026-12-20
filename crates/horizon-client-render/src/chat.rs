@@ -1602,6 +1602,14 @@ pub enum ChatAction {
     Close,
     /// Enter: the message is sent and the screen closes.
     Submit(String),
+    /// Enter confirmed a complete command displayed separately from the edit box.
+    SubmitStaged(String),
+}
+
+struct CommandPaste {
+    preview: String,
+    /// An invalid paste can display an explanation, but Enter cannot submit it.
+    command: Option<String>,
 }
 
 /// The dispatcher and registries the suggestions come from.
@@ -1663,6 +1671,7 @@ pub struct SuggestionCompletion {
 /// the suggestion list, Tab completion, history).
 pub struct ChatScreen {
     pub input: TextField,
+    paste: Option<CommandPaste>,
     /// `ChatScreen.isDraft`: the box opened with the draft saved last time and
     /// has not been edited since. A draft draws grey italic, and the first
     /// Backspace clears the whole box instead of one character.
@@ -1755,10 +1764,17 @@ fn last_word_index(s: &str) -> usize {
 /// packet cannot hold is cut on the client, as vanilla's is, instead of by the
 /// server.
 pub fn normalize_chat_message(message: &str) -> String {
+    normalize_chat_submission(message).0
+}
+/// Return the usual bounded input and whether the cut removed any text.
+pub fn normalize_chat_submission(message: &str) -> (String, bool) {
     // String.trim: the code points up to U+0020, which is not `str::trim`'s
     // Unicode whitespace (U+00A0 is not Java whitespace and stays).
     let trimmed = message.trim_matches(|c: char| c <= ' ');
-    truncate_utf16(&normalize_space(trimmed), 256)
+    let normalized = normalize_space(trimmed);
+    let text = truncate_utf16(&normalized, 256);
+    let clipped = text.len() < normalized.len();
+    (text, clipped)
 }
 /// `StringUtils.normalizeSpace`: one space for every run of
 /// `Character.isWhitespace`, and none at either end.
@@ -1814,6 +1830,7 @@ impl ChatScreen {
         input.set_value(m, initial);
         let mut s = Self {
             input,
+            paste: None,
             is_draft,
             width,
             height,
@@ -1855,6 +1872,7 @@ impl ChatScreen {
         input.set_value(m, command);
         let mut s = Self {
             input,
+            paste: None,
             is_draft: false,
             width,
             height,
@@ -1884,6 +1902,30 @@ impl ChatScreen {
     pub fn value(&self) -> &str {
         &self.input.value
     }
+    /// A staged paste lives only on this screen. Its abbreviation is display
+    /// text, never editable text, command history, a draft or a suggestion.
+    pub fn stage_command_paste(&mut self, m: &Measure, preview: String, command: Option<String>) {
+        if command.is_some() {
+            self.input.set_value(m, "");
+            self.is_draft = false;
+        }
+        self.parse = None;
+        self.pending = None;
+        self.awaiting = None;
+        self.request = None;
+        self.chat_query = ChatQuery::Closed;
+        self.suggestions = None;
+        self.completion = None;
+        self.input.suggestion = None;
+        self.usage.clear();
+        self.paste = Some(CommandPaste { preview, command });
+    }
+    pub fn staged_preview(&self) -> Option<&str> {
+        self.paste.as_ref().map(|paste| paste.preview.as_str())
+    }
+    pub fn discard_staged_paste(&mut self) {
+        self.paste = None;
+    }
     /// Take the most recently accepted suggestion, at most once. Call after
     /// each key or click to observe every acceptance, including Tab cycling.
     pub fn take_suggestion_completion(&mut self) -> Option<SuggestionCompletion> {
@@ -1902,6 +1944,7 @@ impl ChatScreen {
             let auto = self.auto_suggestions;
             let abilities = self.abilities;
             let message = std::mem::take(&mut self.input.message);
+            let paste = self.paste.take();
             *self = if self.layout == SuggestLayout::CHAT {
                 Self::new(
                     m,
@@ -1918,10 +1961,14 @@ impl ChatScreen {
             };
             self.auto_suggestions = auto;
             self.input.message = message;
+            if let Some(paste) = paste {
+                self.stage_command_paste(m, paste.preview, paste.command);
+            }
         }
     }
     /// `ChatScreen.onEdited`.
     fn edited(&mut self, m: &Measure, c: &Commands) {
+        self.paste = None;
         self.allow_suggestions = true;
         self.update_command_info(m, c);
         self.is_draft = false;
@@ -1934,6 +1981,7 @@ impl ChatScreen {
         shortcut: crate::clipboard::EditShortcut,
         clipboard: &mut dyn crate::clipboard::Clipboard,
     ) {
+        self.paste = None;
         if self.input.shortcut(m, shortcut, clipboard) {
             self.edited(m, c);
         }
@@ -1943,15 +1991,22 @@ impl ChatScreen {
         f(&mut self.input);
         self.edited(m, c);
     }
+    /// Paste text that the native clipboard was already read to obtain.
+    pub fn paste_text(&mut self, m: &Measure, c: &Commands, text: &str) {
+        self.paste = None;
+        let previous = self.input.value.clone();
+        if self.input.insert_text(m, text) && self.input.value != previous {
+            self.edited(m, c);
+        }
+    }
     /// Typed text (`charTyped` per character).
     pub fn type_text(&mut self, m: &Measure, c: &Commands, text: &str) {
         for ch in text.chars() {
-            if ch >= ' '
-                && ch != '\u{7f}'
-                && ch != '§'
-                && self.input.insert_text(m, &ch.to_string())
-            {
-                self.edited(m, c);
+            if crate::clipboard::is_allowed_chat_character(ch) {
+                self.paste = None;
+                if self.input.insert_text(m, &ch.to_string()) {
+                    self.edited(m, c);
+                }
             }
         }
     }
@@ -2311,6 +2366,26 @@ impl ChatScreen {
         ctrl: bool,
     ) -> ChatAction {
         use winit::keyboard::KeyCode as K;
+        if let Some(paste) = &mut self.paste {
+            match key {
+                K::Enter | K::NumpadEnter => {
+                    if self.abilities.send_commands
+                        && let Some(command) = paste.command.take()
+                    {
+                        self.paste = None;
+                        return ChatAction::SubmitStaged(command);
+                    }
+                    return ChatAction::None;
+                }
+                K::Escape => {
+                    self.paste = None;
+                    return ChatAction::Close;
+                }
+                K::Backspace | K::Delete | K::ArrowUp | K::ArrowDown => self.paste = None,
+                K::Tab => return ChatAction::None,
+                _ => {}
+            }
+        }
         if self.suggestions_key(m, c, key, shift) {
             return ChatAction::None;
         }
@@ -2465,6 +2540,7 @@ impl ChatScreen {
             self.suggestions = Some(l);
         }
         if self.input.contains(x, y) {
+            self.paste = None;
             self.input.click(m, x, false, double);
             self.input_drag = true;
             return true;
@@ -2571,6 +2647,19 @@ impl ChatScreen {
         let mut out = Vec::new();
         if self.layout.anchor_to_bottom {
             d::fill(&mut out, 2, h - 14, w - 2, h - 2, background);
+        }
+        if let Some(paste) = &self.paste {
+            let mut lines = m.split(&Text::literal(paste.preview.as_str()), w - 10);
+            if paste.command.is_some() {
+                lines.push(Text::literal("Enter to teleport   Esc to cancel"));
+            }
+            let mut y = h - 13 - 10 * (lines.len() as i32 - 1);
+            d::fill(&mut out, 2, y - 2, w - 2, h - 2, self.layout.fill);
+            for line in lines {
+                d::text(&mut out, line, 4, y, -1, true);
+                y += 10;
+            }
+            return out;
         }
         let format = |s: &str, o: usize| self.format(s, o);
         let hovered = self.input.contains(f64::from(mouse.0), f64::from(mouse.1));

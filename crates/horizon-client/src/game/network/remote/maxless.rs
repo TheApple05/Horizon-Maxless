@@ -271,6 +271,7 @@ impl Game<'_> {
         }
         if let Some(remote) = self.remote.as_mut() {
             remote.set_maxless_origin(Some(origin));
+            remote.maxless_seen = true;
             self.world.vertical_window = true;
             remote.maxless_hold = 0;
             remote.maxless_seat_wait = if change == Change::Remount { 20 } else { 0 };
