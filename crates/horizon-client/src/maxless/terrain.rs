@@ -1,6 +1,7 @@
 //! Native terrain for Maxless windows. Every field, feature and palette cell
 //! has a world-space address. Shifting the local window changes only the
 //! resident slice of the world.
+mod canopy;
 mod caves;
 mod daylight;
 pub(super) use daylight::sky_grid;
@@ -963,7 +964,7 @@ impl ChunkGenerator for Terrain {
         proto.downcast_ref::<Chunk>().cloned()
     }
     fn lod_surface(&self, _: &mut (), x: i32, z: i32) -> Option<Surface> {
-        self.distant::<false>(x, z).surface
+        self.preview::<false>(x, z, 1).surface
     }
     fn lod_sampler(self: Arc<Self>) -> Box<dyn LodSampler> {
         Box::new(FarTerrain(self))
@@ -971,24 +972,31 @@ impl ChunkGenerator for Terrain {
 }
 
 struct FarTerrain(Arc<Terrain>);
+
 impl LodSampler for FarTerrain {
     fn fork(&self) -> Option<Box<dyn LodSampler>> {
         Some(Box::new(Self(self.0.clone())))
     }
     fn sample(&mut self, x: i32, z: i32) -> Option<Surface> {
-        self.0.distant::<false>(x, z).surface
+        self.0.preview::<false>(x, z, 1).surface
     }
     fn column(&mut self, x: i32, z: i32) -> Column {
         self.0.far_column(x, z)
+    }
+    fn reduced_column(&mut self, x: i32, z: i32, width: i32) -> Column {
+        self.0.preview::<true>(x, z, width)
+    }
+    fn grid(&mut self, x: i32, z: i32, width: i32, side: usize) -> Vec<Column> {
+        self.0.canopy_grid(x, z, width, side)
     }
 }
 
 impl Terrain {
     fn far_column(&self, x: i32, z: i32) -> Column {
-        self.distant::<true>(x, z)
+        self.preview::<true>(x, z, 1)
     }
 
-    fn distant<const VOLUME: bool>(&self, x: i32, z: i32) -> Column {
+    fn geology<const VOLUME: bool>(&self, x: i32, z: i32) -> Column {
         if self.floor > MAX
             || self.ceiling < MIN
             || (self.zero + MAINLAND_REACH < MIN

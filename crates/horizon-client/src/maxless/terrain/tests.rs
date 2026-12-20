@@ -141,8 +141,10 @@ fn spring_has_a_walkable_bank_a_backed_floor_and_clear_tree_crowns() {
                         let (dx, dz) = (wx - x, wz - z);
                         let top = t.surface(wx, wz);
                         if dx.abs() <= 5 && dz.abs() <= 5 {
+                            let far = t.far_column(wx, wz);
                             for at in y..=top + 12 {
                                 assert!(!tree_states.contains(&chunk.get(wx, at, wz)));
+                                assert!(!tree_states.contains(&far_state(&far, at)));
                             }
                         }
                         if dx * dx + 2 * dz * dz < 16 {
@@ -544,6 +546,17 @@ fn disabling_structures_removes_masonry_but_keeps_the_hillside() {
     let hillside = natural.column(-10, -3);
     let masonry = natural.mat.id(Block::MossyBricks);
     assert_eq!(gate.block(-156, 85, -46).0, masonry);
+    // The lintel replaces a real branch. The unvisited far tile must not
+    // put the missing leaf back in the gap used for unvisited structures.
+    let enabled = Terrain::test_lod(1337, &0.into(), &enabled);
+    let raw = natural.far_column(-156, -46);
+    let wooded = tree_kinds(&natural);
+    assert_eq!(wooded[far_state(&raw, 91) as usize], 2);
+    assert_eq!(wooded[gate.get(-156, 91, -46) as usize], 0);
+    assert_eq!(
+        wooded[far_state(&enabled.far_column(-156, -46), 91) as usize],
+        0
+    );
     assert_ne!(hillside.block(-156, 85, -46).0, masonry);
     for y in MIN..70 {
         assert_eq!(gate.block(-156, y, -46).0, hillside.block(-156, y, -46).0);
@@ -905,4 +918,235 @@ fn handoff_retention_is_bounded_and_releases_old_sections() {
     let h = Handoff::capture(&w(-1024), &w(-1152), &columns).unwrap();
     assert_eq!(h.columns(), Handoff::MAX_COLUMNS);
     assert_eq!(h.columns(), 29 * 29);
+}
+
+fn tree_kinds(t: &Terrain) -> [u8; 256] {
+    let mut kinds = [0; 256];
+    for tree in [
+        materials::Tree::Oak,
+        materials::Tree::Birch,
+        materials::Tree::Spruce,
+    ] {
+        kinds[t.mat.id(tree.trunk()) as usize] = 1;
+        for distance in 1..=6 {
+            kinds[t.mat.state(tree.leaf_token(distance)) as usize] = 2;
+        }
+    }
+    kinds
+}
+
+fn far_state(c: &Column, y: i32) -> u32 {
+    c.spans
+        .iter()
+        .rev()
+        .find(|s| i32::from(s.min) <= y && y < i32::from(s.max))
+        .map_or(0, |s| s.state.0)
+}
+
+#[test]
+fn far_trees_match_native_blocks_and_leaf_distances_in_stacked_forests() {
+    for (seed, origin, spacing, cx, cz) in [
+        (671233, 0, 256, 11, -6),
+        (671233, 0, 256, -19, -12),
+        (24, 912, 256, -41, 32),
+        (-477, 65552, 128, 127, -91),
+    ] {
+        let t = Arc::new(Terrain::test_lod(
+            seed,
+            &origin.into(),
+            &crate::maxless::Settings {
+                spacing,
+                ..settings()
+            },
+        ));
+        let kinds = tree_kinds(&t);
+        let native = t.base_column(cx, cz);
+        let mut sampler = t.clone().lod_sampler();
+        let tile = sampler.grid(cx * 16, cz * 16, 1, 16);
+        let mut wood = 0;
+        for (i, c) in tile.iter().enumerate() {
+            let x = cx * 16 + (i % 16) as i32;
+            let z = cz * 16 + (i / 16) as i32;
+            assert_eq!(c.surface, sampler.sample(x, z));
+            let mut got = [0; HEIGHT];
+            for span in c.spans.iter().filter(|s| kinds[s.state.0 as usize] != 0) {
+                got[(i32::from(span.min) - MIN) as usize..(i32::from(span.max) - MIN) as usize]
+                    .fill(span.state.0);
+            }
+            for (off, &id) in got.iter().enumerate() {
+                let y = MIN + off as i32;
+                let expected = native.get(x, y, z);
+                if kinds[expected as usize] != 0 {
+                    wood += 1;
+                    assert_eq!(id, expected, "tree at {x} {} {z}", origin + y);
+                } else {
+                    assert_eq!(id, 0, "extra tree at {x} {} {z}", origin + y);
+                }
+            }
+        }
+        assert!(wood > 0);
+    }
+}
+
+#[test]
+fn far_crown_and_trunk_survive_a_big_address_cut_and_a_bedrock_ceiling() {
+    let origin = BigInt::from(1) << 207_usize;
+    let cfg = crate::maxless::Settings {
+        spacing: 379,
+        ..settings()
+    };
+    let t = Terrain::test_lod(24, &origin, &cfg);
+    // Select a real tree whose trunk crosses a section face, near a chunk edge.
+    let crown = t
+        .layers
+        .iter()
+        .find_map(|&layer| {
+            (-48..=48).find_map(|gz| {
+                (-48..=48).find_map(|gx| {
+                    let anchor = canopy::Anchor::at(layer.seed, gx, gz);
+                    if !(anchor.x.rem_euclid(16) <= 2 || anchor.z.rem_euclid(16) >= 13) {
+                        return None;
+                    }
+                    let c = t.crown(anchor, Some(layer), None, MIN, MAX + 1)?;
+                    let seam = (c.base.div_euclid(16) + 1) * 16;
+                    (c.base < seam
+                        && seam < c.base + c.height
+                        && (MIN + 2..=MAX - 2).contains(&seam))
+                    .then_some(c)
+                })
+            })
+        })
+        .expect("clipped island tree");
+    let seam = (crown.base.div_euclid(16) + 1) * 16;
+    let abs = &origin + seam;
+    let lower = Terrain::test_lod(24, &(&abs - (MAX + 1)), &cfg);
+    let upper = Terrain::test_lod(24, &(&abs - MIN), &cfg);
+    let cap = Terrain::test_lod(
+        24,
+        &origin,
+        &crate::maxless::Settings {
+            ceiling: Some(abs),
+            ..cfg
+        },
+    );
+    let kinds = tree_kinds(&t);
+    let mut native = std::collections::HashMap::new();
+    let mut trunk = [false; 2];
+    for x in crown.anchor.x as i32 - 3..=crown.anchor.x as i32 + 3 {
+        for z in crown.anchor.z as i32 - 3..=crown.anchor.z as i32 + 3 {
+            let chunk = native
+                .entry((x >> 4, z >> 4))
+                .or_insert_with(|| t.base_column(x >> 4, z >> 4));
+            let below = lower.far_column(x, z);
+            let above = upper.far_column(x, z);
+            let capped = cap.far_column(x, z);
+            for y in seam - 2..=seam + 2 {
+                let want = chunk.get(x, y, z);
+                let got = if y < seam {
+                    far_state(&below, MAX + 1 + y - seam)
+                } else {
+                    far_state(&above, MIN + y - seam)
+                };
+                assert_eq!(kinds[got as usize], kinds[want as usize]);
+                if kinds[want as usize] != 0 {
+                    assert_eq!(want, got);
+                }
+                if kinds[want as usize] == 1 {
+                    trunk[usize::from(y >= seam)] = true;
+                }
+                let capped = far_state(&capped, y);
+                if y == seam {
+                    assert_eq!(capped, t.mat.id(Block::Bedrock));
+                } else if y > seam {
+                    assert_eq!(capped, 0);
+                } else if kinds[want as usize] != 0 {
+                    assert_eq!(capped, want);
+                }
+            }
+        }
+    }
+    assert_eq!(trunk, [true, true]);
+}
+
+#[test]
+fn far_tree_tiles_use_the_same_footprints_as_individual_samples() {
+    let t = Arc::new(Terrain::test_lod(671233, &0.into(), &settings()));
+    let mut sampler = t.clone().lod_sampler();
+    let kinds = tree_kinds(&t);
+    for width in [1, 2, 4, 8, 16] {
+        let tile = sampler.grid(144, -128, width, 16);
+        let mut wooded = 0;
+        for (i, c) in tile.iter().enumerate() {
+            let x = 144 + (i % 16) as i32 * width;
+            let z = -128 + (i / 16) as i32 * width;
+            assert_eq!(*c, sampler.reduced_column(x, z, width));
+            if c.spans.iter().any(|s| kinds[s.state.0 as usize] != 0) {
+                wooded += 1;
+                assert!(c.spans.windows(2).all(|r| r[0].max <= r[1].min));
+            }
+        }
+        if width <= 4 {
+            assert!(wooded > 0);
+        } else {
+            assert_eq!(wooded, 0);
+        }
+    }
+}
+
+#[test]
+fn far_mips_keep_native_trunks_and_discard_sparse_floating_leaves() {
+    let t = Terrain::test_lod(671233, &0.into(), &settings());
+    let kinds = tree_kinds(&t);
+    for width in [2, 4] {
+        let mut sparse = 0;
+        let mut supported = 0;
+        let mut dense = 0;
+        for (cx, cz) in [(11, -6), (-19, -12), (0, 0)] {
+            let native = t.base_column(cx, cz);
+            for dz in (0..16).step_by(width as usize) {
+                for dx in (0..16).step_by(width as usize) {
+                    let (x, z) = (cx * 16 + dx, cz * 16 + dz);
+                    let far = t.preview::<true>(x, z, width);
+                    for y in MIN..=MAX {
+                        let mut air = 0;
+                        let mut leaves = 0;
+                        let mut trunks = 0;
+                        for iz in 0..width {
+                            for ix in 0..width {
+                                let id = native.get(x + ix, y, z + iz);
+                                if id == 0 {
+                                    air += 1;
+                                } else {
+                                    match kinds[id as usize] {
+                                        1 => trunks += 1,
+                                        2 => leaves += 1,
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+                        if leaves + trunks == 0 || air + leaves + trunks != width * width {
+                            continue;
+                        }
+                        let expected = if leaves + trunks >= air {
+                            dense += 1;
+                            if leaves >= trunks { 2 } else { 1 }
+                        } else if trunks > 0 {
+                            supported += 1;
+                            1
+                        } else {
+                            sparse += 1;
+                            0
+                        };
+                        assert_eq!(
+                            kinds[far_state(&far, y) as usize],
+                            expected,
+                            "width {width} at {x}/{y}/{z}"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(sparse > 0 && supported > 0 && dense > 0, "width {width}");
+    }
 }
