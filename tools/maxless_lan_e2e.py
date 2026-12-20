@@ -386,7 +386,7 @@ def launch(report, run, port=None, peer_index=1):
             "--headless"
             if args.scenario == "tower"
             or (
-                (args.scenario == "lighting" or args.scenario.startswith("portal-"))
+                (args.scenario in ("lighting", "sleep") or args.scenario.startswith("portal-"))
                 and args.no_screenshots
             )
             or (args.scenario == "gravity" and (port is not None or args.no_screenshots))
@@ -409,6 +409,7 @@ def launch(report, run, port=None, peer_index=1):
                 cmd += ["--maxless"]
                 if args.scenario in (
                     "lighting",
+                    "sleep",
                     "visibility",
                     "far-terrain",
                 ) or args.scenario.startswith("portal-"):
@@ -856,6 +857,125 @@ def portal_travel(report):
         peer.call("wait", 12)
         peer.capture("after-credits")
         report.data["stages"]["end-credits"] = "passed"
+
+
+def sleep_across_windows(report):
+    """Require one vote across two windows and wake each player beside their own bed."""
+
+    def send(game, text, ticks=8):
+        game.command(text)
+        game.call("wait", ticks)
+
+    def snapshot(game):
+        state = game.call("state")
+        row = game.read_position()
+        return {
+            "sleeping": state.get("sleeping"),
+            "clock": state["time"]["time_of_day"],
+            "origin": int(row["origin_y"]),
+            "global_y": row["global_y"],
+        }
+
+    def observe(label):
+        a, b = snapshot(host), snapshot(peer)
+        report.record(label, host=a, peer=b)
+        return a, b
+
+    def bed(game, y):
+        return [1, y - int(game.read_position()["origin_y"]), 2]
+
+    def prepare(game, y):
+        send(game, f"tp @s 0.5 {y} 0.5 0 5", 25)
+        wait_for(
+            "bed placement",
+            game.read_position,
+            lambda r: (
+                r["global_y"]
+                and abs(float(r["global_y"]) - y) < 0.05
+                and r["chunks"]
+                and not r["terrain_loading"]
+            ),
+            game.args.timeout,
+        )
+        send(game, "fill ~-3 ~-1 ~-3 ~3 ~-1 ~4 stone")
+        send(game, "fill ~-3 ~ ~-3 ~3 ~5 ~4 air")
+        send(game, "setblock ~ ~ ~2 red_bed[facing=east,part=foot] strict")
+        send(game, "setblock ~1 ~ ~2 red_bed[facing=east,part=head] strict")
+        send(game, "gamemode survival", 16)
+        check(game.call("block", *bed(game, y))["block"] == "minecraft:red_bed", "Missing bed")
+
+    def sleep_in(game, y):
+        target = bed(game, y)
+        game.call("interact", *target)
+        game.call("wait", 12)
+        check(snapshot(game)["sleeping"] == target, "Sleeper did not lie in the expected bed")
+
+    def dawn(label, low):
+        host.call("wait", 133)
+        a, b = observe(label)
+        check(
+            all(s["sleeping"] is None and s["clock"] < 1200 for s in (a, b)),
+            f"No shared dawn at {label}",
+        )
+        for game, y in ((host, low), (peer, 1124)):
+            send(game, f"setblock 3 {y} 2 redstone_block")
+            send(
+                game,
+                f"execute if block 1 {y} 2 red_bed[occupied=false] run setblock 3 {y} 2 emerald_block",
+            )
+            local = bed(game, y)[1]
+            check(
+                game.call("block", 3, local, 2)["block"] == "minecraft:emerald_block",
+                f"Bed still occupied at {y}",
+            )
+
+    with connected(report, "first") as (host, peer):
+        send(host, "difficulty peaceful")
+        send(host, "gamerule players_sleeping_percentage 100")
+        for game in (host, peer):
+            send(game, "gamemode spectator")
+        prepare(peer, 1124)
+        prepare(host, 100)
+        send(host, "time set midnight", 18)
+        a, b = observe("night")
+        check(
+            a["origin"] != b["origin"] and a["clock"] >= 18000,
+            "Expected two occupied windows at midnight",
+        )
+        sleep_in(peer, 1124)
+        host.call("wait", 127)
+        a, b = observe("waited")
+        check(
+            b["sleeping"] == bed(peer, 1124)
+            and a["sleeping"] is None
+            and all(13000 < s["clock"] < 23000 for s in (a, b)),
+            "Skipped the night with only one of two sleepers",
+        )
+        sleep_in(host, 100)
+        dawn("both-asleep", 100)
+        send(host, "gamerule players_sleeping_percentage 50")
+        send(host, "time set midnight", 18)
+        sleep_in(host, 100)
+        dawn("half-asleep", 100)
+        # Keep the night active while the other body enters a new frame.
+        # A count over 100% prevents a lone Survival player ending it.
+        send(host, "gamerule players_sleeping_percentage 101")
+        send(host, "time set midnight", 18)
+        sleep_in(peer, 1124)
+        before = snapshot(peer)
+        send(host, "gamemode spectator")
+        prepare(host, 1384)
+        host.call("wait", 35)
+        a, b = observe("regrouped")
+        check(
+            a["origin"] == b["origin"] and b["origin"] != before["origin"],
+            "Sleeper kept its old window",
+        )
+        check(b["sleeping"] == bed(peer, 1124), "Bed did not follow the sleeper")
+        send(host, "gamerule players_sleeping_percentage 100")
+        sleep_in(host, 1384)
+        dawn("after-move", 1384)
+        report.data["stages"]["shared-sleep"] = "passed"
 
 
 def lighting(report):
@@ -1670,6 +1790,8 @@ def exercise(report):
         return gravity(report)
     if chosen == "tower":
         return tower(report)
+    if chosen == "sleep":
+        return sleep_across_windows(report)
     if chosen == "lighting":
         return lighting(report)
     if chosen.startswith("portal-"):
@@ -1744,6 +1866,7 @@ def main():
             "portal-boat",
             "portal-empty",
             "lighting",
+            "sleep",
             "tower",
             "gravity",
             "stability",

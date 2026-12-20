@@ -1289,7 +1289,178 @@ def crosshair(launch, settle, record, capture):
         call("save")
 
 
+def map_markers(launch, settle, record, capture):
+    """Mark a banner, rise past a boundary and read the same map after a full restart."""
+
+    def command(text, cycles=8):
+        call("command", text)
+        call("wait", cycles)
+
+    def visible(label):
+        s = settle(call)
+        maps = s.get("maps", [])
+        p = s["player"]
+        record(
+            label,
+            y=p["global_y"],
+            origin=p["origin_y"],
+            held=s.get("held", {}).get("item"),
+            maps=maps,
+        )
+        assert len(maps) == 1 and maps[0]["pixels"] > 3000, maps
+        if label in ("marked", "restarted"):
+            capture(call, label)
+        return "map/decorations/red_banner" in maps[0]["decorations"]
+
+    def mark():
+        o = int(call("status")["player"]["origin_y"])
+        call("look-at", 0.5, 215.8 - o, 2.5)
+        call("wait", 8)
+        call("use-item")
+        call("wait", 56)
+
+    with launch("first", "--maxless", "--maxless-spacing", "4096") as (call, _, _):
+        for text in [
+            "difficulty peaceful",
+            "gamemode spectator",
+            "tp @s 0.5 215 0.5",
+            "fill -5 215 -5 5 222 5 air",
+            "fill -4 214 -4 4 214 4 stone",
+            "setblock 0 215 2 red_banner",
+            "clear @s",
+            "gamemode survival",
+            "item replace entity @s weapon.mainhand with minecraft:map",
+        ]:
+            command(text)
+        row = settle(call)
+        assert row["player"]["origin_y"] == "0"
+        assert call("block", 0, 215, 2)["block"] == "minecraft:red_banner"
+        call("look-at", 5.5, 216.6, 0.5)
+        call("wait", 8)
+        call("use-item")
+        call("wait", 61)
+        assert not visible("unmarked")
+        mark()
+        assert visible("marked")
+        call("save", timeout=120)
+        command("gamemode creative")
+        command("tp @s 0.5 228 0.5", 24)
+        call("wait", 48)
+        # Maintain the new window and stand at the same block as before.
+        command("tp @s 0.5 215 0.5", 26)
+        command("gamemode survival", 65)
+        assert visible("shifted")
+        s = call("status")
+        o = int(s["player"]["origin_y"])
+        assert o == 128 and call("block", 0, 215 - o, 2)["block"] == "minecraft:red_banner"
+        call("save", timeout=80)
+    with launch("again") as (call, _, _):
+        call("wait", 80)
+        assert visible("restarted")
+        mark()
+        assert not visible("toggle")
+        mark()
+        assert visible("restore")
+        command("setblock 0 215 2 air", 67)
+        assert not visible("removed")
+        call("save", timeout=80)
+
+
+def nested(launch, settle, record, capture):
+    """Carry a charge, a resident bee and a vibration through both sides of a stride."""
+    # Long delays keep the normal timers from finishing while the clients restart.
+    fixtures = [
+        (
+            1,
+            "sculk_catalyst{cursors:[{pos:[I;4,200,4],charge:100,decay_delay:1,update_delay:50000}]}",
+            "cursors[0].pos",
+            200,
+        ),
+        (
+            3,
+            'beehive{flower_pos:[I;3,201,5],bees:[{entity_data:{id:"minecraft:bee",flower_pos:[I;3,206,3]},ticks_in_hive:0,min_ticks_in_hive:50000}]}',
+            "bees[0].entity_data.flower_pos",
+            206,
+        ),
+        (
+            5,
+            'sculk_sensor{listener:{event:{game_event:"minecraft:step",distance:3f,pos:[6.125d,201.25d,4.5d]},event_delay:50000}}',
+            "listener.event.pos",
+            201.25,
+        ),
+    ]
+    failed = []
+
+    def cmd(text, cycles=8):
+        call("command", text)
+        call("wait", cycles)
+        return call("chat-log", 1)["chat"][0]
+
+    def inspect(label, expected):
+        player = settle(call)["player"]
+        origin = int(player["origin_y"])
+        assert origin == expected, (expected, player)
+        values = []
+        for x, kind, path, target in [*fixtures, (3, "beehive", "flower_pos", 201)]:
+            block = call("block", x, 200 - origin, 0)["block"]
+            reply = cmd(f"data get block {x} 200 0 {path}")
+            parts = reply.rsplit("[", 1)[-1].rstrip("]").split(",")
+            y = float(parts[1].strip().rstrip("dDfF")) if len(parts) == 3 else None
+            ok = (
+                block == "minecraft:" + kind.split("{")[0]
+                and y is not None
+                and y + origin == target
+            )
+            values.append(
+                {
+                    "block": block,
+                    "path": path,
+                    "reply": reply,
+                    "y": y,
+                    "expected": target - origin,
+                    "ok": ok,
+                }
+            )
+            if not ok:
+                failed.append((label, path))
+        record(label, origin=origin, values=values)
+
+    def rise():
+        prev = int(call("status")["player"]["origin_y"])
+        call("key", "space", "down")
+        try:
+            for _ in range(66):
+                call("wait", 2)
+                if int(call("status")["player"]["origin_y"]) != prev:
+                    break
+        finally:
+            call("key", "space", "up")
+        call("wait", 24)
+
+    with launch("loaded", "--maxless", "--maxless-spacing", "512") as (call, _, _):
+        cmd("gamemode spectator")
+        cmd("gamerule random_tick_speed 0")
+        cmd("tp @s 0.5 217.5 0.5 -24 70", 24)
+        assert settle(call)["player"]["origin_y"] == "0"
+        for x, kind, _, _ in fixtures:
+            record("placed", x=x, text=cmd(f"setblock {x} 200 0 minecraft:{kind}"))
+        inspect("home", 0)
+        call("save", timeout=80)
+        rise()
+        inspect("rose", 128)
+        call("save", timeout=80)
+    with launch("revisit") as (call, _, _):
+        inspect("reopen", 128)
+        cmd("tp @s 0.5 100 0.5", 35)
+        inspect("returned", 0)
+        call("save", timeout=80)
+    record("projections", wrong=failed)
+    assert not failed, failed
+
+
 CHECKS = {
+    "map": map_markers,
+    "nested": nested,
     "crosshair": crosshair,
     "powers": powers,
     "weather": weather,
