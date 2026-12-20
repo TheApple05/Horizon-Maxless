@@ -116,13 +116,38 @@ impl View {
 
 struct Request {
     piece: Piece,
+    plan: u64,
     looks: u8,
     shader_pack: bool,
 }
 
 struct ResultTile {
     piece: Piece,
+    plan: u64,
     mesh: Option<SectionMesh>,
+}
+
+#[derive(Default)]
+struct BandSamplers {
+    plan: u64,
+    bands: FxHashMap<i32, Option<Box<dyn LodSampler>>>,
+}
+
+impl BandSamplers {
+    fn get(
+        &mut self,
+        plan: u64,
+        dy: i32,
+        open: impl FnOnce() -> Option<Box<dyn LodSampler>>,
+    ) -> Option<&mut (dyn LodSampler + 'static)> {
+        // Jobs arrive in plan order. A successful reader belongs to the
+        // immutable origin, but an open error belongs only to this plan.
+        if self.plan != plan {
+            self.bands.retain(|_, sampler| sampler.is_some());
+            self.plan = plan;
+        }
+        self.bands.entry(dy).or_insert_with(open).as_deref_mut()
+    }
 }
 
 /// Retire the channel before joining. A worker is never more than one
@@ -144,8 +169,7 @@ impl Worker {
             .name("Vertical terrain".into())
             .spawn(move || {
                 horizon_threads::far_terrain_current();
-                let mut samplers: FxHashMap<i32, Option<Box<dyn LodSampler>>> =
-                    FxHashMap::default();
+                let mut samplers = BandSamplers::default();
                 let mut mesher = mesh::Mesher::new(true);
                 let mut shore = shore::Grids::default();
                 let registry = context.assets.registry;
@@ -166,12 +190,12 @@ impl Worker {
                         }
                     };
                     let piece = request.piece;
-                    let sampler = samplers
-                        .entry(piece.dy)
-                        .or_insert_with(|| source(piece.dy).map(|owner| owner.sampler()));
+                    let sampler = samplers.get(request.plan, piece.dy, || {
+                        source(piece.dy).map(|owner| owner.sampler())
+                    });
                     mesher.looks = request.looks;
                     mesher.shader_pack = request.shader_pack;
-                    let mesh = sampler.as_deref_mut().and_then(|sampler| {
+                    let mesh = sampler.and_then(|sampler| {
                         shore
                             .build(piece, sampler, &liquids, &quit, |columns, edges| {
                                 let refs: [&[super::Span]; CELLS * CELLS] =
@@ -194,7 +218,12 @@ impl Worker {
                                 mesh
                             })
                     });
-                    if done.send(ResultTile { piece, mesh }).is_err() {
+                    let result = ResultTile {
+                        piece,
+                        plan: request.plan,
+                        mesh,
+                    };
+                    if done.send(result).is_err() {
                         break;
                     }
                     horizon_threads::release_if_asked();
@@ -244,6 +273,7 @@ pub(super) struct Vertical {
     context: Arc<WorkerContext>,
     worker: Option<Worker>,
     view: Option<View>,
+    plan: u64,
     wanted: FxHashSet<Piece>,
     loaded: FxHashSet<Piece>,
     failed: FxHashSet<Piece>,
@@ -269,6 +299,7 @@ impl Vertical {
             context,
             worker: None,
             view: None,
+            plan: 0,
             wanted: FxHashSet::default(),
             loaded: FxHashSet::default(),
             failed: FxHashSet::default(),
@@ -282,6 +313,7 @@ impl Vertical {
             return;
         }
         self.view = Some(view);
+        self.plan = self.plan.wrapping_add(1);
         let plan = view.plan(self.shape);
         self.wanted = plan.iter().copied().collect();
         self.loaded.retain(|piece| {
@@ -320,7 +352,7 @@ impl Vertical {
         let worker = self.worker.as_ref().unwrap();
         let start = Instant::now();
         while start.elapsed() < Duration::from_millis(1) {
-            let ResultTile { piece, mesh } = match worker.finished.try_recv() {
+            let ResultTile { piece, plan, mesh } = match worker.finished.try_recv() {
                 Ok(item) => item,
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => return false,
@@ -334,6 +366,10 @@ impl Vertical {
                     renderer.upload_vertical_lod(piece.key, piece.dy, &mesh);
                 }
                 self.loaded.insert(piece);
+            } else if plan != self.plan {
+                // This piece was pending when we replanned, so the new queue
+                // skipped it. Give it the same retry as other failed tiles.
+                self.queue.push_back(piece);
             } else {
                 // No guessed replacement for a failed read. A new plan
                 // retries the tile. Empty but valid grids count as loaded.
@@ -348,6 +384,7 @@ impl Vertical {
             };
             let request = Request {
                 piece,
+                plan: self.plan,
                 looks,
                 shader_pack,
             };
@@ -413,6 +450,40 @@ mod tests {
         logical_height: 640,
         ..LevelShape::OVERWORLD
     };
+
+    #[test]
+    fn failed_band_reopens_on_the_next_plan_and_keeps_its_reader() {
+        use crate::lod::Surface;
+
+        struct Platform(Surface);
+        impl LodSampler for Platform {
+            fn sample(&mut self, _: i32, _: i32) -> Option<Surface> {
+                Some(self.0)
+            }
+        }
+
+        let deck = Surface {
+            height: 120,
+            state: BlockStateId(7),
+            water: None,
+            biome: 0,
+        };
+        let mut bands = BandSamplers::default();
+        let mut opens = 0;
+        let mut read = |plan, x| {
+            bands
+                .get(plan, -640, || {
+                    opens += 1;
+                    (opens > 1).then(|| Box::new(Platform(deck)) as Box<dyn LodSampler>)
+                })
+                .and_then(|sampler| sampler.sample(x, 0))
+        };
+        assert_eq!(read(1, 0), None);
+        assert_eq!(read(1, 64), None);
+        assert_eq!(read(2, 64), Some(deck));
+        assert_eq!(read(3, 0), Some(deck));
+        assert_eq!(opens, 2);
+    }
 
     #[test]
     fn maxless_vertical_plans_cover_near_and_far_positions_once_in_both_directions() {
