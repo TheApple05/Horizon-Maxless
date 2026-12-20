@@ -426,9 +426,9 @@ pub struct Guest {
     /// The shift's teleport id and whether it was continuous. Its chunk
     /// hold can outlive the ack, even as the client releases a held item.
     pub(in crate::lan) maxless_placement: Option<(i32, bool)>,
-    /// Refused drops are predicted by the client. Correct them together
+    /// Correct predicted drops, placements and equipment swaps together
     /// after any slot changes in the same input batch have run.
-    pub(in crate::lan) maxless_restore_drop: bool,
+    pub(in crate::lan) maxless_restore_inventory: bool,
     /// Whether a teleport was awaited when each `UseItemOn` still in the game's queue was read: the acceptance behind
     /// it in the same batch clears `awaiting_teleport` before the game handles the use, which vanilla judges in
     /// packet order (`handleUseItemOn`).
@@ -1146,7 +1146,7 @@ impl Guest {
             awaiting_teleport: None,
             maxless_shift_pending: false,
             maxless_placement: None,
-            maxless_restore_drop: false,
+            maxless_restore_inventory: false,
             use_on_waits: VecDeque::new(),
             use_on_waiting: None,
             awaiting_keeps_motion: false,

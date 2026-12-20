@@ -63,6 +63,13 @@ pub const MAXLESS_SIGNED_BYTES: usize = (2 + MAXLESS_WIRE_DIGITS - (2 + 3 * 4)) 
 pub const MAXLESS_DEATH_LIMIT: usize = 2 + 3 * 4 + 2 * MAXLESS_SIGNED_BYTES;
 const _: () = assert!(MAXLESS_DEATH_LIMIT <= 2 + MAXLESS_WIRE_DIGITS);
 
+/// Refused item starts are matched to their positive play prediction sequence.
+pub const MAXLESS_REJECT_USE_CHANNEL: &str = "horizon:maxless_reject_use";
+pub fn maxless_rejected_use_sequence(data: &[u8]) -> Option<i32> {
+    let sequence = i32::from_be_bytes(data.try_into().ok()?);
+    (sequence > 0).then_some(sequence)
+}
+
 /// Common payload with a directional unknown-id limit, excluding the identifier.
 /// Registered payloads use their own codec constraints, not this discard cap.
 pub struct PayloadCodec<const CLIENTBOUND: bool, const PLAY: bool>;
@@ -95,6 +102,7 @@ fn uses_registered_payload_codec(channel: &str, play: bool, clientbound: bool) -
         | crate::passage_sync::CHANNEL
         | MAXLESS_ORIGIN_CHANNEL
         | MAXLESS_DEATH_CHANNEL
+        | MAXLESS_REJECT_USE_CHANNEL
         | "horizon:recipe_content"
         | "horizon:selector_tokens" => play && clientbound,
         // Configuration both ways (the capability), play clientbound only.
@@ -122,6 +130,9 @@ pub fn is_reserved_channel(channel: &str) -> bool {
 
 impl<const CLIENTBOUND: bool, const PLAY: bool> PayloadCodec<CLIENTBOUND, PLAY> {
     fn check(channel: &str, size: usize, codecs: Option<&PayloadCodecs>) -> Result<()> {
+        if channel == MAXLESS_REJECT_USE_CHANNEL && (!PLAY || !CLIENTBOUND || size != 4) {
+            return Err(Error::new("expected one clientbound Maxless use sequence"));
+        }
         if matches!(channel, MAXLESS_ORIGIN_CHANNEL | MAXLESS_DEATH_CHANNEL) {
             let limit = if channel == MAXLESS_ORIGIN_CHANNEL {
                 // One operation byte, an optional minus, and the decimal digits.
@@ -152,6 +163,9 @@ impl<const CLIENTBOUND: bool, const PLAY: bool> PayloadCodec<CLIENTBOUND, PLAY> 
     }
 
     fn validate_body(channel: &str, body: &[u8]) -> Result<()> {
+        if channel == MAXLESS_REJECT_USE_CHANNEL && maxless_rejected_use_sequence(body).is_none() {
+            return Err(Error::new("invalid Maxless use sequence"));
+        }
         if !PLAY && CLIENTBOUND && channel == crate::quiet::CHANNEL && !body.is_empty() {
             return Err(Error::new(format!(
                 "{channel} configuration advertisement must be empty"
@@ -460,6 +474,33 @@ mod tests {
         assert!(ClientboundPlayPayload::read(&mut Reader::new(&body.data)).is_ok());
         body.data.push(b'0');
         assert!(ClientboundPlayPayload::read(&mut Reader::new(&body.data)).is_err());
+    }
+
+    #[test]
+    fn maxless_use_rejections_are_one_positive_clientbound_play_sequence() {
+        assert!(is_reserved_channel(MAXLESS_REJECT_USE_CHANNEL));
+        let mut body = Writer::new();
+        body.string(MAXLESS_REJECT_USE_CHANNEL);
+        body.bytes(&17_i32.to_be_bytes());
+        assert!(ServerboundPlayPayload::read(&mut Reader::new(&body.data)).is_err());
+        assert!(ClientboundPayload::read(&mut Reader::new(&body.data)).is_err());
+        let payload = ClientboundPlayPayload::read(&mut Reader::new(&body.data)).unwrap();
+        assert_eq!(payload.data, 17_i32.to_be_bytes());
+        let end = body.data.len();
+        assert!(ClientboundPlayPayload::read(&mut Reader::new(&body.data[..end - 1])).is_err());
+        body.data.push(0);
+        let mut reader = Reader::new(&body.data);
+        assert!(ClientboundPlayPayload::read(&mut reader).is_err());
+        assert_eq!(reader.remaining(), 5);
+        for sequence in [0_i32, -1] {
+            let mut invalid = payload.clone();
+            invalid.data = sequence.to_be_bytes().to_vec();
+            assert!(
+                play::Clientbound::CustomPayload(invalid)
+                    .try_encode()
+                    .is_err()
+            );
+        }
     }
 
     #[test]

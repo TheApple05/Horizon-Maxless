@@ -156,6 +156,7 @@ impl Game<'_> {
         r.maxless_recovery = maxless::Recovery::spawn(spawn);
         r.maxless_seat_wait = 0;
         r.maxless_hold = 0;
+        r.maxless_use = Default::default();
         r.maxless_steps.clear();
         if !same {
             r.set_maxless_origin(None);

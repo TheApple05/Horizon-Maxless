@@ -427,6 +427,116 @@ fn maxless_release_exception_does_not_follow_the_player_to_another_landing() {
 }
 
 #[test]
+fn maxless_denied_uses_reconcile_owner_predictions_before_ack_and_restore_equipment() {
+    use crate::lan::hub::maxless::tests::peer;
+    use horizon_protocol::packets::custom_payload::{
+        MAXLESS_ORIGIN_CHANNEL, MAXLESS_REJECT_USE_CHANNEL, maxless_rejected_use_sequence,
+    };
+
+    for (confirmed, supports_rejection) in [(false, true), (true, true), (false, false)] {
+        let mut sync = SyncData::empty();
+        sync.builtin.registries.insert(
+            "minecraft:item".into(),
+            horizon_protocol::registry::Ids::from_names(vec![
+                "minecraft:air".into(),
+                "minecraft:diamond_helmet".into(),
+                "minecraft:iron_helmet".into(),
+            ]),
+        );
+        let (mut hub, _old) = hub_with_sync(sync);
+        let _second = add_broadcast_test_guest(&mut hub, 2);
+        let channels = [MAXLESS_ORIGIN_CHANNEL, MAXLESS_REJECT_USE_CHANNEL];
+        let observer = peer(&mut hub, 1, &channels);
+        let owner = peer(
+            &mut hub,
+            0,
+            if supports_rejection {
+                &channels
+            } else {
+                &channels[..1]
+            },
+        );
+        let origin = crate::maxless::BigInt::from(128);
+        hub.guests.update(0, |g| {
+            g.loaded = true;
+            g.load_timeout = 0;
+            g.maxless_origin = Some(origin.clone());
+            g.selected = 3;
+            g.inventory[3] = Some(ItemStack::new("minecraft:diamond_helmet", 1));
+            g.armor[0] = Some(ItemStack::new("minecraft:iron_helmet", 1));
+            g.told_selected();
+            g.equipment_told();
+            g.heard_use = Some(true);
+        });
+        hub.maxless_shift(0, [0.5, 96.0, 0.5], &origin, true);
+        let accept = accept_current(&hub);
+        hub.guests.update(0, |g| {
+            if confirmed {
+                g.landing = true;
+                g.tp_held = true;
+                g.inbox.push_back(InboxItem::uncredited(accept));
+            }
+            g.inbox.extend(
+                [
+                    S::UseItemOn(play::UseItemOn {
+                        hand: 0,
+                        pos: [1, 96, 0],
+                        face: 1,
+                        cursor: [0.5, 1.0, 0.5],
+                        inside: false,
+                        world_border: false,
+                        sequence: 8,
+                    }),
+                    S::UseItem(play::UseItem {
+                        hand: 0,
+                        yaw: 0.0,
+                        pitch: 0.0,
+                        sequence: 9,
+                    }),
+                ]
+                .map(InboxItem::uncredited),
+            );
+        });
+        assert!(!drain(&mut hub).iter().any(|event| matches!(event,
+            HostEvent::Packet(_, p) if matches!(&**p, S::UseItem(_) | S::UseItemOn(_)))));
+        assert_eq!(hub.guests[0].heard_use, Some(true), "earlier use retained");
+        with_input_context(|ctx| hub.send_acknowledgements(ctx.world));
+        hub.sync_player_state(0);
+        let packets = sent(&owner);
+        let denied = |p: &C| match p {
+            C::CustomPayload(p) if p.channel == MAXLESS_REJECT_USE_CHANNEL => {
+                maxless_rejected_use_sequence(&p.data)
+            }
+            _ => None,
+        };
+        let ack = packets
+            .iter()
+            .position(|p| matches!(p, C::BlockChangedAck(a) if a.sequence == 9))
+            .unwrap();
+        let replies: Vec<_> = packets[..ack].iter().filter_map(denied).collect();
+        assert_eq!(
+            replies,
+            if supports_rejection {
+                vec![8, 9]
+            } else {
+                vec![]
+            }
+        );
+        assert!(sent(&observer).iter().all(|p| denied(p).is_none()));
+        let updates: Vec<_> = packets
+            .iter()
+            .filter_map(|p| match p {
+                C::ContainerSetContent(c) if c.container == 0 => {
+                    Some([39, 5].map(|slot| c.items[slot].as_ref().map(|s| s.item)))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(updates, [[Some(1), Some(2)]]);
+    }
+}
+
+#[test]
 fn maxless_refused_drops_correct_the_authoritative_hotbar_once_per_tick() {
     let mut sync = SyncData::empty();
     sync.builtin.registries.insert(

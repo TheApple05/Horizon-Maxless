@@ -52,7 +52,17 @@ impl Game<'_> {
         );
     }
     pub(in crate::game) fn remote_use(&mut self, attempt: mod_api::InteractionAttempt) {
+        // The block or item that actually starts a held use ends the click.
+        // An existing use and a locally claimed mod action need no reply.
+        let before = self
+            .remote
+            .as_ref()
+            .filter(|r| r.maxless_origin.is_some() && self.using.is_none())
+            .map(|r| r.sequence);
         self.with_interaction_swing_scope(|game| game.remote_use_inner(attempt));
+        if let (Some(before), Some(r)) = (before, self.remote.as_mut()) {
+            r.maxless_use.started(before, r.sequence, self.using);
+        }
     }
     fn remote_start_attack_inner(&mut self) -> bool {
         if self.clicks.miss_time > 0 || self.hands_busy() {
