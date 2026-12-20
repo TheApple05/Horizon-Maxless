@@ -467,7 +467,13 @@ impl Lod {
         }
     }
 
-    pub fn update_vertical(&mut self, renderer: &mut Renderer, camera: [f64; 3], distance: u32) {
+    pub fn update_vertical(
+        &mut self,
+        renderer: &mut Renderer,
+        camera: [f64; 3],
+        distance: u32,
+        private: bool,
+    ) {
         let Some(outer) = self.vertical.as_mut() else {
             return;
         };
@@ -487,7 +493,14 @@ impl Lod {
                 return;
             }
         }
-        outer.revoke(renderer);
+        // During a private crossing the position packet can lag the server
+        // by a frame. Freeze the last GPU image for shift_far_scene, but
+        // stop its worker immediately and never accept another reply.
+        if private {
+            outer.stop();
+        } else {
+            outer.revoke(renderer);
+        }
     }
 
     /// Target tiles, finished (including empty), pending and failed.

@@ -1,5 +1,5 @@
-//! One cleanup worker for a sequence of continuous private altitude shifts.
-//! The old GPU view stays on the render thread. The next CPU sampler must
+//! One cleanup worker for a sequence of continuous integrated altitude shifts.
+//! GPU view ownership stays on the render thread. The next CPU sampler must
 //! wait for the old one to release its reader, including outstanding jobs.
 use super::Lod;
 use std::{sync::mpsc, thread};

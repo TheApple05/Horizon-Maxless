@@ -118,6 +118,7 @@ impl Game<'_> {
 
     pub(super) fn reset_lod(&mut self, shift: Option<(i32, (i32, i32))>) {
         let had_lod = self.lod.is_some();
+        let defer = shift.is_some() && self.integrated.is_some();
         let private = shift.filter(|_| {
             self.integrated
                 .as_ref()
@@ -142,14 +143,14 @@ impl Game<'_> {
         }
         self.lod_view = None;
         horizon_client::spans::time("lod_drop", || {
-            if keep.is_some()
-                && let Some(old) = self.lod.take()
-            {
+            // Shared views must release their GPU tiles immediately, but
+            // the old sampler can finish reading away from the frame path.
+            if defer && let Some(old) = self.lod.take() {
                 self.lod_retirement.start(old);
             } else {
                 // Rapid shifts reuse the same pending retirement. A reset,
                 // change of world or disabled view must drain it now.
-                if private.is_none() {
+                if !defer {
                     self.lod_retirement.finish();
                 }
                 self.lod = None;
@@ -1004,7 +1005,7 @@ impl Game<'_> {
                     now,
                 );
                 renderer.queue_lods(meshes, removed, lod.take_cutout());
-                lod.update_vertical(renderer, camera, lod_distance);
+                lod.update_vertical(renderer, camera, lod_distance, solo);
                 // A finished job can hold hundreds of tiles: spread them
                 // over frames rather than stall one.
                 horizon_client::spans::time("lod_upload", || {

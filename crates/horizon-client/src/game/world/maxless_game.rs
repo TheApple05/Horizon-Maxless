@@ -983,12 +983,12 @@ impl Game<'_> {
                 close.push(dim);
             }
         }
-        // Revoke the old layout before a new owner can modify its bands.
-        // A single moving writer already hands off the whole view with
-        // its position packet, so it can keep the previous GPU snapshot.
-        if !close.is_empty()
+        // This applies to a shared primary moving as one group too. A
+        // delayed position packet must never let its previous readers
+        // publish disk samples of newly writable sections.
+        if promote.is_some()
+            || !close.is_empty()
             || origins.iter().any(|o| !assigned.contains_key(o))
-            || (promote.is_some() && !self.levels.maxless_windows.is_empty())
         {
             self.levels.maxless_view_scope = Arc::new(());
         }
