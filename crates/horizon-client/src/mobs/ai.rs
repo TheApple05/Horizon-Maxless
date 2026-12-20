@@ -3952,6 +3952,10 @@ pub fn requires_custom_persistence(m: &Mob) -> bool {
     super::riders::keeps_alive(m)
         || super::aquatic::from_bucket(m)
         || m.extra.leash.is_some()
+        || matches!(
+            m.extra.leash_pending,
+            Some(super::leash::Pending::Framed(..))
+        )
         || super::raider::state(m).is_some_and(|s| s.raid_id.is_some())
         || m.species() == Species::Enderman && m.extra.carried.is_some()
         || super::nautilus::is_nautilus(m.species()) && m.extra.tame

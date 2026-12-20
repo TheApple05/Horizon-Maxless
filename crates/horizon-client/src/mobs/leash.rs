@@ -54,22 +54,45 @@ impl Holder {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pending {
     Uuid([i32; 4]),
+    /// A mob or boat seen when the Maxless window was saved. Its block
+    /// height tells us whether to expect it in the loaded vertical span.
+    Framed([i32; 4], i32),
     Knot([i32; 3]),
 }
+pub const HOLDER_Y: &str = "MaxlessHolderY";
+
+impl Pending {
+    pub fn to_nbt(self) -> Tag {
+        match self {
+            Self::Uuid(u) => Tag::compound([("UUID", Tag::IntArray(u.to_vec()))]),
+            Self::Framed(u, y) => {
+                Tag::compound([("UUID", Tag::IntArray(u.to_vec())), (HOLDER_Y, Tag::Int(y))])
+            }
+            Self::Knot(p) => Tag::IntArray(p.to_vec()),
+        }
+    }
+}
+
 /// `Leashable.LeashData.CODEC`: `{UUID: [I;..]}` for an entity holder or the
 /// fence's block position as an int array.
 pub fn pending_from_nbt(tag: Option<&Tag>) -> Option<Pending> {
     match tag? {
         Tag::IntArray(p) if p.len() == 3 => Some(Pending::Knot([p[0], p[1], p[2]])),
-        t @ Tag::Compound(_) => crate::save::uuid_from_tag(t.get("UUID")).map(Pending::Uuid),
+        t @ Tag::Compound(_) => {
+            let uuid = crate::save::uuid_from_tag(t.get("UUID"))?;
+            Some(match t.get(HOLDER_Y) {
+                Some(Tag::Int(y)) => Pending::Framed(uuid, *y),
+                _ => Pending::Uuid(uuid),
+            })
+        }
         _ => None,
     }
 }
 /// The `leash` tag for a holder: the holder entity's UUID, or the knot's block.
 pub fn to_nbt(holder: Holder, uuid: Option<[i32; 4]>) -> Option<Tag> {
     match holder {
-        Holder::Knot(p) => Some(Tag::IntArray(p.to_vec())),
-        _ => uuid.map(|u| Tag::compound([("UUID", Tag::IntArray(u.to_vec()))])),
+        Holder::Knot(p) => Some(Pending::Knot(p).to_nbt()),
+        _ => uuid.map(|u| Pending::Uuid(u).to_nbt()),
     }
 }
 /// Where the other end of the lead is this tick.
@@ -1340,6 +1363,8 @@ mod tests {
             pending_from_nbt(Some(&held)),
             Some(Pending::Uuid([4, 5, 6, 7]))
         );
+        let parked = Pending::Framed([4, 5, 6, 7], -194);
+        assert_eq!(pending_from_nbt(Some(&parked.to_nbt())), Some(parked));
         assert_eq!(to_nbt(Holder::Mob(1), None), None);
     }
     #[test]

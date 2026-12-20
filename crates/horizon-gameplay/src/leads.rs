@@ -11,16 +11,13 @@ pub fn saved_leash(
     level_player_uuid: Option<[i32; 4]>,
     mob_uuid: impl FnOnce(u32) -> [i32; 4],
 ) -> Option<Tag> {
-    let uuid = match (holder, pending) {
-        (Some(Holder::Player), _) => leash_player.or(level_player_uuid).or(Some([0, 0, 0, 1])),
-        (Some(Holder::Mob(id) | Holder::Boat(id)), _) => Some(mob_uuid(id)),
-        (_, Some(Pending::Uuid(u))) => Some(u),
-        _ => None,
+    let Some(holder) = holder else {
+        return pending.map(Pending::to_nbt);
     };
-    match (holder, pending) {
-        (Some(h), _) => leash::to_nbt(h, uuid),
-        (None, Some(Pending::Knot(p))) => leash::to_nbt(Holder::Knot(p), None),
-        (None, Some(Pending::Uuid(u))) => leash::to_nbt(Holder::Player, Some(u)),
-        _ => None,
-    }
+    let uuid = match holder {
+        Holder::Player => leash_player.or(level_player_uuid).or(Some([0, 0, 0, 1])),
+        Holder::Mob(id) | Holder::Boat(id) => Some(mob_uuid(id)),
+        Holder::Knot(_) => None,
+    };
+    leash::to_nbt(holder, uuid)
 }

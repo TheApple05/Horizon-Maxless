@@ -369,7 +369,7 @@ fn resolve_pending_leash(
         }
         // `Leashable.restoreLeashFromSave`: `ServerLevel.getEntity(uuid)`, a
         // leash knot included.
-        Pending::Uuid(u) => mob_by_uuid(u)
+        Pending::Uuid(u) | Pending::Framed(u, _) => mob_by_uuid(u)
             .map(|id| (Holder::Mob(id), None))
             .or_else(|| boat_by_uuid(u).map(|id| (Holder::Boat(id), None)))
             .or_else(|| knot_by_uuid(u).map(|p| (Holder::Knot(p), None))),
@@ -873,7 +873,7 @@ impl Game<'_> {
             }
             let restored = holder.is_some();
             // A holder in another region: its region is asked where it stands (region_entities.rs).
-            let far = self.far_leash_waits(self.mobs[i].id);
+            let far = self.far_leash_waits(self.mobs[i].id) || self.maxless_leash_waits(pending);
             let m = &mut self.mobs[i];
             if let Some((h, player)) = holder {
                 if h == Holder::Player {
@@ -897,6 +897,30 @@ impl Game<'_> {
             }
         }
     }
+    /// The ordinary timeout still applies to unknown UUIDs and to a missing
+    /// holder as soon as its last known section is back in the simulation.
+    pub(super) fn maxless_leash_waits(&self, pending: Pending) -> bool {
+        self.world.vertical_window
+            && matches!(pending, Pending::Framed(_, y) if !self.world.shape.contains_y(y))
+    }
+
+    /// The UUID still points to the holder. Its entire passenger tree is
+    /// loaded with the saved root, even if a rider sits across a slab edge.
+    pub(super) fn remember_leash_height(&self, tag: &mut Tag, holder: Option<Holder>) {
+        if !self.world.vertical_window {
+            return;
+        }
+        let Some(Holder::Mob(id) | Holder::Boat(id)) = holder else {
+            return;
+        };
+        if let Some(root) = self.entity(self.saved_root_vehicle(id))
+            && let Some([_, y, _]) = self.entity_position(root)
+            && let Some(Tag::Compound(lead)) = tag.get_mut("leash")
+        {
+            lead.insert(leash::HOLDER_Y.into(), Tag::Int(y.floor() as i32));
+        }
+    }
+
     /// The `leash` tag of a mob about to be saved.
     pub(super) fn write_leash(&mut self, tag: &mut Tag, id: u32) {
         let Some(m) = self.mob_object(id) else {
@@ -913,6 +937,7 @@ impl Game<'_> {
             level_player_uuid,
             |id| self.mob_uuid(id),
         );
+        self.remember_leash_height(tag, holder);
     }
     #[cfg(test)]
     pub(super) fn interact_leash(&mut self, index: usize, item: &str) -> bool {

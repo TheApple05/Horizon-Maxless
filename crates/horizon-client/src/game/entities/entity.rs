@@ -1939,18 +1939,7 @@ impl Game<'_> {
             if !entry.saveable {
                 continue;
             }
-            let mut root = entry.id;
-            let mut steps = 0;
-            while steps < 16 {
-                let Some(parent) = self.save_vehicle_of(root) else {
-                    break;
-                };
-                if parent == root {
-                    break;
-                }
-                root = parent;
-                steps += 1;
-            }
+            let root = self.saved_root_vehicle(entry.id);
             if root != entry.id {
                 if self.persist.unsaved.contains(&root)
                     || self.persist.off_level.contains_key(&root)

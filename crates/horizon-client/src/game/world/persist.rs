@@ -1696,6 +1696,11 @@ impl Game<'_> {
         // A rider of any other kind: the vehicle whose slots name it.
         self.passenger_vehicle(id)
     }
+    /// Passengers live in their saved root's chunk and vertical section.
+    pub(super) fn saved_root_vehicle(&self, id: u32) -> u32 {
+        root_vehicle(id, |v| self.save_vehicle_of(v))
+    }
+
     /// The save-time mount of `id`: matches `save_mob`'s root-vehicle rule so a mob riding a
     /// `GeneralSavePolicy::NoSave` general row is still accounted for as its own chunk root.
     pub(super) fn save_vehicle_of(&self, id: u32) -> Option<u32> {
