@@ -563,6 +563,99 @@ def far_terrain(launch, settle, record, capture):
         call("save")
 
 
+def far_flight(launch, settle, record, capture):
+    """Walk a real camera across the seam and retire the temporary far view."""
+
+    def settled(label):
+        deadline = time.monotonic() + 95
+        while time.monotonic() < deadline:
+            call("wait", 10)
+            state = call("status")
+            lod = state["lod"]
+            outer = lod.get("vertical")
+            if (
+                outer
+                and outer["ready"] == outer["target"]
+                and not outer["failed"]
+                and not lod.get("carried_quads")
+                and lod["resident_quads"]
+                and lod["sampled_target_tiles"] == lod["target_tiles"]
+                and lod["target_tiles"]
+            ):
+                call("wait", 18)
+                state = call("status")
+                record(label, stats=state["lod"], origin=state["player"]["origin_y"])
+                return state
+        raise RuntimeError(f"Scene took too long to settle at {label}")
+
+    def cross(label, button, dy):
+        before = settled(label + "-ready")
+        prior = int(before["player"]["origin_y"])
+        capture(call, label + "-before")
+        call("key", button, "down")
+        try:
+            for _ in range(40):
+                call("wait", 2)
+                after = call("status")
+                if prior != int(after["player"]["origin_y"]):
+                    break
+            else:
+                raise AssertionError("Did not cross a window")
+        finally:
+            call("key", button, "up")
+        lod = after["lod"]
+        record(label, stats=lod, origin=after["player"]["origin_y"])
+        assert int(after["player"]["origin_y"]) == prior + dy
+        assert 0 < lod.get("carried_quads", 0)
+        assert 0 < lod["carried_vertex_bytes"] <= 128 * 1024 * 1024
+        capture(call, label + "-during")
+
+    with launch("flight", "--maxless", "--maxless-spacing", "512") as (call, _, _):
+        for cmd in [
+            "gamemode spectator",
+            "weather clear",
+            "time set 4700",
+            "gamerule advance_time false",
+        ]:
+            call("command", cmd)
+            call("wait", 7)
+        call("key", "f1", "tap")
+        call("command", "tp @s 0.5 217.5 0.5 -24 23")
+        call("wait", 24)
+        assert settle(call)["player"]["origin_y"] == "0"
+        call("lod-distance", 32)
+        cross("ascent", "space", 128)
+        settled("replacement")
+        capture(call, "ascent-after")
+        call("command", "tp @s 0.5 165.5 0.5 -24 23")
+        call("wait", 24)
+        assert settle(call)["player"]["origin_y"] == "128"
+        cross("descent", "shift", -128)
+        call("command", "tp @s 0.5 4217.5 0.5 -24 23")
+        call("wait", 15)
+        jumped = call("status")
+        assert int(jumped["player"]["origin_y"]) >= 3968
+        assert not jumped["lod"].get("carried_quads")
+        record("jump", stats=jumped["lod"])
+        call("command", "tp @s 0.5 100 0.5 -24 23")
+        call("wait", 25)
+        assert settle(call)["player"]["origin_y"] == "0"
+        call("command", "tp @s 0.5 217.5 0.5 -24 23")
+        call("wait", 30)
+        settle(call)
+        cross("before-share", "space", 128)
+        assert 0 < call("lan", "open", 0, "commands")["port"] < 65536
+        call("wait", 12)
+        shared = call("status")["lod"]
+        assert not shared.get("carried_quads") and "vertical" not in shared
+        record("published", stats=shared)
+        call("lod-distance", 0)
+        call("wait", 20)
+        off = call("status")["lod"]
+        assert not off["resident_quads"] and not off.get("carried_quads")
+        record("off", stats=off)
+
+
 def vertical_view(launch, settle, record, capture):
     """Find and remove a saved platform visible only across an inactive window."""
     from PIL import Image
@@ -820,8 +913,24 @@ def exact_return(launch, settle, record, capture):
             stage(visit(text), None)
             key("enter")
             confirm(sign, "compact-arrival")
-            command(f"setblock ~2 ~ ~ {'gold_block' if sign > 0 else 'iron_block'}")
             addresses[sign] = copy_here(text, compact=True)
+            token = addresses[sign].split()[7].split(".")[0]
+            marker = "gold_block" if sign > 0 else "iron_block"
+            here = math.floor(call("status")["player"]["position"][1])
+            fill = f"/fill 2 {token} 0 3 {token} 0 {marker}"
+            assert len(fill) < 256
+            stage(fill, "short-edit" if sign > 0 else None, compact=True)
+            assert call("screen")["chat_input"] == fill
+            key("enter")
+            call("wait", 14)
+            for x in (2, 3):
+                assert call("block", x, here, 0)["block"] == "minecraft:" + marker
+            # Changing the digest but keeping the low 16 bits must never
+            # grant access to the coincident block in the resident frame.
+            fake = "#" + ("0" if token[1] != "0" else "1") + token[2:]
+            command(f"setblock 2 {fake} 0 air")
+            assert call("block", 2, here, 0)["block"] == "minecraft:" + marker
+            record("resident-edit", sign=sign, chars=len(fill), wrong_interval_refused=True)
             command("tp @s 0.5 100 0.5", 25)
             stage(None, "short-address" if sign > 0 else None, compact=True)
             key("enter")
@@ -835,7 +944,8 @@ def exact_return(launch, settle, record, capture):
             confirm(sign, "compact-revisit")
             here = math.floor(call("status")["player"]["position"][1])
             expected = "gold_block" if sign > 0 else "iron_block"
-            assert call("block", 2, here, 0)["block"] == "minecraft:" + expected
+            for x in (2, 3):
+                assert call("block", x, here, 0)["block"] == "minecraft:" + expected
         for goal, label, material in reversed(wide):
             stage(visit(goal), None)
             key("enter")
@@ -847,6 +957,7 @@ def exact_return(launch, settle, record, capture):
 CHECKS = {
     "exact-return": exact_return,
     "vertical-view": vertical_view,
+    "far-flight": far_flight,
     "far-terrain": far_terrain,
     "boosts": boosts,
     "waterfall": waterfall,
