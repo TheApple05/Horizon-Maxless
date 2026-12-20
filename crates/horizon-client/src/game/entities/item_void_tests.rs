@@ -99,6 +99,7 @@ fn open_window(
         window,
         Arc::new(terrain),
         game.pack.context.light.clone(),
+        game.pack.assets.properties.clone(),
     )
     .unwrap();
     horizon_client::save::SaveDir::with_backend(window.auxiliary_dir(dir), SHAPE, Arc::new(store))

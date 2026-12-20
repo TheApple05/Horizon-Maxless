@@ -143,6 +143,7 @@ fn maxless_water_and_lava_resume_at_both_edges_after_a_window_save() {
             window,
             Arc::new(terrain),
             game.pack.context.light.clone(),
+            game.pack.assets.properties.clone(),
         )
         .unwrap();
         let mut save =
