@@ -578,6 +578,8 @@ pub(super) struct Levels {
     /// share one assignment, so no player observes a temporary empty level.
     pub(super) maxless_trips: std::collections::BTreeMap<u32, super::maxless_game::Trip>,
     pub(super) maxless_respawns: std::collections::BTreeSet<u32>,
+    pub(super) maxless_portals:
+        std::collections::BTreeMap<u32, super::maxless_game::portals::Return>,
     /// A bed or anchor proved unusable after respawn. The world spawn
     /// must participate in placement before its free-column search starts.
     pub(super) maxless_fallbacks:
@@ -705,6 +707,7 @@ impl Levels {
         }
         self.maxless_trips.clear();
         self.maxless_respawns.clear();
+        self.maxless_portals.clear();
         self.maxless_fallbacks.clear();
         self.heard_open.clear();
         self.requested_saves.clear();
@@ -1006,13 +1009,14 @@ impl Game<'_> {
 
     /// A new level for `dim`, opened from the save (`MinecraftServer.createLevels`).
     pub(super) fn open_level(&self, dim: Dim) -> Result<Parked> {
-        self.open_level_in_frame(dim, self.maxless_frame(dim))
+        self.open_level_in_frame(dim, self.maxless_frame(dim), None)
     }
 
     pub(super) fn open_level_in_frame(
         &self,
         dim: Dim,
         window: Option<&horizon_client::maxless::Window>,
+        handoff: Option<horizon_client::maxless::terrain::Handoff>,
     ) -> Result<Parked> {
         // A level a mod opened has the seed and generator it asked for.
         let (generate, seed) = match self.runtime_terrain(dim) {
@@ -1039,6 +1043,7 @@ impl Game<'_> {
             Some(&self.save),
             self.level.world_gen_settings.as_ref(),
             window,
+            handoff,
         )?;
         save.install_profession_snapshot(self.stations().professions.clone());
         self.share_emergency(&streaming);

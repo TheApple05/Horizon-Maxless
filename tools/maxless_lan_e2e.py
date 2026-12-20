@@ -179,7 +179,7 @@ class Client:
         )
         return answer
 
-    def snapshot(self):
+    def read_position(self):
         status = self.call("status")
         player = status.get("player") or {}
         self.last = {
@@ -188,6 +188,15 @@ class Client:
         }
         self.last.update({k: player.get(k) for k in ("position", "origin_y", "global_y")})
         self.last["loaded"] = (status.get("server") or {}).get("loaded")
+        return self.last
+
+    def snapshot(self):
+        self.read_position()
+        if self.args.scenario == "portals" and self.last["dimension"] in (
+            "minecraft:the_nether",
+            "minecraft:the_end",
+        ):
+            return self.last
         origin, y = self.last["origin_y"], self.last["global_y"]
         check(
             isinstance(origin, str)
@@ -309,7 +318,7 @@ def launch(report, run, port=None):
             game.game,
             "--resources",
             args.resources,
-            "--offscreen",
+            "--headless" if args.scenario == "lighting" and args.no_screenshots else "--offscreen",
             "--no-pause",
             "--width",
             "960",
@@ -326,6 +335,8 @@ def launch(report, run, port=None):
             cmd += ["--world", "MaxlessLAN", "--seed", str(args.seed), "--creative"]
             if run == "first":
                 cmd += ["--maxless"]
+                if args.scenario == "lighting":
+                    cmd += ["--maxless-spacing", "4096"]
         else:
             cmd += ["--server", f"127.0.0.1:{port}"]
         log = args.out / (game.label + ".log")
@@ -642,8 +653,192 @@ def command_travel(pair):
     tracking(pair, False)
 
 
+def portal_travel(report):
+    """The host pins Y 100. The peer's high return portal must be reopened from disk."""
+    y = 2**65 + 117
+    end_y = -(2**66) + 105
+
+    def observe(game):
+        row = game.read_position()
+        check(row["screen"] not in ("title", "disconnected"), "Lost the connection during travel")
+        return row
+
+    def arrival(game, dimension, y=None):
+        def landed(row):
+            return (
+                row["dimension"] == "minecraft:" + dimension
+                and row["screen"] == "playing"
+                and row["position"]
+                and row["chunks"]
+                and not row["terrain_loading"]
+                and row["loaded"] is not False
+                and not row["pending_chunks"]
+                and (
+                    y is None
+                    or (row["global_y"] is not None and abs(Decimal(row["global_y"]) - y) <= EPS)
+                )
+            )
+
+        state = wait_for(dimension, lambda: observe(game), landed, game.args.timeout)
+        if dimension != "overworld":
+            check(
+                state["origin_y"] is None and state["global_y"] is None,
+                "A non-Maxless dimension applied an Overworld height",
+            )
+        report.record("portal-arrival", player=game.name, state=state)
+        return state
+
+    def mode(game, value):
+        game.command("gamemode " + value)
+        wait_for(
+            value,
+            lambda: game.call("state").get("gamemode"),
+            lambda v: v == value,
+            game.args.timeout,
+        )
+
+    def site(game, height, kind):
+        mode(game, "spectator")
+        game.command(f"tp @s 0.5 {height} 4.5 180 0")
+        arrival(game, "overworld", height)
+        game.call("wait", 20)
+        game.command("fill ~-3 ~ ~-6 ~3 ~4 ~1 air")
+        game.command("fill ~-3 ~-1 ~-6 ~3 ~-1 ~1 smooth_stone")
+        if kind == "nether":
+            game.command("fill ~-1 ~-1 ~-4 ~2 ~3 ~-4 obsidian")
+            game.command("fill ~ ~ ~-4 ~1 ~2 ~-4 minecraft:nether_portal[axis=x]")
+            game.command("spawnpoint @s ~ ~ ~")
+        else:
+            game.command("fill ~-1 ~ ~-5 ~1 ~ ~-3 end_portal")
+        markers((game,), [(height, kind + "_portal")])
+        mode(game, "creative")
+        game.call("wait", 6)
+        game.command("tp @s ~ ~ ~-4")
+
+    with connected(report, "first") as pair:
+        host, peer = pair
+        mode(host, "spectator")
+        host.teleport("100")
+        arrival(host, "overworld", 100)
+        host.write(117, "diamond_block")
+        markers((host,), [(117, "diamond_block")])
+        site(peer, y, "nether")
+        exit_pos = arrival(peer, "the_nether")["position"]
+        peer.call("wait", 24)
+        peer.capture("nether")
+        mode(peer, "spectator")
+        peer.command("tp @s ~ ~ ~3")
+        peer.call("wait", 32)
+        arrival(peer, "the_nether")
+        markers((host,), [(117, "diamond_block")])
+        report.data["stages"]["enter-nether"] = "passed"
+
+    with connected(report, "restart") as pair:
+        host, peer = pair
+        arrival(host, "overworld", 100)
+        arrival(peer, "the_nether")
+        peer.call("wait", 24)
+        x, local_y, z = exit_pos
+        peer.command(f"tp @s {x} {local_y} {z}")
+        peer.call("wait", 6)
+        mode(peer, "creative")
+        arrival(peer, "overworld", y)
+        markers(pair, [(117, "diamond_block"), (y, "nether_portal")])
+        peer.capture("returned")
+        report.data["stages"]["return-from-nether"] = "passed"
+        # Retire the high window again. The End exit must find the personal
+        # point at Y 2^65 + 117, including through the first credits screen.
+        site(peer, end_y, "end")
+        arrival(peer, "the_end")
+        peer.call("wait", 55)
+        peer.command("setblock 101 49 0 end_portal")
+        peer.call("wait", 10)
+        peer.command("tp @s 101.5 49 0.5")
+        wait_for(
+            "credits", lambda: observe(peer)["screen"], lambda s: s == "win", peer.args.timeout
+        )
+        peer.call("key", "escape", "tap")
+        last = arrival(peer, "overworld", y)
+        check(abs(last["position"][2] - 4.5) < 0.05, "End exit lost the personal spawn")
+        markers(pair, [(117, "diamond_block"), (y, "nether_portal")])
+        peer.capture("after-credits")
+        report.data["stages"]["end-credits"] = "passed"
+
+
+def lighting(report):
+    """An edit hundreds of blocks overhead must change the lower client's sky."""
+    # Both probes are above the first island envelope, below the same sky
+    # plane, and cannot be resident in the same 384-block frame.
+    targets = ("408", "896")
+
+    def sample(pair, label, expected):
+        low = pair[0]
+        state = positions(pair, label + "-positions", targets)
+        y = 408 - int(state[0]["origin_y"])
+        check(-64 <= y < 320, "sky probe outside the lower frame")
+        check(896 - int(state[0]["origin_y"]) >= 320, "roof is local")
+
+        def read():
+            return {
+                str(height): low.call("light", 0, height, 0, 0, height, 0)["sky"]
+                for height in (y, 319)
+            }
+
+        start = time.monotonic()
+        result = wait_for(label, read, lambda r: set(r.values()) == {expected}, report.args.timeout)
+        low.call("wait", 12)
+        stable = read()
+        check(set(stable.values()) == {expected}, f"{label}: reverted to {stable}")
+        check(low.snapshot()["origin_y"] == state[0]["origin_y"], "sky probe changed frame")
+        report.record(
+            label, light=result, stable=stable, elapsed=round(time.monotonic() - start, 3)
+        )
+
+    def roof(pair, block):
+        # Every path from the edge to the center is longer than light range.
+        high = pair[1]
+        high.command(f"fill -16 896 -16 16 896 16 minecraft:{block}")
+        markers((high,), [(896, block)])
+
+    with connected(report, "first") as pair:
+        for game in pair:
+            game.command("gamemode spectator")
+            wait_for(
+                game.name + " spectator",
+                lambda game=game: game.call("state").get("gamemode"),
+                lambda mode: mode == "spectator",
+                game.args.timeout,
+            )
+        travel(pair, targets, "under-same-sky")
+        sample(pair, "clear", "f")
+        roof(pair, "stone")
+        report.stage("live-shadow", pair, lambda: sample(pair, "shadow", "0"))
+        pair[0].call("save", timeout=120)
+    with connected(report, "restart") as pair:
+        positions(pair, "recover-roof", targets)
+        markers((pair[1],), [(896, "stone")])
+        report.stage("saved-shadow", pair, lambda: sample(pair, "persisted", "0"))
+        roof(pair, "air")
+        report.stage("live-sun", pair, lambda: sample(pair, "daylight", "f"))
+        roof(pair, "tinted_glass")
+        report.stage("tinted-shadow", pair, lambda: sample(pair, "tinted", "0"))
+        pair[1].command("setblock 0 896 0 glass")
+        report.stage("skylight", pair, lambda: sample(pair, "one-lane", "f"))
+        pair[1].command("setblock 0 896 0 oak_slab[type=bottom,waterlogged=true]")
+        report.stage("closed-skylight", pair, lambda: sample(pair, "waterlogged-slab", "0"))
+        roof(pair, "glass")
+        report.stage("glass-sun", pair, lambda: sample(pair, "through-glass", "f"))
+        travel(pair, ("-760", targets[1]), "retire-lower")
+        travel(pair, targets, "reload-lower")
+        report.stage("returned-sun", pair, lambda: sample(pair, "reloaded", "f"))
+
+
 def exercise(report):
     chosen = report.args.scenario
+    if chosen == "lighting":
+        return lighting(report)
+    if chosen == "portals":
+        return portal_travel(report)
     with connected(report, "first") as pair:
         report.data["stages"]["login"] = "passed"
         if not report.stage("shared-edit", pair, lambda: prepare(pair)):
@@ -701,10 +896,11 @@ def main():
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument(
         "--scenario",
-        choices=("all", "nearby", "split"),
+        choices=("all", "nearby", "split", "portals", "lighting"),
         default="all",
         help="nearby checks joint flight, split checks distant edits and reunion. "
-        "Every run checks a shared marker and reopens the save.",
+        "Portals pins one player at spawn during a second player's Nether and End trips. "
+        "Lighting tests a roof in a separate vertical frame.",
     )
     parser.add_argument("--seed", type=int, default=671233)
     parser.add_argument("--distance", type=int, default=3)

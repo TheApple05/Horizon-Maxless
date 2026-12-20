@@ -46,12 +46,15 @@ def run(args):
         ("no-store", "Maxless terrain is missing", []),
         ("no-header", "Missing Maxless world metadata", []),
         ("recipe", "Unsupported Maxless generator version", []),
+        ("payload", "corrupt Maxless slab", []),
         ("identity", "Maxless world ID", []),
         ("version", "unsupported or damaged Maxless store", []),
         ("options", "Maxless terrain settings", ["--maxless-spacing", "1024"]),
         ("convert", "uses Maxless section storage", None),
         ("convert-no-store", "uses Maxless section storage", None),
     ):
+        if args.only and args.only != name:
+            continue
         case = out / name
         game = case / "game"
         save = game / "saves" / "Test"
@@ -72,13 +75,30 @@ def run(args):
                     raise ValueError("Expected one generator version")
                 at = header.index(field) + len(field)
                 path.write_bytes(gzip.compress(header[:at] + bytes(4) + header[at + 4 :]))
-        if name in {"identity", "version"}:
+        if name in {"identity", "version", "payload"}:
             db = sqlite3.connect(
                 (save / "maxless" / "terrain.sqlite3").as_uri() + "?mode=rw", uri=True
             )
             try:
                 with db:
-                    if name == "identity":
+                    if name == "payload":
+                        # Damage only the slab CRC. The DB header, frame metadata
+                        # and SQLite's own integrity check must all still pass.
+                        rows = db.execute(
+                            "SELECT bottom,x,z,payload FROM slabs WHERE kind='region'"
+                        ).fetchall()
+                        if not rows:
+                            raise ValueError("Expected persisted terrain edits in the test world")
+                        for bottom, x, z, original in rows:
+                            data = bytearray(original)
+                            data[5] ^= 1
+                            db.execute(
+                                "UPDATE slabs SET payload=? WHERE kind='region' AND bottom=? AND x=? AND z=?",
+                                (data, bottom, x, z),
+                            )
+                        if db.execute("PRAGMA quick_check").fetchone() != ("ok",):
+                            raise ValueError("Fixture corruption affected SQLite itself")
+                    elif name == "identity":
                         cursor = db.execute(
                             "UPDATE world SET identity = zeroblob(length(identity))"
                         )
@@ -141,6 +161,8 @@ def run(args):
         print(json.dumps(row), flush=True)
         results.append(row)
         (out / "report.json").write_text(json.dumps(results, indent=2), encoding="utf-8")
+    if not results:
+        raise ValueError("Unknown recovery case")
     return int(not all(case["passed"] for case in results))
 
 
@@ -148,4 +170,5 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for flag in ("bins", "resources", "out", "world", "ordinary"):
         parser.add_argument("--" + flag, type=Path, required=True)
+    parser.add_argument("--only", help="run just one named recovery case")
     raise SystemExit(run(parser.parse_args()))

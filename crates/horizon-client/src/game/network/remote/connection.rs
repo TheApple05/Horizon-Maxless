@@ -357,6 +357,8 @@ impl Game<'_> {
         self.remote = Some(Remote {
             maxless_origin: None,
             maxless_pending: None,
+            maxless_seat_wait: 0,
+            maxless_steps: Default::default(),
             selector_metadata_supported: true,
             professions: self.client_professions()?,
             session,
@@ -645,6 +647,8 @@ impl Game<'_> {
         self.remote = Some(Remote {
             maxless_origin: None,
             maxless_pending: None,
+            maxless_seat_wait: 0,
+            maxless_steps: Default::default(),
             selector_metadata_supported: true,
             professions: self.client_professions()?,
             session,

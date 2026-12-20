@@ -624,6 +624,10 @@ pub(super) struct Remote {
     /// Exact Y of local zero in the server's current Maxless window. Connection-owned,
     /// so another server, replay, or world never inherits a previous origin.
     pub(in crate::game) maxless_origin: Option<horizon_client::maxless::BigInt>,
+    /// Briefly suspend walking during an acknowledged replacement of a mount.
+    maxless_seat_wait: u8,
+    /// Recent local endpoints awaiting a continuous coordinate translation.
+    maxless_steps: std::collections::VecDeque<Vec3>,
     /// The origin marker and following absolute teleport can arrive in different frames.
     /// Commit them together, before applying the new position.
     maxless_pending: Option<(

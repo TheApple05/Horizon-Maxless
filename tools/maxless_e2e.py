@@ -168,7 +168,10 @@ def check_motion(call, sample, capture, record):
         final=ride[-1],
         instances=len(remaining),
         unmounted_samples=sum(p["riding"] is None for p in ride),
+        largest_drop=max(0, max(a["y"] - b["y"] for a, b in itertools.pairwise(ride))),
     )
+    # A temporary gap between passenger lists must not start a fall.
+    assert all(b["y"] >= a["y"] - 0.10 for a, b in itertools.pairwise(ride))
     assert ride[0]["origin"] == 0 and ride[-1]["origin"] == 128
     assert max(p["y"] for p in ride) > 226 and len(remaining) == 1, ride[-1]
     assert final.get("riding") == remaining[0]["id"], "Player lost their seat"
@@ -181,6 +184,61 @@ def check_motion(call, sample, capture, record):
     record("dismounted")
 
 
+def check_cruise(call, sample, settle, capture, record, measure, process):
+    """Fly continuously through multiple levels without teleporting between samples."""
+    call("command", "gamemode spectator")
+    call("command", "tp @s 0.5 100 0.5 -35 20")
+    call("wait", 30)
+    settle(call)
+    call("command", "setblock 2 100 0 minecraft:amethyst_block")
+    call("command", "effect give @s minecraft:night_vision 1800 0 true")
+    call("wait", 15)
+    measure(call, process, "initial")
+    for name, key, count in [
+        ("descent", "shift", 2),
+        ("ascent", "space", 3),
+        ("return", "shift", 1),
+    ]:
+        start = time.perf_counter()
+        rows = []
+        call("key", key, "down")
+        try:
+            for part in range(count):
+                trace = sample(f"{name}-{part}", 560)
+                rows.extend(trace)
+        finally:
+            call("key", key, "up")
+        elapsed = time.perf_counter() - start
+        sign = 1 if key == "space" else -1
+        edges = [(a, b) for a, b in itertools.pairwise(rows) if a["origin"] != b["origin"]]
+        reverse = [(a, b) for a, b in itertools.pairwise(rows) if (b["y"] - a["y"]) * sign < -0.01]
+        changes = [round((b["y"] - a["y"]) * sign, 5) for a, b in edges]
+        record(
+            name,
+            y_range=[rows[0]["y"], rows[-1]["y"]],
+            transitions=len(edges),
+            edge_travel=changes,
+            backwards=len(reverse),
+            minimum_columns=min(x["chunks"] for x in rows),
+            seconds=elapsed,
+            ticks=rows[-1]["tick"] - rows[0]["tick"],
+        )
+        assert len(edges) >= count * 2, "Not enough continuous transitions"
+        assert all(b["origin"] - a["origin"] == sign * 128 for a, b in edges), edges
+        assert all(row["chunks"] > 0 and -64 <= row["y"] - row["origin"] < 320 for row in rows)
+        assert not reverse, reverse[:2]
+        call("wait", 20)
+        measure(call, process, name + "-settled")
+        capture(call, name)
+    call("command", "tp @s 0.5 100 0.5")
+    call("wait", 30)
+    player = settle(call)["player"]
+    assert Decimal(player["global_y"]) == 100, player
+    local = 100 - int(player["origin_y"])
+    assert call("block", 2, local, 0)["block"] == "minecraft:amethyst_block"
+    record("cruise-finished", recovered_marker=True)
+
+
 def run(args):
     exe = ".exe" if os.name == "nt" else ""
     client, ctl = [args.bins.resolve() / (name + exe) for name in ("horizon-client", "horizon-ctl")]
@@ -189,7 +247,7 @@ def run(args):
     out.mkdir(exist_ok=False, parents=True)
     game = out / "game"
     game.mkdir()
-    fps = "maxFps:30\n" if args.mode in ("motion", "bounded") else ""
+    fps = "maxFps:30\n" if args.mode in ("motion", "bounded", "cruise") else ""
     (game / "options.txt").write_text(f"version:5023\ntutorialStep:none\n{fps}", encoding="utf8")
     report = {"mode": args.mode, "seed": args.seed, "distance": args.distance, "observations": []}
 
@@ -295,7 +353,7 @@ def run(args):
                     player=status.get("player"),
                     screen=status.get("screen"),
                 )
-                if args.mode not in ("maxless", "motion", "bounded"):
+                if args.mode not in ("maxless", "motion", "bounded", "cruise"):
                     assert "global_y" not in status["player"]
                 else:
                     assert "global_y" in status["player"]
@@ -404,7 +462,7 @@ def run(args):
             stats=bench,
         )
 
-    options = ["--maxless"] if args.mode in ("maxless", "motion", "bounded") else []
+    options = ["--maxless"] if args.mode in ("maxless", "motion", "bounded", "cruise") else []
     if args.mode == "motion":
         options.extend(["--maxless-spacing", "4096"])
     if args.mode == "bounded":
@@ -418,6 +476,9 @@ def run(args):
         call("wait", 25)
         if args.mode == "bounded":
             check_limits(call, settle, capture, record)
+            return
+        if args.mode == "cruise":
+            check_cruise(call, sample, settle, capture, record, measure, process)
             return
         if args.mode == "motion":
             check_motion(call, sample, capture, record)
@@ -619,7 +680,9 @@ def main():
     for flag in ("bins", "resources", "out"):
         parser.add_argument("--" + flag, type=Path, required=True)
     parser.add_argument(
-        "--mode", choices=["baseline", "vanilla", "maxless", "motion", "bounded"], required=True
+        "--mode",
+        choices=["baseline", "vanilla", "maxless", "motion", "bounded", "cruise"],
+        required=True,
     )
     parser.add_argument("--seed", type=int, default=671233)
     parser.add_argument("--distance", type=int, default=5)

@@ -1253,6 +1253,9 @@ pub struct Streaming {
     /// applies, so it is not lit again (a proxy's next server resends its
     /// whole world at the same coordinates).
     pub relight_resent: bool,
+    /// The server sends every light change, including interior columns. A
+    /// client cannot infer daylight sources outside its vertical window.
+    server_lighting: bool,
     /// More areas to keep loaded (centre chunk, radius), e.g. around the
     /// players of a server. Each is a square, like vanilla's ticket levels:
     /// chunks finish out to `radius + 1` (Chebyshev) and generation reaches
@@ -1954,6 +1957,7 @@ impl Streaming {
             meshed_total: 0,
             remote: false,
             relight_resent: false,
+            server_lighting: false,
             extra: Vec::new(),
             cover: None,
             cover_current: false,
@@ -1987,6 +1991,7 @@ impl Streaming {
         s.leaf_culling = self.leaf_culling;
         s.mesh = self.mesh;
         s.remote = self.remote;
+        s.server_lighting = self.server_lighting;
         s
     }
     /// A lightweight paused placeholder streamer with no generator worker state, proto chunks, or light views:
@@ -2088,6 +2093,15 @@ impl Streaming {
             world.dirty_sections.insert_column_mask((x, z), mask);
         }
     }
+    /// A Maxless client receives the server's solved light. Retire any
+    /// pre-join lighting jobs as well, so late results cannot replace it.
+    /// A new ClientLevel starts with normal local lighting again.
+    pub fn use_server_lighting(&mut self) {
+        self.server_lighting = true;
+        self.lighting.clear();
+        self.light_snapshots.clear();
+        self.light_log.clear();
+    }
     /// A column received from a server, with the light it sent
     /// (`ClientPacketListener.handleLevelChunkWithLight`): nothing is
     /// relit, and it and its neighbours remesh (`enableChunkLight`).
@@ -2126,7 +2140,8 @@ impl Streaming {
         if !self.lit.contains(&key) {
             return self.insert_remote(world, chunk);
         }
-        take_resent_column(world, key, &old, chunk, self.relight_resent);
+        let relight = self.relight_resent && !self.server_lighting;
+        take_resent_column(world, key, &old, chunk, relight);
     }
     /// A server's light update for a resident column: the sections whose
     /// light changed and their neighbours remesh
@@ -2196,9 +2211,13 @@ impl Streaming {
             self.lit.remove(&(x, z));
             self.meshed.remove(&(x, z));
             self.lighting.remove(&(x, z));
+            self.light_snapshots.remove(&(x, z));
             world.dirty_sections.take_column(x, z);
             world.entities_pending.remove(&(x, z));
         }
+        // A canceled job will never reach replay_light_edits to release the
+        // edit history that its snapshot pinned.
+        self.prune_light_log();
     }
     /// Queue a job for the column `at`, nearest first: its distance (`distance`)
     /// times four plus `bias`, which orders a column's jobs. A job without a
@@ -3221,7 +3240,7 @@ impl Streaming {
         // grew with the render distance and outlived the columns they
         // were queued for (#3629). What stays in `dirty_light` is asked
         // for again, from the current centre, as capacity frees.
-        if !world.dirty_light.is_empty() {
+        if !self.server_lighting && !world.dirty_light.is_empty() {
             let room = (workers * 4 * scale).saturating_sub(self.lighting.len());
             {
                 let ranges = self.ranges();
@@ -3468,6 +3487,14 @@ impl Streaming {
     /// Relight block edits on lit chunks in place (vanilla's incremental light
     /// engine) instead of recomputing the 3x3 chunks around each edit.
     fn relight_edits(&mut self, world: &mut World) {
+        if self.server_lighting {
+            // Block writes still dirty the mesh. Their lighting, and the
+            // light reaching adjacent columns, arrives in LightUpdate.
+            world.light_edits.clear();
+            world.light_checks.clear();
+            world.dirty_light.clear();
+            return;
+        }
         if world.light_edits.is_empty() {
             return;
         }
@@ -3561,6 +3588,12 @@ impl Streaming {
             Self::mark_light_changes(world, &changed);
             Self::relight_beside_unlit(world, &changed);
         }
+        self.prune_light_log();
+    }
+    fn prune_light_log(&mut self) {
+        if self.light_log.is_empty() {
+            return;
+        }
         let oldest = self.light_snapshots.values().copied().min();
         match oldest {
             Some(oldest) => self.light_log.retain(|(seq, _)| *seq > oldest),
@@ -3646,6 +3679,8 @@ impl Streaming {
         self.edge_since = None;
         self.meshing.clear();
         self.lighting.clear();
+        self.light_snapshots.clear();
+        self.light_log.clear();
         self.jobs.notify_all();
     }
     /// `abort_generation` for a crash stop: a worker that panicked cannot
@@ -4852,12 +4887,12 @@ struct Resent {
     blocks: bool,
     /// The sections whose blocks did not change but whose biomes did.
     biomes: Vec<usize>,
-    /// The sections whose blocks did not change but whose light the packet changes.
+    /// The sections whose packet light requires a wider remesh.
     light: Vec<usize>,
 }
 /// `new`, a resident column `old` sent again, takes `old`'s sections whose
 /// blocks it holds unchanged, with `new`'s biomes and light; the sections whose blocks
-/// changed keep `old`'s light (until lit again) and their cells' classes go in
+/// changed keep the packet's light and their cells' classes go in
 /// `cells`.
 fn keep_unchanged_sections(
     old: &Chunk,
@@ -4880,6 +4915,13 @@ fn keep_unchanged_sections(
         };
         if !same {
             out.blocks = true;
+            // A framed column will not be relit locally. The packet can
+            // change light far beyond the cells whose blocks changed.
+            if new.sky_frame.is_some()
+                && !same_light(&old.sections[s].light, &new.sections[s].light)
+            {
+                out.light.push(s);
+            }
             continue;
         }
         let biomes = new.sections[s].biomes.clone();
@@ -4917,6 +4959,18 @@ fn take_resent_column(
     let mut cells = crate::light::LightChanges::default();
     cells.keyed(world.layout());
     let kept = keep_unchanged_sections(old, &mut chunk, &mut cells);
+    if let Some(frame) = &chunk.sky_frame
+        && old.sky_frame.as_ref().is_none_or(|prev| {
+            (0..256).any(|i| {
+                let (x, z) = (i & 15, i >> 4);
+                frame.above(x, z).is_some() != prev.above(x, z).is_some()
+            })
+        })
+    {
+        // A changed roof above the frame can affect the mesh's top
+        // padding even when the top section itself is completely opaque.
+        Streaming::light_updated(world, key.0, key.1, &[chunk.sections.len() - 1]);
+    }
     chunk.light_loaded = old.light_loaded;
     chunk.lit = true;
     world.chunks.insert(key, Arc::new(chunk));
@@ -8957,8 +9011,7 @@ mod reload_tests {
         assert!(!streaming.generating.contains(&(1, 0)));
     }
 
-    #[test]
-    fn shrink_to_fit_releases_generation_plan_foreign_and_failed() {
+    fn noop_streaming() -> (crate::mesher::source_tests::Scratch, Streaming) {
         struct NoopGen;
         impl ChunkGenerator for NoopGen {
             type Worker = ();
@@ -8972,7 +9025,7 @@ mod reload_tests {
             }
         }
 
-        let (_scratch, assets, render, tables, biomes) = crate::mesher::source_tests::fixture();
+        let (scratch, assets, render, tables, biomes) = crate::mesher::source_tests::fixture();
         let context = Arc::new(WorkerContext {
             assets: Arc::new(assets),
             render: Arc::new(render),
@@ -8982,7 +9035,77 @@ mod reload_tests {
             hidden_states: Arc::from([]),
             part_tables: Default::default(),
         });
-        let mut streaming = Streaming::new(Arc::new(NoopGen), context, 1);
+        (scratch, Streaming::new(Arc::new(NoopGen), context, 1))
+    }
+
+    #[test]
+    fn maxless_packet_light_survives_old_jobs_edits_and_column_resends() {
+        use crate::chunk::{Light, sky_frame::SkyFrame};
+        use crate::light::tests::{AIR, TORCH};
+        let (_scratch, mut stream) = noop_streaming();
+        let mut world = World::new(horizon_world::registry::BlockStateId(0), 0);
+        stream.remote = true;
+        stream.relight_resent = true;
+        stream.mesh = false;
+        for x in -1..=1 {
+            for z in -1..=1 {
+                let mut column = Chunk::empty(x, z);
+                column.lit = true;
+                for section in &mut column.sections {
+                    Arc::make_mut(section).light = Light::Uniform(0);
+                }
+                stream.insert_remote(&mut world, column);
+            }
+        }
+        stream.lighting.insert((0, 0), 1);
+        stream.light_snapshots.insert((0, 0), 0);
+        stream.use_server_lighting();
+        let mut packet = (*world.chunks[&(0, 0)]).clone();
+        let count = packet.sections.len();
+        packet.sky_frame = Some(Arc::new(SkyFrame::new(Box::new([]), 320, [None; 256])));
+        packet.set(8, 0, 8, TORCH);
+        Arc::make_mut(&mut packet.sections[4]).light = Light::Uniform(7);
+        world.dirty_sections.clear();
+        stream.replace_remote(&mut world, packet);
+        assert!(world.dirty_light.is_empty());
+        assert!(world.dirty_sections.contains(&(1, 4, 0)), "adjacent light");
+        world.light_edits.push(((8, 0, 8), AIR, TORCH));
+        world.dirty_light.insert((0, 0));
+        stream
+            .shared
+            .done
+            .send(Done::Lit(0, 0, vec![Light::Uniform(0xf0); count], 1));
+        let _ = stream.update(&mut world);
+        assert!(stream.lighting.is_empty());
+        assert!(world.dirty_light.is_empty() && world.light_edits.is_empty());
+        assert_eq!(world.chunks[&(0, 0)].light(8, 0, 8), 7);
+    }
+
+    #[test]
+    fn forgotten_light_jobs_release_history_without_losing_pending_edits() {
+        let (_scratch, mut stream) = noop_streaming();
+        let mut world = World::new(horizon_world::registry::BlockStateId(0), 0);
+        for x in 0..=1 {
+            let key = (x, 0);
+            stream.insert_remote(&mut world, Chunk::empty(x, 0));
+            stream.lighting.insert(key, x as u64 + 1);
+            stream.light_snapshots.insert(key, x as u64);
+        }
+        stream.light_log = vec![(1, (1, 0, 1)), (2, (16, 0, 1))];
+        for x in 0..=1 {
+            let gone = FxHashSet::from_iter([(x, 0)]);
+            Streaming::take_remote_columns(&mut world, &gone);
+            stream.forget_columns(&mut world, &gone);
+            if x == 0 {
+                assert_eq!(stream.light_log, [(2, (16, 0, 1))]);
+            }
+        }
+        assert!(stream.light_snapshots.is_empty() && stream.light_log.is_empty());
+    }
+
+    #[test]
+    fn shrink_to_fit_releases_generation_plan_foreign_and_failed() {
+        let (_scratch, mut streaming) = noop_streaming();
 
         for i in 0..1024 {
             streaming.generation_scan.plan.push((i64::from(i), i, 0));
@@ -9015,29 +9138,7 @@ mod reload_tests {
     #[test]
     fn decorated_mark_of_a_column_that_left_the_world_is_dropped_on_the_next_update() {
         use horizon_world::registry::BlockStateId;
-        struct NoopGen;
-        impl ChunkGenerator for NoopGen {
-            type Worker = ();
-            fn worker(&self) {}
-            fn proto(&self, _: &mut (), x: i32, z: i32) -> Proto {
-                Box::new((x, z))
-            }
-            fn finish(&self, proto: Proto) -> Chunk {
-                let (x, z) = *proto.downcast::<(i32, i32)>().unwrap();
-                Chunk::empty(x, z)
-            }
-        }
-        let (_scratch, assets, render, tables, biomes) = crate::mesher::source_tests::fixture();
-        let context = Arc::new(WorkerContext {
-            assets: Arc::new(assets),
-            render: Arc::new(render),
-            tables: Arc::new(tables),
-            biomes: Arc::new(biomes),
-            light: Arc::new(crate::light::tests::tables()),
-            hidden_states: Arc::from([]),
-            part_tables: Default::default(),
-        });
-        let mut streaming = Streaming::new(Arc::new(NoopGen), context, 1);
+        let (_scratch, mut streaming) = noop_streaming();
         streaming.mesh = false;
         streaming.radius = -1;
         streaming.center = (0, 0);

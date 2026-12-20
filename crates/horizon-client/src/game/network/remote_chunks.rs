@@ -6,7 +6,7 @@ use super::Game;
 use horizon_client::{
     chunk::{
         BIOME_STRATEGY, Chunk, ColumnLayout, FullLight, Light, NibbleRows, Section, block_strategy,
-        known_block_state, known_blocks_only, shared_generation,
+        known_block_state, known_blocks_only, shared_generation, sky_frame::SkyFrame,
     },
     streaming::Streaming,
 };
@@ -229,6 +229,23 @@ fn unpack_bottom_row(slice: &[u8], above: &mut [u8; 256]) -> Option<u8> {
 #[inline]
 fn nibble_slice(slice: &[u8], i: usize) -> u8 {
     (slice[i >> 1] >> ((i & 1) << 2)) & 15
+}
+
+/// The server solves daylight. The only extra input the mesher needs is
+/// which lanes receive direct sun immediately above this frame. The
+/// above-world sky layer encodes that row, with absent meaning clear sky.
+fn remote_sky_frame(light: &LightData, sections: usize) -> SkyFrame {
+    let top = sections + 1;
+    let lanes = if bit(&light.sky_mask, top) {
+        let index = (0..top).filter(|&i| bit(&light.sky_mask, i)).count();
+        let layer = light.sky.get(index).filter(|a| a.len() >= 128);
+        std::array::from_fn(|i| layer.is_some_and(|a| nibble_slice(a, i) == 15).then_some(0))
+    } else if bit(&light.empty_sky_mask, top) {
+        [None; 256]
+    } else {
+        [Some(0); 256]
+    };
+    SkyFrame::new(Box::new([]), i32::MAX, lanes)
 }
 
 /// Map wire ids to local biome ids when a recording lacks registry data.
@@ -1159,13 +1176,16 @@ impl Game<'_> {
             Some((used, column)) if Arc::ptr_eq(used, &format) => column,
             _ => format.column(p),
         };
-        let chunk = match column {
+        let mut chunk = match column {
             Ok(chunk) => chunk,
             Err(e) => {
                 log::warn!("Horizon: chunk {} {}: {e}", p.x, p.z);
                 return;
             }
         };
+        if self.remote_y_origin().is_some() {
+            chunk.sky_frame = Some(Arc::new(remote_sky_frame(&p.light, format.sections)));
+        }
         let (x, z) = (p.x, p.z);
         // A column sent again while it is resident (a bulk edit): only what changed is lit and meshed again.
         let resident = self.world.chunks.contains_key(&(x, z));
@@ -1320,6 +1340,50 @@ mod tests {
             },
             light: none,
         }))
+    }
+
+    #[test]
+    fn maxless_wire_preserves_dark_air_bands_and_partial_roofs() {
+        use horizon_client::{lan::chunks::ChunkEncoder, world::World};
+        use horizon_protocol::registry::Builtin;
+        let states = [(Arc::<str>::from("minecraft:air"), false)];
+        let encoder = ChunkEncoder::new(states, &Builtin::default(), &[], &[]);
+        let overworld = DimensionType::vanilla("minecraft:overworld");
+        let format = ChunkFormat::new(&overworld, vec![0], 1);
+        let world = World::new(horizon_world::registry::BlockStateId(0), 0);
+        let mut source = Chunk::empty(0, 0);
+        // No non-air section in this column or any neighbour. A band of
+        // full sky starts below dark air and ends without a block wall.
+        for (i, section) in source.sections.iter_mut().enumerate() {
+            Arc::make_mut(section).light = Light::Uniform(match i {
+                3..=5 => 0xf0,
+                6 => 0x31,
+                _ => 0,
+            });
+        }
+        let mut mixed = [None; 256];
+        mixed[0] = Some(0);
+        mixed[255] = Some(0);
+        for incoming in [[None; 256], mixed, [Some(0); 256]] {
+            source.sky_frame = Some(Arc::new(SkyFrame::new(Box::new([31]), -16, incoming)));
+            let bytes = encoder.body_in(&source, &world);
+            let mut reader = Reader::new(&bytes);
+            let id = reader.varint().unwrap();
+            let C::LevelChunkWithLight(packet) = C::decode(id, reader.rest()).unwrap() else {
+                panic!("expected a full chunk");
+            };
+            let mut received = format.column(&packet).unwrap();
+            received.sky_frame = Some(Arc::new(remote_sky_frame(&packet.light, format.sections)));
+            for y in -65..=320 {
+                for (x, z) in [(0, 0), (1, 0), (14, 15), (15, 15)] {
+                    assert_eq!(
+                        received.light(x, y, z),
+                        source.light(x, y, z),
+                        "{x} {y} {z}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

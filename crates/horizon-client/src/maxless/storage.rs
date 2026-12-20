@@ -69,6 +69,7 @@ pub struct Store {
     restore: Box<Restore>,
 }
 
+#[cfg(test)]
 fn fill_missing(
     chunk: &mut Chunk,
     missing: [bool; COUNT],
@@ -221,7 +222,7 @@ impl Store {
             window,
             terrain.sky_probe_end(),
             move |chunk, missing, above| {
-                fill_missing(chunk, missing, |x, z| terrain.base_column(x, z))?;
+                terrain.fill_missing_slabs(chunk, missing);
                 terrain.attach_sky_with(chunk, &tables, above);
                 Ok(())
             },

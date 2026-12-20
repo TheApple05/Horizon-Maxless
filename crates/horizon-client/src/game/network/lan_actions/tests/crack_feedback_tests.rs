@@ -707,6 +707,37 @@ fn with_crack_host(
     std::fs::remove_dir_all(scratch).unwrap();
 }
 
+#[test]
+#[ignore = "daily"]
+fn maxless_rebase_forgets_dig_targets_and_clocks_but_keeps_player_time() {
+    with_crack_host(
+        "maxless-rebase-digging",
+        &[
+            ([4.5, 100.0, 4.5], "minecraft:overworld"),
+            ([8.5, 100.0, 4.5], "minecraft:overworld"),
+        ],
+        |game, receivers, stone| {
+            let pos = [6, 100, 4];
+            game.world.set(6, 100, 4, stone).unwrap();
+            let play = game.lan.as_mut().unwrap().play.entry(1).or_default();
+            play.digging = Some((pos, [0, 1, 0]));
+            play.destroy_pos = Some(pos);
+            play.game_ticks = 1024;
+            play.dig_start = 990;
+            play.delayed = Some((pos, 1000));
+            play.last_progress = 2;
+            game.guest_forget_frame_digging(1);
+            assert_eq!(cracks(&receivers[1]), [(1, pos, 255)]);
+            game.guest_delayed_destroy(1);
+            assert_eq!(game.world.block(6, 100, 4), stone);
+            let play = &game.lan.as_ref().unwrap().play[&1];
+            assert_eq!(play.game_ticks, 1024);
+            assert!(play.digging.is_none() && play.delayed.is_none());
+            assert_eq!((play.destroy_pos, play.dig_start), (None, 0));
+        },
+    );
+}
+
 /// horizon-rust/horizon#20790: 26.3's delayed destroy (`ServerPlayerGameMode.tick`) measures its
 /// progress from the dig's start tick itself, `getDestroyProgress × (delayedTickStart + 1)`, not
 /// from the ticks since. Stone by hand is 1/150 a tick, so a dig started on the player's game

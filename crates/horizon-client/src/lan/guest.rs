@@ -804,6 +804,9 @@ pub struct Guest {
     pub maxless_origin: Option<crate::maxless::BigInt>,
     /// Paired with the player's bed or forced respawn point, not current Pos.
     pub maxless_respawn_origin: Option<crate::maxless::BigInt>,
+    /// Absolute block height of the Overworld side of this player's last
+    /// Nether trip. Two players may share a Nether portal at different heights.
+    pub maxless_nether_return: Option<crate::maxless::BigInt>,
     /// The open block container, if any.
     pub menu: Option<super::menu::Menu>,
     pub next_window: i32,
@@ -1278,6 +1281,7 @@ impl Guest {
             dimension: "minecraft:overworld".into(),
             maxless_origin: None,
             maxless_respawn_origin: None,
+            maxless_nether_return: None,
             menu: None,
             next_window: 0,
             menu_generation: menu_generation(),
