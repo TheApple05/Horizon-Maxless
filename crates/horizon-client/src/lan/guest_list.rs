@@ -841,14 +841,12 @@ impl Drop for Edit<'_> {
             }
             self.list.rows[self.index].residency.renew();
         }
-        // The key of a name is worked out from the name alone: the same name has the same key.
-        let dimension_changed = match (self.dimension, &self.list.residency) {
-            (Some(before), Some((_, key))) => {
-                let now = self.list.rows[self.index].dimension;
-                before != now && key(&before) != key(&now)
-            }
-            _ => false,
-        };
+        // The old name may already be unregistered. Resolving it again
+        // can alias the Overworld even though the resident still belongs
+        // to the retired level. Member::bind compares the installed owner.
+        let dimension_changed = self.dimension.is_some_and(|before| {
+            before != self.list.rows[self.index].dimension
+        });
         if identity_changed
             || dimension_changed
             || self.list.rows[self.index].released != self.released
@@ -1643,6 +1641,28 @@ mod tests {
             _ if id.len() > 64 => mod_api::DimensionKey::END,
             _ => mod_api::DimensionKey::OVERWORLD,
         }
+    }
+
+    #[test]
+    fn returning_from_a_retired_maxless_slot_rebinds_the_guest() {
+        thread_local! { static RETIRED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+        fn resolve(name: &str) -> mod_api::DimensionKey {
+            if name == "maxless:frame/1" && !RETIRED.with(std::cell::Cell::get) {
+                mod_api::DimensionKey::END
+            } else {
+                mod_api::DimensionKey::OVERWORLD
+            }
+        }
+        let journal = crate::join_seq::residency::Journal::default();
+        let mut list = GuestList::default();
+        list.push(guest(1));
+        list.bind_residency(&journal, resolve);
+        let owner = |list: &GuestList| list[0].residency.location().unwrap().owner.dimension;
+        list.update(0, |g| g.dimension = "maxless:frame/1".into());
+        assert_eq!(owner(&list), mod_api::DimensionKey::END);
+        RETIRED.with(|r| r.set(true));
+        list.update(0, |g| g.dimension = "minecraft:overworld".into());
+        assert_eq!(owner(&list), mod_api::DimensionKey::OVERWORLD);
     }
 
     /// An edit that leaves a guest's dimension name as it was does not resolve the name to a key

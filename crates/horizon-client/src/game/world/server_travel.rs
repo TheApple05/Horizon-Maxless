@@ -370,7 +370,10 @@ impl Game<'_> {
             // A gateway jump keeps its own destination: following where the player
             // was put would turn it into a plain chunk hold and release them at
             // the tentative spot, which may be empty void.
-            .filter(|t| t.hold && t.gateway.is_none() && t.dim == self.dim)
+            // A rebase already placed the body. The first accepted movement
+            // may have advanced it before this pass. Reclassifying that move
+            // as a new command would send a second teleport with zero motion.
+            .filter(|t| !t.placed && t.hold && t.gateway.is_none() && t.dim == self.dim)
             .filter_map(|t| {
                 let g = host.hub.guests.iter().find(|g| g.conn == t.conn)?;
                 let at = Vec3::new(g.position[0], g.position[1], g.position[2]);

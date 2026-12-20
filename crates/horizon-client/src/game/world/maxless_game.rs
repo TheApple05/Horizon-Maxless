@@ -449,6 +449,9 @@ impl Game<'_> {
             {
                 self.wake_guest(i, true, true);
             }
+            // A pending destroy can otherwise act on identical local XYZ
+            // in the newly assigned frame, long after the miner released it.
+            self.guest_forget_frame_digging(guest.conn);
             self.guest_close_menus_and_tell(guest.conn);
             // Leave the vehicle in the chunk stream, never in two storage
             // owners. Only stable UUIDs and the boarding order cross a save.
@@ -466,7 +469,7 @@ impl Game<'_> {
                 }
             }
         }
-        let assignments = self.assign_maxless_windows(&origins)?;
+        let assignments = self.assign_maxless_windows(&origins, &occupants)?;
         for ((guest, (y, _)), origin) in occupants.into_iter().zip(points).zip(origins) {
             let Occupant {
                 conn,
@@ -567,6 +570,7 @@ impl Game<'_> {
     fn assign_maxless_windows(
         &mut self,
         origins: &[BigInt],
+        occupants: &[Occupant],
     ) -> Result<std::collections::BTreeMap<BigInt, Dim>> {
         let mut assigned = std::collections::BTreeMap::new();
         let Some(main) = &self.level.maxless else {
@@ -604,7 +608,11 @@ impl Game<'_> {
             .as_ref()
             .is_some_and(|f| f.origin != primary)
         {
-            self.replace_maxless_window(&primary)?;
+            let centers: Vec<_> = occupants.iter().zip(origins)
+                .filter(|(guest, origin)| guest.placed && guest.dim == Dim::Overworld && *origin == &primary)
+                .map(|(guest, _)| ((guest.position[0].floor() as i32)>>4, (guest.position[2].floor() as i32)>>4))
+                .collect();
+            self.replace_maxless_window(&primary, &centers)?;
         }
         let mut slot = 0usize;
         for origin in origins {
@@ -638,7 +646,38 @@ impl Game<'_> {
         Ok(assigned)
     }
 
-    fn replace_maxless_window(&mut self, origin: &BigInt) -> Result<()> {
+    /// Prefer each player's feet before increasingly distant rings. Cap the
+    /// search independently of the horizontal view distance. The store still
+    /// supplies edited layers before these generated sections are considered.
+    fn nearby_maxless_sections(&self, next: &Window, centers: &[(i32,i32)]) -> Option<maxless::terrain::Handoff> {
+        use maxless::terrain::Handoff;
+        let old = self.level.maxless.as_ref()?;
+        if centers.is_empty() || i32::try_from(&next.origin - &old.origin).ok()?.unsigned_abs() != maxless::STRIDE as u32 {
+            return None;
+        }
+        let mut selected = Vec::with_capacity(Handoff::MAX_COLUMNS);
+        let mut seen = std::collections::HashSet::with_capacity(Handoff::MAX_COLUMNS);
+        'rings: for radius in 0i32..=6 {
+            for &(cx,cz) in centers {
+                for dz in -radius..=radius {
+                    for dx in -radius..=radius {
+                        if dx.abs().max(dz.abs()) != radius {
+                            continue;
+                        }
+                        let key=(cx+dx, cz+dz);
+                        if let Some(chunk)=self.world.chunks.get(&key)
+                            && chunk.lit && seen.insert(key) {
+                            selected.push(chunk);
+                            if selected.len()==Handoff::MAX_COLUMNS { break 'rings; }
+                        }
+                    }
+                }
+            }
+        }
+        Handoff::capture(old, next, selected)
+    }
+
+    fn replace_maxless_window(&mut self, origin: &BigInt, centers: &[(i32,i32)]) -> Result<()> {
         let mut next = self
             .level
             .maxless
@@ -654,7 +693,9 @@ impl Game<'_> {
         if !self.save.failed_chunk_writes().is_empty() {
             return Err("Cannot shift Maxless terrain with unsaved chunks".into());
         }
-        let mut fresh = self.open_level_in_frame(Dim::Overworld, Some(&next))?;
+        let handoff = self.nearby_maxless_sections(&next, centers);
+        let reused = handoff.as_ref().map_or(0, |cache| cache.columns());
+        let mut fresh = self.open_level_in_frame(Dim::Overworld, Some(&next), handoff)?;
         let chunks: Vec<_> = self.world.chunks.values().cloned().collect();
         self.native_chunks_unloaded(&chunks);
         for id in self.persist.uuids.keys() {
@@ -667,6 +708,12 @@ impl Game<'_> {
         fresh.world.health_rules = self.world.health_rules;
         fresh.world.watched = std::mem::take(&mut self.world.watched);
         self.swap_level(&mut fresh);
+        // This replaces the data of an already-open dimension. There is no
+        // LevelEvent.Load to bind the new lists. Retire the old producers
+        // before publishing UUIDs for the arriving entities and their riders.
+        drop(fresh);
+        let journal = self.resident_entities.table.borrow().producer();
+        self.bind_resident_owners(&journal, self.dim.key(), true);
         self.level.maxless = Some(next);
         self.sync_maxless_command_y();
         if let Some(host) = &mut self.lan {
@@ -677,9 +724,8 @@ impl Game<'_> {
         self.apply_settings();
         self.read_raids();
         self.sync_hub_clocks();
-        drop(fresh);
         log::info!(
-            "Maxless: frame origin {} after {} columns in {:.2} ms",
+            "Maxless: frame origin {} after {} columns in {:.2} ms ({reused} overlapping columns retained)",
             origin,
             chunks.len(),
             started.elapsed().as_secs_f64() * 1000.

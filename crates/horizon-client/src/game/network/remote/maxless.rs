@@ -91,6 +91,9 @@ impl Game<'_> {
         self.native_camera_frame = None;
         self.riding = None;
         self.mining = None;
+        if self.remote.as_ref().is_some_and(|remote| remote.is_destroying) {
+            self.reset_attack_strength();
+        }
         if let Some(body) = self.player.as_mut() {
             body.old_position = Vec3::new(x, y, z);
             body.is_passenger = false;
@@ -107,6 +110,12 @@ impl Game<'_> {
             remote.predictions.clear();
             remote.placing = None;
             remote.use_target = None;
+            // Never send an ABORT in a different coordinate frame, or reuse
+            // the old item's dig clock when the new local position matches.
+            remote.destroying = None;
+            remote.destroying_item = None;
+            remote.destroy_delay = 0;
+            remote.is_destroying = false;
             remote.ghast_dismount = None;
             remote.viewed.clear();
         }

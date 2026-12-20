@@ -431,6 +431,7 @@ impl WorldRequest {
             None,
             level.world_gen_settings.as_ref(),
             level.maxless.as_ref(),
+            None,
         )?;
         drop(streaming_step);
         streaming.radius = if options.execution_role.is_dedicated_server() {
@@ -1315,6 +1316,7 @@ pub(super) fn make_streaming(
     same_world: Option<&SaveDir>,
     gen_settings: Option<&horizon_core::nbt::Tag>,
     window: Option<&horizon_client::maxless::Window>,
+    handoff: Option<horizon_client::maxless::terrain::Handoff>,
 ) -> Result<(
     Streaming,
     Arc<SaveDir>,
@@ -1330,13 +1332,15 @@ pub(super) fn make_streaming(
         if shape != horizon_client::chunk::LevelShape::OVERWORLD {
             return Err("Maxless requires the standard Overworld dimension type".into());
         }
-        let terrain = Arc::new(Terrain::new(
+        let mut terrain = Terrain::new(
             seed,
             window.origin.clone(),
             pack.assets.registry,
             &biomes,
             &window.settings,
-        )?);
+        )?;
+        terrain.install_handoff(window, handoff);
+        let terrain = Arc::new(terrain);
         let store = Store::open(
             world_root,
             seed,

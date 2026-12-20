@@ -1001,13 +1001,14 @@ impl Game<'_> {
 
     /// A new level for `dim`, opened from the save (`MinecraftServer.createLevels`).
     pub(super) fn open_level(&self, dim: Dim) -> Result<Parked> {
-        self.open_level_in_frame(dim, self.maxless_frame(dim))
+        self.open_level_in_frame(dim, self.maxless_frame(dim), None)
     }
 
     pub(super) fn open_level_in_frame(
         &self,
         dim: Dim,
         window: Option<&horizon_client::maxless::Window>,
+        handoff: Option<horizon_client::maxless::terrain::Handoff>,
     ) -> Result<Parked> {
         // A level a mod opened has the seed and generator it asked for.
         let (generate, seed) = match self.runtime_terrain(dim) {
@@ -1034,6 +1035,7 @@ impl Game<'_> {
             Some(&self.save),
             self.level.world_gen_settings.as_ref(),
             window,
+            handoff,
         )?;
         save.install_profession_snapshot(self.stations().professions.clone());
         self.share_emergency(&streaming);
