@@ -1,5 +1,5 @@
 use super::{
-    Buffer, GEODE_GRID, SECTION_GRID, Terrain,
+    Buffer, SECTION_GRID, Terrain,
     land::{Land, SkyLayer},
     materials::{Biome, Block, Tree},
     noise::{at, mix},
@@ -272,7 +272,7 @@ impl Terrain {
                     }
                     let x = gx * 64 + ((h >> 6) & 63) as i64;
                     let z = gz * 64 + ((h >> 16) & 63) as i64;
-                    let y = GEODE_GRID + i as i32 * 64 + ((h >> 26) & 63) as i32;
+                    let y = self.geode_min + i as i32 * 64 + ((h >> 26) & 63) as i32;
                     let radius: i32 = 5 + ((h >> 36) % 4) as i32;
                     if !buf.near(x, z, i64::from(radius))
                         || y + radius + super::CAVE_GROWTH < low

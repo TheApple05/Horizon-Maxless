@@ -31,6 +31,21 @@ pub fn nearest_stronghold(seed: i64, x: i32, z: i32) -> [i32; 3] {
         .expect("four strongholds")
 }
 
+/// Project the fixed ring into a local Y for Eye of Ender flight.
+/// A target outside the current window only needs a direction.
+pub fn stronghold_eye(
+    seed: i64,
+    frame: &crate::maxless::Window,
+    x: i32,
+    z: i32,
+) -> Option<[i32; 3]> {
+    if !frame.settings.structures {
+        return None;
+    }
+    let [x, y, z] = nearest_stronghold(seed, x, z);
+    Some([x, super::local(&y.into(), &frame.origin), z])
+}
+
 /// Absolute position of a bucketable surface lava source near the meadow.
 pub fn lava_spring(seed: i64) -> [i32; 3] {
     spring_site(terrain_seed(seed))

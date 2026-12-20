@@ -97,7 +97,7 @@ fn loading_requires_the_original_database_and_supported_format() {
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, i32>(0))
             .unwrap()
     };
-    assert_eq!(version(), 3);
+    assert_eq!(version(), FORMAT);
     db.execute_batch("PRAGMA user_version = 2").unwrap();
     db.execute_batch("INSERT INTO slabs VALUES ('entities',x'40',0,0,x'012345')")
         .unwrap();
@@ -762,4 +762,90 @@ fn malformed_replacements_leave_the_previous_dynamic_records_readable() {
             .is_err()
     );
     assert_eq!(read(&store, "region").tag.get("block_ticks"), Some(&tick));
+}
+
+#[test]
+fn adjacent_writers_share_physical_pages_without_sharing_a_single_record() {
+    // Two live views of the same database and X/Z. A page can have
+    // 1..7 sections in one writer and the rest in the next.
+    for offset in (16..128).step_by(16) {
+        let dir = create();
+        let base = -(BigInt::from(1u8) << 4096usize) + offset;
+        let low = open(&dir, base.clone());
+        let high = open(&dir, &base + 640);
+        assert_eq!(low.page_count(), 6);
+        assert_eq!(high.page_count(), 6);
+        assert_eq!(low.keys[5], high.keys[0]);
+        let save = |store: &Store, y| {
+            let mut data = column(0, 0);
+            put(&mut data, "block_ticks", Tag::List(vec![edit(y)]));
+            store
+                .write("region", &[((0, 0), BackendRecord::Tag(&data))])
+                .unwrap();
+        };
+        let check = |store: &Store, y| {
+            assert_eq!(store.saved_chunk_positions().unwrap(), [(0, 0)]);
+            let got = read(store, "region");
+            assert_eq!(items(&got.tag, "sections").len(), 40);
+            assert_eq!(items(&got.tag, "block_ticks"), &[edit(y)]);
+        };
+        let untouched = |store: &Store| {
+            assert!(store.saved_chunk_positions().unwrap().is_empty());
+            assert!(store.read_tag("region", 0, 0).unwrap().is_none());
+        };
+        save(&low, 447);
+        untouched(&high);
+        // Concurrent changes to two parts of the same physical page.
+        std::thread::scope(|scope| {
+            scope.spawn(|| save(&low, 446));
+            save(&high, -192);
+        });
+        check(&low, 446);
+        check(&high, -192);
+        low.write("region", &[((0, 0), BackendRecord::Delete)])
+            .unwrap();
+        untouched(&low);
+        check(&high, -192);
+        save(&low, 447);
+        high.write("region", &[((0, 0), BackendRecord::Delete)])
+            .unwrap();
+        untouched(&high);
+        check(&open(&dir, base), 447);
+    }
+}
+
+#[test]
+fn partial_deletion_rejects_corrupt_neighbor_without_rolling_forward() {
+    let dir = create();
+    let low = open(&dir, 16);
+    let high = open(&dir, 656);
+    let key = (0, 0);
+    low.write("region", &[(key, BackendRecord::Tag(&column(0, 0)))])
+        .unwrap();
+    high.write("region", &[(key, BackendRecord::Tag(&column(0, 0)))])
+        .unwrap();
+    let count = |s: &Store| {
+        s.reader
+            .lock()
+            .unwrap()
+            .query_row("SELECT count(*) FROM slabs", [], |r| r.get::<_, i64>(0))
+            .unwrap()
+    };
+    assert_eq!(count(&low), 11);
+    high.writer
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE slabs SET payload=x'07' WHERE bottom=?1",
+            [&high.keys[0]],
+        )
+        .unwrap();
+    assert!(
+        low.write("region", &[(key, BackendRecord::Delete)])
+            .is_err()
+    );
+    assert!(low.storage_failure().is_some());
+    // The five whole pages that precede the shared last page survive.
+    assert_eq!(count(&high), 11);
+    assert!(high.read_tag("region", 0, 0).is_err());
 }

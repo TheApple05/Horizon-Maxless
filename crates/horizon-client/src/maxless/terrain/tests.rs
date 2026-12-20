@@ -592,6 +592,31 @@ fn missing_slabs_match_full_generation_and_leave_authoritative_sections_alone() 
 }
 
 #[test]
+fn section_aligned_shifts_preserve_geodes_and_cave_growth_at_every_phase() {
+    let deep = -(BigInt::from(1u8) << 207usize);
+    let recipe = settings();
+    for seed in [17, 671233] {
+        let direct = terrain(seed, &deep, &recipe);
+        for shift in (-112..=112).step_by(16).filter(|&d| d != 0) {
+            let moved = terrain(seed, &(&deep + shift), &recipe);
+            for (cx, cz) in [(-2, 3), (-4, -1), (0, 0), (9, -31)] {
+                let a = direct.base_column(cx, cz);
+                let b = moved.base_column(cx, cz);
+                for (i, section) in a.sections.iter().enumerate() {
+                    let j = i as i32 - shift / 16;
+                    if let Some(other) = b.sections.get(j as usize) {
+                        assert!(
+                            section.same_as(other),
+                            "seed {seed}, shift {shift}, {cx} {i} {cz}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn adjacent_handoff_discards_old_light_and_keeps_authoritative_slabs() {
     let huge = BigInt::from(1) << 207usize;
     let window = |origin| crate::maxless::Window {

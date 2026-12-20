@@ -4197,15 +4197,33 @@ impl Game<'_> {
         }
         let names = self.structure_names(&s);
         let from = origin.map(|v| v.floor() as i32);
-        let found = self.end.locator().and_then(|t| t.locate(&names, from, 100));
+        let frame = self.maxless_frame(self.dim);
+        let found = if let Some(frame) = frame {
+            (frame.settings.structures && names.iter().any(|id| id == "minecraft:stronghold")).then(
+                || {
+                    let [x, y, z] = horizon_client::maxless::terrain::nearest_stronghold(
+                        self.level.seed,
+                        from[0],
+                        from[2],
+                    );
+                    // Send the player to the stone aisle beside the lava basin.
+                    ("minecraft:stronghold".to_owned(), [x, y - 1, z + 4])
+                },
+            )
+        } else {
+            self.end.locator().and_then(|t| t.locate(&names, from, 100))
+        };
         let Some((name, p)) = found else {
             return Err(CommandError::new(Text::tr(
                 "commands.locate.structure.not_found",
                 &[&s],
             )));
         };
-        let link = Text::teleport_link(p[0], None, p[2]);
-        let (dx, dz) = (f64::from(p[0] - from[0]), f64::from(p[2] - from[2]));
+        let link = Text::teleport_link(p[0], frame.map(|_| p[1]), p[2]);
+        let (dx, dz) = (
+            f64::from(p[0]) - f64::from(from[0]),
+            f64::from(p[2]) - f64::from(from[2]),
+        );
         let distance = (dx * dx + dz * dz).sqrt().floor() as i32;
         let shown = if s.starts_with('#') {
             format!("{s} ({name})")

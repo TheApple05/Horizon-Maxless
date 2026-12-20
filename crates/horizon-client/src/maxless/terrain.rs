@@ -8,7 +8,7 @@ mod handoff;
 pub use handoff::Handoff;
 mod land;
 mod landmarks;
-pub use landmarks::{lava_spring, nearest_stronghold};
+pub use landmarks::{lava_spring, nearest_stronghold, stronghold_eye};
 mod materials;
 mod noise;
 #[cfg(test)]
@@ -60,6 +60,7 @@ pub struct Terrain {
     // Includes one section below and above the window for cross-face veins.
     section_seeds: Vec<u64>,
     geode_seeds: Vec<u64>,
+    geode_min: i32,
     mat: Materials,
     biomes: BiomeIds,
     daylight: daylight::Daylight,
@@ -244,8 +245,11 @@ impl Terrain {
         let section_seeds = (0..HEIGHT / 16 + 2)
             .map(|i| altitude_seed(seed ^ 1543, &(&section + i)))
             .collect();
-        let (geode_grid, _) = split(&(origin + GEODE_GRID), 64);
-        let geode_seeds = (0..HEIGHT / 64 + 2)
+        // The local origin can be any multiple of 16. Align the first
+        // candidate cell and its seed to the same absolute 64-block grid.
+        let (geode_grid, phase) = split(&(origin + GEODE_GRID), 64);
+        let geode_min = GEODE_GRID - phase;
+        let geode_seeds = (0..HEIGHT / 64 + 2 + usize::from(phase != 0))
             .map(|i| altitude_seed(seed ^ 1619, &(&geode_grid + i)))
             .collect();
         Self {
@@ -261,6 +265,7 @@ impl Terrain {
             caves: Caves::new(seed, origin),
             section_seeds,
             geode_seeds,
+            geode_min,
             mat,
             biomes,
             daylight: daylight::Daylight::default(),
@@ -772,7 +777,7 @@ impl Terrain {
     /// A few broad stalagmites and curtains amid the individual tips. Each
     /// formation narrows toward a jittered point in its own 15-block cell.
     fn dripstone_height(&self, x: i64, y: i32, z: i64, ceiling: bool) -> i32 {
-        let seed = self.geode_seeds[(y - GEODE_GRID) as usize / 64]
+        let seed = self.geode_seeds[(y - self.geode_min) as usize / 64]
             ^ if ceiling { 0x38a5 } else { 0x7d1b };
         let h = at(seed, x.div_euclid(15), z.div_euclid(15));
         let dx = x.rem_euclid(15) - (4 + (h % 7) as i64);

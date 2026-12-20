@@ -1,8 +1,8 @@
 //! Disk records for an active Maxless window.
 //!
-//! A window owns forty native 16-block sections. Only their absolute
-//! bottoms reach SQLite, as signed big-endian integers. Moving a window one
-//! step therefore reuses four slabs without a scan, a copy, or any renaming.
+//! A window owns forty native sections. The database groups eight into
+//! each page, keyed by its signed absolute bottom. A normal stride keeps
+//! four pages. An offset writer can share an edge page with a neighbor.
 //! SaveDir is still responsible for pending writes and the lifetime of its
 //! snapshots. Flush the old window before admitting another writer to its slabs.
 use super::{SHAPE, SLAB_HEIGHT as HEIGHT, SLABS as COUNT, Window, terrain::Terrain};
@@ -14,7 +14,6 @@ use crate::{
 };
 use horizon_core::nbt::{self, Limits, NamedTag};
 use horizon_world::registry::BlockRegistry;
-use lz4_flex::block;
 use num_bigint::BigInt;
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 use std::{
@@ -26,6 +25,7 @@ use std::{
 
 #[cfg(test)]
 mod native_tests;
+mod page;
 mod raids;
 mod slabs;
 pub use slabs::rebase_vehicle;
@@ -34,7 +34,7 @@ mod tests;
 
 // Source slots are relative to the layout that wrote each record. Earlier
 // builds used eight sections per slot and cannot be reinterpreted.
-const FORMAT: i32 = 4;
+const FORMAT: i32 = 5;
 const APPLICATION: i32 = i32::from_be_bytes(*b"HMX1");
 const DIRECTORY: &str = "maxless";
 const FILE: &str = "terrain.sqlite3";
@@ -67,8 +67,9 @@ struct Fragment {
 }
 
 pub struct Store {
-    keys: [Vec<u8>; COUNT],
-    above: Vec<Vec<u8>>,
+    /// Physical page addresses covering the window and its overhead light probes.
+    keys: Vec<Vec<u8>>,
+    phase: usize,
     sky_end: i32,
     reader: Mutex<Connection>,
     writer: Mutex<Connection>,
@@ -275,28 +276,45 @@ impl Store {
         // active slots and the short interval to the next daylight plane.
         // This temporary table has no rows for old windows or distant worlds.
         let key = |y: i32| (origin + y).to_signed_bytes_be();
-        let keys = std::array::from_fn(|i| key(BOTTOM + i as i32 * HEIGHT));
-        let above: Vec<_> = (TOP..=sky_end).step_by(HEIGHT as usize).map(key).collect();
+        // A normal stride starts at bit 0. Section-aligned windows
+        // shifted by 16..112 start at bits 1..7, also at negative Y.
+        let phase = (4..7).fold(0usize, |p, bit| {
+            p | (usize::from(origin.bit(bit)) << (bit - 4))
+        });
+        let base = BOTTOM - phase as i32 * HEIGHT;
+        let keys: Vec<_> = (base..=sky_end.max(TOP - 1))
+            .step_by(page::SPAN)
+            .map(key)
+            .collect();
         let reader = verified_connection(&path, seed, window)?;
         reader.execute_batch(
-            "CREATE TEMP TABLE frame (slot INTEGER PRIMARY KEY, bottom BLOB NOT NULL)",
+            "CREATE TEMP TABLE frame (slot INTEGER PRIMARY KEY, bottom BLOB NOT NULL, live INTEGER NOT NULL)",
         )?;
         {
-            let mut add = reader.prepare("INSERT INTO frame VALUES (?1,?2)")?;
-            for (i, bottom) in keys.iter().chain(&above).enumerate() {
-                add.execute(params![i as i64, bottom])?;
+            let mut add = reader.prepare("INSERT INTO frame VALUES (?1,?2,?3)")?;
+            for (i, bottom) in keys.iter().enumerate() {
+                let live = page::mask((i * page::WIDTH) as i32 - phase as i32);
+                add.execute(params![i as i64, bottom, live])?;
             }
         }
         reader.execute_batch("PRAGMA query_only = ON")?;
         Ok(Self {
             keys,
-            above,
+            phase,
             sky_end,
             reader: Mutex::new(reader),
             writer: Mutex::new(writer),
             failure: OnceLock::new(),
             restore: Box::new(restore),
         })
+    }
+
+    fn page_count(&self) -> usize {
+        (COUNT + self.phase).div_ceil(page::WIDTH)
+    }
+
+    fn first(&self, page: usize) -> i32 {
+        (page * page::WIDTH) as i32 - self.phase as i32
     }
 
     pub fn sky_probe_end(&self) -> i32 {
@@ -367,33 +385,33 @@ impl Store {
     ) -> Result<(Parts<Fragment>, Overrides)> {
         let mut parts: Parts<Fragment> = std::array::from_fn(|_| None);
         let mut above = Vec::new();
-        let last = COUNT + self.above.len();
+        let first_sky = (COUNT + self.phase) / page::WIDTH;
+        let include_live = !matches!(projection, Projection::Sky(_));
         let (range, registry) = match projection {
-            Projection::Records => (0..COUNT, None),
-            Projection::Terrain(registry) => (0..last, Some(registry)),
-            Projection::Sky(registry) => (COUNT..last, Some(registry)),
+            Projection::Records => (0..self.page_count(), None),
+            Projection::Terrain(registry) => (0..self.keys.len(), Some(registry)),
+            Projection::Sky(registry) => (first_sky..self.keys.len(), Some(registry)),
         };
-        if range.is_empty() {
+        if range.is_empty() || (!include_live && self.sky_end < TOP) {
             return Ok((parts, above));
         }
         let mut decode = |slot: usize, data: &[u8]| -> Result<()> {
-            if slot < COUNT {
-                parts[slot] = Some(unpack(folder, key, &self.keys[slot], data)?);
-            } else {
-                let i = slot - COUNT;
-                let bottom = self.above.get(i).ok_or("invalid Maxless sky slot")?;
-                let fragment = unpack(folder, key, bottom, data)?;
-                let registry = registry.ok_or("unexpected Maxless sky record")?;
-                slabs::sky_sections(
-                    key,
-                    fragment,
-                    TOP + i as i32 * HEIGHT,
-                    self.sky_end,
-                    registry,
-                    &mut above,
-                )?;
-            }
-            Ok(())
+            let bottom = self.keys.get(slot).ok_or("invalid Maxless page index")?;
+            page::visit(folder, key, bottom, data, |n, source, raw| {
+                let index = self.first(slot) + n as i32;
+                if include_live && (0..COUNT as i32).contains(&index) {
+                    parts[index as usize] = Some(page::decode_record(source, raw)?);
+                } else if index >= COUNT as i32
+                    && let Some(registry) = registry
+                {
+                    let y = BOTTOM + index * HEIGHT;
+                    if y <= self.sky_end {
+                        let fragment = page::decode_record(source, raw)?;
+                        slabs::sky_sections(key, fragment, y, self.sky_end, registry, &mut above)?;
+                    }
+                }
+                Ok(())
+            })
         };
         let mut blobs = Vec::new();
         {
@@ -409,14 +427,13 @@ impl Store {
                  WHERE f.slot >= ?1 AND f.slot < ?2 AND s.kind=?3
                  AND s.bottom=f.bottom AND s.x=?4 AND s.z=?5",
             )?;
-            let maximum = HEADER + block::get_maximum_output_size(Limits::saved().max_bytes);
             let mut rows = query.query(params![
                 range.start as i64,
                 range.end as i64,
                 folder,
                 key.0,
                 key.1,
-                maximum as i64
+                page::maximum()
             ])?;
             let mut budget = Limits::saved().max_bytes;
             while let Some(row) = rows.next()? {
@@ -467,7 +484,7 @@ impl Store {
         let mut out: Parts<Vec<u8>> = std::array::from_fn(|_| None);
         for (slot, fragment) in fragments.into_iter().enumerate() {
             if let Some(fragment) = fragment {
-                out[slot] = Some(pack(folder, key, &self.keys[slot], slot, &fragment)?);
+                out[slot] = Some(nbt::write_named(&fragment, Limits::saved())?);
             }
         }
         Ok(out)
@@ -479,15 +496,38 @@ impl Store {
             // Use just this window's terrain slots. Sky probes in the same
             // temporary table never make a column part of this simulation.
             let mut query = db.prepare_cached(
-                "SELECT DISTINCT s.x, s.z FROM frame AS f CROSS JOIN slabs AS s
+                "SELECT DISTINCT s.x, s.z, f.live,
+                     CASE WHEN f.live<>255 THEN substr(s.payload,1,1) END
+                 FROM frame AS f CROSS JOIN slabs AS s
                  WHERE f.slot < ?1 AND s.kind='region' AND s.bottom=f.bottom
                  AND s.x BETWEEN ?2 AND ?3 AND s.z BETWEEN ?4 AND ?5 ORDER BY s.x,s.z",
             )?;
-            let rows = query
-                .query_map(params![COUNT as i64, low.0, high.0, low.1, high.1], |row| {
-                    Ok((row.get(0)?, row.get(1)?))
-                })?;
-            Ok(rows.collect::<rusqlite::Result<_>>()?)
+            let mut rows = query.query(params![
+                self.page_count() as i64,
+                low.0,
+                high.0,
+                low.1,
+                high.1
+            ])?;
+            let mut result = Vec::new();
+            while let Some(row) = rows.next()? {
+                let live: u8 = row.get(2)?;
+                if live != u8::MAX {
+                    let mask = row
+                        .get_ref(3)?
+                        .as_blob()?
+                        .first()
+                        .ok_or("invalid Maxless coverage")?;
+                    if *mask & live == 0 {
+                        continue;
+                    }
+                }
+                let key = (row.get(0)?, row.get(1)?);
+                if result.last() != Some(&key) {
+                    result.push(key);
+                }
+            }
+            Ok(result)
         })
     }
 }
@@ -559,6 +599,12 @@ impl Backend for Store {
             let mut db = self.writer.lock().map_err(|_| "Maxless writer poisoned")?;
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             {
+                // Read any unowned portion after acquiring the transaction.
+                // A concurrent adjacent writer cannot overwrite our merge.
+                let mut get = tx.prepare_cached(
+                    "SELECT CASE WHEN length(payload)<=?5 THEN payload END FROM slabs
+                     WHERE kind=?1 AND bottom=?2 AND x=?3 AND z=?4",
+                )?;
                 let mut put = tx.prepare_cached(
                     "INSERT INTO slabs (kind,bottom,x,z,payload) VALUES (?1,?2,?3,?4,?5)
                      ON CONFLICT(kind,bottom,x,z) DO UPDATE SET payload=excluded.payload
@@ -577,8 +623,10 @@ impl Backend for Store {
                             continue;
                         }
                     };
-                    for (bottom, data) in self.keys.iter().zip(parts) {
-                        if let Some(data) = data {
+                    for (index, bottom) in self.keys[..self.page_count()].iter().enumerate() {
+                        if let Some(data) =
+                            page::merge(&mut get, folder, key, bottom, self.first(index), &parts)?
+                        {
                             put.execute(params![folder, bottom, key.0, key.1, data])?;
                         } else {
                             delete.execute(params![folder, bottom, key.0, key.1])?;
@@ -601,54 +649,4 @@ impl Backend for Store {
     fn saved_chunk_positions(&self) -> Result<Vec<Coord>> {
         self.positions((i32::MIN, i32::MIN), (i32::MAX, i32::MAX))
     }
-}
-
-// One byte for the source slot, then little-endian length and CRC32 of
-// the uncompressed NBT and its address. A misplaced record is also corrupt.
-const HEADER: usize = 9;
-
-fn checksum(folder: &str, (x, z): Coord, bottom: &[u8], slot: u8, bytes: &[u8]) -> u32 {
-    let mut crc = crc32fast::Hasher::new();
-    crc.update(&FORMAT.to_le_bytes());
-    crc.update(folder.as_bytes());
-    crc.update(&x.to_le_bytes());
-    crc.update(&z.to_le_bytes());
-    crc.update(bottom);
-    crc.update(&[slot]);
-    crc.update(bytes);
-    crc.finalize()
-}
-
-fn pack(folder: &str, key: Coord, bottom: &[u8], slot: usize, root: &NamedTag) -> Result<Vec<u8>> {
-    let bytes = nbt::write_named(root, Limits::saved())?;
-    let mut out = vec![0; HEADER + block::get_maximum_output_size(bytes.len())];
-    out[0] = slot as u8;
-    out[1..5].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
-    out[5..9].copy_from_slice(&checksum(folder, key, bottom, slot as u8, &bytes).to_le_bytes());
-    let len = block::compress_into(&bytes, &mut out[HEADER..])?;
-    out.truncate(HEADER + len);
-    Ok(out)
-}
-
-fn unpack(folder: &str, key: Coord, bottom: &[u8], data: &[u8]) -> Result<Fragment> {
-    let Some((header, compressed)) = data.split_at_checked(HEADER) else {
-        return Err("truncated Maxless slab header".into());
-    };
-    let source = usize::from(header[0]);
-    let len = u32::from_le_bytes(header[1..5].try_into()?) as usize;
-    let crc = u32::from_le_bytes(header[5..9].try_into()?);
-    if source >= COUNT || len == 0 || len > Limits::saved().max_bytes {
-        return Err("invalid Maxless slab header".into());
-    }
-    let mut bytes = vec![0; len];
-    if block::decompress_into(compressed, &mut bytes)? != len
-        || checksum(folder, key, bottom, source as u8, &bytes) != crc
-    {
-        return Err("corrupt Maxless slab".into());
-    }
-    let (root, read) = nbt::read_named(&bytes, Limits::saved())?;
-    if read != len {
-        return Err("trailing data in Maxless slab".into());
-    }
-    Ok(Fragment { source, root })
 }

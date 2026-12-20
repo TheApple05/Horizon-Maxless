@@ -629,8 +629,13 @@ impl EyeOfEnder {
         } else {
             -1.0
         };
-        horizontal * (wanted_speed / length)
-            + glam::DVec3::new(0.0, y + (wanted_y - y) * 0.015, 0.0)
+        // A throw directly above or below the ring has no horizontal axis.
+        let lateral = if length > 0.0 {
+            horizontal * (wanted_speed / length)
+        } else {
+            glam::DVec3::ZERO
+        };
+        lateral + glam::DVec3::new(0.0, y + (wanted_y - y) * 0.015, 0.0)
     }
 }
 
@@ -1740,18 +1745,41 @@ impl Game<'_> {
         }
     }
 
-    /// EnderEyeItem.use: findNearestMapStructure over the stronghold rings,
-    /// then an EyeOfEnder signalled towards it, carrying one of `stack`
-    /// (`setItem`). Without a stronghold (other dimensions) nothing is thrown.
+    /// Resolve a structure in the current window. The spawned eye needs a
+    /// direction when the ring is distant, never an absolute floating Y.
+    fn eye_target(&self, block: [f64; 3]) -> Option<glam::DVec3> {
+        if let Some(frame) = self.maxless_frame(self.dim) {
+            let target = horizon_client::maxless::terrain::stronghold_eye(
+                self.level.seed,
+                frame,
+                block[0] as i32,
+                block[2] as i32,
+            )?;
+            return Some(glam::DVec3::from_array(target.map(f64::from)));
+        }
+        let locator = self.end.locator()?;
+        let rings = locator.ring_positions("minecraft:strongholds")?;
+        // ChunkGenerator.getNearestGeneratedStructure: the ring chunk closest to
+        // its (8, 32, 8) block, located at the chunk's corner.
+        let nearest = rings.iter().min_by(|a, b| {
+            let d = |c: &horizon_core::position::ChunkPos| {
+                (f64::from(c.x * 16 + 8) - block[0]).powi(2)
+                    + (32.0 - block[1]).powi(2)
+                    + (f64::from(c.z * 16 + 8) - block[2]).powi(2)
+            };
+            d(a).total_cmp(&d(b))
+        })?;
+        Some(glam::DVec3::new(
+            f64::from(nearest.x * 16),
+            0.0,
+            f64::from(nearest.z * 16),
+        ))
+    }
+
+    /// EnderEyeItem.use: signal an eye with one of the held stack. Without
+    /// a stronghold (other dimensions or disabled Maxless structures), stop.
     fn throw_ender_eye(&mut self, stack: &ItemStack) {
-        let rings = self
-            .end
-            .locator
-            .lock()
-            .unwrap()
-            .as_ref()
-            .and_then(|t| t.ring_positions("minecraft:strongholds"));
-        let (Some(rings), Some(p)) = (rings, self.player.as_ref()) else {
+        let Some(p) = self.player.as_ref() else {
             return;
         };
         let block = [
@@ -1759,26 +1787,16 @@ impl Game<'_> {
             p.position.y.floor(),
             p.position.z.floor(),
         ];
-        // ChunkGenerator.getNearestGeneratedStructure: the ring chunk closest to
-        // its (8, 32, 8) block, located at the chunk's corner.
-        let Some(nearest) = rings.iter().min_by(|a, b| {
-            let d = |c: &horizon_core::position::ChunkPos| {
-                (f64::from(c.x * 16 + 8) - block[0]).powi(2)
-                    + (32.0 - block[1]).powi(2)
-                    + (f64::from(c.z * 16 + 8) - block[2]).powi(2)
-            };
-            d(a).total_cmp(&d(b))
-        }) else {
+        let Some(stronghold) = self.eye_target(block) else {
             return;
         };
-        let target = glam::DVec3::new(f64::from(nearest.x * 16), 0.0, f64::from(nearest.z * 16));
         let start = glam::DVec3::new(
             p.position.x,
             p.position.y + f64::from(p.dimensions.height) * 0.5,
             p.position.z,
         );
         // EyeOfEnder.signalTo.
-        let delta = target - start;
+        let delta = stronghold - start;
         let horizontal = delta.x.hypot(delta.z);
         let target = if horizontal > 12.0 {
             start
@@ -1788,7 +1806,7 @@ impl Game<'_> {
                     delta.z / horizontal * 12.0,
                 )
         } else {
-            target
+            stronghold
         };
         let survive = self.world.random.next_int_bound(5).unwrap_or(0) > 0;
         let at = [p.position.x, p.position.y, p.position.z];
@@ -1815,10 +1833,7 @@ impl Game<'_> {
         self.audio
             .play("minecraft:entity.ender_eye.launch", Some(at), 1.0, pitch);
         // CriteriaTriggers.USED_ENDER_EYE, against the feature's block.
-        let (dx, dz) = (
-            at[0] - f64::from(nearest.x * 16),
-            at[2] - f64::from(nearest.z * 16),
-        );
+        let (dx, dz) = (at[0] - stronghold.x, at[2] - stronghold.z);
         self.trigger_used_ender_eye(dx * dx + dz * dz);
         self.consume_held();
         self.award_stat("used", "minecraft:ender_eye", 1);
@@ -2455,6 +2470,29 @@ mod exit_search_tests;
 mod tests {
     use super::*;
     use horizon_client::containers::EndGateway;
+
+    #[test]
+    fn maxless_eyes_from_directly_above_and_below_the_ring_stay_finite() {
+        use horizon_client::maxless::{BigInt, Window, terrain::stronghold_eye};
+        let mut window = Window::new(Default::default()).unwrap();
+        let ring = [440, 12, -424];
+        let eye = |w: &Window| stronghold_eye(671233, w, ring[0], ring[2]);
+        assert_eq!(eye(&window), Some(ring));
+        for sign in [-1, 1] {
+            window.origin = (BigInt::from(1u8) << 4096usize) * sign;
+            let target = glam::DVec3::from_array(eye(&window).unwrap().map(f64::from));
+            let mut at = glam::DVec3::new(440.0, 110.0, -424.0);
+            let mut velocity = glam::DVec3::ZERO;
+            for _ in 0..81 {
+                at += velocity;
+                velocity = EyeOfEnder::update_delta(velocity, at, target);
+                assert!(velocity.is_finite() && velocity.y * f64::from(sign) < 0.0);
+                assert_eq!((at.x, at.z), (440.0, -424.0));
+            }
+        }
+        window.settings.structures = false;
+        assert_eq!(eye(&window), None);
+    }
 
     #[test]
     fn a_new_exit_keeps_the_gateways_exact_teleport() {
