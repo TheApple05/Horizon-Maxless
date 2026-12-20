@@ -827,6 +827,21 @@ impl Mob {
             || vehicle == Some(self.id)
             || (self.extra.mount.is_some() && vehicle == self.extra.mount)
     }
+    /// A rider and its vehicle have their own move authority and tick order.
+    /// An independent mob can wait for the next vertical slice on its own.
+    pub(super) fn motion_window(&self, w: &MobWorld) -> Option<crate::entities::VerticalWindow> {
+        let window = crate::entities::VerticalWindow::of(w.world)?;
+        (self.extra.mount.is_none()
+            && self.extra.rider.is_none()
+            && self.rider.is_none()
+            && w.controlling_player_movement.is_none()
+            && w.player
+                .as_ref()
+                .is_none_or(|p| p.riding_vehicle != Some(self.id))
+            && self.alive())
+        .then_some(window)
+    }
+
     pub fn do_move(
         &mut self,
         w: &MobWorld,
@@ -846,6 +861,17 @@ impl Mob {
             return;
         }
         let mut wanted = gate.delta();
+        // A block the mob is stuck in (sweet berry bush) scales this move
+        // once and stops it. A no-physics move leaves the multiplier pending.
+        if !self.no_physics && self.stuck_multiplier.length_squared() > 1.0e-7 {
+            wanted = wanted.multiply(self.stuck_multiplier);
+            self.stuck_multiplier = Vec3::ZERO;
+            self.velocity = Vec3::ZERO;
+        }
+        let window = self.motion_window(w);
+        if let Some(window) = window {
+            wanted = window.clip(self.bounds(), wanted);
+        }
         // Entity.move: with noPhysics the delta is applied through every block,
         // and no collision flag is set.
         if self.no_physics {
@@ -855,14 +881,8 @@ impl Mob {
             self.vertical_collision_below = false;
             return;
         }
-        // Entity.move: a block the mob is stuck in (sweet berry bush) scales
-        // this move once and stops it.
-        if self.stuck_multiplier.length_squared() > 1.0e-7 {
-            wanted = wanted.multiply(self.stuck_multiplier);
-            self.stuck_multiplier = Vec3::ZERO;
-            self.velocity = Vec3::ZERO;
-        }
         let step = self.max_up_step(w.attributes);
+        let step = window.map_or(step, |window| window.step_height(self.bounds(), step));
         let from = self.position;
         let scene = SceneCollisions {
             world: w.world,

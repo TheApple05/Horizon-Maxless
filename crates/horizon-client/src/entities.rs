@@ -158,12 +158,14 @@ mod item_move;
 mod item_no_physics;
 pub mod nameplate;
 mod obstacles;
+mod vertical_window;
 pub use fluids::{
     fall_reset_hit, fluid_flow, update_entity_fluids, update_entity_fluids_with_budget,
     update_entity_water, water_clip,
 };
 pub use item_merge::{ItemCells, merge_with_neighbours};
 pub use obstacles::ObstacleGrid;
+pub use vertical_window::VerticalWindow;
 
 #[cfg(test)]
 mod drop_motion_tests {
@@ -1497,7 +1499,12 @@ impl ExperienceOrb {
         // `ExperienceOrb.tick`'s client prologue: on a client the orb's first
         // tick only clears `firstTick` — no fluids, gravity, move or age. The
         // server takes the full tick (which clears the flag as well).
-        if !server && self.first_tick {
+        let window = VerticalWindow::of(world);
+        let paused = window.is_some_and(|w| w.paused(self.bounds(), self.velocity.y));
+        if paused || (!server && self.first_tick) {
+            if paused {
+                self.previous = self.position;
+            }
             self.first_tick = false;
             return (
                 true,
@@ -1606,7 +1613,10 @@ impl ExperienceOrb {
             horizon_world::entity_move::MoverType::SelfMovement,
             wanted,
         );
-        let wanted = gate.delta();
+        let mut wanted = gate.delta();
+        if let Some(window) = window {
+            wanted = window.clip(bounds, wanted);
+        }
         // Entity.collide: the world border's walls and the entities that
         // `canBeCollidedWith` it (a boat, a shulker) stop the orb too.
         let border = border.map(|b| (b, [self.position.x, self.position.z]));
@@ -3352,10 +3362,15 @@ impl ArmorStand {
         // Entity.move: a block the stand is stuck in (cobweb, powder snow) scales this move
         // once and stops it.
         let stuck = self.stuck.length_squared() > 1.0e-7;
-        let wanted = self.unstick(
+        let mut wanted = self.unstick(
             gate.delta(),
             horizon_world::entity_move::MoverType::SelfMovement,
         );
+        if self.vehicle.is_none()
+            && let Some(window) = VerticalWindow::of(scene.world)
+        {
+            wanted = window.clip(self.bounds(), wanted);
+        }
         if stuck {
             velocity = Vec3::ZERO;
         }

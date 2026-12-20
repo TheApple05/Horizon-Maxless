@@ -119,19 +119,22 @@ impl ItemEntity {
                 };
             }
             let mut wanted = gate.delta();
+            // A block the item sits in (cobweb, powder snow) scales this move
+            // once and stops it. A no-physics move leaves it pending.
+            if !no_physics && self.stuck.length_squared() > 1.0e-7 {
+                wanted = wanted.multiply(self.stuck);
+                self.stuck = Vec3::ZERO;
+                self.velocity = Vec3::ZERO;
+            }
+            if let Some(window) = VerticalWindow::of(world) {
+                wanted = window.clip(self.bounds(), wanted);
+            }
             // Entity.move with noPhysics: straight through, the ground as it
             // was — and vanilla returns before the stuck multiplier, which
             // stays pending for the next move with physics.
             let moved = if no_physics {
                 wanted
             } else {
-                // Entity.move: a block the item sits in (cobweb, powder snow)
-                // scales this move once and stops it.
-                if self.stuck.length_squared() > 1.0e-7 {
-                    wanted = wanted.multiply(self.stuck);
-                    self.stuck = Vec3::ZERO;
-                    self.velocity = Vec3::ZERO;
-                }
                 // `Entity.collide`: the entities that `canBeCollidedWith` the item stop it
                 // too (a boat, a shulker, a happy ghast held still; not a minecart), and
                 // so does the world border (`Entity.collectAllColliders`).

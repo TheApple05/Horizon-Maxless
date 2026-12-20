@@ -269,6 +269,7 @@ impl Game<'_> {
         // run and again after an explosion, which can move or remove them.
         let mut obstacles: Option<horizon_client::entities::ObstacleGrid> = None;
         let mut nearby = Vec::new();
+        let window = horizon_client::entities::VerticalWindow::of(&self.world);
         for (key, kind, join) in pending.drain(..) {
             // The furthest join ticked: the late pass's earlier joins do not
             // move it back over an orb that ticked before them.
@@ -330,6 +331,15 @@ impl Game<'_> {
                         continue;
                     };
                     let at = self.falling[i].position;
+                    if window.is_some_and(|w| {
+                        let block = &self.falling[i];
+                        w.paused(block.bounds(), block.velocity.y)
+                    }) {
+                        if self.falling[i].previous != at {
+                            self.falling.update(i, |block| block.previous = at);
+                        }
+                        continue;
+                    }
                     if entity_ticking(at.x.floor() as i32, at.z.floor() as i32) {
                         let id = self.falling[i].id;
                         let ticks = match round.as_mut() {
@@ -377,6 +387,15 @@ impl Game<'_> {
                         continue;
                     };
                     let at = self.orbs[i].position;
+                    if window.is_some_and(|w| {
+                        let orb = &self.orbs[i];
+                        w.paused(orb.bounds(), orb.velocity.y)
+                    }) {
+                        if self.orbs[i].previous != at {
+                            self.orbs[i].previous = at;
+                        }
+                        continue;
+                    }
                     if !entity_ticking(at.x.floor() as i32, at.z.floor() as i32) {
                         self.went_idle(join);
                         continue;

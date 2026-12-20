@@ -234,6 +234,7 @@ impl Game<'_> {
         let mut moves = ahead::Moves::work_out(self, &items, &obstacles, round, |item| {
             !each_item
                 && !self.joined_during_entity_pass(item.id)
+                && !item.waits_at_window_edge(&self.world)
                 && ticking(
                     item.position.x.floor() as i32,
                     item.position.z.floor() as i32,
@@ -265,6 +266,12 @@ impl Game<'_> {
                 horizon_core::jmath::floor_i32(items[i].position.z),
             );
             if !ticking(bx, bz) || round.canceled(items[i].id) || round.halted(items[i].id) {
+                continue;
+            }
+            if items[i].waits_at_window_edge(&self.world) {
+                let item = &mut items[i];
+                item.previous = item.position;
+                round.not_ticked(item.id);
                 continue;
             }
             horizon_threads::work::set_chunk(bx >> 4, bz >> 4);

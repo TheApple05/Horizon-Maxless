@@ -1072,6 +1072,7 @@ impl Game<'_> {
         let mut world = Game::world_for_mods(self.res.facts().air, seed);
         world.attachments = save.load_attachments();
         world.shape = self.level_shapes.get(dim.id());
+        world.vertical_window = window.is_some();
         world.editable_y = window.and_then(|w| w.editable_layers());
         world.set_alias(horizon_core::chunk_alias::LevelAlias::new(
             super::chunk_alias::level_chunk_alias_for(dim.id(), seed),

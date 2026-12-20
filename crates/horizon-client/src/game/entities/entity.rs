@@ -1103,6 +1103,12 @@ impl Game<'_> {
         client: bool,
         splash: &mut impl FnMut(horizon_client::entities::ItemSplash),
     ) -> (bool, bool, super::ahead::Landed, Option<Vec3>, Vec<BlockPos>) {
+        // A client predicts this motion between tracker updates. The server
+        // already skips the entire item turn at the same edge.
+        if client && item.waits_at_window_edge(&self.world) {
+            item.previous = item.position;
+            return (true, false, None, None, Vec::new());
+        }
         let no_physics = escape_speed.is_some();
         let (step, landed) = self
             .item_tables()

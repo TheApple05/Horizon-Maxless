@@ -467,6 +467,7 @@ impl WorldRequest {
         world.attachments = save.load_attachments();
         world.shape = shape;
         if dim == Dim::Overworld {
+            world.vertical_window = level.maxless.is_some();
             world.editable_y = level.maxless.as_ref().and_then(|w| w.editable_layers());
         }
         world.set_alias(horizon_core::chunk_alias::LevelAlias::new(

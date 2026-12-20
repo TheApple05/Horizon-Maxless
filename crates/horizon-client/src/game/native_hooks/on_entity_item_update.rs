@@ -22,7 +22,10 @@ impl Game<'_> {
                     item.position.x.floor() as i32,
                     item.position.z.floor() as i32,
                 );
-                if !(merging && self.joined_during_entity_pass(id)) && ticking(x, z) {
+                if !(merging && self.joined_during_entity_pass(id))
+                    && ticking(x, z)
+                    && !item.waits_at_window_edge(&self.world)
+                {
                     let kind = native_ticks::TickKind::Fixed("minecraft:item");
                     if self.native_tick_pre_batch(&mut round, id, kind)
                         && update_hook
