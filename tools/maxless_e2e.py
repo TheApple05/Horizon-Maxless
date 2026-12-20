@@ -113,8 +113,89 @@ def check_pillars(launch, settle, record, game):
             inspect(call, base, material, "reopened")
 
 
+def check_edges(launch, settle, record, capture):
+    """Spot-check an edge feature, then drop objects across an unloaded boundary."""
+
+    def command(text, ticks=5):
+        call("command", text)
+        call("wait", ticks)
+
+    def locate(stage, landed=False):
+        positions = {}
+        frame = int(call("status")["player"]["origin_y"])
+        for tag in ("Catch", "Stand", "Sand", "Orb"):
+            command(f"data get entity @e[tag={tag},limit=1] Pos", 3)
+            line = call("chat-log", 1)["chat"][0]
+            if landed and tag == "Sand":
+                # The falling entity has become a block.
+                continue
+            coords = line.rsplit("[", 1)[-1].rstrip("]").split(",")
+            assert len(coords) == 3, (stage, tag, line)
+            positions[tag] = float(coords[1].strip().removesuffix("d")) + frame
+        record(stage, positions=positions, frame=frame)
+        return positions
+
+    with launch("edges", "--maxless", "--maxless-spacing", "4096") as (call, _, _):
+        command("gamemode spectator")
+        for destination, origin in [(-300, -384), (-128, -256), (76, 0), (-300, -384)]:
+            command(f"tp @s 4364.5 {destination} -4062.5 0 83", 20)
+            assert int(settle(call)["player"]["origin_y"]) == origin
+            block = call("block", 4364, 63 - origin, -4063)
+            record("ruin", frame=origin, block=block["block"])
+            assert block["loaded"] and block["block"] == "minecraft:stone_bricks", block
+        command("tp @s 0.5 740 0.5", 20)
+        frame = int(settle(call)["player"]["origin_y"])
+        command("fill -3 703 -3 3 703 3 emerald_block")
+        assert call("block", 0, 703 - frame, 0)["block"] == "minecraft:emerald_block"
+        command("tp @s 0.5 1000 0.5", 20)
+        assert settle(call)["player"]["origin_y"] == "896"
+        for kind, pos, data in [
+            (
+                "item",
+                "0.5 728 0.5",
+                'Item:{id:"minecraft:diamond",count:13},Tags:["Catch"],PickupDelay:0s',
+            ),
+            ("armor_stand", "2.5 728 1.5", 'Tags:["Stand"]'),
+            (
+                "falling_block",
+                "-1.5 728 0.5",
+                'Time:1,BlockState:{id:"minecraft:sand"},Tags:["Sand"]',
+            ),
+            ("experience_orb", "1.5 728 -1.5", 'Value:3s,Tags:["Orb"]'),
+        ]:
+            command(f"summon {kind} {pos} {{{data},Motion:[0d,0d,0d]}}", 1)
+        released = locate("released")
+        assert all(y >= 704 for y in released.values())
+        call("wait", 145)
+        edge = locate("edge")
+        assert all(704 <= y < 705 for y in edge.values()), edge
+        call("save")
+    with launch("lower") as (call, _, _):
+        assert settle(call)["player"]["origin_y"] == "896"
+        restored = locate("restored")
+        assert all(704 <= y < 705 for y in restored.values()), restored
+        command("tp @s 0.5 740 0.5", 20)
+        frame = int(settle(call)["player"]["origin_y"])
+        call("wait", 56)
+        landed = locate("landed", landed=True)
+        assert all(abs(y - 704) < 0.01 for y in landed.values()), landed
+        assert call("block", -2, 704 - frame, 0)["block"] == "minecraft:sand"
+        command("tp @s 0.5 704 0.5 -40 15", 8)
+        command("gamemode survival", 20)
+        count = call("inventory")["counts"].get("minecraft:diamond", 0)
+        record("pickup", diamonds=count)
+        assert count == 13, count
+        capture(call, "collection")
+        call("save")
+    with launch("after-collection") as (call, _, _):
+        settle(call)
+        assert call("inventory")["counts"].get("minecraft:diamond", 0) == 13
+        command("data get entity @e[tag=Catch,limit=1] Pos")
+        assert "No entity" in call("chat-log", 1)["chat"][0]
+
+
 def check_release(launch, settle, record, game):
-    """Release a shield and predict a drop before the origin acknowledgment."""
+    """Press and release use, equip armor and drop a stack during a stalled shift."""
     with launch("handoff", "--maxless") as (call, _, _sample):
         # Exposes the authoritative holding state through the loopback test
         # control API. The only connected client is the owner.
@@ -128,7 +209,9 @@ def check_release(launch, settle, record, game):
         path = game / "saves" / "Test" / "maxless" / "terrain.sqlite3"
         for base, action, item in [
             (0, "release", "shield"),
-            (128, "drop", "diamond 23"),
+            (128, "raise", "shield"),
+            (256, "armor", "diamond_helmet"),
+            (384, "drop", "diamond 23"),
         ]:
             y = base + 223
             for cmd in [
@@ -136,7 +219,7 @@ def check_release(launch, settle, record, game):
                 f"tp @s 0.5 {y} 0.5 0 0",
                 f"fill -3 {y} -3 3 {y + 9} 3 air",
                 f"fill -3 {y - 1} -3 3 {y - 1} 3 smooth_stone",
-                "gamemode creative",
+                "gamemode survival" if action in ("armor", "raise") else "gamemode creative",
                 f"item replace entity @s weapon.mainhand with minecraft:{item}",
             ]:
                 call("command", cmd)
@@ -148,8 +231,10 @@ def check_release(launch, settle, record, game):
                 call("mouse", "right", "down")
                 call("wait", 11)
                 assert server()["using"] and call("status")["using"]
-            else:
+            elif action == "drop":
                 assert start["held"] == {"item": "minecraft:diamond", "count": 23}
+            else:
+                assert start["held"] == {"item": "minecraft:" + item, "count": 1}
             db = sqlite3.connect(path.as_uri() + "?mode=rw", uri=True)
             try:
                 db.execute("BEGIN IMMEDIATE")
@@ -159,10 +244,14 @@ def check_release(launch, settle, record, game):
                     at_edge = call("status")["player"]
                     if action == "release":
                         call("mouse", "right", "up")
-                    else:
+                    elif action == "drop":
                         call("key", "q", "tap")
+                    else:
+                        call("mouse", "right", "down")
                     call("wait", 4)
                     pending = call("status")
+                    if action == "armor":
+                        call("mouse", "right", "up")
                 finally:
                     db.rollback()
                     call("key", "space", "up")
@@ -177,13 +266,29 @@ def check_release(launch, settle, record, game):
                 old_origin=at_edge["origin_y"],
                 new_origin=guest["origin_y"],
                 predicted=pending["held"],
+                predicted_use=pending["using"],
                 held=after["held"],
                 client_use=after["using"],
                 server_use=guest["using"],
             )
             assert int(at_edge["origin_y"]) == base and Decimal(at_edge["global_y"]) >= y + 1
             assert int(guest["origin_y"]) == base + 128
-            assert not after["using"] and not guest["using"]
+            if action == "raise":
+                assert pending["using"], pending
+                assert after["using"] and guest["using"], (after["using"], guest["using"])
+                assert after["using"][0] == guest["using"]["slot"] == 0
+                assert after["using"][1] > 0 and guest["using"]["ticks"] > 0
+                call("mouse", "right", "up")
+                call("wait", 10)
+                assert not call("status")["using"] and not server()["using"]
+            else:
+                assert not after["using"] and not guest["using"]
+            if action == "armor":
+                assert not pending["held"]
+                assert after["held"] == start["held"]
+                call("command", "data get entity @s SelectedItem")
+                call("wait", 8)
+                assert "diamond_helmet" in call("chat-log", 1)["chat"][0]
             if action == "drop":
                 assert pending["held"]["count"] == 22
                 assert after["held"] == start["held"]
@@ -1234,6 +1339,10 @@ def run(args):
         return check_pillars(launch, settle, record, game)
     if args.mode == "release":
         return check_release(launch, settle, record, game)
+    if args.mode == "edges":
+        if args.seed != 671233:
+            raise ValueError("The known gate foundation in edges requires seed 671233")
+        return check_edges(launch, settle, record, capture)
     if args.mode == "lodestone":
         return check_lodestone(launch, settle, capture, record)
     if args.mode in ("carry", "capacity"):
@@ -1530,6 +1639,7 @@ def main():
             "survival",
             "construction",
             "release",
+            "edges",
             "lodestone",
             "carry",
             "capacity",

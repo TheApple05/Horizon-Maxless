@@ -179,7 +179,8 @@ Use a new output directory for each additional scenario.
 | Singleplayer | `--mode pillars` | Hold jump and use to build a sixteen-block pillar in Survival near each of ±2²⁰⁷, then verify every block after reloading |
 | Singleplayer | `--mode facing` | Facing a distant point and a point one block away at huge altitudes |
 | Singleplayer | `--mode lodestone` | Hand binding, storage and reloading in a barrel, and an unrelated decoy stone |
-| Singleplayer | `--mode release` | Releasing a shield and predicting an item drop during a deliberately delayed transfer |
+| Singleplayer | `--mode release` | Raising and releasing a shield, equipping armor and predicting a drop during a deliberately delayed transfer |
+| Singleplayer | `--mode edges` | A ruin cut through its foundation, then falling objects, a platform just outside the window, a restart and collection |
 | Singleplayer | `--mode motion` or `--mode survival` | Continuous fall, mounted flight, survival mining, fall damage and ladder movement |
 | Singleplayer | `--mode bounded` | Optional bedrock, collision, direct and relative edits |
 | Singleplayer | `--mode cruise` or `--mode stall` | Continuous keyboard travel or movement during a temporary writer lock |
