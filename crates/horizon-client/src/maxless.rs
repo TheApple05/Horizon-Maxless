@@ -27,6 +27,7 @@ pub fn slot_name(id: &str) -> bool {
 pub static REGISTER_PRESET: std::sync::OnceLock<()> = std::sync::OnceLock::new();
 pub const WORLD_TAG: &str = "HorizonMaxless";
 pub const PLAYER_TAG: &str = "MaxlessOrigin";
+pub(crate) const NETHER_RETURN: &str = "MaxlessNetherReturnY";
 pub const STRIDE: i32 = 128;
 /// Decoder budget for an untrusted origin packet or save tag, not a dense extent.
 pub const MAX_WIRE_DIGITS: usize = horizon_protocol::packets::custom_payload::MAXLESS_WIRE_DIGITS;
@@ -274,8 +275,12 @@ pub fn integer(s: &str) -> Result<BigInt> {
     decimal(s, INPUT_DIGITS)
 }
 
+pub(crate) fn read_block_y(s: &str) -> Result<BigInt> {
+    decimal(s, MAX_WIRE_DIGITS)
+}
+
 pub fn read_origin(s: &str) -> Result<BigInt> {
-    let origin = decimal(s, MAX_WIRE_DIGITS)?;
+    let origin = read_block_y(s)?;
     if (&origin % STRIDE) != BigInt::default() {
         return Err("Misaligned Maxless origin".into());
     }

@@ -1,6 +1,26 @@
 use crate::mobs::spawner::SpawnDataExt;
 
 #[test]
+fn maxless_nether_return_keeps_exact_unaligned_height_without_a_current_frame() {
+    use super::Level;
+    let y: crate::maxless::BigInt = -(crate::maxless::BigInt::from(1u8) << 207usize) - 25i32;
+    let player = Level {
+        maxless_nether_return: Some(y.clone()),
+        dimension: "minecraft:the_nether".into(),
+        ..Default::default()
+    };
+    let tag = player.player_tag();
+    let mut restored = Level::default();
+    restored.read_player(&tag);
+    assert_eq!(restored.maxless_nether_return, Some(y));
+    assert!(restored.maxless_player_origin.is_none());
+    restored.player_extra = Some(tag);
+    restored.maxless_nether_return = None;
+    assert!(restored.player_tag().get(crate::maxless::NETHER_RETURN).is_none());
+}
+
+
+#[test]
 fn maxless_recovery_preserves_the_store_and_local_position_pair() {
     use super::*;
     let temp = tempfile::tempdir().unwrap();

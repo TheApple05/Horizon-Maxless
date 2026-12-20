@@ -118,6 +118,9 @@ pub(super) fn prepare(
     Ok(())
 }
 
+#[path = "maxless_game/portals.rs"]
+pub(super) mod portals;
+
 pub(super) struct Trip {
     pub(super) origin: BigInt,
     pub(super) position: [f64; 3],
@@ -258,7 +261,7 @@ impl Game<'_> {
         };
         for i in 0..host.hub.guests.len() {
             let guest = &host.hub.guests[i];
-            if !guest.placed {
+            if !guest.placed || guest.credits_pending {
                 continue;
             }
             let conn = guest.conn;
@@ -287,6 +290,7 @@ impl Game<'_> {
     pub(super) fn maxless_placement_pending(&self, conn: u32) -> bool {
         self.levels.maxless_respawns.contains(&conn)
             || self.levels.maxless_fallbacks.contains_key(&conn)
+            || self.levels.maxless_portals.contains_key(&conn)
     }
 
     pub(super) fn tick_maxless(&mut self) -> Result<()> {
@@ -294,11 +298,17 @@ impl Game<'_> {
         let revive = std::mem::take(&mut self.levels.maxless_respawns);
         let mut fallbacks = std::mem::take(&mut self.levels.maxless_fallbacks);
         let mut trips = std::mem::take(&mut self.levels.maxless_trips);
+        let mut portals = std::mem::take(&mut self.levels.maxless_portals);
         let Some(host) = &self.lan else { return Ok(()) };
         trips.retain(|&conn, _| {
             host.hub
                 .guest(conn)
                 .is_some_and(|g| g.placed && !g.dead && g.maxless_origin.is_some())
+        });
+        portals.retain(|&conn, route| {
+            let Some(target) = self.maxless_return_point(conn, route) else { return false };
+            trips.insert(conn, target);
+            true
         });
         // Respawn already replaced the body when its bed proved unusable.
         // Reserve its world spawn alongside deaths and commands. A later
@@ -358,6 +368,7 @@ impl Game<'_> {
         if needs {
             self.place_maxless(&trips)?;
         }
+        self.finish_maxless_returns(portals, &trips)?;
         for (conn, fallback) in fallbacks {
             self.finish_maxless_spawn(conn, fallback)?;
         }

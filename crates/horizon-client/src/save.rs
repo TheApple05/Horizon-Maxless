@@ -5101,9 +5101,15 @@ pub fn read_player_dat(path: &Path) -> Option<Tag> {
     // Treat a malformed frame marker like a broken position record. The
     // normal reader backs it up and tries .dat_old, instead of pairing the
     // local position with the currently loaded altitude and overwriting it.
-    for key in [crate::maxless::PLAYER_TAG, "MaxlessRespawnOrigin"] {
+    for key in [crate::maxless::PLAYER_TAG, "MaxlessRespawnOrigin", crate::maxless::NETHER_RETURN] {
         if let Some(value) = tag.get(key)
-            && text(Some(value)).is_none_or(|s| crate::maxless::read_origin(&s).is_err())
+            && text(Some(value)).is_none_or(|s| {
+                if key == crate::maxless::NETHER_RETURN {
+                    crate::maxless::read_block_y(&s).is_err()
+                } else {
+                    crate::maxless::read_origin(&s).is_err()
+                }
+            })
             && path
                 .ancestors()
                 .nth(3)
@@ -6499,6 +6505,7 @@ pub struct Level {
     /// The origin saved atomically alongside this player's local Pos.
     pub maxless_player_origin: Option<crate::maxless::BigInt>,
     pub maxless_respawn_origin: Option<crate::maxless::BigInt>,
+    pub maxless_nether_return: Option<crate::maxless::BigInt>,
     pub name: String,
     pub seed: i64,
     /// Validated generator-settings snapshot kept in memory through startup and
@@ -6927,6 +6934,8 @@ impl Level {
     pub fn read_player(&mut self, p: &Tag) {
         self.maxless_respawn_origin =
             text(p.get("MaxlessRespawnOrigin")).and_then(|s| crate::maxless::read_origin(&s).ok());
+        self.maxless_nether_return = text(p.get(crate::maxless::NETHER_RETURN))
+            .and_then(|s| crate::maxless::read_block_y(&s).ok());
         self.maxless_player_origin = text(p.get(crate::maxless::PLAYER_TAG))
             .and_then(|s| crate::maxless::read_origin(&s).ok());
         self.player_impulse = None;
@@ -7090,6 +7099,7 @@ impl Level {
                 "Pos",
                 crate::maxless::PLAYER_TAG,
                 "MaxlessRespawnOrigin",
+                crate::maxless::NETHER_RETURN,
                 "respawn",
                 "recipeBook",
                 "LastDeathLocation",
@@ -7098,6 +7108,9 @@ impl Level {
             ] {
                 map.remove(&JavaString::from(key));
             }
+        }
+        if let Some(y) = &self.maxless_nether_return {
+            put(&mut p, crate::maxless::NETHER_RETURN, string(&y.to_string()));
         }
         if let Some(origin) = &self.maxless_respawn_origin {
             put(&mut p, "MaxlessRespawnOrigin", string(&origin.to_string()));
