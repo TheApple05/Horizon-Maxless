@@ -520,6 +520,12 @@ pub trait LevelAccess: BlockEntityNeighbors {
     fn allow_spread(&self, _kind: Spread, _from: BlockPos, _to: BlockPos) -> bool {
         true
     }
+    /// A moving level boundary can temporarily hide a fluid's next cell
+    /// or its supply. Return true if the level will retry this position
+    /// after a reload. Fixed build limits retain the usual spread rules.
+    fn wait_for_fluid_neighbor(&mut self, _pos: BlockPos, _kind: crate::fluid::FluidKind) -> bool {
+        false
+    }
     /// Returns the state to place for a liquid conversion, or None to cancel.
     fn fluid_place_block(
         &self,

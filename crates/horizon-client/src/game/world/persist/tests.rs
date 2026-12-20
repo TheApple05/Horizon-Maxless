@@ -3,6 +3,99 @@ use super::*;
 
 include!("position_load_tests.rs");
 
+#[test]
+fn maxless_edge_flows_never_replace_real_ticks_or_poll_a_missing_row() {
+    use horizon_client::{maxless::SHAPE, world::World};
+    use horizon_core::ticks::{SavedTick, TickPriority, TickTypeId};
+    use horizon_world::fluid::FluidKind;
+
+    let mut world = World::new(BlockStateId(0), 0);
+    world.shape = SHAPE;
+    let key = (1, -1);
+    let lower = BlockPos::new(17, -192, -9);
+    let upper = BlockPos::new(18, 447, -10);
+    let water = FluidKind::FlowingWater;
+    let lava = FluidKind::FlowingLava;
+    let chunk = Chunk::with_layout(key.0, key.1, SHAPE.column());
+    world.chunks.insert(key, Arc::new(chunk));
+    assert!(!wait_for_edge_fluid(&mut world, lower, water));
+    world.vertical_window = true;
+    assert!(!wait_for_edge_fluid(
+        &mut world,
+        BlockPos::new(17, 1, -9),
+        water
+    ));
+    for _ in 0..3 {
+        assert!(wait_for_edge_fluid(&mut world, lower, water));
+        assert!(wait_for_edge_fluid(&mut world, upper, lava));
+    }
+    assert!(world.modified.contains(&key));
+    let saved = world.chunks[&key].saved.as_deref().unwrap();
+    assert!(saved.fluid_ticks.is_empty());
+    assert_eq!(saved.edge_fluid_ticks.len(), 2);
+    let real = SavedTick {
+        pos: lower,
+        kind: TickTypeId(water.tick_id()),
+        delay: 17,
+        priority: TickPriority::High,
+    };
+    let wake = SavedTick {
+        pos: upper,
+        kind: TickTypeId(lava.tick_id()),
+        delay: 0,
+        priority: TickPriority::Normal,
+    };
+    let pending = ChunkTicks::from_saved(vec![real]);
+    let mut running = ChunkTicks::default();
+    assert!(running.schedule(real.unpack(10, 4)));
+    for live in [None, Some(&pending), Some(&running)] {
+        let mut snapshot = saved.clone();
+        if live.is_none() {
+            snapshot.fluid_ticks.push(real);
+        }
+        pack_fluid_ticks(&mut snapshot, live, 10);
+        assert_eq!(snapshot.fluid_ticks, [real, wake]);
+        assert!(snapshot.edge_fluid_ticks.is_empty());
+    }
+    assert_eq!(running.count(), 1);
+    assert_eq!(
+        saved.edge_fluid_ticks.len(),
+        2,
+        "snapshot did not consume live waits"
+    );
+}
+
+#[test]
+fn maxless_replacing_a_waiting_fluid_cancels_only_its_own_wake() {
+    use horizon_client::{maxless::SHAPE, world::World};
+    use horizon_world::fluid::FluidKind;
+
+    let mut world = World::new(BlockStateId(0), 0);
+    world.shape = SHAPE;
+    world.vertical_window = true;
+    let mut chunk = Chunk::with_layout(0, 0, SHAPE.column());
+    for y in [-192, 447] {
+        chunk.set(3, y, 4, 1);
+    }
+    world.chunks.insert((0, 0), Arc::new(chunk));
+    for y in [-192, 447] {
+        assert!(wait_for_edge_fluid(
+            &mut world,
+            BlockPos::new(3, y, 4),
+            FluidKind::FlowingWater
+        ));
+    }
+    world.set(3, -192, 4, BlockStateId(0)).unwrap();
+    world.set(3, -192, 4, BlockStateId(1)).unwrap();
+    let mut chunk = (*world.chunks[&(0, 0)]).clone();
+    let mut snapshot = chunk.saved.as_deref().unwrap().clone();
+    pack_fluid_ticks(&mut snapshot, Some(&ChunkTicks::default()), 100);
+    assert_eq!(snapshot.fluid_ticks.len(), 1);
+    assert_eq!(snapshot.fluid_ticks[0].pos, BlockPos::new(3, 447, 4));
+    chunk.replace_blocks(SHAPE.section_count() - 1, &[0; 4096]);
+    assert!(chunk.saved.as_ref().unwrap().edge_fluid_ticks.is_empty());
+}
+
 /// `Entity.entityTags` is a HashSet: a loaded mob's tags are kept once,
 /// in the set's iteration order, which `/data get entity` and saves show
 /// (#15158, mob_command_damage_vibration).

@@ -146,6 +146,15 @@ impl LevelAccess for GameLevel<'_> {
         }
         !canceled
     }
+    fn wait_for_fluid_neighbor(
+        &mut self,
+        pos: BlockPos,
+        kind: horizon_world::fluid::FluidKind,
+    ) -> bool {
+        !self.client_side
+            && !self.debug
+            && super::persist::wait_for_edge_fluid(self.world, pos, kind)
+    }
     fn fluid_place_block(
         &self,
         pos: BlockPos,
