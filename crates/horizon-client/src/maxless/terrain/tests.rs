@@ -302,8 +302,12 @@ fn maxless_camera_sky_fades_above_the_last_source_across_shifts_and_jumps() {
     assert_eq!(hint.visibility(90.0), 0.0);
     hint.project(&BigInt::ZERO);
     assert_eq!(hint.visibility(110.0), 1.0);
+    assert_eq!(hint.visibility(448.625), 1.0);
+    hint.project(&128.into());
+    assert_eq!(hint.visibility(320.625), 1.0);
     let shut = CeilingSky::from_hint(&[128], &BigInt::ZERO, 4095).unwrap();
     assert_eq!(shut.visibility(110.0), 0.0);
+    assert_eq!(shut.visibility(-193.5), 0.0);
 }
 
 #[test]

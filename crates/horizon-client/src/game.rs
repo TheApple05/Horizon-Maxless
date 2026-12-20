@@ -5779,7 +5779,7 @@ impl Game<'_> {
         // Entity shadows (EntityRenderer.extractShadow); a native pack's sun shadows replace them.
         self.mark_translucent_entity(out.len(), "minecraft:entity_shadow");
         let pack_shadows = self.renderer.as_ref().is_some_and(|r| {
-            r.pack_entity_shadows() || (self.overworld_skybox() && r.native_entity_shadow())
+            r.pack_entity_shadows() || (self.overworld_skybox(camera.y) && r.native_entity_shadow())
         });
         let shadows = self.settings.entity_shadows && self.pack.polytone_colors.entity_shadows();
         let shadow_sprite = (shadows && !pack_shadows)
@@ -9417,7 +9417,7 @@ impl Game<'_> {
         pr.lap("pr_bolts");
         let (celestial, stars) = if title {
             (Vec::new(), None)
-        } else if self.overworld_skybox()
+        } else if self.overworld_skybox(camera.y)
             && self.potions.effects.get("darkness").is_none()
             && self.potions.effects.get("blindness").is_none()
         {
@@ -9580,7 +9580,7 @@ impl Game<'_> {
                     || self.potions.effects.get("darkness").is_some(),
                 self.boss_overlay.should_create_world_fog(),
             ),
-            skybox: self.overworld_skybox() && self.settings.horizon.sky,
+            skybox: self.overworld_skybox(camera.y) && self.settings.horizon.sky,
             end_sky: self.end_skybox() && self.settings.horizon.sky,
             end_sky_sprite: self
                 .gui

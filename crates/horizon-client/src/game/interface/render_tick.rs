@@ -140,9 +140,9 @@ impl Game<'_> {
         self.dimension_type().cardinal_light == CardinalLight::Nether
     }
     /// `SkyRenderer`'s overworld skybox: sun, moon, stars and clouds.
-    pub(super) fn overworld_skybox(&self) -> bool {
+    pub(super) fn overworld_skybox(&self, camera_y: f64) -> bool {
         self.dimension_type().skybox == Skybox::Overworld
-            && self.maxless_sky_visibility(self.player.as_ref().map_or(0.0, |p| p.position.y)) > 0.0
+            && self.maxless_sky_visibility(camera_y) > 0.0
     }
     /// `SkyRenderer`'s End skybox and its flashes.
     pub(super) fn end_skybox(&self) -> bool {
@@ -209,7 +209,7 @@ impl Game<'_> {
             forward: forward.map(|c| c as f32),
             rain,
             thunder,
-            skybox: self.overworld_skybox(),
+            skybox: self.overworld_skybox(camera.y),
             blindness: self
                 .potions
                 .effects
@@ -330,7 +330,7 @@ impl Game<'_> {
         let eye = self.remote_y_origin().map_or(camera.y, |origin| {
             horizon_client::maxless::atmosphere_y(origin, camera.y)
         });
-        self.overworld_skybox()
+        self.overworld_skybox(camera.y)
             && eye < horizon
             && self.camera_submersion([camera.x, camera.y, camera.z]) != FogType::Water
     }

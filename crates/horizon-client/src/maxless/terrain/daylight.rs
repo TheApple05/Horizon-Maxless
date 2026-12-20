@@ -85,9 +85,8 @@ impl FarSky {
 /// Optional join data for the renderer. The server's movement limits and
 /// chunk contents remain authoritative. Reproject only on a window change.
 pub struct CeilingSky {
-    height: BigInt,
-    spacing: i32,
-    top: i32,
+    last_source: Option<BigInt>,
+    local_top: f64,
 }
 
 impl CeilingSky {
@@ -97,27 +96,36 @@ impl CeilingSky {
         {
             return None;
         }
+        // Camera interpolation and spectator offsets can put the eye just
+        // outside the block interval. Keep the exact source across rebases.
+        let spacing = i32::from(spacing);
+        let first = FIRST_ISLAND + spacing / 2;
+        let end = BigInt::from_bytes_be(Sign::Plus, data) - 1i32;
+        let last_source = (end >= BigInt::from(first)).then(|| {
+            let offset = (&end - first) % spacing;
+            end - offset
+        });
         let mut sky = Self {
-            height: BigInt::from_bytes_be(Sign::Plus, data),
-            spacing: i32::from(spacing),
-            top: MAX,
+            last_source,
+            local_top: f64::NEG_INFINITY,
         };
         sky.project(origin);
         Some(sky)
     }
 
     pub fn project(&mut self, origin: &BigInt) {
-        let ceiling =
-            super::super::local_bound(&self.height, origin).unwrap_or(if &self.height < origin {
-                -1_000_000
-            } else {
-                1_000_000
-            });
-        self.top = FarSky::new(origin, mainland_zero(origin), self.spacing, ceiling).top;
+        self.local_top = match &self.last_source {
+            Some(source) => match super::super::local_bound(source, origin) {
+                Some(local) => f64::from(local),
+                None if source > origin => f64::INFINITY,
+                None => f64::NEG_INFINITY,
+            },
+            None => f64::NEG_INFINITY,
+        };
     }
 
     pub fn visibility(&self, local: f64) -> f32 {
-        ((f64::from(self.top) + 16.0 - local) / 16.0).clamp(0.0, 1.0) as f32
+        ((self.local_top + 16.0 - local) / 16.0).clamp(0.0, 1.0) as f32
     }
 }
 
