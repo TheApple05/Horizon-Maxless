@@ -1575,6 +1575,94 @@ def currents(launch, settle, record, capture):
         check("saved-top", [down, water], [447, 448, 703, 704, 873])
 
 
+def supports(launch, settle, record, capture):
+    """Keep a working dropper and supported blocks intact when only their neighbor leaves."""
+    base = -(2**207)
+    high, low = base + 447, base - 64
+    failures = []
+
+    def command(text, ticks=6):
+        call("command", text)
+        call("wait", ticks)
+
+    def travel(origin):
+        command(f"tp @s 4.5 {origin + 96} -3.5 110 12", 22)
+        player = settle(call)["player"]
+        assert int(player["origin_y"]) == origin, player
+        assert Decimal(player["global_y"]) == origin + 96
+
+    def item(x, y, z):
+        command(f"data get block {x} {y} {z} Items", 9)
+        reply = call("chat-log", 1)["chat"][0]
+        assert "block data" in reply and "[" in reply, reply
+        return reply.rsplit("block data:", 1)[-1].strip()
+
+    def cargo(stage, visible):
+        up = item(0, high, 0)
+        side = item(1, high, 4)
+        target = item(0, high + 1, 0) if visible else None
+        record(stage, dropper=up, horizontal=side, above=target)
+        if (
+            ("diamond" in up) == visible
+            or "emerald" not in side
+            or (visible and "diamond" not in target)
+        ):
+            failures.append(stage)
+
+    def supported(stage, offset, present=True):
+        states = [call("block", x, offset, 2)["block"] for x in (5, 9)]
+        expected = ["minecraft:scaffolding", "minecraft:sand"] if present else ["minecraft:air"] * 2
+        record(stage, states=states)
+        if states != expected:
+            failures.append(stage)
+
+    with launch("face", "--maxless", "--maxless-spacing", "4096") as (call, _, _):
+        for line in ["gamemode spectator", "gamerule random_tick_speed 0", "difficulty peaceful"]:
+            command(line)
+        travel(base + 128)
+        command(f"fill -2 {high - 2} -2 4 {high + 2} 7 air")
+        command(f"setblock 0 {high + 1} 0 chest")
+        command(f"setblock 1 {high} 4 barrel")
+        for z, facing, name in [(0, "up", "diamond"), (4, "east", "emerald")]:
+            command(f"setblock 0 {high} {z} dropper[facing={facing}]")
+            command(f"item replace block 0 {high} {z} container.0 with minecraft:{name}")
+            assert name in item(0, high, z)
+        command("tick freeze", 16)
+        for z in [0, 4]:
+            command(f"setblock -1 {high} {z} redstone_block")
+        travel(base)
+        command("tick step 8", 30)
+        cargo("upper-hidden", False)
+        travel(base + 128)
+        command("tick step 8", 30)
+        cargo("upper-returned", True)
+
+        travel(base)
+        command(f"fill 4 {low - 4} 0 11 {low + 3} 6 air")
+        for x, block in [(5, "scaffolding"), (9, "sand")]:
+            command(f"setblock {x} {low - 1} 2 stone")
+            command(f"setblock {x} {low} 2 {block}")
+        supported("lower-supported", -64)
+        travel(base + 128)
+        command("tick step 8", 30)
+        supported("lower-hidden", -192)
+        # Serialize ticks that came due while the supporting row was missing.
+        call("save", timeout=120)
+    with launch("reopen") as (call, _, _):
+        command("tick freeze", 12)
+        travel(base + 128)
+        cargo("upper-reloaded", True)
+        travel(base)
+        command("tick step 8", 30)
+        supported("lower-returned", -64)
+        for x in (5, 9):
+            assert call("block", x, -65, 2)["block"] == "minecraft:stone"
+            command(f"setblock {x} {low - 1} 2 air")
+        command("tick unfreeze", 42)
+        supported("support-removed", -64, False)
+        assert not failures, failures
+
+
 def circuits(launch, settle, record, capture):
     """Freeze a powered but idle piston and a delayed repeater across real transfers."""
     base = -(2**207)
@@ -1712,6 +1800,7 @@ def circuits(launch, settle, record, capture):
 
 CHECKS = {
     "circuits": circuits,
+    "supports": supports,
     "currents": currents,
     "map": map_markers,
     "nested": nested,

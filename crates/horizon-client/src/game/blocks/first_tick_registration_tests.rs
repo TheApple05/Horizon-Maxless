@@ -137,6 +137,93 @@ fn maxless_bubble_currents_rejoin_without_polling_or_replacing_a_pending_tick() 
 
 #[test]
 #[ignore = "daily"]
+fn maxless_only_dependent_ticks_wait_for_a_hidden_support_or_destination() {
+    use horizon_client::{maxless::SHAPE, motion::PlayerMotion};
+    use horizon_core::{
+        geometry::Vec3,
+        position::BlockPos,
+        ticks::{SavedTick, TickPriority, TickTypeId},
+    };
+
+    let mut resources = None;
+    let mut game = game(&mut resources);
+    game.world.shape = SHAPE;
+    game.world.vertical_window = true;
+    game.player = Some(PlayerMotion::new(game.motion, Vec3::new(8.5, 100.0, 8.5)).unwrap());
+    let registry = game.pack.assets.registry;
+    let mut chunk = Chunk::with_layout(0, 0, SHAPE.column());
+    chunk.lit = true;
+    let mut scheduled = Vec::new();
+    for (x, y, name, property) in [
+        (1, 447, "dropper", Some(("facing", "up"))),
+        (2, -192, "dispenser", Some(("facing", "down"))),
+        (3, -192, "crafter", Some(("orientation", "down_east"))),
+        (4, -192, "sand", None),
+        (5, -192, "scaffolding", None),
+        (6, -192, "cactus", None),
+        (7, 447, "pale_hanging_moss", None),
+        (8, 447, "brain_coral_block", None),
+        // No destination or support is hidden for these two ticks.
+        (9, 447, "dropper", Some(("facing", "east"))),
+        (10, -191, "sand", None),
+    ] {
+        let state = registry
+            .resolve(&horizon_world::chunk::BlockState {
+                name: format!("minecraft:{name}"),
+                properties: property
+                    .into_iter()
+                    .map(|(k, v)| (k.into(), v.into()))
+                    .collect(),
+            })
+            .unwrap();
+        chunk.set(x, y, 8, state.0);
+        scheduled.push(SavedTick {
+            pos: BlockPos::new(x, y, 8),
+            kind: TickTypeId(u32::from(game.res.behaviours().block(state).0)),
+            delay: 1,
+            priority: TickPriority::High,
+        });
+    }
+    chunk.set(
+        10,
+        -192,
+        8,
+        registry.default_state("minecraft:stone").unwrap().0,
+    );
+    chunk.saved = Some(Arc::new(horizon_client::chunk::ChunkExtras {
+        block_ticks: scheduled.clone(),
+        ..Default::default()
+    }));
+    for x in -2..=2 {
+        for z in -2..=2 {
+            if (x, z) != (0, 0) {
+                let mut other = Chunk::with_layout(x, z, SHAPE.column());
+                other.lit = true;
+                game.world.chunks.insert((x, z), Arc::new(other));
+            }
+        }
+    }
+    game.world.chunks.insert((0, 0), Arc::new(chunk));
+    game.sync_tick_chunks();
+    game.update_chunk_tickets();
+    for _ in 0..8 {
+        game.world.game_time += 1;
+        game.tick_scheduled().unwrap();
+    }
+    let queue = game.block_ticks.blocks.chunk(ChunkPos::new(0, 0)).unwrap();
+    let pending = queue.pack(game.world.game_time);
+    assert_eq!(pending.len(), 8, "{pending:?}");
+    assert_eq!(queue.deferred().len(), 8);
+    for (tick, expected) in pending.iter().zip(scheduled) {
+        assert_eq!(tick.pos, expected.pos);
+        assert_eq!(tick.kind, expected.kind);
+        assert_eq!(tick.priority, expected.priority);
+        assert!(tick.delay <= 0);
+    }
+}
+
+#[test]
+#[ignore = "daily"]
 fn maxless_water_and_lava_resume_at_both_edges_after_a_window_save() {
     use horizon_client::maxless::{SHAPE, Window, storage::Store, terrain::Terrain};
     use horizon_client::motion::PlayerMotion;

@@ -1538,7 +1538,7 @@ def run(args):
             game,
             "--resources",
             resources,
-            "--offscreen",
+            "--headless" if args.mode in ("circuits", "supports") else "--offscreen",
             "--control-socket",
             endpoint,
             "--width",

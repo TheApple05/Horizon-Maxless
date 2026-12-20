@@ -305,6 +305,52 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             || self.level.template_suppressed(current)
     }
 
+    /// The missing row at the moving face is unknown. Let the ordinary
+    /// saved-tick queue carry dependent work across unloading, a frame move
+    /// or a restart. A horizontal transfer can still run at the same height.
+    fn waits_for_vertical_neighbor(&self, state: BlockStateId, pos: BlockPos) -> bool {
+        if !self.level.moving_vertical_window() {
+            return false;
+        }
+        let hidden = if pos.y == self.level.min_y() {
+            Direction::Down
+        } else if pos.y == self.level.max_y() - 1 {
+            Direction::Up
+        } else {
+            return false;
+        };
+        let b = self.b;
+        let data = b.data(state);
+        data.chain.iter().any(|&class| match class {
+            // A dropper lacking an inventory in front ejects its item.
+            Class::Dispenser => b.table.dir(state, b.props.facing) == Some(hidden),
+            Class::Crafter => b
+                .table
+                .text(state, b.props.orientation)
+                .split_once('_')
+                .is_some_and(|(front, _)| front == super::states::direction_name(hidden)),
+            Class::GrowingPlant => data.growth_direction.opposite() == hidden,
+            Class::FallingBlock
+            | Class::Brushable
+            | Class::Scaffolding
+            | Class::BambooStalk
+            | Class::Cactus
+            | Class::ChorusFlower
+            | Class::SugarCane
+            | Class::Frogspawn => hidden == Direction::Down,
+            Class::HangingMoss | Class::Farmland => hidden == Direction::Up,
+            Class::BigDripleafStem
+            | Class::ChorusPlant
+            | Class::Speleothem
+            | Class::Leaves
+            | Class::Coral
+            | Class::CoralFan
+            | Class::CoralPlant
+            | Class::CoralWallFan => true,
+            _ => false,
+        })
+    }
+
     /// A due block tick from the queue.
     fn run_due_block_tick(&mut self, tick: ScheduledTick) {
         let state = self.state(tick.pos);
@@ -312,6 +358,10 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         horizon_threads::work::set_chunk(tick.pos.x >> 4, tick.pos.z >> 4);
         horizon_threads::work::set_block(block.0);
         if u32::from(block.0) == tick.kind.0 {
+            if self.waits_for_vertical_neighbor(state, tick.pos) {
+                self.ticks.blocks.defer(tick);
+                return;
+            }
             let cause = || self.tick_cause(state);
             let cause = super::change_cause::active().then(cause);
             let deferred = super::change_cause::scope(

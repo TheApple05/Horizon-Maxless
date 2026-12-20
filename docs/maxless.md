@@ -114,6 +114,8 @@ The server checks outward from the players for up to 841 columns in a 14-chunk r
 
 ### Updates when a section returns
 
+A support block or container on the next row can temporarily leave the loaded volume. [Scheduled block ticks](../crates/horizon-world/src/level/tick.rs) for falling blocks, scaffolding, affected plants, corals and leaves can wait in the ordinary saved queue. Droppers, dispensers and crafters wait when facing that missing row. A dropper facing a loaded barrel beside it can continue running. Waiting preserves the due tick through a save. When the row returns, the game runs the tick only if the block type still matches. This protects the listed scheduled operations. It cannot run a circuit or machine through arbitrary unloaded areas.
+
 A water elevator may be taller than every loaded column. Maxless checks the faces between sections when they join the simulation. If a source and a water block disagree about the current, the server queues a normal block tick for the upper one. Existing scheduled delays take precedence. This also lets a reversed or removed source propagate upward. A missing support below the floor of the active window cannot drain the working part of a tube. A gap that never enters simulation can still interrupt a current.
 
 There are 39 joins in a 40-section column, with 256 pairs of cells per join. A pair can produce at most one new tick on registration. The server skips faces where the palettes exclude both the source and the current. Every frame boundary lies on a section face. This checks all former boundaries now inside the active volume and leaves the two outer faces alone.
