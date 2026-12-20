@@ -417,6 +417,96 @@ fn ruin_supports_survive_a_cut_through_the_foundation() {
 }
 
 #[test]
+fn sky_layer_filter_keeps_every_reachable_displaced_belt() {
+    let remote = BigInt::from(1) << 207_usize;
+    for spacing in [128, 379, 4096] {
+        let drift = (spacing / 16_i32).min(24);
+        for base in [BigInt::from(0), remote.clone(), -remote.clone()] {
+            // Sweep both window edges across the first belt, a far belt
+            // and the end of the continental sky, including off-stride frames.
+            for step in -40..=40 {
+                let origin = &base + step * 16;
+                let seed = terrain_seed(671233);
+                let actual = sky_layers(seed, &origin, local(&BigInt::ZERO, &origin), spacing);
+                let bottom = &origin + MIN;
+                let top = &origin + MAX;
+                let (first, _) = split(&(&bottom - FIRST_ISLAND), spacing);
+                let (last, _) = split(&(&top - FIRST_ISLAND), spacing);
+                let mut i = first - 2_i32;
+                let last = last + 2_i32;
+                let mut expected = Vec::new();
+                while i <= last {
+                    if i.sign() != Sign::Minus {
+                        let hash = altitude_seed(seed ^ 857, &i);
+                        let offset = ((hash >> 17) % (2 * drift + 1) as u64) as i32 - drift;
+                        let datum = &i * spacing + FIRST_ISLAND + offset;
+                        if &datum + ISLAND_REACH >= bottom && &datum - ISLAND_REACH <= top {
+                            expected.push((hash, local(&datum, &origin), i == BigInt::ZERO));
+                        }
+                    }
+                    i += 1;
+                }
+                let actual = actual
+                    .iter()
+                    .map(|l| (l.seed, l.datum, l.first))
+                    .collect::<Vec<_>>();
+                assert_eq!(actual, expected, "spacing {spacing}, origin {origin}");
+            }
+        }
+    }
+}
+
+#[test]
+fn far_slices_build_only_the_fields_their_visible_spans_use() {
+    let far = BigInt::from(1) << 32768_usize;
+    let config = crate::maxless::Settings {
+        spacing: 4096,
+        ..settings()
+    };
+    // The middle of a wide sky gap can still be any distance from zero.
+    let gap = Terrain::test_lod(671233, &(&far + 2064), &config);
+    assert!(gap.layers.is_empty());
+    assert_eq!(gap.far_column(12, -51), Column::default());
+    assert!(gap.caves.get().is_none() && gap.deposits.get().is_none());
+
+    let y = -far + 16;
+    let capped = crate::maxless::Settings {
+        floor: Some(&y + MAX),
+        ..config.clone()
+    };
+    let cap = Terrain::test_lod(671233, &y, &capped);
+    let column = cap.far_column(-37, 111);
+    let [span] = column.spans.as_slice() else {
+        panic!("bedrock cap only")
+    };
+    assert_eq!(
+        (span.min, span.max, span.state.0, span.light),
+        (MAX as i16, (MAX + 1) as i16, cap.mat.id(Block::Bedrock), 0)
+    );
+    assert!(cap.caves.get().is_none() && cap.deposits.get().is_none());
+
+    let sky = -&y;
+    let clipped = crate::maxless::Settings {
+        ceiling: Some(&sky + MIN - 1),
+        spacing: 128,
+        ..config.clone()
+    };
+    let outside = Terrain::test_lod(671233, &sky, &clipped);
+    assert!(outside.layers.is_empty());
+    assert_eq!(outside.far_column(12, -51), Column::default());
+
+    let deep = Terrain::test_lod(671233, &y, &config);
+    let column = deep.far_column(-37, 111);
+    assert!(!column.spans.is_empty());
+    assert!(deep.caves.get().is_some() && deep.deposits.get().is_none());
+    // A detailed generation request may follow a coarse one on the same
+    // Terrain. Filling veins and geodes cannot mutate previously sampled rock.
+    let _ = deep.base_column(-3, 6);
+    assert!(deep.deposits.get().is_some());
+    assert_eq!(deep.far_column(-37, 111), column);
+}
+
+#[test]
 fn distant_caves_do_not_fill_with_stone_when_the_surface_enters_view() {
     let lower = terrain(671233, &(-384).into(), &settings());
     let upper = terrain(671233, &(-256).into(), &settings());

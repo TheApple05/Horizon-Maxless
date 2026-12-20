@@ -14,7 +14,7 @@ mod noise;
 #[cfg(test)]
 mod tests;
 
-use super::{SHAPE, SLAB_HEIGHT, SLABS};
+use super::{SHAPE, SLAB_HEIGHT, SLABS, compact::low16};
 use crate::{
     chunk::{BIOME_STRATEGY, Chunk, ColumnLayout, Section},
     lod::{Column, Span, Spans, Surface},
@@ -27,7 +27,7 @@ use land::{Land, SEA, SkyLayer, mainland};
 use materials::{Biome, BiomeIds, Block, Materials};
 use noise::{altitude_seed, at, local, mix, split};
 use num_bigint::{BigInt, Sign};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 const MIN: i32 = SHAPE.min_y;
 const MAX: i32 = MIN + SHAPE.height - 1;
@@ -49,6 +49,45 @@ fn terrain_seed(seed: i64) -> u64 {
     mix(seed as u64 ^ 0x6d61_786c_6573_7301)
 }
 
+fn sky_layers(seed: u64, origin: &BigInt, zero: i32, spacing: i32) -> Vec<SkyLayer> {
+    let drift = (spacing / 16).min(24);
+    let reach = ISLAND_REACH + drift;
+    // Only nominal belts in this interval can displace geometry into view.
+    // The first actual belt is at absolute FIRST_ISLAND.
+    let low = (MIN - reach).max(zero + FIRST_ISLAND);
+    let high = MAX + reach;
+    if low > high {
+        return Vec::new();
+    }
+    let phase = if spacing.count_ones() == 1 {
+        i32::from(low16(origin)) & (spacing - 1)
+    } else {
+        i32::try_from(origin % spacing).expect("remainder fits its divisor")
+    };
+    let mut nominal = low + (FIRST_ISLAND - low - phase).rem_euclid(spacing);
+    if nominal > high {
+        // In a sky gap even a very large origin needs no belt address or hash.
+        return Vec::new();
+    }
+    let mut index = (origin + nominal - FIRST_ISLAND) / spacing;
+    let mut layers = Vec::new();
+    while nominal <= high {
+        let layer_seed = altitude_seed(seed ^ 857, &index);
+        let datum = nominal + ((layer_seed >> 17) % (2 * drift + 1) as u64) as i32 - drift;
+        if datum + ISLAND_REACH >= MIN && datum - ISLAND_REACH <= MAX {
+            layers.push(SkyLayer {
+                seed: layer_seed,
+                datum,
+                spacing,
+                first: index == BigInt::ZERO,
+            });
+        }
+        nominal += spacing;
+        index += 1;
+    }
+    layers
+}
+
 pub struct Terrain {
     seed: u64,
     frame_origin: BigInt,
@@ -58,16 +97,43 @@ pub struct Terrain {
     floor: i32,
     ceiling: i32,
     structures: bool,
-    spring: std::sync::OnceLock<[i32; 3]>,
+    spring: OnceLock<[i32; 3]>,
     layers: Vec<SkyLayer>,
-    caves: Caves,
+    // Far samplers need neither decorated blocks nor caves above the mainland.
+    // Daylight probes and detailed generation can still request either field.
+    caves: OnceLock<Box<Caves>>,
+    deposits: OnceLock<Deposits>,
+    mat: Materials,
+    biomes: BiomeIds,
+    daylight: daylight::Daylight,
+}
+
+struct Deposits {
     // Includes one section below and above the window for cross-face veins.
     section_seeds: Vec<u64>,
     geode_seeds: Vec<u64>,
     geode_min: i32,
-    mat: Materials,
-    biomes: BiomeIds,
-    daylight: daylight::Daylight,
+}
+
+impl Deposits {
+    fn new(seed: u64, origin: &BigInt) -> Self {
+        let (section, _) = split(&(origin + SECTION_GRID), 16);
+        let section_seeds = (0..HEIGHT / 16 + 2)
+            .map(|i| altitude_seed(seed ^ 1543, &(&section + i)))
+            .collect();
+        // The local origin can be any multiple of 16. Align the first
+        // candidate cell and its seed to the same absolute 64-block grid.
+        let (geode_grid, phase) = split(&(origin + GEODE_GRID), 64);
+        let geode_min = GEODE_GRID - phase;
+        let geode_seeds = (0..HEIGHT / 64 + 2 + usize::from(phase != 0))
+            .map(|i| altitude_seed(seed ^ 1619, &(&geode_grid + i)))
+            .collect();
+        Self {
+            section_seeds,
+            geode_seeds,
+            geode_min,
+        }
+    }
 }
 
 struct Buffer {
@@ -83,11 +149,33 @@ struct Buffer {
 }
 
 #[derive(Clone, Copy)]
-struct CaveLane {
+struct CaveLane<'a> {
+    deposits: &'a Deposits,
     lane: usize,
     x: i64,
     z: i64,
     patch: f32,
+}
+
+impl CaveLane<'_> {
+    fn anchor(&self, y: i32) -> u64 {
+        let seed = self.deposits.section_seeds[(y - SECTION_GRID) as usize / 16];
+        at(seed ^ y.rem_euclid(16) as u64, self.x, self.z)
+    }
+
+    /// A few broad stalagmites and curtains amid the individual tips. Each
+    /// formation narrows toward a jittered point in its own 15-block cell.
+    fn dripstone_height(&self, y: i32, ceiling: bool) -> i32 {
+        let Self { x, z, deposits, .. } = *self;
+        let seed = deposits.geode_seeds[(y - deposits.geode_min) as usize / 64]
+            ^ if ceiling { 0x38a5 } else { 0x7d1b };
+        let h = at(seed, x.div_euclid(15), z.div_euclid(15));
+        let dx = x.rem_euclid(15) - (4 + (h % 7) as i64);
+        let dz = z.rem_euclid(15) - (4 + ((h >> 8) % 7) as i64);
+        let d2 = dx * dx + dz * dz;
+        let width = 5 + ((h >> 17) % 10) as i64;
+        ((CAVE_GROWTH as i64 * (width - d2).max(0)) / width) as i32
+    }
 }
 
 struct Growth {
@@ -172,7 +260,7 @@ impl Terrain {
     pub(super) fn for_lod(
         seed: i64,
         origin: &BigInt,
-        registry: &BlockRegistry,
+        registry: &'static BlockRegistry,
         biomes: &crate::biome::Biomes,
         settings: &super::Settings,
     ) -> crate::Result<Self> {
@@ -181,7 +269,7 @@ impl Terrain {
             seed,
             origin,
             settings,
-            Materials::load(registry)?,
+            Materials::for_lod(registry)?,
             BiomeIds::load(biomes),
         ))
     }
@@ -235,6 +323,7 @@ impl Terrain {
         mat: Materials,
         biomes: BiomeIds,
     ) -> Self {
+        debug_assert_eq!(low16(origin) & 15, 0, "Maxless origins align to sections");
         let seed = terrain_seed(seed);
         let zero = local(&BigInt::from(0), origin);
         let floor = settings
@@ -245,47 +334,6 @@ impl Terrain {
             .ceiling
             .as_ref()
             .map_or(2_000_000, |y| local(y, origin));
-        let spacing = settings.spacing as i32;
-        // The first island belt floats above the Overworld hills. Include
-        // the whole halo of an island and its tallest tree, even on a shift
-        // whose upper or lower edge cuts through that feature.
-        const HALO: i32 = 160;
-        let (start, rem) = split(&(origin + MIN - HALO - FIRST_ISLAND), spacing);
-        let mut layers = Vec::new();
-        for i in 0..=(rem + MAX - MIN + 2 * HALO) / spacing {
-            let index = &start + i;
-            if index.sign() == Sign::Minus {
-                continue;
-            }
-            let layer_seed = altitude_seed(seed ^ 857, &index);
-            let nominal = MIN - HALO - rem + i * spacing;
-            let drift = (spacing / 16).min(24);
-            let datum = nominal + ((layer_seed >> 17) % (2 * drift + 1) as u64) as i32 - drift;
-            // Floor division also returns the previous belt in a long gap.
-            // Even its lowest keel, highest tree and sky biome halo are
-            // contained within 130 blocks of its displaced datum.
-            if datum + ISLAND_REACH < MIN || datum - ISLAND_REACH > MAX {
-                continue;
-            }
-            layers.push(SkyLayer {
-                seed: layer_seed,
-                datum,
-                spacing,
-                first: index == BigInt::from(0),
-            });
-        }
-        let (section, remainder) = split(&(origin + SECTION_GRID), 16);
-        debug_assert_eq!(remainder, 0, "Maxless origins align to sections");
-        let section_seeds = (0..HEIGHT / 16 + 2)
-            .map(|i| altitude_seed(seed ^ 1543, &(&section + i)))
-            .collect();
-        // The local origin can be any multiple of 16. Align the first
-        // candidate cell and its seed to the same absolute 64-block grid.
-        let (geode_grid, phase) = split(&(origin + GEODE_GRID), 64);
-        let geode_min = GEODE_GRID - phase;
-        let geode_seeds = (0..HEIGHT / 64 + 2 + usize::from(phase != 0))
-            .map(|i| altitude_seed(seed ^ 1619, &(&geode_grid + i)))
-            .collect();
         Self {
             seed,
             frame_origin: origin.clone(),
@@ -294,16 +342,28 @@ impl Terrain {
             floor,
             ceiling,
             structures: settings.structures,
-            spring: std::sync::OnceLock::new(),
-            layers,
-            caves: Caves::new(seed, origin),
-            section_seeds,
-            geode_seeds,
-            geode_min,
+            spring: OnceLock::new(),
+            layers: if floor > MAX || ceiling < MIN {
+                Vec::new()
+            } else {
+                sky_layers(seed, origin, zero, settings.spacing as i32)
+            },
+            caves: OnceLock::new(),
+            deposits: OnceLock::new(),
             mat,
             biomes,
             daylight: daylight::Daylight::default(),
         }
+    }
+
+    fn caves(&self) -> &Caves {
+        self.caves
+            .get_or_init(|| Box::new(Caves::new(self.seed, &self.frame_origin)))
+    }
+
+    fn deposits(&self) -> &Deposits {
+        self.deposits
+            .get_or_init(|| Deposits::new(self.seed, &self.frame_origin))
     }
 
     /// Local top block of the continental surface. A new world starts at
@@ -464,7 +524,7 @@ impl Terrain {
                     has_rock |= ground.top >= MIN;
                     let line = if ground.top >= low - 1 {
                         Some(
-                            &cave_row.get_or_insert_with(|| self.caves.row(buf.x, z, low, high))
+                            &cave_row.get_or_insert_with(|| self.caves().row(buf.x, z, low, high))
                                 [ix],
                         )
                     } else {
@@ -581,13 +641,14 @@ impl Terrain {
         } else {
             deep_end
         };
-        let samples = line.map(|l| self.caves.deep_samples(l, start.min(deep_end), deep_end));
+        let caves = self.caves();
+        let samples = line.map(|l| caves.deep_samples(l, start.min(deep_end), deep_end));
         let sample_at = |line: &caves::CaveLine, y: i32| {
             let i = (y - caves::FIRST) as usize;
             if i < deep_end {
                 samples.as_ref().expect("sampled cave lane")[i]
             } else {
-                self.caves.sample(line, y, land.top - y, entrance)
+                caves.sample(line, y, land.top - y, entrance)
             }
         };
         let mut turf = true;
@@ -595,6 +656,7 @@ impl Terrain {
             // Sample halo blocks before the window so the same ceiling or
             // floor gets the same attached plant after moving the frame.
             let habitat = CaveLane {
+                deposits: self.deposits(),
                 lane,
                 x,
                 z,
@@ -679,13 +741,13 @@ impl Terrain {
     fn cave_floor(
         &self,
         buf: &mut Buffer,
-        habitat: CaveLane,
+        habitat: CaveLane<'_>,
         y: i32,
         sample: caves::StoneSample,
         open: impl Fn(i32) -> bool,
     ) {
-        let CaveLane { lane, x, z, patch } = habitat;
-        let h = self.cave_anchor(x, y, z);
+        let CaveLane { lane, patch, .. } = habitat;
+        let h = habitat.anchor(y);
         let (substrate, plant) = if sample.lush() {
             if patch < -0.42 {
                 (Block::Clay, Block::Air)
@@ -723,7 +785,7 @@ impl Terrain {
         };
         self.write_lane(buf, lane, y - 1, substrate);
         let spire = if sample.karst() && !sample.lush() && patch < 0.32 {
-            self.dripstone_height(x, y, z, false)
+            habitat.dripstone_height(y, false)
         } else {
             0
         };
@@ -741,17 +803,17 @@ impl Terrain {
     fn cave_ceiling(
         &self,
         buf: &mut Buffer,
-        habitat: CaveLane,
+        habitat: CaveLane<'_>,
         y: i32,
         open_run: i32,
         room: caves::StoneSample,
         mut rock: Block,
     ) -> Block {
-        let CaveLane { lane, x, z, patch } = habitat;
+        let CaveLane { lane, patch, .. } = habitat;
         if !room.lush() && !room.karst() {
             return rock;
         }
-        let h = self.cave_anchor(x, y, z);
+        let h = habitat.anchor(y);
         let pendant = if room.lush() && patch > -0.22 {
             rock = if patch > 0.38 {
                 Block::Clay
@@ -779,7 +841,7 @@ impl Terrain {
             Block::Air
         };
         let (tip, stem, wanted) = if room.karst() && !room.lush() && patch < 0.35 {
-            let size = self.dripstone_height(x, y, z, true);
+            let size = habitat.dripstone_height(y, true);
             if size > 0 {
                 (Block::SpikeDown, Block::Dripstone, size)
             } else {
@@ -806,19 +868,6 @@ impl Terrain {
         }
     }
 
-    /// A few broad stalagmites and curtains amid the individual tips. Each
-    /// formation narrows toward a jittered point in its own 15-block cell.
-    fn dripstone_height(&self, x: i64, y: i32, z: i64, ceiling: bool) -> i32 {
-        let seed = self.geode_seeds[(y - self.geode_min) as usize / 64]
-            ^ if ceiling { 0x38a5 } else { 0x7d1b };
-        let h = at(seed, x.div_euclid(15), z.div_euclid(15));
-        let dx = x.rem_euclid(15) - (4 + (h % 7) as i64);
-        let dz = z.rem_euclid(15) - (4 + ((h >> 8) % 7) as i64);
-        let d2 = dx * dx + dz * dz;
-        let width = 5 + ((h >> 17) % 10) as i64;
-        ((CAVE_GROWTH as i64 * (width - d2).max(0)) / width) as i32
-    }
-
     fn grow(
         &self,
         buf: &mut Buffer,
@@ -841,11 +890,6 @@ impl Terrain {
             self.write_lane(buf, lane, y, if y == tip { head } else { stem });
         }
         buf.growth.push(Growth { lane, anchor, tip });
-    }
-
-    fn cave_anchor(&self, x: i64, y: i32, z: i64) -> u64 {
-        let seed = self.section_seeds[(y - SECTION_GRID) as usize / 16];
-        at(seed ^ y.rem_euclid(16) as u64, x, z)
     }
 
     fn island_lane(&self, buf: &mut Buffer, lane: usize, x: i64, z: i64, land: Land, seed: u64) {
@@ -940,6 +984,15 @@ impl Terrain {
     }
 
     fn distant<const VOLUME: bool>(&self, x: i32, z: i32) -> Column {
+        if self.floor > MAX
+            || self.ceiling < MIN
+            || (self.zero + MAINLAND_REACH < MIN
+                && self.layers.is_empty()
+                && self.floor < MIN
+                && self.ceiling > MAX)
+        {
+            return Column::default();
+        }
         let ground = mainland(self.seed, self.zero, i64::from(x), i64::from(z));
         let spring = (self.zero <= MAX && self.zero + 180 >= MIN)
             .then(|| self.spring_near(x >> 4, z >> 4))
@@ -1000,13 +1053,16 @@ impl Terrain {
         // when the overlying skin already supplies the highest solid.
         let spring_base = spring.map_or(i32::MAX, |s| s.base.min(ground.top));
         let rock_end = MAX.min(ground.top - 3).min(spring_base - 1);
-        if rock_end >= MIN && (VOLUME || ground.top - 2 > MAX) {
-            let line = self.caves.line(x, z);
+        if rock_end.min(self.ceiling - 1) >= MIN.max(self.floor + 1)
+            && (VOLUME || ground.top - 2 > MAX)
+        {
+            let caves = self.caves();
+            let line = caves.line(x, z);
             let mut start = MIN;
             let mut previous = Block::Air;
             for low in (MIN..=rock_end).step_by(8) {
                 let y = low + 4;
-                let sample = self.caves.sample(&line, y, ground.top - y, false);
+                let sample = caves.sample(&line, y, ground.top - y, false);
                 let block = if sample.open() {
                     Block::Air
                 } else if y < self.zero {
