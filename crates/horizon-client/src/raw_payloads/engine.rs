@@ -56,6 +56,12 @@ pub(super) const DECLARATIONS: &[Declaration] = &[
         flow: Flow::ToClient,
         version: "3",
     },
+    Declaration {
+        phase: Phase::Play,
+        id: horizon_protocol::packets::custom_payload::MAXLESS_DEATH_CHANNEL,
+        flow: Flow::ToClient,
+        version: "1",
+    },
 ];
 
 /// Add the engine declarations to an installation's manifest, as optional entries.

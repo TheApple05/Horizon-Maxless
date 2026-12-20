@@ -56,6 +56,13 @@ pub const CLIENTBOUND_LIMIT: usize = 1_048_576;
 /// even for a negotiated engine channel (whose general-purpose discard cap does not apply).
 pub const MAXLESS_ORIGIN_CHANNEL: &str = "horizon:maxless_origin";
 pub const MAXLESS_WIRE_DIGITS: usize = 8192;
+/// Optional owner-only supplement to a Maxless Join. Two signed origins,
+/// one length and three local block coordinates fit below the v3 byte cap.
+pub const MAXLESS_DEATH_CHANNEL: &str = "horizon:maxless_death";
+// 10^3 < 2^10. The decoder also enforces the exact decimal digit limit.
+pub const MAXLESS_SIGNED_BYTES: usize = MAXLESS_WIRE_DIGITS * 10 / 24 + 1;
+pub const MAXLESS_DEATH_LIMIT: usize = 2 + 3 * 4 + 2 * MAXLESS_SIGNED_BYTES;
+const _: () = assert!(MAXLESS_DEATH_LIMIT <= 2 + MAXLESS_WIRE_DIGITS);
 
 /// Common payload with a directional unknown-id limit, excluding the identifier.
 /// Registered payloads use their own codec constraints, not this discard cap.
@@ -88,6 +95,7 @@ fn uses_registered_payload_codec(channel: &str, play: bool, clientbound: bool) -
         | crate::map_custom_data::CHANNEL
         | crate::passage_sync::CHANNEL
         | MAXLESS_ORIGIN_CHANNEL
+        | MAXLESS_DEATH_CHANNEL
         | "horizon:recipe_content"
         | "horizon:selector_tokens" => play && clientbound,
         // Configuration both ways (the capability), play clientbound only.
@@ -115,14 +123,18 @@ pub fn is_reserved_channel(channel: &str) -> bool {
 
 impl<const CLIENTBOUND: bool, const PLAY: bool> PayloadCodec<CLIENTBOUND, PLAY> {
     fn check(channel: &str, size: usize, codecs: Option<&PayloadCodecs>) -> Result<()> {
-        if channel == MAXLESS_ORIGIN_CHANNEL {
-            // One operation byte, an optional minus, and the decimal digits.
-            const LIMIT: usize = 2 + MAXLESS_WIRE_DIGITS;
+        if matches!(channel, MAXLESS_ORIGIN_CHANNEL | MAXLESS_DEATH_CHANNEL) {
+            let limit = if channel == MAXLESS_ORIGIN_CHANNEL {
+                // One operation byte, an optional minus, and the decimal digits.
+                2 + MAXLESS_WIRE_DIGITS
+            } else {
+                MAXLESS_DEATH_LIMIT
+            };
             if !PLAY || !CLIENTBOUND {
                 return Err(Error::new("Maxless origins are clientbound play data"));
             }
-            if size > LIMIT {
-                return Err(Error::payload_too_large(channel, size, LIMIT));
+            if size > limit {
+                return Err(Error::payload_too_large(channel, size, limit));
             }
         }
         let limit = if CLIENTBOUND {
@@ -259,6 +271,7 @@ mod tests {
             ("horizon:passage_cross", [false, false, true, false]),
             ("horizon:player_displacement", [false, false, true, true]),
             ("horizon:maxless_origin", [false, false, false, true]),
+            ("horizon:maxless_death", [false, false, false, true]),
             ("horizon:lod", [false, true, true, true]),
             ("horizon:block_registry", [true, true, false, false]),
             ("horizon:recipe_content", [false, false, false, true]),
@@ -448,6 +461,28 @@ mod tests {
         assert!(ClientboundPlayPayload::read(&mut Reader::new(&body.data)).is_ok());
         body.data.push(b'0');
         assert!(ClientboundPlayPayload::read(&mut Reader::new(&body.data)).is_err());
+    }
+
+    #[test]
+    fn maxless_death_is_private_play_data_and_rejects_oversize_before_copying() {
+        assert!(is_reserved_channel(MAXLESS_DEATH_CHANNEL));
+        let mut body = Writer::new();
+        body.string(MAXLESS_DEATH_CHANNEL);
+        body.bytes(&vec![0; MAXLESS_DEATH_LIMIT]);
+        assert!(ServerboundPayload::read(&mut Reader::new(&body.data)).is_err());
+        assert!(ServerboundPlayPayload::read(&mut Reader::new(&body.data)).is_err());
+        assert!(ClientboundPayload::read(&mut Reader::new(&body.data)).is_err());
+        let mut packet = ClientboundPlayPayload::read(&mut Reader::new(&body.data)).unwrap();
+        body.data.push(0);
+        let mut reader = Reader::new(&body.data);
+        assert!(ClientboundPlayPayload::read(&mut reader).is_err());
+        assert_eq!(reader.remaining(), MAXLESS_DEATH_LIMIT + 1);
+        packet.data.push(0);
+        assert!(
+            play::Clientbound::CustomPayload(packet)
+                .try_encode()
+                .is_err()
+        );
     }
 
     #[test]

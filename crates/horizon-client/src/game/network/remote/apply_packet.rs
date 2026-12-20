@@ -6,8 +6,10 @@ use mod_api::DimensionTransitionCause;
 impl Game<'_> {
     pub(super) fn apply_packet_body(&mut self, packet: C) -> Result<()> {
         self.observe_client_packet(&packet);
+        let mut after_join = false;
         if let Some(r) = self.remote.as_mut() {
             r.entity_mirror.apply(&packet);
+            after_join = r.maxless_recovery.take_join();
         }
         match packet {
             // ClientCommonPacketListenerImpl.handlePing runs on the game
@@ -18,6 +20,14 @@ impl Game<'_> {
                     == horizon_protocol::packets::custom_payload::MAXLESS_ORIGIN_CHANNEL =>
             {
                 self.receive_maxless_origin(&p.data)?;
+            }
+            C::CustomPayload(p)
+                if p.channel
+                    == horizon_protocol::packets::custom_payload::MAXLESS_DEATH_CHANNEL =>
+            {
+                if after_join {
+                    self.receive_maxless_death(&p.data);
+                }
             }
             // The server's next generation of mod registries: all of it or the connection.
             C::CustomPayload(p) if p.channel == horizon_client::datapack_net::CHANNEL => {

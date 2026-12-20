@@ -3033,6 +3033,100 @@ fn maxless_recovery_compass_follows_rebases_and_loses_distant_targets() {
     });
 }
 
+#[test]
+#[ignore = "daily"]
+fn maxless_recovery_compass_finds_an_unreachable_login_marker_after_travel() {
+    use super::super::native_entity_refs::tests::with_client_game;
+    use horizon_client::level_loading::Reason;
+    use horizon_protocol::{
+        connection::Pipe,
+        packets::{
+            custom_payload::{CustomPayload, MAXLESS_DEATH_CHANNEL, MAXLESS_ORIGIN_CHANNEL},
+            play::{Clientbound as C, PlayerPosition},
+        },
+    };
+    let packet = |channel: &str, data: &[u8]| {
+        C::CustomPayload(CustomPayload {
+            channel: channel.into(),
+            data: data.to_vec(),
+        })
+    };
+    // Frame zero receives a death in frame -1024, at (1,100,-3).
+    let marker = || {
+        packet(
+            MAXLESS_DEATH_CHANNEL,
+            &[
+                0, 1, 0, 0, 0, 1, 0, 0, 0, 100, 255, 255, 255, 253, 0, 252, 0,
+            ],
+        )
+    };
+    let join = || packet(MAXLESS_ORIGIN_CHANNEL, b"\x000");
+    with_client_game(|game| {
+        let (client, _server) = Pipe::pair();
+        game.connect_local(client, "CompassLogin").unwrap();
+        let spawn = spawn_menu_test(game);
+        assert!(spawn.last_death.is_none());
+        game.apply_packet(join()).unwrap();
+        game.apply_packet(marker()).unwrap();
+        assert!(game.player_owner(None).last_death_location.is_none());
+        let mut status = serde_json::json!({});
+        game.add_maxless_coordinates(&mut status, 80.0);
+        assert_eq!(
+            status.get("recovery_target"),
+            Some(&serde_json::Value::Null)
+        );
+        for (teleport, origin, expected) in [
+            (1, "-1024", Some([1, 100, -3])),
+            (2, "-896", Some([1, -28, -3])),
+            (3, "0", None),
+        ] {
+            game.apply_packet(packet(
+                MAXLESS_ORIGIN_CHANNEL,
+                format!("\x02{origin}").as_bytes(),
+            ))
+            .unwrap();
+            game.apply_packet(C::PlayerPosition(PlayerPosition {
+                teleport,
+                position: [0.5, 80.0, 0.5],
+                delta: [0.0; 3],
+                yaw: 0.0,
+                pitch: 0.0,
+                relatives: 0,
+            }))
+            .unwrap();
+            let target = game.player_owner(None).last_death_location;
+            assert_eq!(target.map(|d| d.pos), expected);
+            game.add_maxless_coordinates(&mut status, 80.0);
+            assert_eq!(status["recovery_target"], serde_json::json!(expected));
+        }
+
+        // A new spawn clears the old marker. A stale packet before Join,
+        // an invalid supplement and a repeated Join cannot restore it.
+        game.enter_remote_dimension(&spawn, true, Reason::Other);
+        game.apply_packet(marker()).unwrap();
+        assert!(game.level.last_death.is_none());
+        game.apply_packet(join()).unwrap();
+        game.apply_packet(packet(MAXLESS_DEATH_CHANNEL, &[0]))
+            .unwrap();
+        game.apply_packet(marker()).unwrap();
+        game.apply_packet(join()).unwrap();
+        game.apply_packet(marker()).unwrap();
+        assert!(game.level.last_death.is_none());
+        assert!(game.level.maxless_death_origin.is_none());
+
+        let mut visible = spawn;
+        visible.last_death = Some(horizon_protocol::packets::play::GlobalPos {
+            dimension: "minecraft:overworld".to_owned(),
+            pos: [-2, 88, 4],
+        });
+        game.enter_remote_dimension(&visible, true, Reason::Other);
+        game.apply_packet(join()).unwrap();
+        game.apply_packet(marker()).unwrap();
+        let death = game.player_owner(None).last_death_location.unwrap();
+        assert_eq!(death.pos, [-2, 88, 4]);
+    });
+}
+
 /// The `both` handle reads answer on a client from its own copy: the local
 /// player's health, effects, equipment and last death, the blocks and time
 /// of day of the level it shows and the entities it tracks.
