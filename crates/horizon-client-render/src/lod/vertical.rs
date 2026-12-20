@@ -1,7 +1,10 @@
 //! Optional views above and below a sliding simulation window. These tiles
 //! remain separate from the horizontal quadtree: a near column covers only
 //! the central 640 blocks and an observed chunk can replace only that part.
-//! One job samples a horizontal tile from a read-only neighboring slice.
+//! Each job samples one horizontal tile and any bordering liquid contacts
+//! from a read-only neighboring slice.
+mod shore;
+
 use super::{
     CELLS, Column, FxHashMap, FxHashSet, Lod, LodSampler, LodSource, SectionMesh, TileKey,
     WorkerContext, mesh,
@@ -144,6 +147,15 @@ impl Worker {
                 let mut samplers: FxHashMap<i32, Option<Box<dyn LodSampler>>> =
                     FxHashMap::default();
                 let mut mesher = mesh::Mesher::new(true);
+                let mut shore = shore::Grids::default();
+                let registry = context.assets.registry;
+                let liquids: Vec<bool> = (0..registry.len())
+                    .map(|id| {
+                        registry
+                            .state(horizon_world::registry::BlockStateId(id as u32))
+                            .is_some_and(|s| mesh::fluid_kind(&s.name) != 0)
+                    })
+                    .collect();
                 while !quit.load(Ordering::Acquire) {
                     let request = match rx.recv_timeout(horizon_threads::RELEASE_POLL) {
                         Ok(job) => job,
@@ -160,7 +172,27 @@ impl Worker {
                     mesher.looks = request.looks;
                     mesher.shader_pack = request.shader_pack;
                     let mesh = sampler.as_deref_mut().and_then(|sampler| {
-                        build(piece.key, sampler, &mut mesher, &context, &quit)
+                        shore
+                            .build(piece, sampler, &liquids, &quit, |columns, edges| {
+                                let refs: [&[super::Span]; CELLS * CELLS] =
+                                    std::array::from_fn(|i| columns[i].spans.as_slice());
+                                let mesh = mesher.mesh(
+                                    piece.key,
+                                    &refs,
+                                    &FxHashSet::default(),
+                                    None,
+                                    &context,
+                                    edges,
+                                    &[],
+                                );
+                                ((mesh.solid.len() + mesh.translucent.len()) / 4 <= MAX_QUADS)
+                                    .then_some(mesh)
+                            })
+                            .map(|mut mesh| {
+                                mesh.sort_solid_for_lod();
+                                super::packed::lay_out(&mut mesh);
+                                mesh
+                            })
                     });
                     if done.send(ResultTile { piece, mesh }).is_err() {
                         break;
@@ -200,50 +232,6 @@ fn coarser(columns: &[Column; CELLS * CELLS], width: usize) -> Vec<Column> {
         }
     }
     result
-}
-
-fn build(
-    key: TileKey,
-    sampler: &mut dyn LodSampler,
-    mesher: &mut mesh::Mesher,
-    context: &WorkerContext,
-    quit: &AtomicBool,
-) -> Option<SectionMesh> {
-    let [x, _, z] = key.origin();
-    let grid = sampler.grid(x, z, key.size() / CELLS as i32, CELLS);
-    let original: &[Column; CELLS * CELLS] = grid.as_slice().try_into().ok()?;
-    if original.iter().all(|column| column.spans.is_empty()) {
-        return Some(SectionMesh::default());
-    }
-    for width in [1, 2, 4, 8, 16] {
-        if quit.load(Ordering::Acquire) {
-            return None;
-        }
-        let coarse;
-        let columns = if width == 1 {
-            grid.as_slice()
-        } else {
-            coarse = coarser(original, width);
-            coarse.as_slice()
-        };
-        let refs: [&[super::Span]; CELLS * CELLS] =
-            std::array::from_fn(|i| columns[i].spans.as_slice());
-        let mut mesh = mesher.mesh(
-            key,
-            &refs,
-            &FxHashSet::default(),
-            None,
-            context,
-            &Default::default(),
-            &[],
-        );
-        if (mesh.solid.len() + mesh.translucent.len()) / 4 <= MAX_QUADS {
-            mesh.sort_solid_for_lod();
-            super::packed::lay_out(&mut mesh);
-            return Some(mesh);
-        }
-    }
-    None
 }
 
 pub(super) struct Vertical {
