@@ -1,6 +1,6 @@
 //! The native tree anchor and crown, shared with the far sampler.
 use super::{
-    BlockStateId, Column, MAX, MIN, Span, Spans, Surface, Terrain,
+    BlockStateId, Column, MIN, Rows, Span, Spans, Surface, Terrain,
     features::{Ruin, ruin_anchor},
     land::SkyLayer,
     materials::{Biome, Block, Tree},
@@ -174,10 +174,11 @@ impl Footprint {
         crown: Crown,
         terrain: &Terrain,
         ruins: &[Ruin],
+        range: Rows,
     ) {
         let head = crown.base + crown.height - 1;
-        let min = crown.base.max(MIN).max(terrain.floor + 1);
-        let max = (head + 2).min(MAX).min(terrain.ceiling - 1);
+        let min = crown.base.max(range.start).max(terrain.floor + 1);
+        let max = (head + 2).min(range.end - 1).min(terrain.ceiling - 1);
         let base_biome = terrain.biomes.id(crown.biome);
         for y in min..=max {
             let dy = y - head;
@@ -243,14 +244,14 @@ impl Footprint {
 }
 
 impl Terrain {
-    fn crowns(&self, x: i32, z: i32, width: i32, side: usize) -> SmallVec<[Crown; 8]> {
-        let mainland = (MIN - 180..=MAX).contains(&self.zero);
+    fn crowns(&self, x: i32, z: i32, width: i32, side: usize, range: Rows) -> SmallVec<[Crown; 8]> {
+        let mainland = (range.start - 180..range.end).contains(&self.zero);
         let mut crowns = SmallVec::new();
         // A crown is at most seven blocks across. Coarser tiles cannot
         // represent an individual tree without turning it into a broad slab.
         if (!mainland && self.layers.is_empty())
-            || self.floor >= MAX
-            || self.ceiling <= MIN
+            || self.floor >= range.end - 1
+            || self.ceiling <= range.start
             || !matches!(width, 1 | 2 | 4)
         {
             return crowns;
@@ -259,7 +260,13 @@ impl Terrain {
         let min_z = i64::from(z);
         let max_x = min_x + i64::from(width) * side as i64 - 1;
         let max_z = min_z + i64::from(width) * side as i64 - 1;
-        for layer in std::iter::once(None).chain(self.layers.iter().copied().map(Some)) {
+        for layer in std::iter::once(None).chain(
+            self.layers
+                .iter()
+                .copied()
+                .filter(|l| range.intersects(l.datum))
+                .map(Some),
+        ) {
             if layer.is_none() && !mainland {
                 continue;
             }
@@ -281,7 +288,7 @@ impl Terrain {
                             )
                         })
                         .flatten();
-                    if let Some(crown) = self.crown(anchor, layer, spring, MIN, MAX + 1) {
+                    if let Some(crown) = self.crown(anchor, layer, spring, range.start, range.end) {
                         crowns.push(crown);
                     }
                 }
@@ -297,6 +304,7 @@ impl Terrain {
         width: i32,
         side: usize,
         crowns: &[Crown],
+        range: Rows,
     ) -> SmallVec<[Ruin; 1]> {
         let mut ruins = SmallVec::new();
         if !self.structures || crowns.is_empty() {
@@ -304,11 +312,14 @@ impl Terrain {
         }
         let (x, z) = (i64::from(x), i64::from(z));
         let size = i64::from(width) * side as i64;
-        let mainland = (MIN - 180..=MAX).contains(&self.zero);
-        for layer in std::iter::once(None)
-            .filter(|_| mainland)
-            .chain(self.layers.iter().copied().map(Some))
-        {
+        let mainland = (range.start - 180..range.end).contains(&self.zero);
+        for layer in std::iter::once(None).filter(|_| mainland).chain(
+            self.layers
+                .iter()
+                .copied()
+                .filter(|l| range.intersects(l.datum))
+                .map(Some),
+        ) {
             let seed = layer.map_or(self.seed, |l| l.seed);
             for gz in (z - 3).div_euclid(72)..=(z + size + 2).div_euclid(72) {
                 for gx in (x - 3).div_euclid(72)..=(x + size + 2).div_euclid(72) {
@@ -324,7 +335,7 @@ impl Terrain {
                     {
                         continue;
                     }
-                    if let Some(ruin) = self.ruin_at(layer, a, MIN, MAX + 1) {
+                    if let Some(ruin) = self.ruin_at(layer, a, range.start, range.end) {
                         ruins.push(ruin);
                     }
                 }
@@ -334,16 +345,27 @@ impl Terrain {
     }
 
     pub(super) fn preview<const VOLUME: bool>(&self, x: i32, z: i32, width: i32) -> Column {
-        let mut column = self.geology::<VOLUME>(x, z);
-        let crowns = self.crowns(x, z, width, 1);
+        let mut column = self.geology::<VOLUME>(x, z, Rows::ALL);
+        let crowns = self.crowns(x, z, width, 1, Rows::ALL);
         if !crowns.is_empty() {
-            let ruins = self.nearby_ruins(x, z, width, 1, &crowns);
-            self.paint_crowns(&mut column, x, z, width, crowns.iter(), &ruins);
+            let ruins = self.nearby_ruins(x, z, width, 1, &crowns, Rows::ALL);
+            self.paint_crowns(&mut column, x, z, width, crowns.iter(), &ruins, Rows::ALL);
         }
         column
     }
 
     pub(super) fn canopy_grid(&self, x: i32, z: i32, width: i32, side: usize) -> Vec<Column> {
+        self.canopy_rows(x, z, width, side, Rows::ALL)
+    }
+
+    pub(super) fn canopy_rows(
+        &self,
+        x: i32,
+        z: i32,
+        width: i32,
+        side: usize,
+        range: Rows,
+    ) -> Vec<Column> {
         // Grid callers normally request 16 by 16. Keep the temporary feature
         // list bounded even when another caller requests a larger grid.
         let Some(last) = side
@@ -358,7 +380,7 @@ impl Terrain {
         }
         let batch = side <= 16;
         let crowns = if batch {
-            self.crowns(x, z, width, side)
+            self.crowns(x, z, width, side, range)
         } else {
             SmallVec::new()
         };
@@ -366,12 +388,12 @@ impl Terrain {
         if batch && crowns.is_empty() {
             for iz in 0..side as i32 {
                 for ix in 0..side as i32 {
-                    out.push(self.geology::<true>(x + ix * width, z + iz * width));
+                    out.push(self.geology::<true>(x + ix * width, z + iz * width, range));
                 }
             }
             return out;
         }
-        let ruins = self.nearby_ruins(x, z, width, side, &crowns);
+        let ruins = self.nearby_ruins(x, z, width, side, &crowns, range);
         for iz in 0..side as i32 {
             let wz = z + iz * width;
             let low_z = i64::from(wz) - CROWN_RADIUS;
@@ -386,7 +408,7 @@ impl Terrain {
                     out.push(self.preview::<true>(wx, wz, width));
                     continue;
                 }
-                let mut column = self.geology::<true>(wx, wz);
+                let mut column = self.geology::<true>(wx, wz, range);
                 if !row.is_empty() {
                     let low_x = i64::from(wx) - CROWN_RADIUS;
                     let high_x = i64::from(wx) + i64::from(width) - 1 + CROWN_RADIUS;
@@ -399,6 +421,7 @@ impl Terrain {
                             .copied()
                             .filter(|c| (low_x..=high_x).contains(&c.anchor.x)),
                         &ruins,
+                        range,
                     );
                 }
                 out.push(column);
@@ -415,6 +438,7 @@ impl Terrain {
         width: i32,
         crowns: impl Iterator<Item = &'a Crown>,
         ruins: &[Ruin],
+        range: Rows,
     ) {
         let footprint = Footprint {
             x: i64::from(x),
@@ -429,11 +453,11 @@ impl Terrain {
             })
         {
             for crown in crowns {
-                footprint.stamp::<false>(&mut rows, *crown, self, &[]);
+                footprint.stamp::<false>(&mut rows, *crown, self, &[], range);
             }
         } else {
             for crown in crowns {
-                footprint.stamp::<true>(&mut rows, *crown, self, ruins);
+                footprint.stamp::<true>(&mut rows, *crown, self, ruins, range);
             }
         }
         rows.sort_unstable_by_key(|r| r.y);

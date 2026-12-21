@@ -43,7 +43,7 @@ impl Block {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Materials {
     states: [u32; TOKEN_COUNT],
 }
@@ -269,7 +269,7 @@ const BIOMES: [&str; 11] = [
     "minecraft:stony_peaks",
 ];
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct BiomeIds([u16; BIOMES.len()]);
 impl BiomeIds {
     pub fn load(biomes: &crate::biome::Biomes) -> Self {

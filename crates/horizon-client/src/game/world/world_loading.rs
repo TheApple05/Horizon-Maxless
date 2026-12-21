@@ -1408,6 +1408,7 @@ pub(super) fn make_streaming(
             &window.settings,
         )?;
         terrain.install_handoff(window, handoff);
+        terrain.connect_lod(window, same_world.and_then(SaveDir::maxless_store));
         let terrain = Arc::new(terrain);
         let store = Store::open(
             world_root,

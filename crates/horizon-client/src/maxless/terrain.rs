@@ -15,6 +15,10 @@ mod landmarks;
 pub use landmarks::{lava_spring, nearest_stronghold, stronghold_eye};
 mod materials;
 mod noise;
+mod reuse;
+pub(crate) use reuse::NaturalGrids;
+use reuse::Rows;
+pub use reuse::natural_sections;
 #[cfg(test)]
 mod tests;
 
@@ -115,6 +119,9 @@ fn sky_layers(seed: u64, origin: &BigInt, zero: i32, spacing: i32) -> Vec<SkyLay
 pub struct Terrain {
     seed: u64,
     frame_origin: BigInt,
+    // Never includes a saved column or a viewer's visibility mask.
+    pub(crate) natural: Option<Arc<NaturalGrids>>,
+    grid_base: i64,
     handoff: Option<handoff::Overlap>,
     /// Local height of absolute Y=0, saturated outside the generation halo.
     zero: i32,
@@ -362,6 +369,8 @@ impl Terrain {
         Self {
             seed,
             frame_origin: origin.clone(),
+            natural: None,
+            grid_base: 0,
             handoff: None,
             zero,
             floor,
@@ -1007,7 +1016,7 @@ impl LodSampler for FarTerrain {
         self.0.preview::<true>(x, z, width)
     }
     fn grid(&mut self, x: i32, z: i32, width: i32, side: usize) -> Vec<Column> {
-        self.0.canopy_grid(x, z, width, side)
+        self.0.natural_grid(x, z, width, side)
     }
 }
 
@@ -1016,18 +1025,18 @@ impl Terrain {
         self.preview::<true>(x, z, 1)
     }
 
-    fn geology<const VOLUME: bool>(&self, x: i32, z: i32) -> Column {
-        if self.floor > MAX
-            || self.ceiling < MIN
-            || (self.zero + MAINLAND_REACH < MIN
-                && self.layers.is_empty()
-                && self.floor < MIN
-                && self.ceiling > MAX)
+    fn geology<const VOLUME: bool>(&self, x: i32, z: i32, rows: Rows) -> Column {
+        if self.floor >= rows.end
+            || self.ceiling < rows.start
+            || (self.zero + MAINLAND_REACH < rows.start
+                && !self.layers.iter().any(|l| rows.intersects(l.datum))
+                && self.floor < rows.start
+                && self.ceiling >= rows.end)
         {
             return Column::default();
         }
         let ground = mainland(self.seed, self.zero, i64::from(x), i64::from(z));
-        let spring = (self.zero <= MAX && self.zero + 180 >= MIN)
+        let spring = (self.zero < rows.end && self.zero + 180 >= rows.start)
             .then(|| self.spring_near(x >> 4, z >> 4))
             .flatten()
             .and_then(|site| landmarks::SpringLane::at(site, x, z, ground.top));
@@ -1038,8 +1047,8 @@ impl Terrain {
         };
         let mut span = |low: i32, high: i32, block: Block, biome: Biome| {
             let edge = i32::from(block != Block::Bedrock);
-            let low = low.max(MIN).max(self.floor + edge);
-            let high = high.min(MAX).min(self.ceiling - edge);
+            let low = low.max(rows.start).max(self.floor + edge);
+            let high = high.min(rows.end - 1).min(self.ceiling - edge);
             if low > high {
                 return;
             }
@@ -1085,15 +1094,15 @@ impl Terrain {
         // contains the surface. A pure surface lookup can skip the caves
         // when the overlying skin already supplies the highest solid.
         let spring_base = spring.map_or(i32::MAX, |s| s.base.min(ground.top));
-        let rock_end = MAX.min(ground.top - 3).min(spring_base - 1);
-        if rock_end.min(self.ceiling - 1) >= MIN.max(self.floor + 1)
+        let rock_end = (rows.end - 1).min(ground.top - 3).min(spring_base - 1);
+        if rock_end.min(self.ceiling - 1) >= rows.start.max(self.floor + 1)
             && (VOLUME || ground.top - 2 > MAX)
         {
             let caves = self.caves();
             let line = caves.line(x, z);
-            let mut start = MIN;
+            let mut start = rows.start;
             let mut previous = Block::Air;
-            for low in (MIN..=rock_end).step_by(8) {
+            for low in (rows.start..=rock_end).step_by(8) {
                 let y = low + 4;
                 let sample = caves.sample(&line, y, ground.top - y, false);
                 let block = if sample.open() {
@@ -1128,7 +1137,9 @@ impl Terrain {
             span(ground.top + 1, self.zero + SEA, Block::Water, ground.biome);
         }
         for layer in &self.layers {
-            if let Some(land) = layer.land(x, z) {
+            if rows.intersects(layer.datum)
+                && let Some(land) = layer.land(x, z)
+            {
                 if let Some((lo, hi)) = land.arch {
                     span(land.bottom, lo - 1, Block::Stone, land.biome);
                     span(hi + 1, land.top - 2, Block::Stone, land.biome);

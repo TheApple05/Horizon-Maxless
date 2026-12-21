@@ -2305,6 +2305,11 @@ impl Game<'_> {
         let (target, sampled) = self.lod.as_ref().map_or((0, 0), |lod| lod.progress());
         status["lod"]["target_tiles"] = target.into();
         status["lod"]["sampled_target_tiles"] = sampled.into();
+        if self.remote_y_origin().is_some() {
+            let (reused, generated) = horizon_client::maxless::terrain::natural_sections();
+            status["lod"]["natural_sections_reused"] = reused.into();
+            status["lod"]["natural_sections_generated"] = generated.into();
+        }
         if let Some((quads, bytes)) = self
             .renderer
             .as_ref()

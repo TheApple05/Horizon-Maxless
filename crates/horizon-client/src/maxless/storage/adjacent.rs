@@ -56,7 +56,9 @@ impl save::SaveDir {
     ) -> Result<Arc<dyn LodSource>> {
         let store = self.maxless_store().ok_or("missing Maxless owner")?;
         let (origin, band) = store.adjacent_pages(owner, seed, dy, visible)?;
-        let terrain = Terrain::for_lod(seed, &origin, assets.registry, &biomes, &owner.settings)?;
+        let mut terrain =
+            Terrain::for_lod(seed, &origin, assets.registry, &biomes, &owner.settings)?;
+        terrain.connect_lod(owner, Some(store));
         Ok(Arc::new(Source {
             save: Arc::downgrade(self),
             band,
