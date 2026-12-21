@@ -192,6 +192,7 @@ const ZOOM_YAW_STEP: f32 = 5.0;
 /// cone is the narrowed view's, and `MAX_ZOOM_BOOST` caps how far it goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ZoomAim {
+    reach_sq: i64,
     focus: Option<vertical::Focus>,
     /// The view direction in x/z, in thousandths of a unit vector.
     dir: [i32; 2],
@@ -222,30 +223,53 @@ impl ZoomAim {
         let thousandths = |v: f32| (v * 1000.0).round() as i32;
         Some(Self {
             focus: None,
+            reach_sq: i64::MAX,
             dir: [thousandths(-radians.sin()), thousandths(radians.cos())],
             cos_half: thousandths(half.to_radians().cos()),
             boost,
         })
     }
-    /// Include the per-player viewport for split screens and pitch for
-    /// adjacent windows. The horizontal cone covers the actual screen width.
+    /// Project this viewport into the horizontal plane. A pole can lie
+    /// inside the view, in which case yaw alone cannot choose the islands.
+    /// Bound that wider cone by the height the active window can supply.
     pub fn for_view(
         yaw: f32,
         pitch: f32,
         fov: f32,
-        magnification: f32,
+        base: f32,
         size: [u32; 2],
+        vertical_reach: f64,
     ) -> Option<Self> {
-        let mut aim = Self::new(yaw, fov, magnification)?;
-        aim.focus = vertical::Focus::new(yaw, pitch, fov, size);
-        if !size.contains(&0) {
-            let aspect = size[0] as f32 / size[1] as f32;
-            let half = ((fov * 0.5).to_radians().tan() * aspect)
-                .atan()
-                .to_degrees();
-            aim.cos_half =
-                ((half + ZOOM_YAW_STEP).clamp(5., 90.).to_radians().cos() * 1000.).round() as i32;
+        if !yaw.is_finite()
+            || !pitch.is_finite()
+            || !vertical_reach.is_finite()
+            || size.contains(&0)
+            || !(0.5..179.5).contains(&fov)
+            || !base.is_finite()
+            || base < 1.5 * fov
+        {
+            return None;
         }
+        let tangent = (0.5 * fov.to_radians()).tan();
+        let factor = (0.5 * base.clamp(1., 179.).to_radians()).tan() / tangent;
+        let mut aim = Self::new(yaw, fov, factor)?;
+        let aspect = size[0] as f32 / size[1] as f32;
+        let slope = ((pitch.abs() / 4.).ceil() * 4.).min(90.).to_radians();
+        let forward = slope.cos() - tangent * slope.sin();
+        if forward <= 0. {
+            aim.cos_half = -1000;
+        } else {
+            let half = (aspect * tangent / forward).atan().to_degrees() + ZOOM_YAW_STEP;
+            aim.cos_half = (half.min(90.).to_radians().cos() * 1000.).round() as i32;
+        }
+        let lowest =
+            (slope.to_degrees() - 4.).max(0.).to_radians() - (tangent * aspect.hypot(1.)).atan();
+        if lowest > 0. {
+            let radius = ((vertical_reach.max(0.) / f64::from(lowest.tan())) / 64.).ceil();
+            let blocks = (radius as i64).saturating_add(1).saturating_mul(64);
+            aim.reach_sq = blocks.saturating_mul(blocks);
+        }
+        aim.focus = vertical::Focus::new(yaw, pitch, fov, size);
         Some(aim)
     }
     /// Whether the cone reaches `key`, so the zoom magnifies it.
@@ -256,6 +280,9 @@ impl ZoomAim {
     /// reaches the camera is always in: there is no direction to compare, and
     /// it fills the view whichever way the player faces.
     fn covers(&self, key: TileKey, camera: [i32; 2]) -> bool {
+        if self.reach_sq != i64::MAX && key.reach(camera) > self.reach_sq {
+            return false;
+        }
         let [ox, _, oz] = key.origin();
         let size = key.size();
         // The camera stands in the tile: it is in view whichever way the
@@ -5616,6 +5643,28 @@ mod tests {
     /// covers, so `ZoomAim` asks for finer tiles there and nowhere else. Without
     /// that cone the same request would reach the whole circle, which at the
     /// measured quads a tile is gigabytes of vertices.
+    #[test]
+    fn zoom_uses_the_viewport_and_stops_asking_for_the_horizon_while_looking_straight_down() {
+        let lens =
+            |pitch, width| ZoomAim::for_view(0., pitch, 12., 70., [width, 1080], 384.).unwrap();
+        let narrow = lens(0., 720);
+        let wide = lens(0., 2560);
+        assert!(wide.cos_half < narrow.cos_half);
+        let pole = lens(90., 1920);
+        for z in [-2, 2] {
+            assert!(pole.covers(TileKey { x: 0, z, level: 1 }, [0, 0]));
+        }
+        let far = TileKey {
+            x: 0,
+            z: 80,
+            level: 1,
+        };
+        assert!(!pole.covers(far, [0, 0]));
+        assert!(wide.covers(far, [0, 0]));
+        assert!(ZoomAim::for_view(0., 0., 70., 70., [1920, 1080], 384.).is_none());
+        assert!(ZoomAim::for_view(0., 0., 10., 70., [0, 1080], 384.).is_none());
+    }
+
     #[test]
     fn a_zoomed_view_asks_for_finer_tiles_only_where_it_looks() {
         // Yaw 0 looks toward +z (`view_vector`), ten times magnified.

@@ -287,39 +287,25 @@ impl Game<'_> {
             vanilla
         }
     }
-    /// How many times the view is magnified right now: the player's field of
-    /// view over the one actually in use, and 1 when nothing is zooming.
-    ///
-    /// Reads the result rather than any one zoom, so it covers all three:
-    /// the spyglass (`AbstractClientPlayer.getFieldOfViewModifier`'s tenth
-    /// while `isScoping`), the zoom mod (`native_zoom`) and any mod that
-    /// narrows the field of view through `native_compute_fov`.
-    pub(super) fn zoom_magnification(&self, camera: [f64; 3]) -> f32 {
-        let now = self.fov_degrees(1.0, camera);
-        let base = self.settings.fov.clamp(1.0, 179.0);
-        if now.is_finite() && now > 0.5 {
-            (base / now).max(1.0)
-        } else {
-            1.0
-        }
-    }
-    /// What far terrain should plan for a zoomed view, or `None` when the
-    /// `lodZoomDetail` extra is off or nothing is zooming (`lod::ZoomAim`).
+    /// Each seat reads its own rendered viewport and actual FOV once. This
+    /// handles the spyglass, native zoom and mod-supplied changes together.
     pub(super) fn lod_aim(&self, camera: [f64; 3]) -> Option<horizon_client::lod::ZoomAim> {
-        if !self.settings.extras.lod_zoom_detail {
+        if !self.settings.extras.lod_zoom_detail || self.lod.is_none() {
             return None;
         }
         let r = self.renderer.as_ref()?;
-        let fov = self.fov_degrees(1.0, camera);
-        if !fov.is_finite() || fov <= 0.5 {
-            return None;
-        }
+        let reach = if self.pitch >= 0. {
+            camera[1] - f64::from(self.world.shape.min_y)
+        } else {
+            f64::from(self.world.shape.max_y()) - camera[1]
+        };
         horizon_client::lod::ZoomAim::for_view(
             self.yaw,
             self.pitch,
-            fov,
-            self.settings.fov.clamp(1., 179.) / fov,
+            self.fov_degrees(1.0, camera),
+            self.settings.fov,
             [r.config.width, r.config.height],
+            reach,
         )
     }
     /// `Camera.calculateHudFov`: the first-person hand's field of view.
