@@ -84,6 +84,8 @@ impl Copies {
 
 fn copy(mesh: &SectionMesh) -> SectionMesh {
     SectionMesh {
+        // Captures retain only the translated mesh, never a live window.
+        far_inputs: None,
         solid: mesh.solid.clone(),
         solid_sources: mesh.solid_sources.clone(),
         sides: mesh.sides,

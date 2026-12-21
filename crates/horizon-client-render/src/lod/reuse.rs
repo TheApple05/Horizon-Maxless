@@ -190,7 +190,7 @@ impl Previous {
         let proof = if !covered.is_empty() && bounds.is_none() {
             None
         } else {
-            Inputs::new(key, columns, bounds, context, edges, finer).map(Arc::new)
+            Inputs::new(key, columns, bounds, context, edges, finer, mesher).map(Arc::new)
         };
         let mut result = if let Some(inputs) = &proof
             && let Some((entry, dy)) = self.tiles.get().and_then(|index| index.get(&(key, band)))
