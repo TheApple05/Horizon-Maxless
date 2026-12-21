@@ -58,10 +58,14 @@ struct Gui { atlas: Atlas }
 struct Colors { shadows: bool }
 impl Colors { fn entity_shadows(&self) -> bool { self.shadows } }
 struct Pack { polytone_colors: Colors }
-struct Game { dim: Dim, renderer: Option<Renderer>, settings: Settings, gui: Gui, pack: Pack }
+struct Camera { y: f64 }
+struct Game { dim: Dim, visible_sky: bool, renderer: Option<Renderer>, settings: Settings, gui: Gui, pack: Pack }
 impl Game {
-    fn overworld_skybox(&self) -> bool { self.dim == Dim::Overworld }
-    fn selected_blob(&self) -> Option<usize> { __GUARD__ shadow_sprite }
+    __SKYBOX__
+    fn selected_blob(&self) -> Option<usize> {
+        let camera = Camera { y: 77.25 };
+        __GUARD__ shadow_sprite
+    }
 }
 fn scene(kind: &str, dim: Dim, enabled: bool, sprite: bool) -> Game {
     let casters = |entities: bool, only_player: bool, blocks: bool, targets: bool| {
@@ -83,7 +87,7 @@ fn scene(kind: &str, dim: Dim, enabled: bool, sprite: bool) -> Game {
         _ => None,
     };
     Game {
-        dim,
+        dim, visible_sky: true,
         renderer: (kind != "no_renderer").then_some(Renderer {
             pack_post,
             executor: match kind {
@@ -103,7 +107,17 @@ fn scene(kind: &str, dim: Dim, enabled: bool, sprite: bool) -> Game {
     native = method(gfx, "native_shadow")
     if "pub fn native_entity_shadow(" in gfx:
         native += method(gfx, "native_entity_shadow")
+    # Older source-root controls query the dimension without camera height.
+    height_aware = ".overworld_skybox()" not in guard
+    skybox = "fn overworld_skybox(&self) -> bool { self.dim == Dim::Overworld }"
+    if height_aware:
+        skybox = r"""
+    fn overworld_skybox(&self, y: f64) -> bool {
+        assert_eq!(y, 77.25);
+        self.dim == Dim::Overworld && self.visible_sky
+    }"""
     source = (support.replace("__CASTERS__", method(post, "shadow_casters"))
+              .replace("__SKYBOX__", skybox)
               .replace("__NATIVE__", native)
               .replace("__GETTER__", getter).replace("__GUARD__", guard))
     # Independent expected outcomes: a full standard entity caster owns the
@@ -133,6 +147,17 @@ fn scene(kind: &str, dim: Dim, enabled: bool, sprite: bool) -> Game {
     assert_eq!(scene("{kind}", Dim::{dimension}, true, false).selected_blob(), None);
 }}
 '''
+    if height_aware:
+        source += r"""
+#[test] fn hidden_overworld_sky_keeps_the_blob_for_native_sun_shadows() {
+    let mut native = scene("native", Dim::Overworld, true, true);
+    native.visible_sky = false;
+    assert_eq!(native.selected_blob(), Some(73));
+    let mut pack = scene("full", Dim::Overworld, true, true);
+    pack.visible_sky = false;
+    assert_eq!(pack.selected_blob(), None);
+}
+"""
     return source
 
 

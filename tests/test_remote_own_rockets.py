@@ -30,6 +30,10 @@ class RemoteOwnRocketTests(unittest.TestCase):
             GAME / "network/remote_projectiles.rs",
             "    /// This client's own player's entity id",
             "    /// One tick of interpolation",
+        ) + lift(
+            GAME / "network/remote/maxless.rs",
+            "fn maxless_motion_held(",
+            "    pub(in crate::game) fn remote_item_projection(",
         )
         fixture = r'''
 #![allow(dead_code)]
@@ -68,7 +72,7 @@ impl<T> Lift for Vec<T> {
     }
 }
 struct ItemStack { item: String }
-struct Remote { entity_id: i32 }
+struct Remote { entity_id: i32, maxless_hold: bool }
 mod horizon_core {
     pub mod random {
         // Gaussians in turn from a list.
@@ -108,7 +112,7 @@ METHODS
 fn rocket() -> Option<ItemStack> { Some(ItemStack { item: "minecraft:firework_rocket".into() }) }
 fn game(runs: bool) -> Game {
     Game {
-        remote: Some(Remote { entity_id: 7 }),
+        remote: Some(Remote { entity_id: 7, maxless_hold: false }),
         clock: Clock { runs },
         // Where the player's own tick has just moved it, facing west.
         player: Some(Player {
@@ -172,6 +176,20 @@ fn main() {
     g.tick_own_rockets();
     assert_eq!(g.player.as_ref().unwrap().velocity, Vec3::new(0.0, -0.2, 1.0));
     assert_eq!(g.rockets[0].position, Vec3::new(10.0, 70.0, 20.0));
+    assert_eq!(g.particles.added.len(), 1);
+
+    // The level keeps ticking while the server holds the outgoing frame.
+    let mut g = game(true);
+    g.remote.as_mut().unwrap().maxless_hold = true;
+    let rocket_pos = g.rockets[0].position;
+    g.tick_own_rockets();
+    assert!(g.particles.added.is_empty());
+    assert_eq!(g.player.as_ref().unwrap().velocity, Vec3::new(0.0, -0.2, 1.0));
+    assert_eq!(g.rockets[0].position, rocket_pos);
+    g.remote.as_mut().unwrap().maxless_hold = false;
+    g.tick_own_rockets();
+    assert!(near(at(g.player.as_ref().unwrap().velocity), boosted));
+    assert!(near(at(g.rockets[0].position), right));
     assert_eq!(g.particles.added.len(), 1);
 
     // A frozen level ticks no entities.
