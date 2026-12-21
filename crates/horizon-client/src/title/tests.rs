@@ -1991,10 +1991,10 @@ fn maxless_save_details_stay_inside_the_selected_row() {
         let details: Vec<_> = batch
             .vertices
             .iter()
-            .filter(|v| (74.0..=84.0).contains(&v.pos[1]) && v.pos[0] >= 142.0)
+            .filter(|v| v.text == 1 && (75.0..=84.0).contains(&v.pos[1]))
             .collect();
         assert!(details.iter().any(|v| v.color == rgba(128, 128, 128, 255)));
-        assert!(details.iter().all(|v| v.pos[0] <= 374.0));
+        assert!(details.iter().all(|v| (142.0..=374.0).contains(&v.pos[0])));
     }
 }
 

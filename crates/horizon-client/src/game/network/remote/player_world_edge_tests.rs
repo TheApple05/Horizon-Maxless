@@ -29,6 +29,8 @@ fn spectator(game: &mut Game<'_>) {
 #[test]
 #[ignore = "daily"]
 fn maxless_descent_waits_for_position_through_a_long_frame_change() {
+    use horizon_client::maxless::BigInt;
+
     with_client_game(|game| {
         let server = connect(game);
         spectator(game);
@@ -55,6 +57,7 @@ fn maxless_descent_waits_for_position_through_a_long_frame_change() {
             .unwrap();
         game.tick_remote_player(true, false).unwrap();
         assert_eq!(game.player.as_ref().unwrap().position, at);
+        assert_eq!(game.remote_y_origin(), Some(&BigInt::ZERO));
         game.apply_packet(C::PlayerPosition(play::PlayerPosition {
             teleport: 1,
             position: [8.0, 159.9375, 8.0],
@@ -65,10 +68,13 @@ fn maxless_descent_waits_for_position_through_a_long_frame_change() {
         }))
         .unwrap();
         let position = game.player.as_ref().unwrap().position;
+        assert_eq!(game.remote_y_origin(), Some(&BigInt::from(-128)));
         assert_eq!(position.y - 128.0, at.y);
         assert_eq!(game.previous_position, position);
         game.tick_remote_player(true, false).unwrap();
-        assert!(game.player.as_ref().unwrap().position.y - 128.0 < at.y);
+        // Retained velocity (-0.225) plus held Shift (-0.15 at normal speed).
+        let next = game.player.as_ref().unwrap().position.y;
+        assert!((next - 159.5625).abs() < 1.0e-6, "next local Y: {next}");
         server.shutdown();
     });
 }
