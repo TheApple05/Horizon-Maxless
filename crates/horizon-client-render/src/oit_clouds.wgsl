@@ -22,31 +22,34 @@ struct OitCloudBoundsOut {
 
 @vertex fn vs_oit_cloud_bounds(
     @location(0) position: vec3<f32>,
+    @location(2) layer: u32,
     @location(4) light: vec4<u32>,
 ) -> OitCloudBoundsOut {
     return OitCloudBoundsOut(
-        globals.view_proj * vec4(position + cloud.offset.xyz, 1.0),
+        cloud_clip(globals.view_proj * vec4(position + cloud.offset.xyz, 1.0), layer),
         cloud.colors[light.x].a,
     );
 }
 @vertex fn vs_oit_cloud_transmittance(
     @location(0) position: vec3<f32>,
+    @location(2) layer: u32,
     @location(4) light: vec4<u32>,
 ) -> OitCloudTransOut {
     let world = position + cloud.offset.xyz;
     return OitCloudTransOut(
-        globals.view_proj * vec4(world, 1.0),
+        cloud_clip(globals.view_proj * vec4(world, 1.0), layer),
         cloud.colors[light.x].a,
         length(world),
     );
 }
 @vertex fn vs_oit_cloud_accumulate(
     @location(0) position: vec3<f32>,
+    @location(2) layer: u32,
     @location(4) light: vec4<u32>,
 ) -> OitCloudAccOut {
     let world = position + cloud.offset.xyz;
     return OitCloudAccOut(
-        globals.view_proj * vec4(world, 1.0),
+        cloud_clip(globals.view_proj * vec4(world, 1.0), layer),
         cloud.colors[light.x],
         length(world),
     );

@@ -210,9 +210,18 @@ struct CloudInfo {
     colors: array<vec4<f32>, 4>,
 }
 @group(1) @binding(0) var<uniform> cloud: CloudInfo;
+// A repeating layer tags each quad with the views in which it is
+// absent. All four corners are clipped together, before depth or OIT.
+// The ordinary cloud layer 4 and selector zero leave every clip unchanged.
+fn cloud_clip(clip: vec4<f32>, layer: u32) -> vec4<f32> {
+    let hidden = ((layer >> 8u) & u32(cloud.offset.w)) != 0u;
+    return select(clip, vec4(2.0, 0.0, 0.0, 1.0), hidden);
+}
 @vertex fn vs_cloud(@location(0) position: vec3<f32>, @location(1) uv: vec2<f32>,
     @location(2) overlay: u32, @location(3) color: vec4<f32>, @location(4) light: vec4<u32>, @location(5) normal: vec4<f32>) -> Out {
-    return entity_vertex(position + cloud.offset.xyz, uv, overlay, cloud.colors[light.x], light, normal);
+    var out = entity_vertex(position + cloud.offset.xyz, uv, overlay & 255u, cloud.colors[light.x], light, normal);
+    out.clip = cloud_clip(out.clip, overlay);
+    return out;
 }
 // rendertype_end_portal.fsh: the layer colours.
 // Switch instead of a dynamically indexed constant array: older OpenGL drivers

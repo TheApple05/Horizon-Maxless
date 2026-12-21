@@ -2119,6 +2119,7 @@ pub struct Renderer {
     water_mask_pipeline: wgpu::RenderPipeline,
     cloud_pipeline: wgpu::RenderPipeline,
     cloud_mesh: crate::clouds::Mesh,
+    repeated_clouds: bool,
     cloud_buffer: wgpu::Buffer,
     cloud_capacity: u64,
     cloud_index_buffer: wgpu::Buffer,
@@ -5688,6 +5689,7 @@ impl Renderer {
             water_mask_pipeline,
             cloud_pipeline,
             cloud_mesh: Default::default(),
+            repeated_clouds: false,
             cloud_buffer,
             cloud_capacity: 4,
             cloud_index_buffer,
@@ -9377,6 +9379,13 @@ impl Renderer {
     pub fn set_world_warp(&mut self, warp: Option<WorldWarp>) {
         self.world_warp = warp.filter(WorldWarp::is_valid);
     }
+
+    /// Reuse cloud geometry across a stack of skies. This affects caching
+    /// only. A frame capture or renderer that omits it draws the same faces.
+    pub fn set_repeated_clouds(&mut self, enabled: bool) {
+        self.repeated_clouds = enabled;
+    }
+
     /// A conservative view for geometry built before TAA chooses this frame's
     /// jitter. Cover a whole rendered pixel on each side, at the configured
     /// resolution scale/upscale, rather than borrowing the previous frame's size.
@@ -12190,8 +12199,14 @@ impl Renderer {
         let (cloud_quads, cloud_offset, cloud_alpha) = if let Some(input) =
             frame.clouds.as_ref().filter(|_| native_clouds)
         {
-            let (rebuilt, uniform) =
-                crate::spans::time("clouds", || self.cloud_mesh.prepare(input));
+            let (rebuilt, uniform) = crate::spans::time("clouds", || {
+                // A pack owns its vertex program and expects untagged layers.
+                if self.repeated_clouds && !pack_post {
+                    self.cloud_mesh.prepare_decks(input, true)
+                } else {
+                    self.cloud_mesh.prepare(input)
+                }
+            });
             let vertices = self.cloud_mesh.vertices.len() as u64;
             if rebuilt && vertices > 0 {
                 if vertices > self.cloud_capacity {

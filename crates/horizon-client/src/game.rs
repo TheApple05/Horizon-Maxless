@@ -9014,7 +9014,8 @@ impl Game<'_> {
             sky.sky_light_factor = 1.0;
             sky.lightning_flash = true;
         }
-        if !self.shows_panorama() && self.remote_y_origin().is_some() {
+        let vertical_sky = !self.shows_panorama() && self.remote_y_origin().is_some();
+        if vertical_sky {
             let sun = self.maxless_sky_visibility(camera.y);
             let (height, fade) = self
                 .world
@@ -9315,6 +9316,7 @@ impl Game<'_> {
         };
         if let Some(renderer) = self.renderer.as_mut() {
             renderer.set_world_warp(world_warp);
+            renderer.set_repeated_clouds(vertical_sky && self.world.vertical_climate.is_some());
         }
         // A panorama looks from the camera entity's eye, also in a third-person view.
         if let Some(renderer) = self.renderer.as_mut().filter(|_| !title) {

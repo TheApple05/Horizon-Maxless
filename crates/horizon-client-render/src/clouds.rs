@@ -176,10 +176,82 @@ struct MeshKey {
     // The two vertical face tests include both surfaces at the boundaries.
     top: bool,
     bottom: bool,
+    repeated: bool,
     // The camera's cell within the snapped origin's, for the 3x3 cells whose inward
     // faces are drawn. Only read while the camera is inside the layer.
     sub_x: i32,
     sub_z: i32,
+}
+
+// In a Maxless sky, climbing crosses a new cloud deck every 256
+// blocks. Keep the union of the ordinary faces in their original order.
+// Bits 8..25 of the cloud vertex layer name the views that hide a face.
+// The low byte stays 4 for the entity shader. Exterior views use the
+// snapped cell (0, 0), even for the inward faces. Interior views select
+// one of the 4 x 4 subcells. The texture's empty neighbors still decide
+// whether a wall exists at all.
+const SUBCELLS: usize = SNAP_CELLS as usize;
+const INSIDE: usize = SUBCELLS * SUBCELLS;
+const BELOW: usize = INSIDE;
+const ABOVE: usize = INSIDE + 1;
+const ALL_VIEWS: u32 = (1 << (INSIDE + 2)) - 1;
+const _: () = assert!(INSIDE + 2 <= 24);
+
+// Beyond [-2, SUBCELLS+1] both the facing and the 3 x 3 inward tests
+// are constant, so one small table covers every radius and texture.
+const SPAN: usize = SUBCELLS + 4;
+type DeckLayers = [[[u32; 7]; SPAN]; SPAN];
+
+static DECK_LAYERS: std::sync::LazyLock<DeckLayers> = std::sync::LazyLock::new(|| {
+    std::array::from_fn(|z| {
+        std::array::from_fn(|x| {
+            let mut visible = [0u32; 7];
+            for view in 0..INSIDE + 2 {
+                let (sx, sz, bottom) = match view {
+                    BELOW => (0, 0, 1.0),
+                    ABOVE => (0, 0, -5.0),
+                    _ => (view % SUBCELLS, view / SUBCELLS, -1.0),
+                };
+                let faces = face_mask(
+                    x as i32 - 2 - sx as i32,
+                    z as i32 - 2 - sz as i32,
+                    bottom,
+                    [true; 4],
+                );
+                for (direction, mask) in visible.iter_mut().enumerate() {
+                    if faces & (1 << direction) != 0 {
+                        *mask |= 1 << view;
+                    }
+                }
+            }
+            visible.map(|mask| {
+                if mask == 0 {
+                    0
+                } else {
+                    4 | ((ALL_VIEWS ^ mask) << 8)
+                }
+            })
+        })
+    })
+});
+
+impl MeshKey {
+    fn repeat(&mut self, uniform: &mut Uniform) {
+        let view = if !self.top {
+            BELOW
+        } else if !self.bottom {
+            ABOVE
+        } else {
+            self.sub_z as usize * SUBCELLS + self.sub_x as usize
+        };
+        // Exact integral float, including the largest one-hot selector.
+        uniform.offset[3] = (1u32 << view) as f32;
+        self.repeated = true;
+        self.top = true;
+        self.bottom = true;
+        self.sub_x = 0;
+        self.sub_z = 0;
+    }
 }
 
 #[repr(C)]
@@ -255,6 +327,7 @@ impl Input<'_> {
             fast: self.fast,
             top,
             bottom: bottom_face,
+            repeated: false,
             sub_x,
             sub_z,
         };
@@ -377,8 +450,8 @@ pub(crate) struct CloudTile {
 
 /// The cloud cells around a snapped origin, rebuilt when the key changes: once every
 /// [`SNAP_CELLS`] cells the camera crosses, and every cell while the camera is inside the
-/// layer, where the inward faces follow it. The renderer copies the vertices to the GPU on
-/// a rebuild, which is why the origin snaps at all.
+/// layer, where the inward faces follow it. Repeated decks precompute those views in a
+/// single mesh. The renderer copies the vertices to the GPU only on a rebuild.
 #[derive(Default)]
 pub(crate) struct Mesh {
     key: Option<MeshKey>,
@@ -400,12 +473,13 @@ fn push_quad(
     shade: u32,
     normal: [i8; 4],
     uv: [f32; 2],
+    layer: u32,
 ) {
     let make = |pos| crate::mesher::Vertex {
         normal,
         pos,
         uv,
-        layer: 4,
+        layer,
         color: u32::MAX,
         light: shade,
         glint_uv: [0.0, 0.0],
@@ -414,7 +488,13 @@ fn push_quad(
 }
 
 #[cold]
-fn emit_inward_faces(vertices: &mut Vec<crate::mesher::Vertex>, x0: f32, z0: f32, uv: [f32; 2]) {
+fn emit_inward_faces(
+    vertices: &mut Vec<crate::mesher::Vertex>,
+    x0: f32,
+    z0: f32,
+    uv: [f32; 2],
+    layer: u32,
+) {
     let x1 = x0 + 12.0;
     let z1 = z0 + 12.0;
     const Y0: f32 = 0.0;
@@ -453,7 +533,7 @@ fn emit_inward_faces(vertices: &mut Vec<crate::mesher::Vertex>, x0: f32, z0: f32
         ),
     ];
     for (p, shade, normal) in faces {
-        push_quad(vertices, p, shade, normal, uv);
+        push_quad(vertices, p, shade, normal, uv, layer);
     }
 }
 
@@ -461,6 +541,7 @@ fn emit_inward_faces(vertices: &mut Vec<crate::mesher::Vertex>, x0: f32, z0: f32
 fn emit_fancy_cell(
     vertices: &mut Vec<crate::mesher::Vertex>,
     vert_mask: u8,
+    decks: Option<&DeckLayers>,
     side_bits: u8,
     rel: [i32; 2],
     pos: [f32; 2],
@@ -471,70 +552,86 @@ fn emit_fancy_cell(
     let z1 = z0 + 12.0;
     const Y0: f32 = 0.0;
     const Y1: f32 = 4.0;
-    if vert_mask & (1 << 1) != 0 {
+    let [x, z] = rel;
+    let layers = if let Some(table) = decks {
+        let index = |value: i32| (value + 2).clamp(0, SPAN as i32 - 1) as usize;
+        table[index(z)][index(x)]
+    } else {
+        [
+            vert_mask & 1 != 0,
+            vert_mask & 2 != 0,
+            z > 0,
+            z < 0,
+            x > 0,
+            x < 0,
+            x.abs() <= 1 && z.abs() <= 1,
+        ]
+        .map(|yes| if yes { 4 } else { 0 })
+    };
+    if layers[1] != 0 {
         push_quad(
             vertices,
             [[x0, Y1, z0], [x0, Y1, z1], [x1, Y1, z1], [x1, Y1, z0]],
             0,
             [0, 127, 0, 0],
             uv,
+            layers[1],
         );
     }
-    if vert_mask & 1 != 0 {
+    if layers[0] != 0 {
         push_quad(
             vertices,
             [[x1, Y0, z0], [x1, Y0, z1], [x0, Y0, z1], [x0, Y0, z0]],
             1,
             [0, -127, 0, 0],
             uv,
+            layers[0],
         );
     }
-    let [rel_x, rel_z] = rel;
-    let vis = (u8::from(rel_z > 0) << 2)
-        | (u8::from(rel_z < 0) << 3)
-        | (u8::from(rel_x > 0) << 4)
-        | (u8::from(rel_x < 0) << 5);
-    let sides = side_bits & vis;
-    if sides != 0 {
-        if sides & (1 << 2) != 0 {
+    if side_bits & 0x3c != 0 {
+        if layers[2] != 0 && side_bits & (1 << 2) != 0 {
             push_quad(
                 vertices,
                 [[x0, Y0, z0], [x0, Y1, z0], [x1, Y1, z0], [x1, Y0, z0]],
                 2,
                 [0, 0, -127, 0],
                 uv,
+                layers[2],
             );
         }
-        if sides & (1 << 3) != 0 {
+        if layers[3] != 0 && side_bits & (1 << 3) != 0 {
             push_quad(
                 vertices,
                 [[x1, Y0, z1], [x1, Y1, z1], [x0, Y1, z1], [x0, Y0, z1]],
                 2,
                 [0, 0, 127, 0],
                 uv,
+                layers[3],
             );
         }
-        if sides & (1 << 4) != 0 {
+        if layers[4] != 0 && side_bits & (1 << 4) != 0 {
             push_quad(
                 vertices,
                 [[x0, Y0, z1], [x0, Y1, z1], [x0, Y1, z0], [x0, Y0, z0]],
                 3,
                 [-127, 0, 0, 0],
                 uv,
+                layers[4],
             );
         }
-        if sides & (1 << 5) != 0 {
+        if layers[5] != 0 && side_bits & (1 << 5) != 0 {
             push_quad(
                 vertices,
                 [[x1, Y0, z0], [x1, Y1, z0], [x1, Y1, z1], [x1, Y0, z1]],
                 3,
                 [127, 0, 0, 0],
                 uv,
+                layers[5],
             );
         }
     }
-    if rel_x.abs() <= 1 && rel_z.abs() <= 1 {
-        emit_inward_faces(vertices, x0, z0, uv);
+    if layers[6] != 0 {
+        emit_inward_faces(vertices, x0, z0, uv, layers[6]);
     }
 }
 
@@ -664,7 +761,14 @@ impl Mesh {
     }
 
     pub fn prepare(&mut self, input: &Input<'_>) -> (bool, Uniform) {
-        let (key, uniform) = input.state();
+        self.prepare_decks(input, false)
+    }
+
+    pub fn prepare_decks(&mut self, input: &Input<'_>, repeated: bool) -> (bool, Uniform) {
+        let (mut key, mut uniform) = input.state();
+        if repeated && !key.fast {
+            key.repeat(&mut uniform);
+        }
         if self.key.as_ref() == Some(&key) {
             return (false, uniform);
         }
@@ -715,6 +819,7 @@ impl Mesh {
         let uv = input.uv;
         let vert_mask = u8::from(key.bottom) | (u8::from(key.top) << 1);
         let (sub_x, sub_z) = (key.sub_x, key.sub_z);
+        let decks = key.repeated.then(|| &*DECK_LAYERS);
         // Each cell's quads come from its own texel alone: a large range's cells are shared with
         // the frame's helper threads, their quads appended in the cells' order either way.
         let share = self.cells.len() >= SHARED_CELLS;
@@ -750,6 +855,7 @@ impl Mesh {
                         emit_fancy_cell(
                             out,
                             vert_mask,
+                            decks,
                             bits,
                             [dx - sub_x, dz - sub_z],
                             [dx as f32 * 12.0, dz as f32 * 12.0],
@@ -806,6 +912,7 @@ impl Mesh {
                         emit_fancy_cell(
                             out,
                             vert_mask,
+                            decks,
                             bits,
                             [dx - sub_x, dz - sub_z],
                             [dx as f32 * 12.0, dz as f32 * 12.0],
@@ -1102,6 +1209,85 @@ mod tests {
     }
 
     #[test]
+    fn maxless_clouds_keep_exact_classic_and_sector_face_order_across_decks() {
+        use crate::mesher::Vertex;
+
+        fn selected(mesh: &Mesh, view: u32, sectors: bool) -> Vec<u8> {
+            let pick = |mut v: Vertex| {
+                if ((v.layer >> 8) & view) != 0 {
+                    return None;
+                }
+                v.layer &= 255;
+                Some(v)
+            };
+            let out: Vec<_> = if sectors {
+                mesh.tile_indices
+                    .iter()
+                    .filter_map(|&i| pick(mesh.vertices[i as usize]))
+                    .collect()
+            } else {
+                mesh.vertices.iter().copied().filter_map(pick).collect()
+            };
+            bytemuck::cast_slice(&out).to_vec()
+        }
+
+        for texture in [
+            (8, 8, (0..64).map(|i| i % 3 != 0).collect()),
+            (7, 9, (0..63).map(|i| (i * 31) % 11 < 6).collect()),
+            (5, 5, vec![true; 25]),
+            (8, 8, vec![false; 64]),
+        ] {
+            let mut decks = Mesh::default();
+            let mut reference = Mesh::default();
+            let mut input = Input {
+                texture: &texture,
+                uv: [0.13, 0.84],
+                camera: glam::DVec3::ZERO,
+                height: CLOUD_HEIGHT,
+                time: 0,
+                partial_tick: 0.0,
+                range: 2,
+                fast: false,
+                color: [0.4, 0.5, 0.7, 0.9],
+            };
+            let mut seen = 0u32;
+            for z in 0..SUBCELLS {
+                for x in 0..SUBCELLS {
+                    input.camera.x = 1.0 + x as f64 * 12.0;
+                    input.camera.z = -2.0 + z as f64 * 12.0;
+                    for dy in [-0.001, 0.0, 2.0, 4.0, 4.001, 127.0, -127.0] {
+                        input.camera.y = f64::from(input.height) + dy;
+                        let (changed, actual) = decks.prepare_decks(&input, true);
+                        assert_eq!(changed, seen == 0);
+                        let (_, expected) = reference.prepare(&input);
+                        assert_eq!(actual.offset(), expected.offset());
+                        assert_eq!(actual.colors, expected.colors);
+                        let view = actual.offset[3] as u32;
+                        assert!(view.is_power_of_two());
+                        seen |= view;
+                        for sectors in [false, true] {
+                            assert!(
+                                selected(&decks, view, sectors) == selected(&reference, 0, sectors),
+                                "x {x} z {z} dy {dy} sectors {sectors}"
+                            );
+                        }
+                    }
+                }
+            }
+            assert_eq!(seen, ALL_VIEWS);
+            // Moving into a pack or a regular world must untag every vertex.
+            assert!(decks.prepare(&input).0);
+            assert!(decks.vertices.iter().all(|v| v.layer == 4));
+            input.fast = true;
+            assert!(decks.prepare_decks(&input, true).0);
+            input.camera.y += 256.0;
+            let (changed, uniform) = decks.prepare(&input);
+            assert!(!changed);
+            assert_eq!(uniform.offset[3], 0.0);
+        }
+    }
+
+    #[test]
     fn optimized_prepare_matches_reference_for_pow2_and_non_pow2_textures() {
         fn reference_vertices(input: &Input<'_>) -> Vec<crate::mesher::Vertex> {
             let (key, uniform) = input.state();
@@ -1175,9 +1361,10 @@ mod tests {
                             shade,
                             normal.map(|c| -c),
                             input.uv,
+                            4,
                         );
                     } else {
-                        push_quad(&mut out, p, shade, normal, input.uv);
+                        push_quad(&mut out, p, shade, normal, input.uv, 4);
                     }
                 }
             }
