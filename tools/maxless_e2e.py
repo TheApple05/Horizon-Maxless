@@ -495,7 +495,7 @@ def check_lodestone(launch, settle, capture, record):
     def travel(call, y):
         command(call, "gamemode spectator")
         command(call, f"tp @s 0.5 {y} 2.5 180 29")
-        position = settle(call)["player"]
+        position = settle(call, at_y=y)["player"]
         assert Decimal(position["global_y"]) == y
         return int(position["origin_y"])
 
@@ -1660,7 +1660,7 @@ def run(args):
                     raise RuntimeError(f"Game exited with {process.returncode}, see {home}")
                 record(name + "-shutdown", exit_code=process.returncode)
 
-    def settle(call, timeout=60):
+    def settle(call, timeout=60, *, at_y=None):
         limit = time.monotonic() + timeout
         previous, stable = -1, 0
         while True:
@@ -1668,7 +1668,11 @@ def run(args):
             chunks = status.get("chunks", 0)
             # The previous window's small overlap can be visible for one
             # packet turn with zero pending meshes, before the full stream.
-            if chunks and not status.get("pending_chunks", 0) and not status.get("terrain_loading"):
+            # A busy save can leave the previous frame fully meshed for
+            # several seconds after the client has sent a teleport.
+            ready = chunks and not status.get("pending_chunks", 0) and not status.get("terrain_loading")
+            y = (status.get("player") or {}).get("global_y")
+            if ready and (at_y is None or (y is not None and Decimal(y) == at_y)):
                 stable = stable + 1 if chunks == previous else 0
                 if stable >= 2:
                     return status
@@ -1676,6 +1680,8 @@ def run(args):
                 stable = 0
             previous = chunks
             if time.monotonic() > limit:
+                if at_y is not None:
+                    raise RuntimeError(f"Travel did not settle at Y {at_y}, last Y {y}")
                 raise RuntimeError(f"Streaming did not settle, {status.get('streaming')}")
             call("wait", 8)
 

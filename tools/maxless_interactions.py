@@ -164,7 +164,7 @@ def biome_boundary(launch, settle, record, capture):
 
     def sample(base, foot):
         cmd(f"tp @s 0.5 {base + foot} 0.5", 20)
-        player = settle(call)["player"]
+        player = settle(call, at_y=base + foot)["player"]
         assert Decimal(player["global_y"]) == base + foot
         origin = int(player["origin_y"])
         for name in ("plains", "mushroom_fields"):
@@ -179,6 +179,7 @@ def biome_boundary(launch, settle, record, capture):
         problems = []
         for base in (0, 1 << 207, -(1 << 207)):
             cmd(f"tp @s 0.5 {base + 80} 0.5", 24)
+            settle(call, at_y=base + 80)
             cmd(f"fillbiome -8 {base + 72} -8 -1 {base + 87} 7 minecraft:plains", 17)
             cmd(f"fillbiome 0 {base + 72} -8 7 {base + 87} 7 minecraft:mushroom_fields", 17)
             records = [sample(base, y) for y in (80, 224, 80)]
@@ -197,7 +198,7 @@ def frame(launch, settle, record, capture):
 
     def where(y, angle=0):
         cmd(f"tp @s 0.5 {y} 0.5 0 {angle}", 23)
-        p = settle(call)["player"]
+        p = settle(call, at_y=y)["player"]
         assert Decimal(p["global_y"]) == y
         return int(p["origin_y"])
 
@@ -639,7 +640,7 @@ def far_terrain(launch, settle, record, capture):
         ]
         for i, (name, xyz) in enumerate(views):
             cmd("tp @s " + xyz, 24)
-            row = settle(call)
+            row = settle(call, at_y=Decimal(xyz.split()[1]))
             assert Decimal(row["player"]["global_y"]) == Decimal(xyz.split()[1]), row["player"]
             if i == 0:
                 detail("near")
@@ -759,7 +760,7 @@ def vertical_view(launch, settle, record, capture):
 
     def photo(name, y, pitch, *, visible=False, outer=True):
         cmd(f"tp @s 0.5 {y} 0.5 0 {pitch}", 20)
-        p = settle(call)["player"]
+        p = settle(call, at_y=y)["player"]
         assert Decimal(p["global_y"]) == y
         origin = int(p["origin_y"])
         t = time.monotonic()
@@ -1074,7 +1075,7 @@ def pearls(launch, settle, record, capture):
         game = Path(process.args[process.args.index("--game-dir") + 1])
         cmd("gamemode spectator")
         cmd(f"tp @s 0.5 {target} 0.5 -90 -8", 30)
-        p = settle(call)["player"]
+        p = settle(call, at_y=Decimal(target))["player"]
         assert Decimal(p["global_y"]) == Decimal(target)
         cmd("fill ~-4 ~ ~-4 ~30 ~12 ~4 air")
         cmd("fill ~-4 ~-1 ~-4 ~30 ~-1 ~4 smooth_stone")
@@ -1346,7 +1347,7 @@ def crosshair(launch, settle, record, capture):
         ]:
             cmd("gamemode spectator")
             cmd(f"tp @s 0.5 {Decimal(start)} 0.5 -90 0", 32)
-            p = settle(call)["player"]
+            p = settle(call, at_y=Decimal(start))["player"]
             assert Decimal(p["global_y"]) == Decimal(start)
             local = int(p["position"][1])
             cmd("fill ~-2 ~-2 ~-2 ~6 ~4 ~2 air")
@@ -1675,7 +1676,7 @@ def supports(launch, settle, record, capture):
 
     def travel(origin):
         command(f"tp @s 4.5 {origin + 96} -3.5 110 12", 22)
-        player = settle(call)["player"]
+        player = settle(call, at_y=origin + 96)["player"]
         assert int(player["origin_y"]) == origin, player
         assert Decimal(player["global_y"]) == origin + 96
 
@@ -1935,7 +1936,7 @@ def circuits(launch, settle, record, capture):
     def travel(origin, height=96):
         target = origin + height
         command(f"tp @s 4.5 {target} -5.5 110 12", 20)
-        player = settle(call)["player"]
+        player = settle(call, at_y=target)["player"]
         record("teleport", origin=player["origin_y"], target=str(target), actual=player["global_y"])
         assert int(player["origin_y"]) == origin and Decimal(player["global_y"]) == target
 
