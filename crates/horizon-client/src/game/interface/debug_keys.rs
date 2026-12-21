@@ -22,6 +22,21 @@ use winit::keyboard::KeyCode;
 const YELLOW: u32 = 0xFF_FF55;
 const RED: u32 = 0xFF_5555;
 
+/// Keep a decimal point (integer teleport arguments are centered), without
+/// rounding a Maxless return across a horizontal block face. Near the world
+/// border one binary step can be larger than the command's decimal step.
+fn maxless_horizontal(value: f64) -> String {
+    let edge = value.floor() + 1.0;
+    let safe = value.min((edge - 1e-12).min(edge.next_down()));
+    let mut text = format!("{safe:.12}");
+    let digits = text
+        .trim_end_matches('0')
+        .len()
+        .max(text.len().saturating_sub(10));
+    text.truncate(digits);
+    text
+}
+
 /// The overlay's CPU name. Reading it can start a process (`reg`, `sysctl`), which the render
 /// thread shouldn't wait for, so [`warm_debug_cpu`] reads it ahead.
 static DEBUG_CPU: std::sync::OnceLock<String> = std::sync::OnceLock::new();
@@ -743,17 +758,18 @@ impl Game<'_> {
                 self.debug_translated("debug.copy_location.message");
                 if let Some(p) = &self.player {
                     use horizon_core::java_number::format_fixed2 as f2;
+                    let [x, y, z] = if let Some(origin) = self.remote_y_origin() {
+                        [
+                            maxless_horizontal(p.position.x),
+                            horizon_client::maxless::position_y(origin, p.position.y),
+                            maxless_horizontal(p.position.z),
+                        ]
+                    } else {
+                        [f2(p.position.x), f2(p.position.y), f2(p.position.z)]
+                    };
                     let command = format!(
-                        "/execute in {} run tp @s {} {} {} {} {}",
+                        "/execute in {} run tp @s {x} {y} {z} {} {}",
                         self.dim.id(),
-                        f2(p.position.x),
-                        self.remote_y_origin().map_or_else(
-                            || f2(p.position.y),
-                            // Preserve the fractional Y accepted by Maxless commands.
-                            // Two digits can round a position into the next block.
-                            |origin| horizon_client::maxless::position_y(origin, p.position.y),
-                        ),
-                        f2(p.position.z),
                         f2(f64::from(self.yaw)),
                         f2(f64::from(self.pitch)),
                     );
@@ -1767,6 +1783,20 @@ mod tests {
         assert_eq!(q.start(block(3)), 2);
         assert_eq!(q.answer(1), None);
         assert_eq!(q.answer(2), Some(block(3)));
+    }
+
+    #[test]
+    fn maxless_copied_waypoints_keep_the_horizontal_block_and_decimal_point() {
+        for face in [-29_999_999.0_f64, -8.0, 0.0, 8.0, 29_999_999.0] {
+            for v in [face.next_down(), face - 0.001, face, face.next_up()] {
+                let text = maxless_horizontal(v);
+                assert!(text.contains('.') && text.len() <= 32);
+                assert_eq!(text.parse::<f64>().unwrap().floor(), v.floor());
+            }
+        }
+        assert_eq!(maxless_horizontal(0.5), "0.50");
+        assert_eq!(maxless_horizontal(7.999), "7.999");
+        assert_eq!(maxless_horizontal(-1.00001), "-1.00001");
     }
 
     #[test]

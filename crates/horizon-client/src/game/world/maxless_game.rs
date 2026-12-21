@@ -194,7 +194,6 @@ pub(super) struct Trip {
 struct Occupant {
     conn: u32,
     position: [f64; 3],
-    fraction: f64,
     keep: bool,
     rotation: Option<[f32; 2]>,
     placed: bool,
@@ -232,7 +231,7 @@ fn projection<'a>(
 ) -> Option<(Dim, i32)> {
     windows.into_iter().find_map(|(dim, base)| {
         let offset = i32::try_from(origin - base).ok()?;
-        maxless::covers(y + f64::from(offset)).then_some((dim, offset))
+        maxless::covers(maxless::translated_y(y, offset)).then_some((dim, offset))
     })
 }
 
@@ -677,7 +676,6 @@ impl Game<'_> {
             occupants.push(Occupant {
                 conn: guest.conn,
                 position,
-                fraction: y - ground,
                 keep,
                 rotation: command.and_then(|c| c.rotation),
                 placed: guest.placed,
@@ -858,7 +856,6 @@ impl Game<'_> {
             let Occupant {
                 conn,
                 mut position,
-                fraction,
                 keep,
                 rotation,
                 placed,
@@ -877,8 +874,9 @@ impl Game<'_> {
             // The same physical foot block has two local coordinates.
             // Their difference is exactly old_origin - new_origin for a
             // continuous move. Both are within the validated local range.
-            let shift = keep.then(|| local - position[1].floor() as i32);
-            position[1] = f64::from(local) + fraction;
+            let delta = local - position[1].floor() as i32;
+            let shift = keep.then_some(delta);
+            position[1] = maxless::translated_y(position[1], delta);
             if placed && keep && origin == old && target == dim {
                 continue;
             }
@@ -961,7 +959,7 @@ impl Game<'_> {
         let root = self.entity_root_vehicle(self.entity(seat)?)?;
         let [_, y, _] = self.entity_position(root)?;
         let shift = i32::try_from(old - next).ok()?;
-        if !maxless::covers(y + f64::from(shift)) {
+        if !maxless::covers(maxless::translated_y(y, shift)) {
             return None;
         }
         Some((self.uuid_for(seat), self.uuid_for(root.id())))

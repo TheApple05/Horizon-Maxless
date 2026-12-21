@@ -53,7 +53,10 @@ impl VerticalCoordinates for MaxlessY {
             split_y(text).map_err(|_| Invalid)?
         };
         let local = i32::try_from(&y - &self.origin).map_err(|_| Outside)?;
-        Ok(f64::from(self.checked_block(&y, local)?) + fraction)
+        Ok(super::within_block(
+            self.checked_block(&y, local)?,
+            fraction,
+        ))
     }
 
     fn local_block_reference(&self, token: &str) -> Result<i32, VerticalCoordinateError> {

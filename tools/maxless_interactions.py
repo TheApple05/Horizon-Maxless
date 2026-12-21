@@ -854,6 +854,42 @@ def vertical_view(launch, settle, record, capture):
         call("save")
 
 
+def precise_descent(launch, settle, record, capture):
+    """Cross a frame by one representable step and edit the block our feet occupy."""
+
+    def cmd(text):
+        call("command", text)
+        call("wait", 15)
+
+    def check_position(band, phase):
+        p = settle(call)["player"]
+        block = int(p["origin_y"]) + math.floor(p["position"][1])
+        expected = band + 31
+        record(phase, player=p, block=str(block), expected=str(expected))
+        assert block == expected, "Rounding crossed a block face during the shift"
+        assert math.floor(Decimal(p["global_y"])) == expected
+        assert int(p["origin_y"]) == band - 128
+        return math.floor(p["position"][1])
+
+    with launch("descent", "--maxless") as (call, _, _):
+        cmd("gamemode spectator")
+        for band in (0, 2**207, -(2**207)):
+            cmd(f"tp @s 0.5 {band + 128} 0.5")
+            cmd(f"tp @s 0.5 {band + 32} 0.5")
+            p = settle(call)["player"]
+            assert int(p["origin_y"]) == band and p["position"][1] == 32.0
+            # The subtraction rounds to next_down(32), in block 31.
+            cmd("tp @s ~ ~-0.000000000000004 ~")
+            here = check_position(band, "crossed")
+            cmd("setblock ~2 ~ ~ diamond_block")
+            assert call("block", 2, here, 0)["block"] == "minecraft:diamond_block"
+            assert call("block", 2, here + 1, 0)["block"] != "minecraft:diamond_block"
+        call("save", timeout=120)
+    with launch("reopen") as (call, _, _):
+        here = check_position(-(2**207), "reopened")
+        assert call("block", 2, here, 0)["block"] == "minecraft:diamond_block"
+
+
 def exact_return(launch, settle, record, capture):
     """Use the in-game chat path without reading or writing the desktop clipboard."""
 
@@ -908,7 +944,7 @@ def exact_return(launch, settle, record, capture):
             assert Decimal(text.split()[7]) == Decimal(y)
         return text
 
-    def arrived(label, y, z, yaw=90.0, pitch=-30.0):
+    def arrived(label, y, z, yaw=90.0, pitch=-30.0, *, x=0.5):
         call("wait", 31)
         state = settle(call)
         p = state["player"]
@@ -922,7 +958,7 @@ def exact_return(launch, settle, record, capture):
         )
         assert state["dimension"] == "minecraft:overworld"
         assert Decimal(p["global_y"]) == Decimal(y), label
-        assert p["position"][0] == 0.5 and p["position"][2] == z
+        assert p["position"][0] == x and p["position"][2] == z
         assert abs((state["yaw"] - yaw + 180) % 360 - 180) < 0.02
         assert abs(state["pitch"] - pitch) < 0.02
 
@@ -958,6 +994,16 @@ def exact_return(launch, settle, record, capture):
         stage(None, "from-nether")
         key("enter")
         arrived("clipboard-return", y, 12345.50)
+        # Two-digit rounding would cross both horizontal block faces.
+        edge_visit = f"/execute in minecraft:overworld run tp @s 7.999 {y} -1.001 90.00 -30.00"
+        stage(edge_visit, None)
+        key("enter")
+        arrived("horizontal-edges", y, -1.001, x=7.999)
+        assert copy_here(y) == edge_visit
+        command("tp @s 0.5 100 0.5", 25)
+        stage(None, None)
+        key("enter")
+        arrived("horizontal-edges-copied", y, -1.001, x=7.999)
         command("tp @s 0.5 100 0.5", 25)
         # A malformed tail must not allow a valid prefix to run.
         before = stage(first + " 4", None)
@@ -2072,6 +2118,7 @@ CHECKS = {
     "weather-belts": weather_belts,
     "pearls": pearls,
     "exact-return": exact_return,
+    "precise-descent": precise_descent,
     "vertical-view": vertical_view,
     "far-flight": far_flight,
     "far-terrain": far_terrain,

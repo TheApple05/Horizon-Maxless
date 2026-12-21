@@ -72,13 +72,6 @@ fn saved_pearl(mut tag: Tag, dim: Dim, origin: Option<Tag>) -> Tag {
     tag
 }
 
-// A fraction just below a face can round onto that face after translation.
-// Keep the signed block exact even when the new local fraction loses a bit.
-fn translated_y(local: f64, delta: i32) -> f64 {
-    let offset = f64::from(delta);
-    (local + offset).min((local.floor() + offset + 1.0).next_down())
-}
-
 /// Find the one active window containing the pearl. Keep the original tag
 /// on a miss and never convert a global altitude to floating point.
 fn project_pearl<'a>(
@@ -102,7 +95,7 @@ fn project_pearl<'a>(
         {
             return None;
         }
-        let y = translated_y(local, i32::try_from(&source - origin).ok()?);
+        let y = maxless::translated_y(local, i32::try_from(&source - origin).ok()?);
         horizon_client::maxless::covers(y).then_some((dim, origin, y))
     })?;
     *y = placed.to_bits();

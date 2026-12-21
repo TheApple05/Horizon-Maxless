@@ -307,7 +307,7 @@ impl Trip {
             self.placed = !credits;
             return Ok(());
         }
-        self.target.y += f64::from(delta);
+        self.target.y = horizon_client::maxless::translated_y(self.target.y, delta);
         // The candidate column and suggestion belong to the retired level,
         // even on promotion to a different slot with the same origin.
         self.finder = None;
@@ -330,7 +330,7 @@ impl Trip {
             exit[1] = shift(exit[1])?;
         }
         if let Some(spectators::With::Landed(at, _)) = &mut self.with {
-            at.y += f64::from(delta);
+            at.y = horizon_client::maxless::translated_y(at.y, delta);
         }
         Ok(())
     }
@@ -1829,7 +1829,7 @@ impl Game<'_> {
         let (target, offset) = self
             .maxless_projection(&point.origin, point.position[1])
             .ok_or("Maxless world spawn has no active window")?;
-        point.position[1] += f64::from(offset);
+        point.position[1] = horizon_client::maxless::translated_y(point.position[1], offset);
         let back = self.dim;
         if source != target && !guest.credits_pending {
             self.enter_level(source)?;

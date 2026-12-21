@@ -392,6 +392,35 @@ fn copied_altitude_does_not_round_across_the_block_edge() {
 }
 
 #[test]
+fn maxless_rebase_preserves_the_foot_block_at_adjacent_floats() {
+    let mut w = Window::new(Settings::default()).unwrap();
+    for sign in [-1, 0, 1] {
+        w.origin = BigInt::from(sign) << 32768usize;
+        for face in [-128.0_f64, -1.0, 0.0, 1.0, 32.0, 224.0, 320.0] {
+            for feet in [face.next_down(), face, face.next_up()] {
+                let expected = &w.origin + feet.floor() as i32;
+                let (next, local) = w.recenter(feet).unwrap_or_else(|| (w.origin.clone(), feet));
+                let delta = i32::try_from(&w.origin - &next).unwrap();
+                let shifted = translated_y(feet, delta);
+                let restored = Window::from_tag(&w.with_origin(&next).to_tag()).unwrap();
+                for actual in [local, shifted] {
+                    assert_eq!(&restored.origin + actual.floor() as i32, expected);
+                    assert_eq!(translated_y(actual, -delta).floor(), feet.floor());
+                }
+                let (base, resolved) = w.destination(None, feet, true, None).unwrap();
+                assert_eq!(base + resolved.floor() as i32, expected);
+            }
+        }
+    }
+    assert_eq!(
+        translated_y(32.0_f64.next_down(), 128),
+        160.0_f64.next_down()
+    );
+    assert_eq!(translated_y(32.0, 128), 160.0);
+    assert!(translated_y(f64::NAN, 128).is_nan());
+}
+
+#[test]
 fn natural_motion_keeps_position_across_both_edges_and_reversals() {
     let mut w = Window::new(Settings::default()).unwrap();
     assert!(w.recenter(32.0).is_none());

@@ -628,6 +628,25 @@ fn pending_vehicle_and_nested_riders_rejoin_at_their_absolute_heights() {
 }
 
 #[test]
+fn maxless_saved_riders_on_adjacent_sides_of_a_face_keep_separate_blocks() {
+    let mut vehicle = Tag::compound([
+        ("Pos", vector(32.0_f64.next_down())),
+        ("Motion", vector(-0.125)),
+        (
+            "Passengers",
+            Tag::List(vec![Tag::compound([("Pos", vector(32.0))])]),
+        ),
+    ]);
+    slabs::shift_entity(&mut vehicle, 128).unwrap();
+    assert_eq!(vehicle.get("Pos"), Some(&vector(160.0_f64.next_down())));
+    assert_eq!(vehicle.get("Motion"), Some(&vector(-0.125)));
+    let Some(Tag::List(riders)) = vehicle.get("Passengers") else {
+        panic!()
+    };
+    assert_eq!(riders[0].get("Pos"), Some(&vector(160.0)));
+}
+
+#[test]
 fn spawners_shift_explicit_world_positions_without_adding_one_to_default_templates() {
     let dir = create();
     let spawn = |pos: Option<f64>| {

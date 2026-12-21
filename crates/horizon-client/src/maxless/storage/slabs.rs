@@ -5,6 +5,7 @@ use super::{BOTTOM, COUNT, Coord, Fragment, HEIGHT, Overrides, Parts};
 use crate::{
     Result,
     chunk::{Section, block_strategy},
+    maxless::translated_y,
     save,
 };
 use horizon_core::nbt::{Compound, NamedTag, Tag};
@@ -238,7 +239,7 @@ fn shift_spawn_spot(data: Option<&mut Tag>, delta: i32) {
         .and_then(|entity| entity.get_mut("Pos"))
         && let Some([x, y, z]) = crate::mobs::spawner::read_pos(Some(pos))
     {
-        *pos = save::doubles(&[x, y + f64::from(delta), z]);
+        *pos = save::doubles(&[x, translated_y(y, delta), z]);
     }
 }
 
@@ -257,7 +258,7 @@ fn shift_vibration(event: Option<&mut Tag>, delta: i32) {
     if let Some(Tag::List(pos)) = event.and_then(|event| event.get_mut("pos"))
         && let [_, Tag::Double(y), _] = &mut pos[..]
     {
-        *y = (f64::from_bits(*y) + f64::from(delta)).to_bits();
+        *y = translated_y(f64::from_bits(*y), delta).to_bits();
     }
 }
 
@@ -377,12 +378,12 @@ pub fn shift_entity(entity: &mut Tag, delta: i32) -> Result<()> {
         if let Some(y) = y
             && let Some(Tag::List(pos)) = fields.get_mut(&"Pos".into())
         {
-            pos[1] = Tag::Double((y + f64::from(delta)).to_bits());
+            pos[1] = Tag::Double(translated_y(y, delta).to_bits());
         }
         if let Some(Tag::List(impact)) = fields.get_mut(&"current_explosion_impact_pos".into())
             && let [_, Tag::Double(y), _] = &mut impact[..]
         {
-            *y = (f64::from_bits(*y) + f64::from(delta)).to_bits();
+            *y = translated_y(f64::from_bits(*y), delta).to_bits();
         }
         shift_anchors(fields, delta)?;
         if let Some(Tag::List(children)) = fields.get_mut(&"Passengers".into()) {

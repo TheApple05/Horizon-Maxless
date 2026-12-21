@@ -61,7 +61,7 @@ impl Game<'_> {
         let projection = self.maxless_spawn_projection(conn, false);
         let mut spawn = host.hub.guests[i].spawn.unwrap_or(world);
         if let Some((_, delta)) = projection {
-            spawn[1] += f64::from(delta);
+            spawn[1] = horizon_client::maxless::translated_y(spawn[1], delta);
         }
         let (uuid, entity_id) = (host.hub.guests[i].uuid, host.hub.guests[i].entity_id);
         let original = self.capture_original_player(conn);

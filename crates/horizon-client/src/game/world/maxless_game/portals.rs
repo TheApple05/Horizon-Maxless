@@ -204,7 +204,7 @@ impl Game<'_> {
                 .maxless_projection(&point.origin, point.position[1])
                 .ok_or("Maxless return outside its reserved frame")?;
             let [x, y, z] = point.position;
-            let at = Vec3::new(x, y + f64::from(delta), z);
+            let at = Vec3::new(x, horizon_client::maxless::translated_y(y, delta), z);
             self.enter_level(route.source)?;
             let Arrival::Portal {
                 mut plan,

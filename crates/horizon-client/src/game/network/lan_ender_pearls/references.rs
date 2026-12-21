@@ -149,7 +149,7 @@ impl Bindings {
             if delta % maxless::SLAB_HEIGHT != 0 {
                 return None;
             }
-            let placed = super::translated_y(local, delta);
+            let placed = maxless::translated_y(local, delta);
             let (dim, at) = (interval.dim, interval.at);
             let valid = interval
                 .verified

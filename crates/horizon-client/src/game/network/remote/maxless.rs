@@ -518,7 +518,7 @@ fn continued_step(
     dy: i32,
     mut recent: impl Iterator<Item = Vec3>,
 ) -> Option<(Vec3, Vec3)> {
-    let shifted = |v: Vec3| Vec3::new(v.x, v.y - f64::from(dy), v.z);
+    let shifted = |v: Vec3| Vec3::new(v.x, horizon_client::maxless::translated_y(v.y, -dy), v.z);
     let (a, b) = (shifted(previous), shifted(current));
     let distance = |p: Vec3, q: Vec3| Vec3::new(p.x - q.x, p.y - q.y, p.z - q.z).length_squared();
     // Reject corrections, large jumps and non-finite samples. Four blocks
@@ -612,6 +612,16 @@ mod tests {
         pending.started(2, 2, current);
         assert!(!pending.reject(&2_i32.to_be_bytes(), &mut current));
         assert_eq!(current, Some((40, 5)));
+    }
+
+    #[test]
+    fn maxless_replay_keeps_a_descent_below_the_crossed_face() {
+        let previous = Vec3::new(0.5, 32.0, 0.5);
+        let current = Vec3::new(0.5, 32.0_f64.next_down(), 0.5);
+        let target = Vec3::new(0.5, 160.0_f64.next_down(), 0.5);
+        let (a, b) = continued_step(previous, current, target, -128, std::iter::empty()).unwrap();
+        assert_eq!(a.y, 160.0);
+        assert_eq!(b, target);
     }
 
     #[test]

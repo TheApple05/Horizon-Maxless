@@ -51,6 +51,25 @@ pub fn covers(y: f64) -> bool {
     (f64::from(SHAPE.min_y)..f64::from(SHAPE.max_y())).contains(&y)
 }
 
+/// Translate a local position without moving its owning block across a face.
+/// The integer sum is exact in a window. The fractional sum can round up
+/// when the destination has coarser spacing, e.g. next_down(32) + 128.
+pub fn translated_y(local: f64, delta: i32) -> f64 {
+    let offset = f64::from(delta);
+    let moved = local + offset;
+    if moved.floor() > local.floor() + offset {
+        moved.next_down()
+    } else {
+        moved
+    }
+}
+
+/// A tiny negative coordinate can give a fraction rounded to exactly 1.
+fn within_block(block: i32, fraction: f64) -> f64 {
+    let bottom = f64::from(block);
+    (bottom + fraction).min((bottom + 1.0).next_down())
+}
+
 /// Ordinary NBT decimal decoder budget. Signed addresses can carry past it.
 pub const MAX_WIRE_DIGITS: usize = 8192;
 pub(crate) const INPUT_DIGITS: usize = MAX_WIRE_DIGITS / 2;
@@ -388,7 +407,7 @@ impl Window {
             y += &self.origin;
         }
         let (origin, local) = self.locate(&y)?;
-        Ok((origin, f64::from(local) + fraction))
+        Ok((origin, within_block(local, fraction)))
     }
 
     /// Restrict writes only when a physical bound intersects this window.
@@ -501,7 +520,7 @@ impl Window {
         let block = local.floor();
         let y = &self.origin + block.to_i64()?;
         let (origin, offset) = self.locate(&y).ok()?;
-        Some((origin, offset as f64 + (local - block)))
+        Some((origin, within_block(offset, local - block)))
     }
 }
 
