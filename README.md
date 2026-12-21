@@ -1,3 +1,13 @@
+# Horizon Maxless
+
+This experimental fork of [Horizon](https://github.com/horizon-rust/horizon) adds a **Maxless** Overworld. Choose **World → World Type → Maxless** in a new world and leave **Floor** and **Ceiling** on **Unlimited**. Explore the archipelagos above spawn or mine down through the cave layers. Ordinary worlds, the Nether and the End keep their own generation.
+
+Use the [Maxless guide](docs/maxless.md) for [build and test commands](docs/maxless.md#reproducing-the-checks), [a tour with seed 671233](docs/maxless.md#a-tour-of-the-terrain), [hosting](docs/maxless.md#hosting) and [technical limits](docs/maxless.md#bounds-on-work). Build from this repository with your own prepared Java Edition 26.3 resources. Every participant needs a matching Maxless build. Close the game before [backing up the entire save](docs/maxless.md#storage-and-recovery).
+
+The download button and performance figures below apply to upstream Horizon. The standard launcher does not include Maxless.
+
+---
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/media/readme/title-dark.png">
