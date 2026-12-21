@@ -4,19 +4,19 @@ Maxless is an opt-in Overworld type for this fork. A high or deep position is an
 
 ## Playing
 
-Choose **Singleplayer → Create New World → World → World Type → Maxless**. Leave **Floor** and **Ceiling** on **Unlimited** to travel both ways. Click a setting for a preset, or choose **Edit…** to type exact whole heights. A blank bound leaves that direction open. The floor must be at or below 0, and the ceiling at or above 128. The bounds themselves are bedrock. **Sky spacing** accepts 128 through 4096 blocks, including values between the presets. Smaller values bring island belts closer together. **Structures** controls the ruins and strongholds. The Nether and End keep their native generation.
+Open **Singleplayer**, then **Create New World** if needed. In **Game**, give the world a new name, choose Survival or Creative and decide whether to allow commands. In **World**, enter a seed or leave it blank and cycle **World Type** to **Maxless**. Leave **Floor** and **Ceiling** on **Unlimited** to travel both ways. Click a setting for a preset, or choose **Edit…** to type exact whole heights. A blank bound leaves that direction open. The floor must be at or below 0, and the ceiling at or above 128. The bounds themselves are bedrock. **Sky spacing** accepts 128 through 4096 blocks, including values between the presets. Smaller values bring island belts closer together. **Generate Structures** controls the ruins and strongholds. The Nether and End keep their native generation.
 
 The world list labels a Maxless save beside its game mode. Re-creating one retains its generation choices. The seed determines the starting meadow, coastline, underground galleries and the shape of each archipelago. Explore coves, arches, overhangs, hanging gardens of glow berries and limestone chambers. Generator version 4 includes exposed lava springs with supported banks and underground End portal rooms. Start a fresh world. Ordinary saves keep their own generator.
 
-A direct launch with prepared 26.3 resources can also create a world.
+To create a world from PowerShell, open the directory containing `horizon-client.exe`. Replace the example paths with your prepared 26.3 resources and a dedicated player folder.
 
 ```powershell
-.\horizon-client.exe --resources <resources> --game-dir <folder> --world Maxless --maxless --creative
+& '.\horizon-client.exe' --resources 'D:\Game\resources\26.3' --game-dir 'D:\Game\Player' --world Maxless --maxless --creative
 ```
 
 Optional creation flags are `--maxless-spacing 256`, `--maxless-floor -1024` and `--maxless-ceiling 4096`. Omit both boundaries for unrestricted travel. Spacing accepts 128 to 4096. Bedrock caps must leave the starting region from 0 through 128 available. Change the world name to try a different recipe. Reopen an existing Maxless world by name without supplying the flags again.
 
-Press **F3** to see your global altitude. Long decimal coordinates show the leading and trailing digits and a count of the hidden digits in brackets. For very large coordinates near a power of two, F3 instead shows that power and your signed offset. For example, `-2^207+4.12500` is 4.125 blocks above the negative power. For an arbitrary wider address the sign and magnitude in bits come first. The number after `@` counts upward from the start of a 65,536-unit interval. The chunk line uses section units. Click a green, shortened height in a block or teleport message to copy it. **F3+C** copies a return command. Its three coordinates use up to twelve decimal places in the Maxless Overworld. If rounding would put your feet in the next block, the copied position stays just below that face. An integer shift of the simulation also keeps the same foot block, even when the new local position has coarser floating-point spacing. Sub-block motion still has finite precision. Keep it together with the world name.
+Press **F3** to see your global altitude. Long decimal coordinates show the leading and trailing digits and a count of the hidden digits in brackets. For very large coordinates near a power of two, F3 instead shows that power and your signed offset. For example, `-2^207+4.12500` is 4.125 blocks above the negative power. For an arbitrary wider address the sign and magnitude in bits come first. The number after `@` counts upward from the start of a 65,536-unit interval. The chunk line uses section units. Click a green, shortened height in a block or teleport message to copy it. **F3+C** copies a return command. Its three coordinates use up to twelve decimal places in the Maxless Overworld. If rounding would put your feet in the next block, the copied position stays just below that face. An integer shift of the simulation also keeps the same foot block, even when the new local position has coarser floating-point spacing. Sub-block motion still has finite precision. Keep the copied command together with the world name.
 
 Open an empty chat box with **T**, then paste the complete command with **Ctrl+V**. If it exceeds the normal text box, Maxless shows the destination, orientation and a shortened height. **Enter** submits it once and **Esc** cancels. The special preview accepts only a literal self-teleport. Unrecognized long pastes cannot execute a clipped prefix. Visit the Maxless Overworld first in that session to enable the preview. Copied Overworld commands can bring you back from the Nether or End. At extreme heights a short address beginning with `#` refers to a location recorded in this save. Keep every character including the colon and digits after it.
 
@@ -53,7 +53,7 @@ Use `/gamemode creative` above the meadow to resume building. Ordinary controls 
 
 The world ID, generator recipe, signed frame origin and seed travel in the Maxless series of `level.dat`. The block, entity and point-of-interest records are in `maxless/terrain.sqlite3`. Opening the database checks the ID, recipe, seed and data version. This catches a database accidentally copied from another world with the same seed.
 
-**Back up the entire save folder with Horizon fully closed.** Include the database, any SQLite journals, all player files, level data and dimensions. Restore to a new name to test the copy. Never discard journals or replace a missing database with an empty file. A fresh database starts at version 7. A verified version 6 database with a matching generator upgrades on its first writer open. This checks the original prefix directory, adds a lookup index and supplies return hashes for the two possible exterior intervals without rewriting terrain pages. Page padding and sky probes could reach outside the old player range. If an earlier experimental upgrade omitted these two hashes, opening a writer reconstructs missing hashes only for those exact keys after checking the ID and CRC. The first new short power prefix promotes the database to version 8 in the same transaction. A reopened older prefix keeps its ID and raw bytes. Older readers refuse versions above their supported range. Keep a closed backup from before the upgrade. Other historical development formats and incompatible terrain recipes are rejected.
+**Back up the entire save folder with Horizon fully closed.** Include the database, any SQLite journals, all player files, level data and dimensions. To test a backup, restore the complete folder to a new name such as `Maxless-restore-check` inside `saves`. In Singleplayer, search for that folder name and check the smaller line under the world title. Copies can have identical display names. Never discard journals or replace a missing database with an empty file. A fresh database starts at version 7. A verified version 6 database with a matching generator upgrades on its first writer open. This checks the original prefix directory, adds a lookup index and supplies return hashes for the two possible exterior intervals without rewriting terrain pages. Page padding and sky probes could reach outside the old player range. If an earlier experimental upgrade omitted these two hashes, opening a writer reconstructs missing hashes only for those exact keys after checking the ID and CRC. The first new short power prefix promotes the database to version 8 in the same transaction. A reopened older prefix keeps its ID and raw bytes. Older readers refuse versions above their supported range. Keep a closed backup from before the upgrade. Other historical development formats and incompatible terrain recipes are rejected.
 
 Player recovery checks the main record and its frame markers before using its position. If the main file is broken but `.dat_old` is valid, that copy can supply the player. Before overwriting the damaged main file, Horizon preserves the bad data under a fresh name. If neither existing record is usable, restore from backup. Files missing because this is a genuinely new player are handled separately. Live server imports also validate frame markers before touching the guest. A transfer from another active origin can omit the position and preserve the destination server’s current position.
 
@@ -61,19 +61,35 @@ Ordinary Anvil and Horizon native converters, directly opening the world with a 
 
 ## Hosting
 
-All players should use the same Maxless build. The server negotiates version 8 of `horizon:maxless_origin` with each client. The marker distinguishes a join, continuous travel, a jump and a change of frame while riding. It only travels from the server to the client. If a ceiling is configured and the optional `horizon:maxless_ceiling` version 1 is available, the client receives a positive big-endian height on joining the Overworld. The message is at most 1,701 bytes. Clients use it for the sky, clouds and fog. Unlimited worlds omit this message. If both sides also support version 5 of `horizon:maxless_death`, the player's own distant Overworld death marker travels privately on login and respawn. The recovery compass can point to that block again when the player returns to its area. It has no reachable Overworld target while that block lies outside the current window. When the optional `horizon:maxless_reject_use` channel is available, a four-byte prediction number identifies a refused item action during travel. This lets a held shield retry after arrival without canceling a newer click. The server also corrects inventory predictions. Singleplayer runs its own integrated server. Opening a Maxless world to LAN uses the same vertical address protocol. On a dedicated server the world spawn's protected square extends through every Overworld window, including those occupied by other players. Use a new world name for your first dedicated server. For the engine's direct dedicated mode, set these values in `server.properties` before creating the world.
+All players should use the same Maxless build. To share a local world, open **Esc → World Options**, turn **LAN** on, review guest permissions and choose **Apply Changes**.
+
+The server negotiates version 8 of `horizon:maxless_origin` with each client. The marker distinguishes a join, continuous travel, a jump and a change of frame while riding. It only travels from the server to the client. If a ceiling is configured and the optional `horizon:maxless_ceiling` version 1 is available, the client receives a positive big-endian height on joining the Overworld. The message is at most 1,701 bytes. Clients use it for the sky, clouds and fog. Unlimited worlds omit this message. If both sides also support version 5 of `horizon:maxless_death`, the player's own distant Overworld death marker travels privately on login and respawn. The recovery compass can point to that block again when the player returns to its area. It has no reachable Overworld target while that block lies outside the current window. When the optional `horizon:maxless_reject_use` channel is available, a four-byte prediction number identifies a refused item action during travel. This lets a held shield retry after arrival without canceling a newer click. The server also corrects inventory predictions. Singleplayer and LAN use the same vertical address protocol.
+
+### Dedicated server
+
+The client executable also runs as a dedicated server. Use a separate game directory and a new world name. The world spawn's protected square extends through every Overworld window, including those occupied by other players. In PowerShell, substitute your paths and initialize the settings once. This creates `server.properties` and `eula.txt` in the directory passed to `--game-dir` and exits before creating a world.
+
+```powershell
+& '.\horizon-client.exe' --resources 'D:\Game\resources\26.3' --game-dir 'D:\Game\TestServer' --dedicated --initSettings
+```
+
+Edit the existing entries in `server.properties` before the first start. This example restricts the listener to the same PC. Online authentication is enabled by default.
 
 ```properties
+server-ip=127.0.0.1
+level-name=Maxless
 level-type=maxless:terrain
 generator-settings={"spacing":512}
 generate-structures=true
 ```
 
-The client executable also runs as a dedicated server. Give the server a separate game directory with compatible resources. Replace the example paths before launching it. For a private same-machine test set `server-ip=127.0.0.1` in the file. The owner must read and accept the [Minecraft EULA](https://www.minecraft.net/en-us/eula) before operating a server.
+Only after reading and accepting the [Minecraft EULA](https://www.minecraft.net/en-us/eula), set `eula=true` in `eula.txt`. Start the server from the executable directory with the same paths.
 
 ```powershell
 & '.\horizon-client.exe' --resources 'D:\Game\resources\26.3' --game-dir 'D:\Game\TestServer' --dedicated --nogui
 ```
+
+Connect with a signed-in client of the same build using `127.0.0.1` and the port listed in `server.properties`.
 
 When using the separate Horizon supervisor, put the equivalent values in the existing `[world]` section of `server.toml`. That supervisor regenerates `server.properties` when it starts.
 
