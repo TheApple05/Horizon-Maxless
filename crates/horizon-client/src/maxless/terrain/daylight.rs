@@ -146,11 +146,17 @@ impl Daylight {
             };
         }
         let mut planes = Vec::new();
-        while plane < MAX {
+        while plane < MAX && plane < terrain.ceiling {
             planes.push(plane);
             plane += spacing;
         }
-        if plane == MAX {
+        if plane >= terrain.ceiling {
+            // A fixed bedrock lid cannot be opened. Do not light the air
+            // outside it: a resident column's distant summary uses the
+            // brightest adjacent cell for both faces of a one-block slab.
+            // No source above the window also means no external scan.
+            plane = MAX;
+        } else if plane == MAX {
             planes.push(plane);
         }
         let mut above = Vec::new();
@@ -411,6 +417,31 @@ mod tests {
             Materials::for_test(),
             BiomeIds::for_test(),
         )
+    }
+
+    #[test]
+    fn a_fixed_roof_stops_external_and_in_window_sources_but_keeps_the_lower_sky() {
+        // The first two skies sit at 361 and 623. The bedrock plane
+        // lies outside, exactly on, then inside the top row of the frame.
+        for origin in [144, 176, 256] {
+            let t = Terrain::with_materials(
+                1337,
+                &origin.into(),
+                &crate::maxless::Settings {
+                    ceiling: Some(623.into()),
+                    floor: None,
+                    spacing: 262,
+                    structures: true,
+                },
+                Materials::for_test(),
+                BiomeIds::for_test(),
+            );
+            let c = t.column(0, 0);
+            let frame = c.sky_frame.as_ref().unwrap();
+            assert_eq!(frame.above(0, 0), None);
+            assert!(!frame.admits_rain(0, 0));
+            assert_eq!(frame.planes.as_ref(), &[361 - origin]);
+        }
     }
 
     #[test]
