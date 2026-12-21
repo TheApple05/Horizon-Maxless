@@ -679,13 +679,28 @@ def far_terrain(launch, settle, record, capture):
 def far_flight(launch, settle, record, capture):
     """Walk a real camera across the seam and retire the temporary far view."""
 
+    crossed = None
+
     def settled(label):
+        nonlocal crossed
+        samples = []
         deadline = time.monotonic() + 95
         while time.monotonic() < deadline:
-            call("wait", 10)
+            call("wait", 2 if crossed is not None else 10)
             state = call("status")
             lod = state["lod"]
             outer = lod.get("vertical")
+            if crossed is not None:
+                samples.append({
+                    "seconds": round(time.monotonic() - crossed, 4),
+                    "y": state["player"].get("global_y"),
+                    "resident": lod.get("resident_quads", 0),
+                    "carried": lod.get("carried_quads", 0),
+                    "sampled": lod.get("sampled_target_tiles", 0),
+                    "total": lod.get("target_tiles", 0),
+                    "outside": (outer or {}).get("ready", 0),
+                    "outside_total": (outer or {}).get("target", 0),
+                })
             if (
                 outer
                 and outer["ready"] == outer["target"]
@@ -697,11 +712,14 @@ def far_flight(launch, settle, record, capture):
             ):
                 call("wait", 18)
                 state = call("status")
-                record(label, stats=state["lod"], origin=state["player"]["origin_y"])
+                record(label, stats=state["lod"], origin=state["player"]["origin_y"],
+                       y=state["player"].get("global_y"), samples=samples)
+                crossed = None
                 return state
         raise RuntimeError(f"Scene took too long to settle at {label}")
 
     def cross(label, button, dy):
+        nonlocal crossed
         before = settled(label + "-ready")
         prior = int(before["player"]["origin_y"])
         capture(call, label + "-before")
@@ -711,6 +729,7 @@ def far_flight(launch, settle, record, capture):
                 call("wait", 2)
                 after = call("status")
                 if prior != int(after["player"]["origin_y"]):
+                    crossed = time.monotonic()
                     break
             else:
                 raise AssertionError("Did not cross a window")
@@ -744,6 +763,8 @@ def far_flight(launch, settle, record, capture):
         call("wait", 24)
         assert settle(call)["player"]["origin_y"] == "128"
         cross("descent", "shift", -128)
+        settled("returned")
+        capture(call, "descent-after")
         call("command", "tp @s 0.5 4217.5 0.5 -24 23")
         call("wait", 15)
         jumped = call("status")
