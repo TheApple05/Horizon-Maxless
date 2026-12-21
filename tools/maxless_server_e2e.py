@@ -18,11 +18,12 @@ import json
 import os
 import shutil
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import uuid
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from decimal import Decimal
 from pathlib import Path
 
@@ -457,7 +458,20 @@ def visit(report, run):
     database = world / "maxless" / "terrain.sqlite3"
     check((world / "level.dat").is_file() and database.is_file(), "Incomplete Maxless save")
     check(database.stat().st_size > 0, "Empty Maxless database")
-    report.record("closed-save", run=run, database_bytes=database.stat().st_size)
+    # The temporary server directory is discarded. Check both closed
+    # databases here while the independent SQLite reader can still see them.
+    with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
+        db.execute("PRAGMA trusted_schema=OFF")
+        check(db.execute("PRAGMA integrity_check").fetchall() == [("ok",)], "Database damage")
+        pages = db.execute("SELECT COUNT(*) FROM slabs WHERE kind = 'region'").fetchone()[0]
+        check(pages > 0, "No terrain persisted after editing the marker")
+    report.record(
+        "closed-save",
+        run=run,
+        database_bytes=database.stat().st_size,
+        integrity="ok",
+        region_pages=pages,
+    )
 
 
 def run(args):
@@ -500,6 +514,7 @@ def run(args):
         ValueError,
         KeyError,
         subprocess.SubprocessError,
+        sqlite3.Error,
         KeyboardInterrupt,
     ) as err:
         report.data["stages"][phase] = "failed"
