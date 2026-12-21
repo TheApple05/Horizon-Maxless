@@ -183,26 +183,21 @@ struct MeshKey {
     sub_z: i32,
 }
 
-// In a Maxless sky, climbing crosses a new cloud deck every 256
-// blocks. Keep the union of the ordinary faces in their original order.
-// Bits 8..25 of the cloud vertex layer name the views that hide a face.
-// The low byte stays 4 for the entity shader. Exterior views use the
-// snapped cell (0, 0), even for the inward faces. Interior views select
-// one of the 4 x 4 subcells. The texture's empty neighbors still decide
-// whether a wall exists at all.
+// A Maxless climb crosses a new deck every 256 blocks. Each face has
+// two exterior views, from the snapped origin, and 4 x 4 interior views,
+// from the camera's subcell. The texture determines which walls exist.
 const SUBCELLS: usize = SNAP_CELLS as usize;
 const INSIDE: usize = SUBCELLS * SUBCELLS;
 const BELOW: usize = INSIDE;
 const ABOVE: usize = INSIDE + 1;
 const ALL_VIEWS: u32 = (1 << (INSIDE + 2)) - 1;
-const _: () = assert!(INSIDE + 2 <= 24);
 
 // Beyond [-2, SUBCELLS+1] both the facing and the 3 x 3 inward tests
 // are constant, so one small table covers every radius and texture.
 const SPAN: usize = SUBCELLS + 4;
-type DeckLayers = [[[u32; 7]; SPAN]; SPAN];
+type DeckViews = [[[u32; 7]; SPAN]; SPAN];
 
-static DECK_LAYERS: std::sync::LazyLock<DeckLayers> = std::sync::LazyLock::new(|| {
+static DECK_VIEWS: std::sync::LazyLock<DeckViews> = std::sync::LazyLock::new(|| {
     std::array::from_fn(|z| {
         std::array::from_fn(|x| {
             let mut visible = [0u32; 7];
@@ -224,13 +219,7 @@ static DECK_LAYERS: std::sync::LazyLock<DeckLayers> = std::sync::LazyLock::new(|
                     }
                 }
             }
-            visible.map(|mask| {
-                if mask == 0 {
-                    0
-                } else {
-                    4 | ((ALL_VIEWS ^ mask) << 8)
-                }
-            })
+            visible
         })
     })
 });
@@ -259,6 +248,8 @@ impl MeshKey {
 pub(crate) struct Uniform {
     offset: [f32; 4],
     colors: [[f32; 4]; 4],
+    // The same atlas texel on every corner of every cloud face.
+    uv: [f32; 4],
 }
 
 impl Uniform {
@@ -346,6 +337,7 @@ impl Input<'_> {
                     0.0,
                 ],
                 colors,
+                uv: [self.uv[0], self.uv[1], 0.0, 0.0],
             },
         )
     }
@@ -369,6 +361,65 @@ struct CloudMask {
 }
 
 impl CloudMask {
+    /// Visit filled cells in Manhattan-ring order, whatever the emitted element type.
+    fn emit<T: Send>(
+        &self,
+        key: &MeshKey,
+        cells: &[(i16, i16)],
+        wrap_x: &mut Vec<usize>,
+        wrap_z: &mut Vec<usize>,
+        out: &mut Vec<T>,
+        emit: impl Fn(&mut Vec<T>, i16, i16, u8) + Sync,
+    ) {
+        let share = cells.len() >= SHARED_CELLS;
+        let (w, h) = (self.w, self.h);
+        if w.is_power_of_two() && h.is_power_of_two() {
+            let base_x = key.cell_x.rem_euclid(i64::from(w)) as usize;
+            let base_z = key.cell_z.rem_euclid(i64::from(h)) as usize;
+            let w_mask = (w - 1) as usize;
+            let h_mask = (h - 1) as usize;
+            let shift = w.trailing_zeros();
+            crate::par::extend_frame(cells, share, out, |part, out| {
+                for &(dx, dz) in part {
+                    let tx = base_x.wrapping_add(dx as isize as usize) & w_mask;
+                    let tz = base_z.wrapping_add(dz as isize as usize) & h_mask;
+                    let bits = self.bits[(tz << shift) | tx];
+                    if bits != 0 {
+                        emit(out, dx, dz, bits);
+                    }
+                }
+            });
+        } else {
+            let r = key.radius.max(0);
+            let span = (2 * r + 1) as usize;
+            for (wrap, origin, period, stride) in [
+                (&mut *wrap_x, key.cell_x, w, 1),
+                (&mut *wrap_z, key.cell_z, h, w as usize),
+            ] {
+                let mut value = (origin - i64::from(r)).rem_euclid(i64::from(period)) as usize;
+                wrap.clear();
+                wrap.reserve(span);
+                for _ in 0..span {
+                    wrap.push(value * stride);
+                    value += 1;
+                    if value == period as usize {
+                        value = 0;
+                    }
+                }
+            }
+            crate::par::extend_frame(cells, share, out, |part, out| {
+                for &(dx, dz) in part {
+                    let at =
+                        wrap_z[(i32::from(dz) + r) as usize] + wrap_x[(i32::from(dx) + r) as usize];
+                    let bits = self.bits[at];
+                    if bits != 0 {
+                        emit(out, dx, dz, bits);
+                    }
+                }
+            });
+        }
+    }
+
     fn matches(&self, texture: &(u32, u32, Vec<bool>)) -> bool {
         self.w == texture.0
             && self.h == texture.1
@@ -448,6 +499,93 @@ pub(crate) struct CloudTile {
     pub index_count: u32,
 }
 
+/// One native repeated-deck quad. Four corner bits for each of X, Y and Z
+/// describe its winding, followed by two shade bits and the 18 hidden views.
+/// The shader expands one instance with the ordinary six quad indices.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+pub(crate) struct DeckFace {
+    cell: [i16; 2],
+    shape: u32,
+}
+
+const _: () = assert!(INSIDE + 2 + 14 <= u32::BITS as usize);
+const _: () = assert!(std::mem::size_of::<DeckFace>() == 8);
+
+impl DeckFace {
+    const BUFFER: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
+        array_stride: std::mem::size_of::<Self>() as u64,
+        step_mode: wgpu::VertexStepMode::Instance,
+        attributes: &wgpu::vertex_attr_array![0 => Sint16x2, 1 => Uint32],
+    };
+
+    fn bounds(self) -> [f32; 4] {
+        let axis = |cell: i16, corners: u32| {
+            let lo = f32::from(cell) * 12.0;
+            let hi = lo + 12.0;
+            [
+                if corners == 15 { hi } else { lo },
+                if corners == 0 { lo } else { hi },
+            ]
+        };
+        let [min_x, max_x] = axis(self.cell[0], self.shape & 15);
+        let [min_z, max_z] = axis(self.cell[1], (self.shape >> 8) & 15);
+        [min_x, max_x, min_z, max_z]
+    }
+}
+
+pub(crate) const DECK_BUFFERS: [Option<wgpu::VertexBufferLayout<'static>>; 1] =
+    [Some(DeckFace::BUFFER)];
+
+// Each four-bit mask tells which corners are on the high edge of one
+// axis, read from least significant bit (first vertex) to most significant.
+// Inward faces have the same shade as their exterior and reversed winding.
+const fn deck_shapes() -> [u32; 12] {
+    let exterior = [
+        (0b0011u32, 0b0000u32, 0b0110u32, 1), // DOWN
+        (0b1100, 0b1111, 0b0110, 0),          // UP
+        (0b1100, 0b0110, 0b0000, 2),          // NORTH
+        (0b0011, 0b0110, 0b1111, 2),          // SOUTH
+        (0b0000, 0b0110, 0b0011, 3),          // WEST
+        (0b1111, 0b0110, 0b1100, 3),          // EAST
+    ];
+    let mut shapes = [0; 12];
+    let mut i = 0;
+    while i < 6 {
+        let (x, y, z, shade) = exterior[i];
+        shapes[i] = x | (y << 4) | (z << 8) | (shade << 12);
+        shapes[i + 6] = (x.reverse_bits() >> 28)
+            | ((y.reverse_bits() >> 28) << 4)
+            | ((z.reverse_bits() >> 28) << 8)
+            | (shade << 12);
+        i += 1;
+    }
+    shapes
+}
+
+#[inline]
+fn emit_deck_cell(table: &DeckViews, out: &mut Vec<DeckFace>, dx: i16, dz: i16, sides: u8) {
+    const SHAPES: [u32; 12] = deck_shapes();
+    let index = |v: i16| (i32::from(v) + 2).clamp(0, SPAN as i32 - 1) as usize;
+    let visible = &table[index(dz)][index(dx)];
+    let mut push = |dir: usize, views: u32| {
+        out.push(DeckFace {
+            cell: [dx, dz],
+            shape: SHAPES[dir] | ((ALL_VIEWS ^ views) << 14),
+        });
+    };
+    for dir in [1, 0, 2, 3, 4, 5] {
+        if (sides | 3) & (1 << dir) != 0 && visible[dir] != 0 {
+            push(dir, visible[dir]);
+        }
+    }
+    if visible[6] != 0 {
+        for dir in 6..12 {
+            push(dir, visible[6]);
+        }
+    }
+}
+
 /// The cloud cells around a snapped origin, rebuilt when the key changes: once every
 /// [`SNAP_CELLS`] cells the camera crosses, and every cell while the camera is inside the
 /// layer, where the inward faces follow it. Repeated decks precompute those views in a
@@ -461,6 +599,8 @@ pub(crate) struct Mesh {
     wrap_x: Vec<usize>,
     wrap_z: Vec<usize>,
     pub vertices: Vec<crate::mesher::Vertex>,
+    // Canonical face order followed by one stable sector-order copy.
+    pub deck_faces: Vec<DeckFace>,
     pub tile_indices: Vec<u32>,
     tiles: Vec<CloudTile>,
     quad_tile: Vec<u8>,
@@ -541,7 +681,6 @@ fn emit_inward_faces(
 fn emit_fancy_cell(
     vertices: &mut Vec<crate::mesher::Vertex>,
     vert_mask: u8,
-    decks: Option<&DeckLayers>,
     side_bits: u8,
     rel: [i32; 2],
     pos: [f32; 2],
@@ -553,21 +692,16 @@ fn emit_fancy_cell(
     const Y0: f32 = 0.0;
     const Y1: f32 = 4.0;
     let [x, z] = rel;
-    let layers = if let Some(table) = decks {
-        let index = |value: i32| (value + 2).clamp(0, SPAN as i32 - 1) as usize;
-        table[index(z)][index(x)]
-    } else {
-        [
-            vert_mask & 1 != 0,
-            vert_mask & 2 != 0,
-            z > 0,
-            z < 0,
-            x > 0,
-            x < 0,
-            x.abs() <= 1 && z.abs() <= 1,
-        ]
-        .map(|yes| if yes { 4 } else { 0 })
-    };
+    let layers = [
+        vert_mask & 1 != 0,
+        vert_mask & 2 != 0,
+        z > 0,
+        z < 0,
+        x > 0,
+        x < 0,
+        x.abs() <= 1 && z.abs() <= 1,
+    ]
+    .map(|yes| if yes { 4 } else { 0 });
     if layers[1] != 0 {
         push_quad(
             vertices,
@@ -678,10 +812,26 @@ impl Mesh {
         }
     }
 
-    fn rebuild_tiles(&mut self, _radius: i32) {
+    pub fn compact(&self) -> bool {
+        self.key.as_ref().is_some_and(|key| key.repeated)
+    }
+
+    pub fn quad_count(&self) -> u32 {
+        if self.compact() {
+            (self.deck_faces.len() / 2) as u32
+        } else {
+            (self.vertices.len() / 4) as u32
+        }
+    }
+
+    fn rebuild_tiles(&mut self, repeated: bool) {
         self.tiles.clear();
         self.tile_indices.clear();
-        let quads = self.vertices.len() / 4;
+        let quads = if repeated {
+            self.deck_faces.len()
+        } else {
+            self.vertices.len() / 4
+        };
         if quads == 0 {
             self.tile_indices.shrink_to_fit();
             self.quad_tile.clear();
@@ -697,23 +847,28 @@ impl Mesh {
         self.quad_tile.clear();
         self.quad_tile.reserve(quads);
         for q in 0..quads {
-            let v = &self.vertices[q * 4..q * 4 + 4];
-            let qmin_x = v[0].pos[0]
-                .min(v[1].pos[0])
-                .min(v[2].pos[0])
-                .min(v[3].pos[0]);
-            let qmax_x = v[0].pos[0]
-                .max(v[1].pos[0])
-                .max(v[2].pos[0])
-                .max(v[3].pos[0]);
-            let qmin_z = v[0].pos[2]
-                .min(v[1].pos[2])
-                .min(v[2].pos[2])
-                .min(v[3].pos[2]);
-            let qmax_z = v[0].pos[2]
-                .max(v[1].pos[2])
-                .max(v[2].pos[2])
-                .max(v[3].pos[2]);
+            let [qmin_x, qmax_x, qmin_z, qmax_z] = if repeated {
+                self.deck_faces[q].bounds()
+            } else {
+                let v = &self.vertices[q * 4..q * 4 + 4];
+                let qmin_x = v[0].pos[0]
+                    .min(v[1].pos[0])
+                    .min(v[2].pos[0])
+                    .min(v[3].pos[0]);
+                let qmax_x = v[0].pos[0]
+                    .max(v[1].pos[0])
+                    .max(v[2].pos[0])
+                    .max(v[3].pos[0]);
+                let qmin_z = v[0].pos[2]
+                    .min(v[1].pos[2])
+                    .min(v[2].pos[2])
+                    .min(v[3].pos[2]);
+                let qmax_z = v[0].pos[2]
+                    .max(v[1].pos[2])
+                    .max(v[2].pos[2])
+                    .max(v[3].pos[2]);
+                [qmin_x, qmax_x, qmin_z, qmax_z]
+            };
             let cx = 0.5 * (qmin_x + qmax_x);
             let cz = 0.5 * (qmin_z + qmax_z);
             // Map angle in [-PI, PI] into clockwise sector 0..SECTOR_COUNT so
@@ -746,6 +901,21 @@ impl Mesh {
             });
             cursor += idx_count;
         }
+        if repeated {
+            self.deck_faces
+                .resize(quads * 2, bytemuck::Zeroable::zeroed());
+            let (canonical, sectors) = self.deck_faces.split_at_mut(quads);
+            let mut positions = write_pos.map(|index| index / 6);
+            for (&face, &sector) in canonical.iter().zip(&self.quad_tile) {
+                let dst = &mut positions[sector as usize];
+                sectors[*dst] = face;
+                *dst += 1;
+            }
+            if self.deck_faces.capacity() > (quads * 3).max(4096) {
+                self.deck_faces.shrink_to(quads * 2 + quads / 2);
+            }
+            return;
+        }
         self.tile_indices.resize(quads * 6, 0);
         for (q, &sector) in self.quad_tile.iter().enumerate() {
             let s = sector as usize;
@@ -777,9 +947,18 @@ impl Mesh {
         }
         let mask = self.mask.as_ref().expect("cloud mask built");
         self.vertices.clear();
-        if mask.filled_count == 0 {
+        self.deck_faces.clear();
+        if key.repeated {
             self.vertices.shrink_to_fit();
-            self.rebuild_tiles(key.radius);
+            self.tile_indices.clear();
+            self.tile_indices.shrink_to_fit();
+        } else {
+            self.deck_faces.shrink_to_fit();
+        }
+        if mask.filled_count == 0 {
+            self.deck_faces.shrink_to_fit();
+            self.vertices.shrink_to_fit();
+            self.rebuild_tiles(key.repeated);
             self.key = Some(key);
             return (true, uniform);
         }
@@ -800,7 +979,7 @@ impl Mesh {
 
         // Pre-size on cold builds using the texture's actual cloud fill ratio so
         // `vertices` avoids repeated doubling reallocations and 2x capacity overshoot.
-        if self.vertices.capacity() == 0 {
+        if !key.repeated && self.vertices.capacity() == 0 {
             let total = (mask.w as usize).saturating_mul(mask.h as usize).max(1);
             let est_filled =
                 (self.cells.len() as u64 * u64::from(mask.filled_count) / total as u64) as usize;
@@ -813,114 +992,46 @@ impl Mesh {
                 .reserve((est_filled * verts_per_cell + est_filled * 2).max(256));
         }
 
-        let (w, h) = (mask.w, mask.h);
-        let mask_bits = &mask.bits;
-        let (cell_x, cell_z) = (key.cell_x, key.cell_z);
-        let uv = input.uv;
-        let vert_mask = u8::from(key.bottom) | (u8::from(key.top) << 1);
-        let (sub_x, sub_z) = (key.sub_x, key.sub_z);
-        let decks = key.repeated.then(|| &*DECK_LAYERS);
-        // Each cell's quads come from its own texel alone: a large range's cells are shared with
-        // the frame's helper threads, their quads appended in the cells' order either way.
-        let share = self.cells.len() >= SHARED_CELLS;
-
-        if w.is_power_of_two() && h.is_power_of_two() {
-            let w_mask = (w - 1) as usize;
-            let h_mask = (h - 1) as usize;
-            let w_shift = w.trailing_zeros();
-            let base_x = cell_x.rem_euclid(i64::from(w)) as usize;
-            let base_z = cell_z.rem_euclid(i64::from(h)) as usize;
-            if input.fast {
-                crate::par::extend_frame(&self.cells, share, &mut self.vertices, |cells, out| {
-                    for &(dx, dz) in cells {
-                        let (dx, dz) = (i32::from(dx), i32::from(dz));
-                        let tx = base_x.wrapping_add(dx as isize as usize) & w_mask;
-                        let tz = base_z.wrapping_add(dz as isize as usize) & h_mask;
-                        if mask_bits[(tz << w_shift) | tx] == 0 {
-                            continue;
-                        }
-                        emit_flat_cell(out, dx as f32 * 12.0, dz as f32 * 12.0, uv);
-                    }
-                });
-            } else {
-                crate::par::extend_frame(&self.cells, share, &mut self.vertices, |cells, out| {
-                    for &(dx, dz) in cells {
-                        let (dx, dz) = (i32::from(dx), i32::from(dz));
-                        let tx = base_x.wrapping_add(dx as isize as usize) & w_mask;
-                        let tz = base_z.wrapping_add(dz as isize as usize) & h_mask;
-                        let bits = mask_bits[(tz << w_shift) | tx];
-                        if bits == 0 {
-                            continue;
-                        }
-                        emit_fancy_cell(
-                            out,
-                            vert_mask,
-                            decks,
-                            bits,
-                            [dx - sub_x, dz - sub_z],
-                            [dx as f32 * 12.0, dz as f32 * 12.0],
-                            uv,
-                        );
-                    }
-                });
-            }
+        if key.repeated {
+            let table = &*DECK_VIEWS;
+            mask.emit(
+                &key,
+                &self.cells,
+                &mut self.wrap_x,
+                &mut self.wrap_z,
+                &mut self.deck_faces,
+                |out, dx, dz, bits| emit_deck_cell(table, out, dx, dz, bits),
+            );
+        } else if input.fast {
+            mask.emit(
+                &key,
+                &self.cells,
+                &mut self.wrap_x,
+                &mut self.wrap_z,
+                &mut self.vertices,
+                |out, x, z, _| {
+                    emit_flat_cell(out, f32::from(x) * 12.0, f32::from(z) * 12.0, input.uv);
+                },
+            );
         } else {
-            let r = key.radius.max(0);
-            let span = (2 * r + 1) as usize;
-            let (w_usize, h_usize) = (w as usize, h as usize);
-            let mut tx = (cell_x - i64::from(r)).rem_euclid(i64::from(w)) as usize;
-            self.wrap_x.clear();
-            self.wrap_x.reserve(span);
-            for _ in 0..span {
-                self.wrap_x.push(tx);
-                tx += 1;
-                if tx == w_usize {
-                    tx = 0;
-                }
-            }
-            let mut tz = (cell_z - i64::from(r)).rem_euclid(i64::from(h)) as usize;
-            self.wrap_z.clear();
-            self.wrap_z.reserve(span);
-            for _ in 0..span {
-                self.wrap_z.push(tz * w_usize);
-                tz += 1;
-                if tz == h_usize {
-                    tz = 0;
-                }
-            }
-            let (wrap_x, wrap_z) = (&self.wrap_x, &self.wrap_z);
-            if input.fast {
-                crate::par::extend_frame(&self.cells, share, &mut self.vertices, |cells, out| {
-                    for &(dx, dz) in cells {
-                        let (dx, dz) = (i32::from(dx), i32::from(dz));
-                        let idx = wrap_z[(dz + r) as usize] + wrap_x[(dx + r) as usize];
-                        if mask_bits[idx] == 0 {
-                            continue;
-                        }
-                        emit_flat_cell(out, dx as f32 * 12.0, dz as f32 * 12.0, uv);
-                    }
-                });
-            } else {
-                crate::par::extend_frame(&self.cells, share, &mut self.vertices, |cells, out| {
-                    for &(dx, dz) in cells {
-                        let (dx, dz) = (i32::from(dx), i32::from(dz));
-                        let idx = wrap_z[(dz + r) as usize] + wrap_x[(dx + r) as usize];
-                        let bits = mask_bits[idx];
-                        if bits == 0 {
-                            continue;
-                        }
-                        emit_fancy_cell(
-                            out,
-                            vert_mask,
-                            decks,
-                            bits,
-                            [dx - sub_x, dz - sub_z],
-                            [dx as f32 * 12.0, dz as f32 * 12.0],
-                            uv,
-                        );
-                    }
-                });
-            }
+            let vert_mask = u8::from(key.bottom) | (u8::from(key.top) << 1);
+            mask.emit(
+                &key,
+                &self.cells,
+                &mut self.wrap_x,
+                &mut self.wrap_z,
+                &mut self.vertices,
+                |out, x, z, bits| {
+                    emit_fancy_cell(
+                        out,
+                        vert_mask,
+                        bits,
+                        [i32::from(x) - key.sub_x, i32::from(z) - key.sub_z],
+                        [f32::from(x) * 12.0, f32::from(z) * 12.0],
+                        input.uv,
+                    );
+                },
+            );
         }
 
         if self.vertices.is_empty() {
@@ -934,7 +1045,7 @@ impl Mesh {
             }
         }
 
-        self.rebuild_tiles(key.radius);
+        self.rebuild_tiles(key.repeated);
         self.key = Some(key);
         (true, uniform)
     }
@@ -1212,23 +1323,85 @@ mod tests {
     fn maxless_clouds_keep_exact_classic_and_sector_face_order_across_decks() {
         use crate::mesher::Vertex;
 
-        fn selected(mesh: &Mesh, view: u32, sectors: bool) -> Vec<u8> {
-            let pick = |mut v: Vertex| {
-                if ((v.layer >> 8) & view) != 0 {
-                    return None;
+        // Decode the instance attributes and six quad indices exactly as the
+        // vertex shaders do. Recover the face normal from winding to compare the
+        // entire ordinary Vertex, including inward faces with reversed corners.
+        fn expand(face: DeckFace, uv: [f32; 2]) -> [Vertex; 4] {
+            let positions: [glam::Vec3; 4] = std::array::from_fn(|corner| {
+                let edges = face.shape >> corner;
+                glam::Vec3::new(
+                    f32::from(face.cell[0]) * 12.0 + (edges & 1) as f32 * 12.0,
+                    ((edges >> 4) & 1) as f32 * 4.0,
+                    f32::from(face.cell[1]) * 12.0 + ((edges >> 8) & 1) as f32 * 12.0,
+                )
+            });
+            let [a, b, c, _] = positions;
+            let [nx, ny, nz] = (b - a).cross(c - a).to_array().map(|n| {
+                if n > 0.0 {
+                    127
+                } else if n < 0.0 {
+                    -127
+                } else {
+                    0
                 }
-                v.layer &= 255;
-                Some(v)
-            };
-            let out: Vec<_> = if sectors {
-                mesh.tile_indices
-                    .iter()
-                    .filter_map(|&i| pick(mesh.vertices[i as usize]))
-                    .collect()
+            });
+            positions.map(|p| Vertex {
+                pos: p.to_array(),
+                uv,
+                color: u32::MAX,
+                layer: 4,
+                light: (face.shape >> 12) & 3,
+                normal: [nx, ny, nz, 0],
+                glint_uv: [0.0; 2],
+            })
+        }
+
+        fn selected(mesh: &Mesh, view: u32, sectors: bool, uv: [f32; 2]) -> Vec<u8> {
+            let mut out = Vec::new();
+            if mesh.compact() {
+                let (canonical, tiled) = mesh.deck_faces.split_at(mesh.quad_count() as usize);
+                let corners: &[usize] = if sectors {
+                    &[0, 1, 2, 0, 2, 3]
+                } else {
+                    &[0, 1, 2, 3]
+                };
+                for &face in if sectors { tiled } else { canonical } {
+                    if (face.shape >> 14) & view == 0 {
+                        let vertices = expand(face, uv);
+                        out.extend(corners.iter().map(|&i| vertices[i]));
+                    }
+                }
+            } else if sectors {
+                out.extend(mesh.tile_indices.iter().map(|&i| mesh.vertices[i as usize]));
             } else {
-                mesh.vertices.iter().copied().filter_map(pick).collect()
-            };
+                out.extend_from_slice(&mesh.vertices);
+            }
             bytemuck::cast_slice(&out).to_vec()
+        }
+
+        fn check_compact_tiles(mesh: &Mesh, uv: [f32; 2]) {
+            assert_eq!(std::mem::size_of::<DeckFace>(), 8);
+            assert!(mesh.vertices.is_empty() && mesh.tile_indices.is_empty());
+            let (canonical, tiled) = mesh.deck_faces.split_at(mesh.quad_count() as usize);
+            assert_eq!(canonical.len(), tiled.len());
+            let mut covered = 0;
+            for tile in mesh.tiles() {
+                assert_eq!(tile.first_index as usize, covered * 6);
+                let end = covered + tile.index_count as usize / 6;
+                let mut lo = [f32::INFINITY; 2];
+                let mut hi = [f32::NEG_INFINITY; 2];
+                for &face in &tiled[covered..end] {
+                    for vertex in expand(face, uv) {
+                        let [x, _, z] = vertex.pos;
+                        lo = [lo[0].min(x), lo[1].min(z)];
+                        hi = [hi[0].max(x), hi[1].max(z)];
+                    }
+                }
+                assert_eq!(lo, [tile.min_x, tile.min_z]);
+                assert_eq!(hi, [tile.max_x, tile.max_z]);
+                covered = end;
+            }
+            assert_eq!(covered, tiled.len());
         }
 
         for texture in [
@@ -1262,12 +1435,17 @@ mod tests {
                         let (_, expected) = reference.prepare(&input);
                         assert_eq!(actual.offset(), expected.offset());
                         assert_eq!(actual.colors, expected.colors);
+                        assert_eq!(actual.uv[..2], input.uv);
+                        if changed {
+                            check_compact_tiles(&decks, input.uv);
+                        }
                         let view = actual.offset[3] as u32;
                         assert!(view.is_power_of_two());
                         seen |= view;
                         for sectors in [false, true] {
                             assert!(
-                                selected(&decks, view, sectors) == selected(&reference, 0, sectors),
+                                selected(&decks, view, sectors, input.uv)
+                                    == selected(&reference, 0, sectors, input.uv),
                                 "x {x} z {z} dy {dy} sectors {sectors}"
                             );
                         }
@@ -1275,9 +1453,22 @@ mod tests {
                 }
             }
             assert_eq!(seen, ALL_VIEWS);
+            // Another snap, including a wrapped texel on an odd-sized texture.
+            input.camera.x -= 47.0;
+            input.camera.z += 65.0;
+            let (_, shifted) = decks.prepare_decks(&input, true);
+            reference.prepare(&input);
+            check_compact_tiles(&decks, input.uv);
+            for sectors in [false, true] {
+                assert!(
+                    selected(&decks, shifted.offset[3] as u32, sectors, input.uv)
+                        == selected(&reference, 0, sectors, input.uv)
+                );
+            }
             // Moving into a pack or a regular world must untag every vertex.
             assert!(decks.prepare(&input).0);
             assert!(decks.vertices.iter().all(|v| v.layer == 4));
+            assert!(decks.deck_faces.is_empty());
             input.fast = true;
             assert!(decks.prepare_decks(&input, true).0);
             input.camera.y += 256.0;

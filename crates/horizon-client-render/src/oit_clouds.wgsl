@@ -20,39 +20,52 @@ struct OitCloudBoundsOut {
     @location(0) @interpolate(flat) alpha: f32,
 }
 
-@vertex fn vs_oit_cloud_bounds(
-    @location(0) position: vec3<f32>,
-    @location(2) layer: u32,
-    @location(4) light: vec4<u32>,
-) -> OitCloudBoundsOut {
+fn oit_cloud_bounds(position: vec3<f32>, shade: u32, hidden_views: u32) -> OitCloudBoundsOut {
     return OitCloudBoundsOut(
-        cloud_clip(globals.view_proj * vec4(position + cloud.offset.xyz, 1.0), layer),
-        cloud.colors[light.x].a,
+        cloud_clip(globals.view_proj * vec4(position + cloud.offset.xyz, 1.0), hidden_views),
+        cloud.colors[shade].a,
     );
 }
-@vertex fn vs_oit_cloud_transmittance(
-    @location(0) position: vec3<f32>,
-    @location(2) layer: u32,
-    @location(4) light: vec4<u32>,
-) -> OitCloudTransOut {
+fn oit_cloud_transmittance(position: vec3<f32>, shade: u32, hidden_views: u32) -> OitCloudTransOut {
     let world = position + cloud.offset.xyz;
     return OitCloudTransOut(
-        cloud_clip(globals.view_proj * vec4(world, 1.0), layer),
-        cloud.colors[light.x].a,
+        cloud_clip(globals.view_proj * vec4(world, 1.0), hidden_views),
+        cloud.colors[shade].a,
         length(world),
     );
 }
-@vertex fn vs_oit_cloud_accumulate(
-    @location(0) position: vec3<f32>,
-    @location(2) layer: u32,
-    @location(4) light: vec4<u32>,
-) -> OitCloudAccOut {
+fn oit_cloud_accumulate(position: vec3<f32>, shade: u32, hidden_views: u32) -> OitCloudAccOut {
     let world = position + cloud.offset.xyz;
     return OitCloudAccOut(
-        cloud_clip(globals.view_proj * vec4(world, 1.0), layer),
-        cloud.colors[light.x],
+        cloud_clip(globals.view_proj * vec4(world, 1.0), hidden_views),
+        cloud.colors[shade],
         length(world),
     );
+}
+
+@vertex fn vs_oit_cloud_bounds(@location(0) position: vec3<f32>, @location(2) layer: u32,
+    @location(4) light: vec4<u32>) -> OitCloudBoundsOut {
+    return oit_cloud_bounds(position, light.x, layer >> 8u);
+}
+@vertex fn vs_oit_cloud_transmittance(@location(0) position: vec3<f32>, @location(2) layer: u32,
+    @location(4) light: vec4<u32>) -> OitCloudTransOut {
+    return oit_cloud_transmittance(position, light.x, layer >> 8u);
+}
+@vertex fn vs_oit_cloud_accumulate(@location(0) position: vec3<f32>, @location(2) layer: u32,
+    @location(4) light: vec4<u32>) -> OitCloudAccOut {
+    return oit_cloud_accumulate(position, light.x, layer >> 8u);
+}
+@vertex fn vs_deck_cloud_bounds(@location(0) cell: vec2<i32>, @location(1) shape: u32,
+    @builtin(vertex_index) corner: u32) -> OitCloudBoundsOut {
+    return oit_cloud_bounds(deck_position(cell, shape, corner), (shape >> 12u) & 3u, shape >> 14u);
+}
+@vertex fn vs_deck_cloud_transmittance(@location(0) cell: vec2<i32>, @location(1) shape: u32,
+    @builtin(vertex_index) corner: u32) -> OitCloudTransOut {
+    return oit_cloud_transmittance(deck_position(cell, shape, corner), (shape >> 12u) & 3u, shape >> 14u);
+}
+@vertex fn vs_deck_cloud_accumulate(@location(0) cell: vec2<i32>, @location(1) shape: u32,
+    @builtin(vertex_index) corner: u32) -> OitCloudAccOut {
+    return oit_cloud_accumulate(deck_position(cell, shape, corner), (shape >> 12u) & 3u, shape >> 14u);
 }
 
 // No discard: OIT clouds are skipped on the CPU when `cloud_alpha <= 0.0`, so

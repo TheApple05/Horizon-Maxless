@@ -208,19 +208,37 @@ fn world_vertex(bent: bool, position: vec3<f32>, uv: vec2<f32>,
 struct CloudInfo {
     offset: vec4<f32>,
     colors: array<vec4<f32>, 4>,
+    uv: vec4<f32>,
 }
 @group(1) @binding(0) var<uniform> cloud: CloudInfo;
 // A repeating layer tags each quad with the views in which it is
 // absent. All four corners are clipped together, before depth or OIT.
 // The ordinary cloud layer 4 and selector zero leave every clip unchanged.
-fn cloud_clip(clip: vec4<f32>, layer: u32) -> vec4<f32> {
-    let hidden = ((layer >> 8u) & u32(cloud.offset.w)) != 0u;
+fn cloud_clip(clip: vec4<f32>, hidden_views: u32) -> vec4<f32> {
+    let hidden = (hidden_views & u32(cloud.offset.w)) != 0u;
     return select(clip, vec4(2.0, 0.0, 0.0, 1.0), hidden);
 }
 @vertex fn vs_cloud(@location(0) position: vec3<f32>, @location(1) uv: vec2<f32>,
     @location(2) overlay: u32, @location(3) color: vec4<f32>, @location(4) light: vec4<u32>, @location(5) normal: vec4<f32>) -> Out {
     var out = entity_vertex(position + cloud.offset.xyz, uv, overlay & 255u, cloud.colors[light.x], light, normal);
-    out.clip = cloud_clip(out.clip, overlay);
+    out.clip = cloud_clip(out.clip, overlay >> 8u);
+    return out;
+}
+// One instance per face, indexed with 0,1,2,0,2,3. The low three
+// nibbles select the high X/Y/Z edge for each of its four corners.
+fn deck_position(cell: vec2<i32>, shape: u32, corner: u32) -> vec3<f32> {
+    let edges = shape >> corner;
+    let high = vec3<f32>(f32(edges & 1u), f32((edges >> 4u) & 1u), f32((edges >> 8u) & 1u));
+    return vec3<f32>(f32(cell.x), 0.0, f32(cell.y)) * 12.0 + high * vec3(12.0, 4.0, 12.0);
+}
+@vertex fn vs_deck_cloud(@location(0) cell: vec2<i32>, @location(1) shape: u32,
+    @builtin(vertex_index) corner: u32) -> Out {
+    let position = deck_position(cell, shape, corner) + cloud.offset.xyz;
+    let shade = (shape >> 12u) & 3u;
+    // Cloud normals have w = 0, which preserves their baked shade.
+    var out = entity_vertex(position, cloud.uv.xy, 4u, cloud.colors[shade],
+        vec4<u32>(shade, 0u, 0u, 0u), vec4<f32>(0.0));
+    out.clip = cloud_clip(out.clip, shape >> 14u);
     return out;
 }
 // rendertype_end_portal.fsh: the layer colours.
