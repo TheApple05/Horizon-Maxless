@@ -423,6 +423,12 @@ impl SaveDir {
                         &mut failures,
                     );
                     if !claims.is_empty() {
+                        let measure_start = std::time::Instant::now();
+                        let measure_wall = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_micros();
+                        let count = claims.len();
                         resolved.reserve(claims.len());
                         for (key, snapshot) in claims {
                             if failures.records.contains_key(&key) {
@@ -439,6 +445,13 @@ impl SaveDir {
                                 Ok(None) => {}
                                 Err(error) => poi_failures.reject("poi", key, error),
                             }
+                        }
+                        if backend.is_some() {
+                            eprintln!(
+                                "MAXBENCH poi {measure_wall} {count} {} {}",
+                                resolved.len(),
+                                measure_start.elapsed().as_micros()
+                            );
                         }
                         records.clear();
                         records.extend(resolved.iter().map(|(k, r)| (*k, r)));

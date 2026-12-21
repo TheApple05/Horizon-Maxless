@@ -751,8 +751,15 @@ impl Backend for Store {
         reject: &mut dyn FnMut(Coord, &std::io::Error),
     ) -> Result<()> {
         self.guard(|| {
+            let measure_start = std::time::Instant::now();
+            let measure_wall = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_micros();
+            let mark = || measure_start.elapsed().as_micros();
             let mut db = self.writer.lock().map_err(|_| "Maxless writer poisoned")?;
+            let locked = mark();
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let begun = mark();
+            let mut encoding = 0;
+            let mut changed = 0;
             {
                 // Read any unowned portion after acquiring the transaction.
                 // A concurrent adjacent writer cannot overwrite our merge.
@@ -771,6 +778,7 @@ impl Backend for Store {
                 for &(key, ref record) in records {
                     // Encode all parts of a record before mutating any of
                     // them. Failed encodings remain dirty in SaveDir.
+                    let at = mark();
                     let parts = match self.encode(folder, key, record) {
                         Ok(parts) => parts,
                         Err(reason) => {
@@ -778,19 +786,24 @@ impl Backend for Store {
                             continue;
                         }
                     };
+                    encoding += mark() - at;
                     for (index, bottom) in self.keys[..self.page_count()].iter().enumerate() {
                         if let Some(data) =
                             page::merge(&mut get, folder, key, bottom, self.first(index), &parts)?
                         {
-                            put.execute(params![folder, bottom.stored(), key.0, key.1, data])?;
+                            changed += put.execute(params![folder, bottom.stored(), key.0, key.1, data])?;
                         } else {
-                            delete.execute(params![folder, bottom.stored(), key.0, key.1])?;
+                            changed += delete.execute(params![folder, bottom.stored(), key.0, key.1])?;
                         }
                     }
                 }
             }
             self.check()?;
+            let flush_start = mark();
             tx.commit()?;
+            drop(db);
+            let committed = mark();
+            eprintln!("MAXBENCH sqlite {measure_wall} {folder} {} {changed} {locked} {begun} {encoding} {flush_start} {committed}", records.len());
             Ok(())
         })
     }

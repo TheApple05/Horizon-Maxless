@@ -754,6 +754,12 @@ impl Game<'_> {
         notify_regions: bool,
         terminal_shutdown: bool,
     ) -> Result<()> {
+        let measure_start = std::time::Instant::now();
+        let measure_wall = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_micros();
+        let mark = || measure_start.elapsed().as_micros();
         let region = self.regions.worker;
         if !self.region_write_allowed() {
             return Err(super::region_saves::RegionAbandoned.into());
@@ -775,6 +781,7 @@ impl Game<'_> {
             self.save_border();
             self.save_chunk_tickets()?;
         }
+        let border = mark();
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             match self
@@ -799,6 +806,7 @@ impl Game<'_> {
                 horizon_client::streaming::SaveStep::Pending => unreachable!(),
             }
         }
+        let generation = mark();
         self.sync_dirty_tick_chunks();
         self.restore_failed_chunks();
         let keys: Vec<_> = self.world.modified.iter().copied().collect();
@@ -810,6 +818,7 @@ impl Game<'_> {
         if !self.region_write_allowed() {
             return Err(super::region_saves::RegionAbandoned.into());
         }
+        let snapshots = mark();
         let chunks = self.with_entities(keys.iter().filter_map(|k| self.world.chunks.get(k)));
         self.native_full_chunk_snapshots(&chunks);
         let poi_claims = self.poi_claim_snapshot();
@@ -824,6 +833,7 @@ impl Game<'_> {
             fence,
             Some(poi_claims),
         )?;
+        let submitted = mark();
         // A refused submission must leave the next sweep or save able to retry.
         for key in &keys {
             self.world.modified.remove(key);
@@ -840,9 +850,11 @@ impl Game<'_> {
                 return Err(error);
             }
         }
+        let entities = mark();
         if !region {
             self.save_raids();
         }
+        let raids = mark();
         if durable || census.is_some() {
             if !self.region_write_allowed() {
                 return Err(super::region_saves::RegionAbandoned.into());
@@ -870,6 +882,7 @@ impl Game<'_> {
                 self.save.ensure_durable()?;
             }
         }
+        let flushed = mark();
         if !region && mod_api::__private::listened(mod_api::HookId::LevelSave) {
             self.native_level_save(self.dim.id());
         }
@@ -878,6 +891,13 @@ impl Game<'_> {
         if notify_regions && !region && self.has_active_resident_regions() {
             self.ask_regions_to_save(durable);
             self.dispatch_region_save_ask(durable);
+        }
+        if durable {
+            eprintln!(
+                "MAXBENCH pass {measure_wall} {} {border} {generation} {snapshots} {submitted} {entities} {raids} {flushed} {}",
+                keys.len(),
+                mark()
+            );
         }
         if let Some(error) = limbo_error {
             return Err(error);

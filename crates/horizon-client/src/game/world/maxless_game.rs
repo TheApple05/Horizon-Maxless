@@ -569,7 +569,17 @@ impl Game<'_> {
         // been replaced. Persist the live inventory and its final origin
         // together after the old writer's container and item writes.
         if !checkpoints.is_empty() {
+            let at = std::time::Instant::now();
+            let wall = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_micros();
             self.checkpoint_maxless_players(&checkpoints)?;
+            eprintln!(
+                "MAXBENCH players {wall} {} {}",
+                checkpoints.len(),
+                at.elapsed().as_micros()
+            );
         }
         Ok(())
     }
@@ -1113,13 +1123,20 @@ impl Game<'_> {
         let started = std::time::Instant::now();
         // Finish pending writes, including entities and scheduled ticks, before
         // the next set of workers can read the overlapping slabs.
+        let measure_wall = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_micros();
         self.native_chunks_loaded();
+        let pending = self.save.active_chunk_writes();
+        let hooks = started.elapsed().as_micros();
         self.save_level_pass_inner(true, true, true, true, true)?;
         self.save.check_storage()?;
         if !self.save.failed_chunk_writes().is_empty() {
             return Err("Cannot shift Maxless terrain with unsaved chunks".into());
         }
         let elapsed_ms = || started.elapsed().as_secs_f64() * 1000.0;
+        let elapsed_save = started.elapsed().as_micros();
         let saved = elapsed_ms();
         // Test the exact signed gap and the sky phase before enumerating
         // any chunks. No overlap work on a jump or a stretch of empty sky.
@@ -1185,7 +1202,7 @@ impl Game<'_> {
         self.sync_hub_clocks();
         let total = elapsed_ms();
         log::info!(
-            "Maxless: frame origin {} after {} columns in {total:.2} ms ({reused} overlapping columns retained, save {saved:.2}, capture {:.2}, open {:.2}, retire {:.2}, resume {:.2} ms) [notify {:.2}, swap {:.2}, drop {:.2}] [world {:.2}, stream {:.2}, rest {:.2}]",
+            "MAXBENCH handoff {measure_wall} {pending} {hooks} {elapsed_save}\nMaxless: frame origin {} after {} columns in {total:.2} ms ({reused} overlapping columns retained, save {saved:.2}, capture {:.2}, open {:.2}, retire {:.2}, resume {:.2} ms) [notify {:.2}, swap {:.2}, drop {:.2}] [world {:.2}, stream {:.2}, rest {:.2}]",
             maxless::compact::log_y(origin),
             column_count,
             captured - saved,
