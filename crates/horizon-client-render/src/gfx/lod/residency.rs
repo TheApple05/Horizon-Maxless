@@ -1,0 +1,232 @@
+//! A GPU allocation can outlive a sampling frame. Compare the actual final
+//! vertex streams, including cutouts, lighting, atlas and liquid geometry.
+//! A cache miss costs an ordinary upload. No hash is used to approve a hit.
+use super::{DrawKey, FxHashMap, Renderer, SectionMesh, Tile, Tiles};
+use crate::mesher::TerrainVertex;
+use std::time::Instant;
+
+const MAX_BYTES: usize = 48 * 1024 * 1024;
+const MAX_ENTRIES: usize = 8192;
+
+struct Geometry {
+    solid: Box<[TerrainVertex]>,
+    water: Box<[TerrainVertex]>,
+    packed: bool,
+}
+
+impl Geometry {
+    fn supported(mesh: &SectionMesh) -> bool {
+        (!mesh.solid.is_empty() || !mesh.translucent.is_empty())
+            && mesh.solid_sources.is_empty()
+            && mesh.translucent_sources.is_empty()
+            && mesh.solid_looks.is_empty()
+            && mesh.translucent_looks.is_empty()
+            && mesh.meshlets.is_empty()
+    }
+
+    fn bytes(&self) -> usize {
+        (self.solid.len() + self.water.len()) * size_of::<TerrainVertex>()
+    }
+
+    fn matches(&self, mesh: &SectionMesh, dy: i32) -> bool {
+        fn same(a: &[TerrainVertex], b: &[TerrainVertex], dy: i32) -> bool {
+            a.len() == b.len()
+                && a.iter().zip(b).all(|(old, new)| {
+                    old.pos[0] == new.pos[0]
+                        && old.pos[2] == new.pos[2]
+                        && old.pos[1] + dy as f32 == new.pos[1]
+                        && old.uv == new.uv
+                        && old.layer == new.layer
+                        && old.light == new.light
+                        && old.color == new.color
+                })
+        }
+        self.packed == mesh.packed_far
+            && Self::supported(mesh)
+            && same(&self.solid, &mesh.solid, dy)
+            && same(&self.water, &mesh.translucent, dy)
+    }
+}
+
+#[derive(Default)]
+pub(super) struct History {
+    enabled: bool,
+    records: FxHashMap<DrawKey, Geometry>,
+    bytes: usize,
+    pub(super) reused: u64,
+    pub(super) quads: u64,
+    uploaded: u64,
+}
+
+impl History {
+    #[cfg(test)]
+    pub(super) fn enable(&mut self) {
+        self.enabled = true;
+    }
+    pub(super) fn enabled(&self) -> bool {
+        self.enabled
+    }
+    pub(super) fn heap_bytes(&self) -> usize {
+        self.bytes + self.records.capacity() * (size_of::<(DrawKey, Geometry)>() + 1)
+    }
+
+    pub(super) fn forget(&mut self, key: DrawKey) {
+        if let Some(old) = self.records.remove(&key) {
+            self.bytes -= old.bytes();
+        }
+    }
+
+    pub(super) fn forget_vertical(&mut self) {
+        self.records.retain(|key, _| key.dy == 0);
+        self.bytes = self.records.values().map(Geometry::bytes).sum();
+    }
+
+    pub(super) fn record(&mut self, key: DrawKey, mesh: &SectionMesh) {
+        if !self.enabled {
+            return;
+        }
+        self.uploaded += 1;
+        self.forget(key);
+        if self.records.len() >= MAX_ENTRIES || !Geometry::supported(mesh) {
+            return;
+        }
+        let bytes = (mesh.solid.len() + mesh.translucent.len()) * size_of::<TerrainVertex>();
+        if self.bytes + bytes <= MAX_BYTES {
+            self.bytes += bytes;
+            self.records.insert(
+                key,
+                Geometry {
+                    solid: mesh.solid.clone().into_boxed_slice(),
+                    water: mesh.translucent.clone().into_boxed_slice(),
+                    packed: mesh.packed_far,
+                },
+            );
+        }
+    }
+
+    pub(super) fn next(&self) -> Self {
+        Self {
+            enabled: self.enabled,
+            reused: self.reused,
+            quads: self.quads,
+            uploaded: self.uploaded,
+            ..Default::default()
+        }
+    }
+}
+
+impl<M> Tiles<M> {
+    fn matching_tile(&self, key: DrawKey, shift: i32, mesh: &SectionMesh) -> bool {
+        let Some(record) = self.history.records.get(&key) else {
+            return false;
+        };
+        let Some(tile) = self.get_drawn(&key) else {
+            return false;
+        };
+        tile.shown.is_some()
+            && tile.previous.is_none()
+            && tile.dying.is_none()
+            && record.matches(mesh, tile.gpu_y - shift)
+    }
+
+    /// Move, never alias, the allocation and its cull slot. Reinsert so
+    /// cell bounds include the same translation as the individual tile.
+    pub(super) fn transfer(&mut self, from: &mut Tiles<M>, key: DrawKey, shift: i32) {
+        let tile = if key.dy == 0 {
+            from.remove(&key.tile)
+        } else {
+            from.vertical.remove(&key)
+        };
+        let Some(mut tile) = tile else { return };
+        tile.gpu_y -= shift;
+        tile.bounds.min.y -= shift as f32;
+        tile.bounds.max.y -= shift as f32;
+        if let Some(record) = from.history.records.remove(&key) {
+            let bytes = record.bytes();
+            from.history.bytes -= bytes;
+            self.history.reused += 1;
+            self.history.quads += ((record.solid.len() + record.water.len()) / 4) as u64;
+            if self.history.enabled
+                && self.history.bytes + bytes <= MAX_BYTES
+                && self.history.records.len() < MAX_ENTRIES
+            {
+                self.history.bytes += bytes;
+                self.history.records.insert(key, record);
+            }
+        }
+        if key.dy == 0 {
+            debug_assert!(self.get(&key.tile).is_none());
+            self.insert(key.tile, tile);
+        } else {
+            debug_assert!(!self.vertical.contains_key(&key));
+            self.vertical.insert(key, tile);
+        }
+    }
+
+    pub(super) fn forget_reuse(&mut self, key: DrawKey) {
+        self.history.forget(key);
+        if let Some(old) = &mut self.retained {
+            old.confirmed.remove(&key);
+        }
+    }
+
+    pub(super) fn claim(&mut self, key: DrawKey, mesh: &SectionMesh) -> bool {
+        let Some(old) = &mut self.retained else {
+            return false;
+        };
+        old.confirmed.remove(&key);
+        if !old.scene.matching_tile(key, old.shift, mesh) {
+            return false;
+        }
+        if old.visible {
+            // Until the single scene switch the old view still draws it.
+            old.confirmed.insert(key);
+        } else {
+            // The old viewer has no display grant. Only an authorized
+            // replacement can bring this allocation back into the draw set.
+            let mut old = self.retained.take().unwrap();
+            self.transfer(&mut old.scene, key, old.shift);
+            self.retained = Some(old);
+        }
+        true
+    }
+}
+
+impl<M> Tile<M> {
+    pub(in crate::gfx) fn gpu_y(&self) -> i32 {
+        self.previous.as_ref().map_or(self.gpu_y, |p| p.gpu_y)
+    }
+}
+
+impl Renderer {
+    pub fn track_vertical_lods(&mut self, enabled: bool) {
+        if enabled {
+            self.lods.history.enabled = true;
+        } else if self.lods.history.enabled {
+            self.lods.history = History::default();
+        }
+        if self
+            .lods
+            .retained
+            .as_ref()
+            .is_some_and(|old| !old.visible && old.expired(Instant::now()))
+        {
+            self.release_lod_handoff();
+        }
+    }
+
+    pub fn lod_residency(&self) -> (u64, u64, u64, usize) {
+        let h = &self.lods.history;
+        (
+            h.reused,
+            h.quads,
+            h.uploaded,
+            h.heap_bytes()
+                + self
+                    .lods
+                    .retained
+                    .as_ref()
+                    .map_or(0, |old| old.scene.history.heap_bytes()),
+        )
+    }
+}

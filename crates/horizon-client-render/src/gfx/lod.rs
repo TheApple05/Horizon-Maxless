@@ -14,6 +14,7 @@ use std::{
 
 mod cells;
 mod handoff;
+mod residency;
 mod vertical;
 pub(super) use cells::Tiles;
 
@@ -319,6 +320,8 @@ impl LodTracker {
 #[cfg_attr(test, derive(Clone, Debug, PartialEq))]
 pub(super) struct Tile<M = SectionGpu> {
     pub mesh: Box<M>,
+    /// Offset from the current logical origin to the resident vertices.
+    gpu_y: i32,
     bounds: Bounds,
     /// When it began to fade in; none while the rest of its job uploads.
     shown: Option<Instant>,
@@ -337,6 +340,7 @@ pub(super) struct Tile<M = SectionGpu> {
 
 #[cfg_attr(test, derive(Clone, Debug, PartialEq))]
 struct StandIn<M> {
+    gpu_y: i32,
     mesh: M,
     bounds: Bounds,
     since: Option<Instant>,
@@ -488,8 +492,8 @@ impl<M> Tile<M> {
     pub fn cull_bounds(&self, fade: u32) -> Option<[[f32; 3]; 2]> {
         (fade == 0 && self.previous.is_none()).then(|| {
             [
-                (self.bounds.min - 1.0).to_array(),
-                (self.bounds.max + 1.0).to_array(),
+                (self.bounds.min - Vec3::Y * self.gpu_y as f32 - 1.0).to_array(),
+                (self.bounds.max - Vec3::Y * self.gpu_y as f32 + 1.0).to_array(),
             ]
         })
     }
@@ -520,7 +524,9 @@ impl<M> Tile<M> {
         Some(Visible {
             key,
             distance,
-            origin: origin.as_vec3().to_array(),
+            origin: (origin + DVec3::Y * f64::from(self.gpu_y()))
+                .as_vec3()
+                .to_array(),
             fade,
             old: self.dying.is_some() || self.previous.is_some(),
         })
@@ -552,7 +558,9 @@ impl<M> Tile<M> {
         Some(Visible {
             key,
             distance: 0,
-            origin: origin.as_vec3().to_array(),
+            origin: (origin + DVec3::Y * f64::from(self.gpu_y()))
+                .as_vec3()
+                .to_array(),
             fade,
             old: self.dying.is_some() || self.previous.is_some(),
         })
@@ -575,6 +583,13 @@ impl Renderer {
         if let Some(copies) = &mut self.capture_copies {
             copies.tile(key.into(), mesh);
         }
+        self.lods.forget_reuse(key.into());
+        if self.capture_copies.is_none()
+            && self.lods.get(&key).is_none()
+            && self.lods.claim(key.into(), mesh)
+        {
+            return;
+        }
         let old_slot = self.lods.get(&key).map(|tile| tile.cull_slot);
         let (shown, previous) = match self.lods.remove(&key) {
             Some(old) if old.dying.is_none() => match old.previous {
@@ -585,6 +600,7 @@ impl Renderer {
                 None if keep => (
                     old.shown,
                     Some(Box::new(StandIn {
+                        gpu_y: old.gpu_y,
                         mesh: *old.mesh,
                         bounds: old.bounds,
                         since: None,
@@ -602,14 +618,16 @@ impl Renderer {
             None => (None, None),
         };
         match Bounds::mesh(mesh).zip(self.upload_mesh(mesh, crate::mesher::TILED_UV_STEPS as u16)) {
-            Some((bounds, mesh)) => {
+            Some((bounds, gpu)) => {
+                self.lods.history.record(key.into(), mesh);
                 let cull_slot = old_slot.unwrap_or_else(|| self.allocate_lod_cull_slot());
                 self.lod_tracker
                     .record_uploaded(key, shown.is_some(), previous.is_some());
                 self.lods.insert(
                     key,
                     Tile {
-                        mesh: Box::new(mesh),
+                        gpu_y: 0,
+                        mesh: Box::new(gpu),
                         bounds,
                         shown,
                         dying: None,
@@ -637,6 +655,7 @@ impl Renderer {
     }
 
     pub fn remove_lod(&mut self, key: TileKey) {
+        self.lods.forget_reuse(key.into());
         if let Some(copies) = &mut self.capture_copies {
             copies.forget_tile(key.into());
         }
@@ -743,6 +762,11 @@ impl Renderer {
                 .find(|key| pending.meshes.contains_key(key));
             let Some(key) = next else {
                 let pending = self.lod_pending.take().expect("pending tiles");
+                if let Some(old) = &mut self.lods.retained {
+                    for &key in &pending.removed {
+                        old.confirmed.remove(&key.into());
+                    }
+                }
                 self.lod_tracker.finish_batch(
                     &mut self.lods,
                     pending.removed,
@@ -942,6 +966,7 @@ mod tests {
 
     fn whole_tile(id: u32, shown: Option<Instant>) -> MockTile {
         Tile {
+            gpu_y: 0,
             mesh: Box::new(id),
             bounds: Bounds {
                 min: Vec3::ZERO,
@@ -1098,6 +1123,7 @@ mod tests {
         // extends past the nominal cell too; both share the tile's origin.
         tile.bounds.max = Vec3::new(32.0, 96.0, 24.0);
         tile.previous = Some(Box::new(StandIn {
+            gpu_y: 0,
             mesh: 2,
             bounds: Bounds {
                 min: Vec3::splat(-80.0),
@@ -1274,6 +1300,7 @@ mod tests {
         tracker.mark_dying(dying_key);
         let standin = lods.get_mut(&standin_key).unwrap();
         standin.previous = Some(Box::new(StandIn {
+            gpu_y: 0,
             mesh: 42,
             bounds: standin.bounds,
             since: Some(base),
@@ -1353,6 +1380,7 @@ mod tests {
                     None if keep => (
                         old.shown,
                         Some(Box::new(StandIn {
+                            gpu_y: 0,
                             mesh: mesh_id,
                             bounds: old.bounds,
                             since: None,
@@ -1366,6 +1394,7 @@ mod tests {
             lods.insert(
                 key,
                 Tile {
+                    gpu_y: 0,
                     previous,
                     ..whole_tile(mesh_id, shown)
                 },
@@ -1517,6 +1546,7 @@ mod tests {
 
         let mut tile = whole_tile(1, Some(t0));
         tile.previous = Some(Box::new(StandIn {
+            gpu_y: 0,
             mesh: 0,
             bounds: tile.bounds,
             since: Some(t0),

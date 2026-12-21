@@ -165,6 +165,8 @@ impl Game<'_> {
                 horizon_client::spans::time("lod_shift_view", || {
                     renderer.shift_far_scene(dy, center)
                 });
+            } else if let Some((dy, center)) = shift {
+                renderer.reserve_far_scene(dy, center);
             } else {
                 renderer.clear_lods();
             }
@@ -201,7 +203,7 @@ impl Game<'_> {
                 || self
                     .renderer
                     .as_ref()
-                    .is_some_and(|r| r.lod_handoff().is_some())
+                    .is_some_and(|r| r.has_far_reserve())
             {
                 // Turning far terrain off drops its tiles here, not through
                 // `Lod::removed`: that drop is the unload the pending
@@ -220,6 +222,10 @@ impl Game<'_> {
                 self.lod_first_load = false;
             }
             return;
+        }
+        let vertical = self.remote_y_origin().is_some();
+        if let Some(renderer) = &mut self.renderer {
+            renderer.track_vertical_lods(vertical);
         }
         // Another level: its own kept chunks. (Another world at the same
         // address, a proxy's next server, comes through a new login; a seed

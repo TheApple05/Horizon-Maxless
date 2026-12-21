@@ -11602,6 +11602,8 @@ impl Renderer {
                 .lods
                 .get_drawn_mut(&v.key)
                 .expect("visible resident tile");
+            let mut draw_origin = v.key.origin();
+            draw_origin[1] += tile.gpu_y();
             let s = tile.drawn_mut();
             if let Some((index_page, index_start)) = s.sorted_indices {
                 any_opaque_translucent |= s.has_opaque_translucent;
@@ -11628,7 +11630,7 @@ impl Renderer {
                 if (!s.sort.is_sorted() || scheduled)
                     && let Some(indices) = s.sort.update_lod(
                         lod_eye.to_array(),
-                        v.key.origin(),
+                        draw_origin,
                         &mut self.translucent_sorter,
                     )
                 {

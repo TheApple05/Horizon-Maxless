@@ -39,6 +39,7 @@ impl<M> Cell<M> {
 }
 
 pub(in crate::gfx) struct Tiles<M = SectionGpu> {
+    pub(super) history: super::residency::History,
     coarse: Members<M>,
     fine: FxHashMap<Coord, Cell<M>>,
     /// The bounded set of donor tiles has no overlap with the active
@@ -53,6 +54,7 @@ pub(in crate::gfx) struct Tiles<M = SectionGpu> {
 impl<M> Default for Tiles<M> {
     fn default() -> Self {
         Self {
+            history: Default::default(),
             coarse: Default::default(),
             fine: Default::default(),
             vertical: Default::default(),
@@ -119,7 +121,9 @@ impl<M> Tiles<M> {
     }
 
     pub(in crate::gfx) fn get_drawn(&self, key: &DrawKey) -> Option<&Tile<M>> {
-        if let Some(ref previous) = self.retained {
+        if let Some(ref previous) = self.retained
+            && previous.visible
+        {
             return previous.scene.get_drawn(key);
         }
         if key.dy == 0 {
@@ -130,7 +134,9 @@ impl<M> Tiles<M> {
     }
 
     pub(in crate::gfx) fn get_drawn_mut(&mut self, key: &DrawKey) -> Option<&mut Tile<M>> {
-        if let Some(ref mut previous) = self.retained {
+        if let Some(ref mut previous) = self.retained
+            && previous.visible
+        {
             return previous.scene.get_drawn_mut(key);
         }
         if key.dy == 0 {
@@ -213,7 +219,8 @@ impl<M> Tiles<M> {
                 .values()
                 .map(|c| c.tiles.capacity())
                 .sum::<usize>();
-        capacity * (size_of::<TileKey>() + size_of::<Tile<M>>() + 1)
+        self.history.heap_bytes()
+            + capacity * (size_of::<TileKey>() + size_of::<Tile<M>>() + 1)
             + self.fine.capacity() * (size_of::<Coord>() + size_of::<Cell<M>>() + 1)
             + self.vertical.capacity() * (size_of::<DrawKey>() + size_of::<Tile<M>>() + 1)
             + self
@@ -229,7 +236,7 @@ impl<M> Tiles<M> {
         now: Instant,
         out: &mut Vec<Visible>,
     ) {
-        if self.retained.is_some() {
+        if self.retained.as_ref().is_some_and(|old| old.visible) {
             let (scene, eye) = self.presentation(camera);
             scene.visible(eye, view, now, out);
             return;

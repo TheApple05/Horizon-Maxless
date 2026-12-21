@@ -24,6 +24,7 @@ impl DrawKey {
 impl<M> Tile<M> {
     fn vertical(mesh: M, bounds: Bounds, cull_slot: u32, now: Instant) -> Self {
         Self {
+            gpu_y: 0,
             mesh: Box::new(mesh),
             bounds,
             // No base tile or full-detail section can stand in for this
@@ -46,6 +47,9 @@ impl Renderer {
             return;
         };
         self.release_vertical_lod(draw);
+        if self.capture_copies.is_none() && self.lods.claim(draw, mesh) {
+            return;
+        }
         let Some(bounds) = Bounds::mesh(mesh) else {
             return;
         };
@@ -57,6 +61,7 @@ impl Renderer {
         if let Some(copies) = &mut self.capture_copies {
             copies.tile(draw, mesh);
         }
+        self.lods.history.record(draw, mesh);
         let slot = self.allocate_lod_cull_slot();
         self.lods
             .vertical
@@ -64,6 +69,7 @@ impl Renderer {
     }
 
     fn release_vertical_lod(&mut self, draw: DrawKey) {
+        self.lods.forget_reuse(draw);
         if let Some(tile) = self.lods.vertical.remove(&draw) {
             self.lod_cull_free.push(tile.cull_slot);
             self.release_tile(tile);
@@ -84,6 +90,7 @@ impl Renderer {
     /// Release all translated donors, preserving the active window's tiles.
     pub fn clear_vertical_lods(&mut self) {
         self.release_lod_handoff();
+        self.lods.history.forget_vertical();
         if self.lods.vertical.is_empty() {
             return;
         }

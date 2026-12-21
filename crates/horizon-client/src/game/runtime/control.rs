@@ -2309,6 +2309,13 @@ impl Game<'_> {
             let (reused, generated) = horizon_client::maxless::terrain::natural_sections();
             status["lod"]["natural_sections_reused"] = reused.into();
             status["lod"]["natural_sections_generated"] = generated.into();
+            if let Some(renderer) = &self.renderer {
+                let (tiles, quads, uploads, bytes) = renderer.lod_residency();
+                status["lod"]["gpu_tiles_reused"] = tiles.into();
+                status["lod"]["gpu_quads_reused"] = quads.into();
+                status["lod"]["gpu_tiles_uploaded"] = uploads.into();
+                status["lod"]["verification_bytes"] = bytes.into();
+            }
         }
         if let Some((quads, bytes)) = self
             .renderer
