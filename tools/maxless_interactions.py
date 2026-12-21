@@ -498,9 +498,29 @@ def boosts(launch, settle, record, capture):
             assert before["held"]["count"] == 2 and len(rockets(before)) == 1, before.get("held")
             trace = sample(name, 10, base)
             client = call("status")
+            # A slow frame open can last longer than the initial ten samples.
+            # The replacement rocket can arrive after its owner's position.
+            if name != "control" and int(client["player"]["origin_y"]) == base:
+                limit = time.monotonic() + 30
+                while int(client["player"]["origin_y"]) == base:
+                    assert time.monotonic() < limit, f"{name}: no frame change"
+                    call("wait", 1)
+                    client = call("status")
+                call("wait", 3)
+                client = call("status")
+            # Compare live positions at the same instant to within two ticks.
+            # Retake an unsynchronised pair based only on its timestamps.
+            for _ in range(5):
+                server = rockets(call("simulation"))
+                after = call("status")
+                span = after["ticks"] - client["ticks"]
+                if span <= 2:
+                    break
+                client = after
+            else:
+                raise AssertionError(f"{name}: no simultaneous rocket observations")
             player = client["player"]
             local = rockets(client)
-            server = rockets(call("simulation"))
             offset = int(player["origin_y"]) - base
             vy = player["velocity"][1]
             record(
@@ -512,6 +532,7 @@ def boosts(launch, settle, record, capture):
                 clients=local,
                 authoritative=server,
                 ticks=client["ticks"] - before["ticks"],
+                sample_ticks=span,
                 speeds=[v["vy"] for v in trace],
             )
             if (

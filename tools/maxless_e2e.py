@@ -6,11 +6,13 @@ import hashlib
 import itertools
 import json
 import os
+import shlex
 import shutil
 import sqlite3
 import subprocess
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor, TimeoutError
 from contextlib import contextmanager
 from decimal import Decimal
 from pathlib import Path
@@ -169,7 +171,7 @@ def check_drop_travel(launch, settle, record, capture):
         try:
             deadline = time.monotonic() + 180
             while True:
-                call("wait", 4)
+                call("wait", 1)
                 state = call("status")
                 pos = state["player"]
                 relative_y = float(Decimal(pos["global_y"]) - base)
@@ -998,7 +1000,7 @@ def check_cruise(call, sample, settle, capture, record, measure, process, expedi
     call("command", "effect give @s minecraft:night_vision 1800 0 true")
     call("wait", 15)
     # Turn the normal spectator wheel up to its in-game limit. Shorter
-    # script batches keep each control response below the transport budget.
+    # traces keep each observation period within its time budget.
     if expedition:
         call("scroll-at", 100, 100, 36)
         call("wait", 8)
@@ -1494,6 +1496,49 @@ def check_standard(call, record):
     record("standard-bounds", unchanged=[-64, 319])
 
 
+@contextmanager
+def control(ctl, endpoint, game, env):
+    """Keep one ordered controller per game, including during keyboard flight."""
+    # Starting a new process at every sample can miss an entire frame change
+    # on a busy disk. Script mode also carries long addresses via stdin on Windows.
+    cmd = [ctl, "--socket", endpoint, "script", "--keep-going"]
+    with ThreadPoolExecutor(max_workers=1) as io, subprocess.Popen(
+        cmd, cwd=game, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE
+    ) as child:
+        def exchange(line):
+            child.stdin.write(line)
+            child.stdin.flush()
+            return child.stdout.readline()
+
+        def call(*words, timeout=120):
+            line = shlex.join(map(str, words))
+            if "\n" in line or "\r" in line:
+                raise ValueError("Expected one control command")
+            try:
+                raw = io.submit(exchange, (line + "\n").encode("utf8")).result(timeout)
+            except TimeoutError as exc:
+                # Never send another command after an unanswered request.
+                child.kill()
+                raise subprocess.TimeoutExpired(words[:1], timeout) from exc
+            except OSError as exc:
+                raise RuntimeError(f"{words[0]}: controller closed") from exc
+            if not raw:
+                raise RuntimeError(f"{words[0]}: no response from controller")
+            answer = json.loads(raw)
+            if "error" in answer:
+                raise RuntimeError(f"{words[0]}: {answer}")
+            return answer
+
+        try:
+            yield call
+        finally:
+            try:
+                child.stdin.close()
+                child.wait(timeout=10)
+            except (OSError, subprocess.TimeoutExpired):
+                child.kill()
+
+
 def run(args):
     exe = ".exe" if os.name == "nt" else ""
     client, ctl = [args.bins.resolve() / (name + exe) for name in ("horizon-client", "horizon-ctl")]
@@ -1571,52 +1616,16 @@ def run(args):
             *options,
         ]
         start = time.perf_counter()
-        with (home / "runtime.log").open("wb") as log:
+        with (home / "runtime.log").open("wb") as log, control(ctl, endpoint, game, env) as call:
             process = subprocess.Popen(cmd, cwd=game, env=env, stdout=log, stderr=log)
 
-            def call(*words, timeout=120):
-                command = [ctl, "--socket", endpoint, *map(str, words)]
-                script = None
-                if len(words) == 2 and words[0] == "type" and len(words[1]) >= 32000:
-                    # A direct 32K command plus paths can exceed Windows'
-                    # process command line. Pass this ASCII test via stdin.
-                    command = [ctl, "--socket", endpoint, "script"]
-                    script = ("type " + json.dumps(words[1]) + "\n").encode("ascii")
-                result = subprocess.run(
-                    command,
-                    input=script,
-                    cwd=game,
-                    env=env,
-                    capture_output=True,
-                    check=False,
-                    timeout=timeout,
-                )
-                lines = result.stdout.decode("utf8").strip().splitlines()
-                if not lines:
-                    raise RuntimeError(f"{words}: no result, exit {result.returncode} ({home})")
-                answer = json.loads(lines[-1])
-                if result.returncode or "error" in answer:
-                    raise RuntimeError(f"{words}: {answer}")
-                return answer
-
             def sample(label, count, base=0):
-                lines = ["status"] + ["wait 1", "status"] * count
-                response = subprocess.run(
-                    [ctl, "--socket", endpoint, "script"],
-                    env=env,
-                    cwd=game,
-                    capture_output=True,
-                    input=("\n".join(lines) + "\n").encode(),
-                    check=True,
-                    timeout=180,
-                )
                 trace = []
-                for line in response.stdout.decode("utf8").splitlines():
-                    if not line.strip():
-                        continue
-                    state = json.loads(line)
-                    if "error" in state:
-                        raise RuntimeError(state["error"])
+                deadline = time.monotonic() + 180
+                for i in range(count + 1):
+                    if i:
+                        call("wait", 1, timeout=max(0, deadline - time.monotonic()))
+                    state = call("status", timeout=max(0, deadline - time.monotonic()))
                     if player := state.get("player"):
                         trace.append(
                             {
