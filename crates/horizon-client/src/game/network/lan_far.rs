@@ -40,7 +40,8 @@ impl Game<'_> {
             } else {
                 (self.lod_source_in(dim), self.save_in(dim))
             };
-            seat.settle(position, dim.id(), source, save);
+            let origin = self.maxless_frame(dim).map(|frame| &frame.origin);
+            seat.settle_maxless(position, dim.id(), source, save, origin);
         }
     }
 }

@@ -42,14 +42,19 @@ use std::{collections::HashMap, time::Instant};
 
 mod cache;
 mod client;
+mod sections;
+pub(crate) use sections::is_delta;
+#[cfg(test)]
+mod section_tests;
 mod server;
 mod throttle;
 mod timing;
-pub use client::{Inbox, RemoteSource, Sink, SinkOutcome};
+pub use client::{Inbox, RemoteSource, SectionStats, Sink, SinkOutcome};
 pub use server::{Front, Handled, STRIKES, Seat, Service, Wire};
 
 /// The custom payload channel, both ways.
 pub const CHANNEL: &str = "horizon:lod";
+pub use horizon_protocol::packets::custom_payload::MAXLESS_LOD_CHANNEL as SECTIONS_CHANNEL;
 /// The server.properties key (Horizon's own): the farthest a player's far
 /// terrain may reach, in chunks; 0 turns serving it off.
 pub const PROPERTY: &str = "horizon-lod-distance";
@@ -377,6 +382,24 @@ pub fn decode_reply(
     }
     let mut r = Reader::new(data);
     r.varint()?;
+    read_tile(r.rest(), biomes, states, false)
+}
+
+fn decode_tile(
+    data: &[u8],
+    biomes: &HashMap<String, u16>,
+    states: u32,
+) -> Result<Option<Vec<Column>>> {
+    read_tile(data, biomes, states, true)
+}
+
+fn read_tile(
+    data: &[u8],
+    biomes: &HashMap<String, u16>,
+    states: u32,
+    exact: bool,
+) -> Result<Option<Vec<Column>>> {
+    let mut r = Reader::new(data);
     if r.u8()? != 0 {
         return Ok(None);
     }
@@ -456,6 +479,9 @@ pub fn decode_reply(
             spans.push(span);
         }
         out.push(Column { surface, spans });
+    }
+    if exact && r.remaining() != 0 {
+        return Err(Error::new("far terrain: trailing tile data"));
     }
     Ok(Some(out))
 }

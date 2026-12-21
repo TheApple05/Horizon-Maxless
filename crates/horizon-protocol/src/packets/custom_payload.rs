@@ -56,6 +56,8 @@ pub const CLIENTBOUND_LIMIT: usize = 1_048_576;
 /// This bounds a single part before copying. Logical records have a
 /// separate receive credit and never share a part.
 pub const MAXLESS_ORIGIN_CHANNEL: &str = "horizon:maxless_origin";
+/// Optional, bidirectional play messages for an already offered far view.
+pub const MAXLESS_LOD_CHANNEL: &str = "horizon:maxless_lod";
 pub const MAXLESS_DEATH_CHANNEL: &str = "horizon:maxless_death";
 pub const MAXLESS_PART_LIMIT: usize = 8194;
 
@@ -117,7 +119,7 @@ fn uses_registered_payload_codec(channel: &str, play: bool, clientbound: bool) -
         | "horizon:selector_tokens" => play && clientbound,
         // Configuration both ways (the capability), play clientbound only.
         crate::menu_extra::CHANNEL => !play || clientbound,
-        "horizon:recipe_transfer" => play,
+        "horizon:recipe_transfer" | MAXLESS_LOD_CHANNEL => play,
         crate::passage_sync::CROSS_CHANNEL => play && !clientbound,
         crate::player_displacement::CHANNEL => play,
         crate::custom_book::CHANNEL => play || clientbound,
@@ -140,6 +142,16 @@ pub fn is_reserved_channel(channel: &str) -> bool {
 
 impl<const CLIENTBOUND: bool, const PLAY: bool> PayloadCodec<CLIENTBOUND, PLAY> {
     fn check(channel: &str, size: usize, codecs: Option<&PayloadCodecs>) -> Result<()> {
+        if channel == MAXLESS_LOD_CHANNEL {
+            if !PLAY {
+                return Err(Error::new("Maxless terrain is play data"));
+            }
+            // A placement, an optional receipt and one ordinary tile request.
+            let limit = if CLIENTBOUND { 512 * 1024 } else { 32 };
+            if size > limit {
+                return Err(Error::payload_too_large(channel, size, limit));
+            }
+        }
         if channel == MAXLESS_CEILING_CHANNEL {
             if !PLAY || !CLIENTBOUND || size == 0 {
                 return Err(Error::new("expected a clientbound Maxless ceiling"));
@@ -468,6 +480,36 @@ mod tests {
             configuration::Clientbound::decode(id, reader.rest()).unwrap(),
             packet
         );
+    }
+
+    #[test]
+    fn maxless_sections_are_bounded_in_both_play_directions() {
+        assert!(is_reserved_channel(MAXLESS_LOD_CHANNEL));
+        let packet = |len| CustomPayload {
+            channel: MAXLESS_LOD_CHANNEL.into(),
+            data: vec![0; len],
+        };
+        assert!(
+            play::Serverbound::CustomPayload(packet(32))
+                .try_encode()
+                .is_ok()
+        );
+        assert!(
+            play::Serverbound::CustomPayload(packet(33))
+                .try_encode()
+                .is_err()
+        );
+        assert!(
+            configuration::Clientbound::CustomPayload(packet(8))
+                .try_encode()
+                .is_err()
+        );
+        let mut body = Writer::new();
+        body.string(MAXLESS_LOD_CHANNEL);
+        body.bytes(&vec![0; 512 * 1024]);
+        assert!(ClientboundPlayPayload::read(&mut Reader::new(&body.data)).is_ok());
+        body.data.push(0);
+        assert!(ClientboundPlayPayload::read(&mut Reader::new(&body.data)).is_err());
     }
 
     #[test]

@@ -277,6 +277,14 @@ impl Hub {
                 })
             });
         send_frames(g, parts.chain(ceiling));
+        if let Some(seat) = g.sender.far_seat()
+            && raw_payloads::negotiated(
+                g.sender.payload_transport(),
+                crate::lod_net::SECTIONS_CHANNEL,
+            )
+        {
+            seat.maxless_lod_placement(g.teleport_counter, origin, false);
+        }
     }
 
     /// Sent before waiting on storage. This marker names the current
@@ -444,6 +452,17 @@ impl Hub {
         }
         self.guests.update_nameless(i, |g| {
             g.maxless_placement = Some((g.teleport_counter, keep_motion));
+            // The marker and PlayerPosition have both been queued. Sampling
+            // stays blocked until the tick settles this exact owner's view.
+            if let Some(seat) = g.sender.far_seat()
+                && negotiated(g)
+                && raw_payloads::negotiated(
+                    g.sender.payload_transport(),
+                    crate::lod_net::SECTIONS_CHANNEL,
+                )
+            {
+                seat.maxless_lod_placement(g.teleport_counter, origin, keep_motion);
+            }
         });
     }
 }

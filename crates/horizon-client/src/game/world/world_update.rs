@@ -139,7 +139,11 @@ impl Game<'_> {
         // The samplers waiting on the server stop first: dropping the far
         // terrain joins them.
         if let Some(remote) = &self.remote {
-            remote.session.cancel_far_terrain();
+            if shift.is_some() {
+                remote.session.rebase_far_terrain();
+            } else {
+                remote.session.cancel_far_terrain();
+            }
         }
         self.lod_view = None;
         horizon_client::spans::time("lod_drop", || {
@@ -192,7 +196,11 @@ impl Game<'_> {
                     .integrated
                     .as_ref()
                     .is_some_and(|s| !s.maxless_view_blocked())
-                || self.server_far_terrain().is_some())
+                || (self.server_far_terrain().is_some()
+                    && self
+                        .remote
+                        .as_ref()
+                        .is_some_and(|r| !r.session.maxless_lod_blocked())))
             && self.far_terrain_choice().0 > 0;
         if !enabled {
             if self.lod.is_some()
@@ -287,7 +295,11 @@ impl Game<'_> {
                 let states = self.res.facts().states.len() as u32;
                 let biomes = self.res.biomes().index.clone();
                 let source: Arc<dyn horizon_client::streaming::LodSource> =
-                    remote.session.far_terrain(offer, biomes, states);
+                    if remote.maxless_origin.is_some() {
+                        remote.session.maxless_far_terrain(offer, biomes, states)
+                    } else {
+                        remote.session.far_terrain(offer, biomes, states)
+                    };
                 Some(source)
             }
             // A friend's world (a new code at every share) or a splitscreen

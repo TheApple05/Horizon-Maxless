@@ -258,6 +258,7 @@ impl Game<'_> {
                 self.level.maxless_death_origin = Some(origin.clone());
             }
             let first = remote.maxless_origin.is_none();
+            remote.session.maxless_lod_placement(id, &origin, false);
             self.world.vertical_climate =
                 Some(horizon_client::maxless::climate(&origin, spacing.into()));
             self.streaming.biome_zoom = self
@@ -337,6 +338,11 @@ impl Game<'_> {
         self.streaming.use_server_lighting();
         let shift = reuse.filter(|_| change == Change::Rebase && !self.replay.playing());
         self.reset_lod(shift.map(|dy| (dy, center)));
+        if let Some(remote) = &self.remote {
+            remote
+                .session
+                .maxless_lod_placement(teleport.teleport, &origin, shift.is_some());
+        }
         if let Some(dy) = reuse {
             let retained = overlap.iter().map(|c| (c.x, c.z)).collect();
             let mut gone = self.world.chunks.keys().copied().collect();

@@ -23,7 +23,7 @@ use crate::{
     streaming::LodSource,
 };
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, VecDeque},
     sync::{Arc, Weak},
 };
 
@@ -67,6 +67,10 @@ pub struct TileCache {
     clock: u64,
     bytes: usize,
     max_bytes: usize,
+    /// Recent Maxless receipts share this entire server's existing byte
+    /// limit. The seat holds only a weak reference and its placement.
+    receipts: VecDeque<Arc<Vec<u8>>>,
+    receipt_bytes: usize,
     pub hits: u64,
     pub misses: u64,
 }
@@ -225,7 +229,25 @@ impl TileCache {
             },
         );
         self.order.insert(self.clock, key);
-        while self.bytes > self.max_bytes
+        self.trim();
+    }
+
+    pub(super) fn receipt(&mut self, bytes: &[u8]) -> Weak<Vec<u8>> {
+        let body = Arc::new(bytes.to_vec());
+        let entry = Arc::downgrade(&body);
+        self.receipt_bytes += body.len();
+        self.receipts.push_back(body);
+        while self.receipt_bytes > self.max_bytes / 4
+            && let Some(old) = self.receipts.pop_front()
+        {
+            self.receipt_bytes -= old.len();
+        }
+        self.trim();
+        entry
+    }
+
+    fn trim(&mut self) {
+        while self.bytes + self.receipt_bytes > self.max_bytes
             && let Some((_, oldest)) = self.order.pop_first()
         {
             if let Some(kept) = self.tiles.remove(&oldest) {
@@ -240,7 +262,7 @@ impl TileCache {
     }
     #[cfg(test)]
     fn bytes(&self) -> usize {
-        self.bytes
+        self.bytes + self.receipt_bytes
     }
 }
 
@@ -272,6 +294,24 @@ mod tests {
             stride: 1,
             approximate: false,
         }
+    }
+
+    #[test]
+    fn maxless_receipts_share_the_tile_budget_and_expire_for_every_seat() {
+        let source: Arc<dyn LodSource> = Arc::new(Flat);
+        let mut cache = TileCache::new(1024);
+        for x in 0..4 {
+            cache.put("o", &source, &request(0, 16 * x), &[0; 256]);
+        }
+        let first = cache.receipt(&[3; 256]);
+        let peer = first.clone();
+        assert!(peer.upgrade().is_some());
+        let second = cache.receipt(&[4; 256]);
+        assert!(first.upgrade().is_none() && peer.upgrade().is_none());
+        assert!(second.upgrade().is_some());
+        assert!(cache.bytes() <= 1024);
+        assert!(cache.get_tile("o", &source, &request(0, 0)).is_none());
+        assert!(cache.get_tile("o", &source, &request(0, 48)).is_some());
     }
 
     #[test]

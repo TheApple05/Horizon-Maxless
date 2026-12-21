@@ -2305,6 +2305,17 @@ impl Game<'_> {
         let (target, sampled) = self.lod.as_ref().map_or((0, 0), |lod| lod.progress());
         status["lod"]["target_tiles"] = target.into();
         status["lod"]["sampled_target_tiles"] = sampled.into();
+        if let Some(remote) = &self.remote {
+            let s = remote.session.far_section_stats();
+            status["lod"]["network"] = json!({
+                "section_requests": s.requests,
+                "delta_replies": s.deltas,
+                "confirmed_sections": s.confirmed,
+                "changed_sections": s.changed,
+                "request_payload_bytes": s.request_bytes,
+                "reply_payload_bytes": s.reply_bytes,
+            });
+        }
         if let Some((quads, bytes)) = self
             .renderer
             .as_ref()
