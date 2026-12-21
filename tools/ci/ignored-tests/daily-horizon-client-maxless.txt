@@ -15,6 +15,9 @@ horizon-client game::nether_portal::exit_search_tests::maxless_forced_gate_respe
 horizon-client game::nether_portal::exit_search_tests::maxless_portals_are_found_in_both_extensions_of_the_active_column lib daily resources
 horizon-client game::regions::tests::maxless_nether_death_waits_on_server_until_world_spawn_is_covered lib daily resources
 horizon-client game::remote::movement_input_tests::player_world_edge_tests::maxless_descent_waits_for_position_through_a_long_frame_change lib daily resources
+horizon-client game::remote::movement_input_tests::player_world_edge_tests::maxless_hold_ignores_a_shulker_lid_until_placement lib daily resources
+horizon-client game::remote::movement_input_tests::player_world_edge_tests::maxless_hold_keeps_the_player_still_while_a_piston_pushes_a_boat lib daily resources
+horizon-client game::remote::movement_input_tests::player_world_edge_tests::maxless_hold_preserves_a_gliders_velocity_under_an_attached_rocket lib daily resources
 horizon-client game::remote::tests::maxless_recovery_compass_finds_an_unreachable_login_marker_after_travel lib daily resources
 horizon-client game::remote::tests::maxless_recovery_compass_follows_rebases_and_loses_distant_targets lib daily resources
 horizon-client game::server_travel::hold_tests::a_falling_maxless_player_keeps_the_first_move_after_acknowledgment lib daily resources

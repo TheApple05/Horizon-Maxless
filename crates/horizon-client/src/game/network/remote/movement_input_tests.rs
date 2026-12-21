@@ -428,12 +428,7 @@ fn piston_after_travel_reports_the_resolved_move_once() {
     });
 }
 
-/// Piston A ticks before piston B: A pushes the local player into a boat's old
-/// cell, and B pushes that boat away. Interleaving player and non-player bodies
-/// per piston in ticker order makes A stop the player at the boat's pre-B edge.
-#[test]
-#[ignore = "daily"]
-fn remote_piston_interleaves_player_and_boat_in_ticker_order() {
+fn with_pistons_and_boat(check: impl FnOnce(&mut Game<'_>)) {
     use crate::game::boats::Boat;
     use crate::game::native_client_session::tests::logged_client;
     use horizon_core::{geometry::Direction, position::BlockPos};
@@ -475,7 +470,6 @@ fn remote_piston_interleaves_player_and_boat_in_ticker_order() {
 
         let boat_start = Vec3::new(6.6, 64.0, 4.5);
         let boat = Boat::new(42, "oak".into(), boat_start, 0.0);
-        let boat_min_x = boat.bounds().min_position().x;
         game.boats.push(boat);
 
         let mut extend = |x| {
@@ -498,6 +492,19 @@ fn remote_piston_interleaves_player_and_boat_in_ticker_order() {
         extend(5);
         extend(7);
         game.sync_moving_pistons();
+        check(game);
+    });
+}
+
+/// Piston A ticks before piston B: A pushes the local player into a boat's old
+/// cell, and B pushes that boat away. Interleaving player and non-player bodies
+/// per piston in ticker order makes A stop the player at the boat's pre-B edge.
+#[test]
+#[ignore = "daily"]
+fn remote_piston_interleaves_player_and_boat_in_ticker_order() {
+    with_pistons_and_boat(|game| {
+        let boat_start = game.boats[0].position;
+        let boat_min_x = game.boats[0].bounds().min_position().x;
         game.tick_remote().unwrap();
 
         let half = f64::from(0.3_f32);

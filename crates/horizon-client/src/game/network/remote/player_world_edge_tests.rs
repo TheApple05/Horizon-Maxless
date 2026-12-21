@@ -2,6 +2,27 @@
 use super::*;
 use horizon_protocol::packets::play::{self, Clientbound as C};
 
+// A negotiated join at origin zero, its hold marker, and a continuous
+// translation of +128 local blocks to origin -128 (teleport id 1).
+const JOIN: &[u8] = &[0, 2, 0, 0, 0, 0, 0, 0];
+const HOLD: &[u8] = &[4, 210, 2, 239, 141];
+const DESCEND: &[u8] = &[1, 0, 0, 0, 1, 0, 0, 0, 128, 63, 186, 108, 173];
+
+fn commit_descent(game: &mut Game<'_>, at: Vec3) -> Vec3 {
+    use play::relative::{DELTA_X, DELTA_Y, DELTA_Z};
+    let destination = Vec3::new(at.x, at.y + 128.0, at.z);
+    game.apply_packet(C::PlayerPosition(play::PlayerPosition {
+        teleport: 1,
+        position: destination.components(),
+        delta: [0.0; 3],
+        yaw: game.yaw,
+        pitch: game.pitch,
+        relatives: DELTA_X | DELTA_Y | DELTA_Z,
+    }))
+    .unwrap();
+    destination
+}
+
 /// One player tick from `at` moving with `velocity`, through the entry a client of a
 /// server ticks its own player with; reads where it left the player, so a test can tell
 /// a clamp that runs after the move from one that runs before it.
@@ -35,15 +56,14 @@ fn maxless_descent_waits_for_position_through_a_long_frame_change() {
         let server = connect(game);
         spectator(game);
         // Join at origin zero, then descend through the lower threshold.
-        game.receive_maxless_origin(&[0, 2, 0, 0, 0, 0, 0, 0])
-            .unwrap();
+        game.receive_maxless_origin(JOIN).unwrap();
         let at = Vec3::new(8.0, 31.9375, 8.0);
         let body = game.player.as_mut().unwrap();
         body.position = at;
         body.velocity.y = -0.225;
         game.previous_position = Vec3::new(8.0, 32.3125, 8.0);
         game.keys.insert(KeyCode::ShiftLeft);
-        game.receive_maxless_origin(&[4, 210, 2, 239, 141]).unwrap();
+        game.receive_maxless_origin(HOLD).unwrap();
 
         // Eight seconds of client ticks while the server opens the next frame.
         for _ in 0..160 {
@@ -53,20 +73,11 @@ fn maxless_descent_waits_for_position_through_a_long_frame_change() {
         }
         // The signed shift is +128 in local space, for a new origin of -128.
         // The marker alone does not commit either half of the coordinate.
-        game.receive_maxless_origin(&[1, 0, 0, 0, 1, 0, 0, 0, 128, 63, 186, 108, 173])
-            .unwrap();
+        game.receive_maxless_origin(DESCEND).unwrap();
         game.tick_remote_player(true, false).unwrap();
         assert_eq!(game.player.as_ref().unwrap().position, at);
         assert_eq!(game.remote_y_origin(), Some(&BigInt::ZERO));
-        game.apply_packet(C::PlayerPosition(play::PlayerPosition {
-            teleport: 1,
-            position: [8.0, 159.9375, 8.0],
-            delta: [0.0; 3],
-            yaw: 0.0,
-            pitch: 0.0,
-            relatives: play::relative::DELTA_Y,
-        }))
-        .unwrap();
+        commit_descent(game, at);
         let position = game.player.as_ref().unwrap().position;
         assert_eq!(game.remote_y_origin(), Some(&BigInt::from(-128)));
         assert_eq!(position.y - 128.0, at.y);
@@ -77,6 +88,115 @@ fn maxless_descent_waits_for_position_through_a_long_frame_change() {
         assert!((next - 159.5625).abs() < 1.0e-6, "next local Y: {next}");
         server.shutdown();
     });
+}
+
+#[test]
+#[ignore = "daily"]
+fn maxless_hold_ignores_a_shulker_lid_until_placement() {
+    use crate::game::piston_push::Lid;
+
+    with_client_game(|game| {
+        let server = connect(game);
+        game.receive_maxless_origin(JOIN).unwrap();
+        let at = Vec3::new(8.0, 31.9375, 8.0);
+        game.player = Some(PlayerMotion::new(game.motion, at).unwrap());
+        let lift = |game: &mut Game<'_>| {
+            let area = game.player.as_ref().unwrap().bounds();
+            game.lid_push_local(Lid::Box, area, Vec3::new(0.0, 0.25, 0.0));
+        };
+        game.receive_maxless_origin(HOLD).unwrap();
+        lift(game);
+        assert_eq!(game.player.as_ref().unwrap().position, at);
+        game.receive_maxless_origin(DESCEND).unwrap();
+        let destination = commit_descent(game, at);
+        lift(game);
+        assert_eq!(
+            game.player.as_ref().unwrap().position.y,
+            destination.y + 0.25
+        );
+        server.shutdown();
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn maxless_hold_keeps_the_player_still_while_a_piston_pushes_a_boat() {
+    with_pistons_and_boat(|game| {
+        let at = game.player.as_ref().unwrap().position;
+        let boat_x = game.boats[0].position.x;
+        game.yaw = 0.0;
+        game.receive_maxless_origin(JOIN).unwrap();
+        game.receive_maxless_origin(HOLD).unwrap();
+        game.tick_remote().unwrap();
+        assert!(
+            game.boats[0].position.x > boat_x + 0.4,
+            "boat lost its push"
+        );
+        assert_eq!(game.player.as_ref().unwrap().position, at, "old-frame push");
+        assert_eq!(game.previous_position, at);
+
+        game.receive_maxless_origin(DESCEND).unwrap();
+        let destination = commit_descent(game, at);
+        assert_eq!(game.player.as_ref().unwrap().position, destination);
+        game.keys.insert(KeyCode::KeyW);
+        game.tick_remote().unwrap();
+        assert!(game.player.as_ref().unwrap().position.z > destination.z);
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn maxless_hold_preserves_a_gliders_velocity_under_an_attached_rocket() {
+    use horizon_gameplay::fireworks::Rocket;
+
+    let mut immediate = None;
+    for held_ticks in [0, 4] {
+        with_client_game(|game| {
+            let server = connect(game);
+            game.receive_maxless_origin(JOIN).unwrap();
+            let start = Vec3::new(8.0, 32.0, 8.0);
+            let mut player = PlayerMotion::new(game.motion, start).unwrap();
+            player.fall_flying = true;
+            player.server_owns_glide = true;
+            player.velocity = Vec3::new(0.75, -0.25, 0.0);
+            game.player = Some(player);
+            (game.yaw, game.pitch) = (0.0, 0.0);
+            let mut rocket = Rocket::remote(8, start, Vec3::ZERO);
+            rocket.attached_to = Some(game.own_entity_id() as u32);
+            game.rockets.push(rocket);
+            game.tick_remote().unwrap();
+            let player = game.player.as_ref().unwrap();
+            let (at, velocity) = (player.position, player.velocity);
+            assert!(velocity.z > 0.6, "ordinary flight must receive the boost");
+
+            game.receive_maxless_origin(HOLD).unwrap();
+            // Turn while the old rocket is still tracked. Its acceleration
+            // points across the retained motion, so a spurious tick is visible.
+            game.yaw = 90.0;
+            for _ in 0..held_ticks {
+                game.tick_remote().unwrap();
+                let player = game.player.as_ref().unwrap();
+                assert_eq!(player.position, at);
+                assert_eq!(player.velocity, velocity, "rocket changed held momentum");
+            }
+            // Server untracks the old rocket before the frame marker.
+            game.apply_packet(C::RemoveEntities(play::RemoveEntities { ids: vec![8] }))
+                .unwrap();
+            game.receive_maxless_origin(DESCEND).unwrap();
+            let destination = commit_descent(game, at);
+            assert_eq!(game.player.as_ref().unwrap().position, destination);
+            game.tick_remote().unwrap();
+            let player = game.player.as_ref().unwrap();
+            assert_ne!(player.position, destination, "flight must resume");
+            let resumed = (player.position, player.velocity);
+            if let Some(control) = immediate {
+                assert_eq!(resumed, control, "disk delay changed the first glide step");
+            } else {
+                immediate = Some(resumed);
+            }
+            server.shutdown();
+        });
+    }
 }
 
 #[test]
