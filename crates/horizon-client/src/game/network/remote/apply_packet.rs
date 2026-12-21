@@ -377,7 +377,7 @@ impl Game<'_> {
                 } else {
                     if let Some(remote) = self.remote.as_mut() {
                         remote.maxless_seat_wait = 0;
-                        remote.maxless_hold = 0;
+                        remote.maxless_hold = false;
                         remote.maxless_steps.clear();
                     }
                     self.remote_teleport(&p)?;

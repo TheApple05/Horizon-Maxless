@@ -28,6 +28,53 @@ fn spectator(game: &mut Game<'_>) {
 
 #[test]
 #[ignore = "daily"]
+fn maxless_descent_waits_for_position_through_a_long_frame_change() {
+    with_client_game(|game| {
+        let server = connect(game);
+        spectator(game);
+        // Join at origin zero, then descend through the lower threshold.
+        game.receive_maxless_origin(&[0, 2, 0, 0, 0, 0, 0, 0])
+            .unwrap();
+        let at = Vec3::new(8.0, 31.9375, 8.0);
+        let body = game.player.as_mut().unwrap();
+        body.position = at;
+        body.velocity.y = -0.225;
+        game.previous_position = Vec3::new(8.0, 32.3125, 8.0);
+        game.keys.insert(KeyCode::ShiftLeft);
+        game.receive_maxless_origin(&[4, 210, 2, 239, 141]).unwrap();
+
+        // Eight seconds of client ticks while the server opens the next frame.
+        for _ in 0..160 {
+            game.tick_remote_player(true, false).unwrap();
+            assert_eq!(game.player.as_ref().unwrap().position, at);
+            assert_eq!(game.previous_position, at, "camera repeats the last step");
+        }
+        // The signed shift is +128 in local space, for a new origin of -128.
+        // The marker alone does not commit either half of the coordinate.
+        game.receive_maxless_origin(&[1, 0, 0, 0, 1, 0, 0, 0, 128, 63, 186, 108, 173])
+            .unwrap();
+        game.tick_remote_player(true, false).unwrap();
+        assert_eq!(game.player.as_ref().unwrap().position, at);
+        game.apply_packet(C::PlayerPosition(play::PlayerPosition {
+            teleport: 1,
+            position: [8.0, 159.9375, 8.0],
+            delta: [0.0; 3],
+            yaw: 0.0,
+            pitch: 0.0,
+            relatives: play::relative::DELTA_Y,
+        }))
+        .unwrap();
+        let position = game.player.as_ref().unwrap().position;
+        assert_eq!(position.y - 128.0, at.y);
+        assert_eq!(game.previous_position, position);
+        game.tick_remote_player(true, false).unwrap();
+        assert!(game.player.as_ref().unwrap().position.y - 128.0 < at.y);
+        server.shutdown();
+    });
+}
+
+#[test]
+#[ignore = "daily"]
 fn a_spectators_move_across_the_world_edge_stops_on_it() {
     with_client_game(|game| {
         let server = connect(game);
