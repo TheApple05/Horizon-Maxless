@@ -213,16 +213,13 @@ struct CloudInfo {
 @group(1) @binding(0) var<uniform> cloud: CloudInfo;
 // A repeating layer tags each quad with the views in which it is
 // absent. All four corners are clipped together, before depth or OIT.
-// The ordinary cloud layer 4 and selector zero leave every clip unchanged.
 fn cloud_clip(clip: vec4<f32>, hidden_views: u32) -> vec4<f32> {
     let hidden = (hidden_views & u32(cloud.offset.w)) != 0u;
     return select(clip, vec4(2.0, 0.0, 0.0, 1.0), hidden);
 }
 @vertex fn vs_cloud(@location(0) position: vec3<f32>, @location(1) uv: vec2<f32>,
     @location(2) overlay: u32, @location(3) color: vec4<f32>, @location(4) light: vec4<u32>, @location(5) normal: vec4<f32>) -> Out {
-    var out = entity_vertex(position + cloud.offset.xyz, uv, overlay & 255u, cloud.colors[light.x], light, normal);
-    out.clip = cloud_clip(out.clip, overlay >> 8u);
-    return out;
+    return entity_vertex(position + cloud.offset.xyz, uv, overlay, cloud.colors[light.x], light, normal);
 }
 // One instance per face, indexed with 0,1,2,0,2,3. The low three
 // nibbles select the high X/Y/Z edge for each of its four corners.

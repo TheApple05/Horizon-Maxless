@@ -613,13 +613,12 @@ fn push_quad(
     shade: u32,
     normal: [i8; 4],
     uv: [f32; 2],
-    layer: u32,
 ) {
     let make = |pos| crate::mesher::Vertex {
         normal,
         pos,
         uv,
-        layer,
+        layer: 4,
         color: u32::MAX,
         light: shade,
         glint_uv: [0.0, 0.0],
@@ -628,13 +627,7 @@ fn push_quad(
 }
 
 #[cold]
-fn emit_inward_faces(
-    vertices: &mut Vec<crate::mesher::Vertex>,
-    x0: f32,
-    z0: f32,
-    uv: [f32; 2],
-    layer: u32,
-) {
+fn emit_inward_faces(vertices: &mut Vec<crate::mesher::Vertex>, x0: f32, z0: f32, uv: [f32; 2]) {
     let x1 = x0 + 12.0;
     let z1 = z0 + 12.0;
     const Y0: f32 = 0.0;
@@ -673,7 +666,7 @@ fn emit_inward_faces(
         ),
     ];
     for (p, shade, normal) in faces {
-        push_quad(vertices, p, shade, normal, uv, layer);
+        push_quad(vertices, p, shade, normal, uv);
     }
 }
 
@@ -691,81 +684,70 @@ fn emit_fancy_cell(
     let z1 = z0 + 12.0;
     const Y0: f32 = 0.0;
     const Y1: f32 = 4.0;
-    let [x, z] = rel;
-    let layers = [
-        vert_mask & 1 != 0,
-        vert_mask & 2 != 0,
-        z > 0,
-        z < 0,
-        x > 0,
-        x < 0,
-        x.abs() <= 1 && z.abs() <= 1,
-    ]
-    .map(|yes| if yes { 4 } else { 0 });
-    if layers[1] != 0 {
+    if vert_mask & (1 << 1) != 0 {
         push_quad(
             vertices,
             [[x0, Y1, z0], [x0, Y1, z1], [x1, Y1, z1], [x1, Y1, z0]],
             0,
             [0, 127, 0, 0],
             uv,
-            layers[1],
         );
     }
-    if layers[0] != 0 {
+    if vert_mask & 1 != 0 {
         push_quad(
             vertices,
             [[x1, Y0, z0], [x1, Y0, z1], [x0, Y0, z1], [x0, Y0, z0]],
             1,
             [0, -127, 0, 0],
             uv,
-            layers[0],
         );
     }
-    if side_bits & 0x3c != 0 {
-        if layers[2] != 0 && side_bits & (1 << 2) != 0 {
+    let [rel_x, rel_z] = rel;
+    let vis = (u8::from(rel_z > 0) << 2)
+        | (u8::from(rel_z < 0) << 3)
+        | (u8::from(rel_x > 0) << 4)
+        | (u8::from(rel_x < 0) << 5);
+    let sides = side_bits & vis;
+    if sides != 0 {
+        if sides & (1 << 2) != 0 {
             push_quad(
                 vertices,
                 [[x0, Y0, z0], [x0, Y1, z0], [x1, Y1, z0], [x1, Y0, z0]],
                 2,
                 [0, 0, -127, 0],
                 uv,
-                layers[2],
             );
         }
-        if layers[3] != 0 && side_bits & (1 << 3) != 0 {
+        if sides & (1 << 3) != 0 {
             push_quad(
                 vertices,
                 [[x1, Y0, z1], [x1, Y1, z1], [x0, Y1, z1], [x0, Y0, z1]],
                 2,
                 [0, 0, 127, 0],
                 uv,
-                layers[3],
             );
         }
-        if layers[4] != 0 && side_bits & (1 << 4) != 0 {
+        if sides & (1 << 4) != 0 {
             push_quad(
                 vertices,
                 [[x0, Y0, z1], [x0, Y1, z1], [x0, Y1, z0], [x0, Y0, z0]],
                 3,
                 [-127, 0, 0, 0],
                 uv,
-                layers[4],
             );
         }
-        if layers[5] != 0 && side_bits & (1 << 5) != 0 {
+        if sides & (1 << 5) != 0 {
             push_quad(
                 vertices,
                 [[x1, Y0, z0], [x1, Y1, z0], [x1, Y1, z1], [x1, Y0, z1]],
                 3,
                 [127, 0, 0, 0],
                 uv,
-                layers[5],
             );
         }
     }
-    if layers[6] != 0 {
-        emit_inward_faces(vertices, x0, z0, uv, layers[6]);
+    if rel_x.abs() <= 1 && rel_z.abs() <= 1 {
+        emit_inward_faces(vertices, x0, z0, uv);
     }
 }
 
@@ -1552,10 +1534,9 @@ mod tests {
                             shade,
                             normal.map(|c| -c),
                             input.uv,
-                            4,
                         );
                     } else {
-                        push_quad(&mut out, p, shade, normal, input.uv, 4);
+                        push_quad(&mut out, p, shade, normal, input.uv);
                     }
                 }
             }

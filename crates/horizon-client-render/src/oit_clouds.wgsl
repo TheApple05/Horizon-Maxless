@@ -43,17 +43,17 @@ fn oit_cloud_accumulate(position: vec3<f32>, shade: u32, hidden_views: u32) -> O
     );
 }
 
-@vertex fn vs_oit_cloud_bounds(@location(0) position: vec3<f32>, @location(2) layer: u32,
+@vertex fn vs_oit_cloud_bounds(@location(0) position: vec3<f32>,
     @location(4) light: vec4<u32>) -> OitCloudBoundsOut {
-    return oit_cloud_bounds(position, light.x, layer >> 8u);
+    return oit_cloud_bounds(position, light.x, 0u);
 }
-@vertex fn vs_oit_cloud_transmittance(@location(0) position: vec3<f32>, @location(2) layer: u32,
+@vertex fn vs_oit_cloud_transmittance(@location(0) position: vec3<f32>,
     @location(4) light: vec4<u32>) -> OitCloudTransOut {
-    return oit_cloud_transmittance(position, light.x, layer >> 8u);
+    return oit_cloud_transmittance(position, light.x, 0u);
 }
-@vertex fn vs_oit_cloud_accumulate(@location(0) position: vec3<f32>, @location(2) layer: u32,
+@vertex fn vs_oit_cloud_accumulate(@location(0) position: vec3<f32>,
     @location(4) light: vec4<u32>) -> OitCloudAccOut {
-    return oit_cloud_accumulate(position, light.x, layer >> 8u);
+    return oit_cloud_accumulate(position, light.x, 0u);
 }
 @vertex fn vs_deck_cloud_bounds(@location(0) cell: vec2<i32>, @location(1) shape: u32,
     @builtin(vertex_index) corner: u32) -> OitCloudBoundsOut {
