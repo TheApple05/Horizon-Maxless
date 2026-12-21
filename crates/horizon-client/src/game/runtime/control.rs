@@ -2341,6 +2341,7 @@ impl Game<'_> {
             && let Some(renderer) = &self.renderer
         {
             let (tiles, quads) = renderer.vertical_lod_stats();
+            let (refined, focus) = self.lod.as_ref().unwrap().vertical_focus();
             status["lod"]["vertical"] = json!({
                 "target": target,
                 "ready": ready,
@@ -2348,6 +2349,8 @@ impl Game<'_> {
                 "failed": failed,
                 "resident_tiles": tiles,
                 "resident_quads": quads,
+                "refined": refined,
+                "focus": focus,
             });
         }
         let (kept, kept_bytes) = self.lod.as_ref().map_or((0, 0), |lod| lod.kept());

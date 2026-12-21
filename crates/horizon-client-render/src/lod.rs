@@ -192,6 +192,7 @@ const ZOOM_YAW_STEP: f32 = 5.0;
 /// cone is the narrowed view's, and `MAX_ZOOM_BOOST` caps how far it goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ZoomAim {
+    focus: Option<vertical::Focus>,
     /// The view direction in x/z, in thousandths of a unit vector.
     dir: [i32; 2],
     /// The cosine of the cone's half-angle, in thousandths.
@@ -220,10 +221,32 @@ impl ZoomAim {
         // `view_vector`'s x and z: yaw 0 looks toward +z.
         let thousandths = |v: f32| (v * 1000.0).round() as i32;
         Some(Self {
+            focus: None,
             dir: [thousandths(-radians.sin()), thousandths(radians.cos())],
             cos_half: thousandths(half.to_radians().cos()),
             boost,
         })
+    }
+    /// Include the per-player viewport for split screens and pitch for
+    /// adjacent windows. The horizontal cone covers the actual screen width.
+    pub fn for_view(
+        yaw: f32,
+        pitch: f32,
+        fov: f32,
+        magnification: f32,
+        size: [u32; 2],
+    ) -> Option<Self> {
+        let mut aim = Self::new(yaw, fov, magnification)?;
+        aim.focus = vertical::Focus::new(yaw, pitch, fov, size);
+        if !size.contains(&0) {
+            let aspect = size[0] as f32 / size[1] as f32;
+            let half = ((fov * 0.5).to_radians().tan() * aspect)
+                .atan()
+                .to_degrees();
+            aim.cos_half =
+                ((half + ZOOM_YAW_STEP).clamp(5., 90.).to_radians().cos() * 1000.).round() as i32;
+        }
+        Some(aim)
     }
     /// Whether the cone reaches `key`, so the zoom magnifies it.
     ///

@@ -1026,7 +1026,7 @@ impl Game<'_> {
                     now,
                 );
                 renderer.queue_lods(meshes, removed, lod.take_cutout());
-                lod.update_vertical(renderer, camera, lod_distance, solo);
+                lod.update_vertical(renderer, camera, lod_distance, solo, lod_aim);
                 // A finished job can hold hundreds of tiles: spread them
                 // over frames rather than stall one.
                 horizon_client::spans::time("lod_upload", || {

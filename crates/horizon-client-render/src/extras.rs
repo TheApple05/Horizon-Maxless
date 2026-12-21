@@ -87,8 +87,8 @@ pub struct Extras {
     /// show the coarse cells it was given for an unzoomed screen
     /// (`lod::Aim`). Costs far tiles while the zoom is held and gives them
     /// back after, and does nothing at all unless far terrain is on
-    /// (`lodDistance`) and the view is actually zoomed. Off by default until
-    /// a measurement shows the extra tiles land while the zoom is still held.
+    /// (`lodDistance`) and the view is actually zoomed. Explicit choices
+    /// from existing profiles take priority over this default.
     pub lod_zoom_detail: bool,
     /// The FPS counter and keystrokes extras are official mods now: their
     /// old settings stay here, kept as they were.
@@ -199,7 +199,7 @@ impl Default for Extras {
             zoom_smooth: true,
             zoom_sensitivity: true,
             spyglass_polar_look: false,
-            lod_zoom_detail: false,
+            lod_zoom_detail: true,
             fps: false,
             fps_corner: Corner::TopLeft,
             fps_lows: false,
@@ -1175,6 +1175,14 @@ mod tests {
             "horizonBetterGrass:\"fast\"\nhorizonBetterGrass:\"fancy\"\n",
         );
         assert_eq!(extras.better_grass, BetterGrassMode::Fancy);
+    }
+
+    #[test]
+    fn lod_zoom_defaults_on_and_respects_a_saved_opt_out() {
+        assert!(Extras::default().lod_zoom_detail);
+        assert!(Extras::parse("lodDistance:32").lod_zoom_detail);
+        assert!(!Extras::parse("lodZoomDetail:false").lod_zoom_detail);
+        assert!(Extras::parse("lodZoomDetail:true").lod_zoom_detail);
     }
 
     #[test]

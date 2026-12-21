@@ -42,21 +42,21 @@ impl Renderer {
     /// Upload a distant tile translated by ±640 or ±1280 blocks. The caller
     /// bounds the grid and removes obsolete donors on a change of window.
     /// An empty mesh removes its old tile. Invalid addresses are ignored.
-    pub fn upload_vertical_lod(&mut self, key: TileKey, dy: i32, mesh: &SectionMesh) {
+    pub fn upload_vertical_lod(&mut self, key: TileKey, dy: i32, mesh: &SectionMesh) -> bool {
         let Some(draw) = DrawKey::vertical(key, dy) else {
-            return;
+            return false;
         };
         self.release_vertical_lod(draw);
         if self.capture_copies.is_none() && self.lods.claim(draw, mesh) {
-            return;
+            return true;
         }
         let Some(bounds) = Bounds::mesh(mesh) else {
-            return;
+            return mesh.solid.is_empty() && mesh.translucent.is_empty();
         };
         let now = Instant::now();
         self.shrink_gate.wait(now, super::super::SHRINK_SETTLE);
         let Some(gpu) = self.upload_mesh(mesh, crate::mesher::TILED_UV_STEPS as u16) else {
-            return;
+            return false;
         };
         if let Some(copies) = &mut self.capture_copies {
             copies.tile(draw, mesh);
@@ -66,6 +66,7 @@ impl Renderer {
         self.lods
             .vertical
             .insert(draw, Tile::vertical(gpu, bounds, slot, now));
+        true
     }
 
     fn release_vertical_lod(&mut self, draw: DrawKey) {

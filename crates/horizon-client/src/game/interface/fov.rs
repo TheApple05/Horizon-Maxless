@@ -309,10 +309,17 @@ impl Game<'_> {
         if !self.settings.extras.lod_zoom_detail {
             return None;
         }
-        horizon_client::lod::ZoomAim::new(
+        let r = self.renderer.as_ref()?;
+        let fov = self.fov_degrees(1.0, camera);
+        if !fov.is_finite() || fov <= 0.5 {
+            return None;
+        }
+        horizon_client::lod::ZoomAim::for_view(
             self.yaw,
-            self.fov_degrees(1.0, camera),
-            self.zoom_magnification(camera),
+            self.pitch,
+            fov,
+            self.settings.fov.clamp(1., 179.) / fov,
+            [r.config.width, r.config.height],
         )
     }
     /// `Camera.calculateHudFov`: the first-person hand's field of view.

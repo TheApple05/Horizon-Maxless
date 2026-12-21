@@ -247,6 +247,7 @@ fn unknown_prefixes_stay_absent_and_a_source_does_not_hold_its_writer_open() {
     assert!(band.pages.iter().all(Option::is_none));
     let mut reader = sampler(&save, &frame, 1280);
     check_tile(&reader.grid(0, 0, 4, 16));
+    check_tile(&reader.grid(0, 0, 2, 16));
     assert!(reader.grid(0, 0, 1, 16).is_empty());
     assert!(reader.grid(1, 0, 16, 16).is_empty());
     assert!(reader.grid(0, 0, 16, usize::MAX).is_empty());

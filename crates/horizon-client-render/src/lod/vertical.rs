@@ -181,7 +181,151 @@ impl View {
     }
 }
 
+const MAX_REFINED: usize = 16;
+
+/// A narrowed view in the owning player's viewport. Use vertical FOV, not
+/// the desktop dimensions, to derive projected error. Angles are binned so
+/// a small mouse movement doesn't churn a stationary view's request queue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Focus {
+    dir: [i32; 3],
+    tangent: i32,
+    focal_px: i32,
+}
+
+impl Focus {
+    pub(super) fn new(yaw: f32, pitch: f32, fov: f32, extent: [u32; 2]) -> Option<Self> {
+        if !yaw.is_finite()
+            || !pitch.is_finite()
+            || !fov.is_finite()
+            || !(0.0..180.0).contains(&fov)
+            || fov == 0.
+            || extent.contains(&0)
+        {
+            return None;
+        }
+        let angle = |v: f32| ((v / 4.).round() * 4.).to_radians();
+        let (ys, yc) = angle(yaw).sin_cos();
+        let (ps, pc) = angle(pitch.clamp(-90., 90.))
+            .clamp(-std::f32::consts::FRAC_PI_2, std::f32::consts::FRAC_PI_2)
+            .sin_cos();
+        let [w, h] = extent.map(|i| i as f32);
+        let half = ((fov * 2.).round().max(1.) / 4.).to_radians().min(1.56);
+        let radius = half.tan() * (w / h).hypot(1.);
+        Some(Self {
+            dir: [-ys * pc, -ps, yc * pc].map(|v| (v * 4096.).round() as i32),
+            tangent: ((radius + 0.05) * 4096.).round() as i32,
+            focal_px: (0.5 * h / half.tan()).round() as i32,
+        })
+    }
+
+    /// Nearest point on the aim ray to this vertical column, limited to
+    /// the rows that this viewer can actually read. A band can be much
+    /// taller than a tile, so a single sphere around it over-refines.
+    fn score(self, view: View, p: Piece, band: &Band, held: bool) -> Option<i64> {
+        let [x, _, z] = p.key.origin();
+        let width = p.key.size() as f64;
+        let eye: [f64; 3] =
+            std::array::from_fn(|i| f64::from(view.at[i]) + 0.5 * f64::from(CAMERA_STEP[i]));
+        let [dx, dy, dz] = self.dir.map(|v| f64::from(v) / 4096.);
+        let x = f64::from(x) + 0.5 * width - eye[0];
+        let z = f64::from(z) + 0.5 * width - eye[2];
+        let lo = f64::from(band.visible.start + p.dy) - eye[1];
+        let hi = f64::from(band.visible.end + p.dy) - eye[1];
+        let along =
+            ((x * dx + z * dz) / (dx * dx + dz * dz).max(1e-6)).clamp(0., f64::from(view.radius));
+        let y = (along * dy).clamp(lo, hi);
+        let depth = x * dx + y * dy + z * dz;
+        let dist2 = x * x + y * y + z * z;
+        let miss = (dist2 - depth * depth).max(0.).sqrt();
+        let reach = width * 0.71 + depth.max(0.) * f64::from(self.tangent) / 4096.;
+        if depth <= 0. || miss > reach * if held { 1.25 } else { 1. } {
+            return None;
+        }
+        let error = f64::from(self.focal_px) * (width / CELLS as f64) / depth.max(1.);
+        if error < if held { 1. } else { 1.5 } {
+            return None;
+        }
+        Some((error * if held { 1.2 } else { 1. } * 1024. / (1. + miss / width)) as i64)
+    }
+}
+
+impl Piece {
+    /// Stage all four children together. A partial answer cannot punch
+    /// holes in a parent, including the single wet corner of a mostly dry tile.
+    fn parts(self, refine: bool) -> impl Iterator<Item = Self> {
+        let stride = if refine { 2 } else { 1 };
+        (0..stride * stride).map(move |i| Piece {
+            key: TileKey {
+                x: self.key.x * stride + i % stride,
+                z: self.key.z * stride + i / stride,
+                level: self.key.level - u8::from(refine),
+            },
+            dy: self.dy,
+        })
+    }
+
+    fn retire(self, renderer: &mut Renderer, fine: bool) {
+        for part in self.parts(fine) {
+            renderer.remove_vertical_lod(part.key, part.dy);
+        }
+    }
+}
+
+fn refinement_set(
+    view: View,
+    focus: Option<Focus>,
+    plan: &[Piece],
+    bands: &[Band],
+    held: &FxHashSet<Piece>,
+) -> FxHashSet<Piece> {
+    let Some(focus) = focus.filter(|_| !view.reduced) else {
+        return FxHashSet::default();
+    };
+    let mut ranked: Vec<_> = plan
+        .iter()
+        .filter_map(|&p| {
+            let band = bands.iter().find(|b| b.dy == p.dy)?;
+            let score = focus.score(view, p, band, held.contains(&p))?;
+            Some((score, p))
+        })
+        .collect();
+    ranked.sort_unstable_by_key(|(score, p)| (std::cmp::Reverse(*score), p.dy, p.key.x, p.key.z));
+    ranked
+        .into_iter()
+        .take(MAX_REFINED)
+        .map(|(_, p)| p)
+        .collect()
+}
+
+fn job_limit(loading: bool) -> usize {
+    // The near streamer has priority. Continuous flight must still be
+    // able to cover the next band instead of waiting for a stationary frame.
+    if loading { 1 } else { AHEAD }
+}
+
+fn take_next(
+    queue: &mut VecDeque<Piece>,
+    priority: &mut Vec<Piece>,
+    loaded: &FxHashSet<Piece>,
+    loading: bool,
+    turn: u64,
+) -> Option<Piece> {
+    let eligible = |p: &Piece| !loading || !loaded.contains(p);
+    if turn % 4 != 3 {
+        while let Some(wanted) = priority.pop() {
+            if eligible(&wanted)
+                && let Some(i) = queue.iter().position(|p| *p == wanted)
+            {
+                return queue.remove(i);
+            }
+        }
+    }
+    let i = queue.iter().position(eligible)?;
+    queue.remove(i)
+}
 struct Request {
+    refine: bool,
     piece: Piece,
     plan: u64,
     looks: u8,
@@ -191,7 +335,8 @@ struct Request {
 struct ResultTile {
     piece: Piece,
     plan: u64,
-    mesh: Option<SectionMesh>,
+    refine: bool,
+    meshes: Option<Vec<(Piece, SectionMesh)>>,
 }
 
 #[derive(Default)]
@@ -266,33 +411,39 @@ impl Worker {
                     mesher.window = Some(band.cuts);
                     mesher.looks = request.looks;
                     mesher.shader_pack = request.shader_pack;
-                    let mesh = sampler.and_then(|sampler| {
-                        shore
-                            .build(piece, sampler, &liquids, &quit, |columns, edges| {
-                                let refs: [&[super::Span]; CELLS * CELLS] =
-                                    std::array::from_fn(|i| columns[i].spans.as_slice());
-                                let mesh = mesher.mesh(
-                                    piece.key,
-                                    &refs,
-                                    &FxHashSet::default(),
-                                    None,
-                                    &context,
-                                    edges,
-                                    &[],
-                                );
-                                ((mesh.solid.len() + mesh.translucent.len()) / 4 <= MAX_QUADS)
-                                    .then_some(mesh)
-                            })
-                            .map(|mut mesh| {
-                                mesh.sort_solid_for_lod();
-                                super::packed::lay_out(&mut mesh);
-                                mesh
-                            })
+                    let meshes = sampler.and_then(|sampler| {
+                        let mut result = Vec::with_capacity(if request.refine { 4 } else { 1 });
+                        for part in piece.parts(request.refine) {
+                            if !source.current() || quit.load(Ordering::Acquire) {
+                                return None;
+                            }
+                            let mut mesh =
+                                shore.build(part, sampler, &liquids, &quit, |columns, edges| {
+                                    let refs: [&[super::Span]; CELLS * CELLS] =
+                                        std::array::from_fn(|i| columns[i].spans.as_slice());
+                                    let mesh = mesher.mesh(
+                                        part.key,
+                                        &refs,
+                                        &FxHashSet::default(),
+                                        None,
+                                        &context,
+                                        edges,
+                                        &[],
+                                    );
+                                    ((mesh.solid.len() + mesh.translucent.len()) / 4 <= MAX_QUADS)
+                                        .then_some(mesh)
+                                })?;
+                            mesh.sort_solid_for_lod();
+                            super::packed::lay_out(&mut mesh);
+                            result.push((part, mesh));
+                        }
+                        Some(result)
                     });
                     let result = ResultTile {
                         piece,
                         plan: request.plan,
-                        mesh,
+                        refine: request.refine,
+                        meshes,
                     };
                     if !source.current() || done.send(result).is_err() {
                         break;
@@ -344,6 +495,11 @@ pub(super) struct Vertical {
     context: Arc<WorkerContext>,
     worker: Option<Worker>,
     view: Option<View>,
+    focus: Option<Focus>,
+    sharpen: FxHashSet<Piece>,
+    refined: FxHashSet<Piece>,
+    priority: Vec<Piece>,
+    dispatched: u64,
     plan: u64,
     wanted: FxHashSet<Piece>,
     loaded: FxHashSet<Piece>,
@@ -370,6 +526,11 @@ impl Vertical {
             context,
             worker: None,
             view: None,
+            focus: None,
+            sharpen: FxHashSet::default(),
+            refined: FxHashSet::default(),
+            priority: Vec::new(),
+            dispatched: 0,
             plan: 0,
             wanted: FxHashSet::default(),
             loaded: FxHashSet::default(),
@@ -379,28 +540,44 @@ impl Vertical {
         }
     }
 
-    fn replan(&mut self, view: View, renderer: &mut Renderer) {
-        if self.view == Some(view) {
+    fn replan(&mut self, view: View, focus: Option<Focus>, renderer: &mut Renderer) {
+        if self.view == Some(view) && self.focus == focus {
             return;
         }
         self.view = Some(view);
+        self.focus = focus;
         self.plan = self.plan.wrapping_add(1);
         let plan = view.plan(self.shape, &self.source.bands);
         self.wanted = plan.iter().copied().collect();
+        self.sharpen = refinement_set(view, focus, &plan, &self.source.bands, &self.sharpen);
         self.loaded.retain(|piece| {
             if self.wanted.contains(piece) {
                 return true;
             }
-            renderer.remove_vertical_lod(piece.key, piece.dy);
+            piece.retire(renderer, self.refined.remove(piece));
             false
         });
         self.failed.clear();
-        self.queue = plan
-            .into_iter()
-            .filter(|p| !self.pending.contains(p) && !self.loaded.contains(p))
-            .collect();
+        // Preserve the oldest still-visible work across camera cell changes.
+        // Every fourth pop takes the oldest one even during a long flight.
+        let mut next = FxHashSet::default();
+        let mut queue = VecDeque::new();
+        for &piece in self.queue.iter().chain(plan.iter()) {
+            if self.wanted.contains(&piece)
+                && !self.pending.contains(&piece)
+                && (!self.loaded.contains(&piece)
+                    || self.sharpen.contains(&piece) != self.refined.contains(&piece))
+                && next.insert(piece)
+            {
+                queue.push_back(piece);
+            }
+        }
+        self.queue = queue;
+        self.priority = plan.into_iter().filter(|p| next.contains(p)).collect();
+        self.priority
+            .sort_by_key(|p| (self.loaded.contains(p), !self.sharpen.contains(p)));
+        self.priority.reverse();
     }
-
     fn advance(
         &mut self,
         renderer: &mut Renderer,
@@ -409,7 +586,7 @@ impl Vertical {
         loading: bool,
     ) -> bool {
         if self.worker.is_none() {
-            if self.queue.is_empty() || loading {
+            if self.queue.is_empty() {
                 return true;
             }
             self.worker = match Worker::start(self.source.clone(), self.context.clone()) {
@@ -423,7 +600,12 @@ impl Vertical {
         let worker = self.worker.as_ref().unwrap();
         let start = Instant::now();
         while start.elapsed() < Duration::from_millis(1) {
-            let ResultTile { piece, plan, mesh } = match worker.finished.try_recv() {
+            let ResultTile {
+                piece,
+                plan,
+                refine,
+                meshes,
+            } = match worker.finished.try_recv() {
                 Ok(item) => item,
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => return false,
@@ -432,29 +614,62 @@ impl Vertical {
             if !self.wanted.contains(&piece) || !self.source.current() {
                 continue;
             }
-            if let Some(mesh) = mesh {
-                if !mesh.solid.is_empty() || !mesh.translucent.is_empty() {
-                    renderer.upload_vertical_lod(piece.key, piece.dy, &mesh);
+            let prior = self.refined.contains(&piece);
+            if self.loaded.contains(&piece) && prior == self.sharpen.contains(&piece) {
+                // The player let go of zoom or turned away before the reply.
+                continue;
+            }
+            let published = meshes.is_some_and(|meshes| {
+                for (part, mesh) in &meshes {
+                    if !self.source.current()
+                        || !renderer.upload_vertical_lod(part.key, part.dy, mesh)
+                    {
+                        piece.retire(renderer, refine);
+                        return false;
+                    }
+                }
+                true
+            });
+            if published {
+                if self.loaded.contains(&piece) && prior != refine {
+                    piece.retire(renderer, prior);
                 }
                 self.loaded.insert(piece);
+                if refine {
+                    self.refined.insert(piece);
+                } else {
+                    self.refined.remove(&piece);
+                }
+                if self.sharpen.contains(&piece) != refine {
+                    self.queue.push_back(piece);
+                }
             } else if plan != self.plan {
-                // This piece was pending when we replanned, so the new queue
-                // skipped it. Give it the same retry as other failed tiles.
                 self.queue.push_back(piece);
-            } else {
-                // No guessed replacement for a failed read. A new plan
-                // retries the tile. Empty but valid grids count as loaded.
+            } else if !self.loaded.contains(&piece) {
+                // A failed upgrade leaves its complete parent visible.
                 self.failed.insert(piece);
             }
         }
         // A job stays pending through sampling, meshing AND the reply queue.
-        // The bound holds even when the render thread stalls or turns away.
-        while !loading && self.pending.len() < AHEAD {
-            let Some(piece) = self.queue.pop_front() else {
+        while self.pending.len() < job_limit(loading) {
+            let Some(piece) = take_next(
+                &mut self.queue,
+                &mut self.priority,
+                &self.loaded,
+                loading,
+                self.dispatched,
+            ) else {
                 break;
             };
+            let refine = self.sharpen.contains(&piece) && self.loaded.contains(&piece);
+            if refine && !self.pending.is_empty() {
+                self.queue.push_front(piece);
+                break;
+            }
+            self.dispatched = self.dispatched.wrapping_add(1);
             let request = Request {
                 piece,
+                refine,
                 plan: self.plan,
                 looks,
                 shader_pack,
@@ -463,10 +678,12 @@ impl Vertical {
                 return false;
             }
             self.pending.insert(piece);
+            if refine {
+                break;
+            }
         }
         true
     }
-
     fn revoke(&mut self, renderer: &mut Renderer) {
         if self.view.take().is_some() {
             self.stop();
@@ -475,6 +692,10 @@ impl Vertical {
             self.failed.clear();
             self.pending.clear();
             self.queue.clear();
+            self.sharpen.clear();
+            self.refined.clear();
+            self.priority.clear();
+            self.focus = None;
             renderer.clear_vertical_lods();
         }
     }
@@ -506,12 +727,17 @@ impl Lod {
         camera: [f64; 3],
         distance: u32,
         private: bool,
+        aim: Option<super::ZoomAim>,
     ) {
         let Some(outer) = self.vertical.as_mut() else {
             return;
         };
         if outer.source.current() {
-            outer.replan(View::new(camera, distance, self.reduced_detail), renderer);
+            outer.replan(
+                View::new(camera, distance, self.reduced_detail),
+                aim.and_then(|a| a.focus),
+                renderer,
+            );
             let ok = outer.advance(
                 renderer,
                 self.shared.looks.load(Ordering::Relaxed),
@@ -534,6 +760,13 @@ impl Lod {
         } else {
             outer.revoke(renderer);
         }
+    }
+
+    /// Fully resident refined footprints and the number currently desired.
+    pub fn vertical_focus(&self) -> (usize, usize) {
+        self.vertical
+            .as_ref()
+            .map_or((0, 0), |v| (v.refined.len(), v.sharpen.len()))
     }
 
     /// Target tiles, finished (including empty), pending and failed.
@@ -719,5 +952,106 @@ mod tests {
                 assert_eq!(before.spans, after.spans);
             }
         }
+    }
+
+    #[test]
+    fn zoom_above_and_below_tracks_each_viewport_and_respects_reduced_detail() {
+        let view = View::new([0.5, 128., 0.5], 64, false);
+        let bands = bands(SHAPE, |_| -192..448);
+        let plan = view.plan(SHAPE, &bands);
+        for pitch in [-90., 90.] {
+            let aim = Focus::new(20., pitch, 8., [1920, 1080]).unwrap();
+            let targets = refinement_set(view, Some(aim), &plan, &bands, &FxHashSet::default());
+            assert!(!targets.is_empty() && targets.len() <= MAX_REFINED);
+            assert!(
+                targets
+                    .iter()
+                    .all(|p| if pitch < 0. { p.dy > 0 } else { p.dy < 0 })
+            );
+            assert!(
+                refinement_set(
+                    View {
+                        reduced: true,
+                        ..view
+                    },
+                    Some(aim),
+                    &plan,
+                    &bands,
+                    &targets
+                )
+                .is_empty()
+            );
+            assert!(refinement_set(view, None, &plan, &bands, &targets).is_empty());
+            assert_eq!(
+                targets,
+                refinement_set(view, Some(aim), &plan, &bands, &targets)
+            );
+            let small = Focus::new(20., pitch, 8., [960, 540]).unwrap();
+            assert!(small.focal_px < aim.focal_px);
+        }
+        assert!(Focus::new(0., 0., f32::NAN, [600, 800]).is_none());
+        assert!(Focus::new(0., 0., 10., [600, 0]).is_none());
+    }
+
+    #[test]
+    fn vertical_children_cover_the_original_footprint_once_even_for_negative_tiles() {
+        for level in 2..=4 {
+            let p = Piece {
+                key: TileKey { x: -9, z: 4, level },
+                dy: -640,
+            };
+            let [x, _, z] = p.key.origin();
+            let children: Vec<_> = p.parts(true).collect();
+            assert_eq!(children.len(), 4);
+            for dx in 0..p.key.size() {
+                for dz in 0..p.key.size() {
+                    assert_eq!(
+                        children
+                            .iter()
+                            .filter(|c| {
+                                let [cx, _, cz] = c.key.origin();
+                                c.dy == p.dy
+                                    && (cx..cx + c.key.size()).contains(&(x + dx))
+                                    && (cz..cz + c.key.size()).contains(&(z + dz))
+                            })
+                            .count(),
+                        1
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_long_climb_admits_coverage_and_reserves_a_turn_for_the_oldest_visible_job() {
+        let p = |x| Piece {
+            key: TileKey { x, z: 2, level: 2 },
+            dy: 640,
+        };
+        let loaded: FxHashSet<_> = [p(0)].into_iter().collect();
+        let mut queue: VecDeque<_> = (0..5).map(p).collect();
+        let mut priority: Vec<_> = (0..5).map(p).collect();
+        assert!(job_limit(true) > 0 && job_limit(true) < job_limit(false));
+        assert_eq!(
+            take_next(&mut queue, &mut priority, &loaded, true, 0),
+            Some(p(4))
+        );
+        assert_eq!(
+            take_next(&mut queue, &mut priority, &loaded, true, 3),
+            Some(p(1))
+        );
+        assert_eq!(
+            take_next(&mut queue, &mut priority, &loaded, true, 4),
+            Some(p(3))
+        );
+        assert_eq!(
+            take_next(&mut queue, &mut priority, &loaded, true, 5),
+            Some(p(2))
+        );
+        assert_eq!(take_next(&mut queue, &mut priority, &loaded, true, 6), None);
+        assert_eq!(
+            take_next(&mut queue, &mut priority, &loaded, false, 7),
+            Some(p(0))
+        );
     }
 }
