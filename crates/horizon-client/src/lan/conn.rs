@@ -3407,11 +3407,23 @@ impl io_pool::Session for PlayConn {
                             }
                             // Far terrain: checked and queued here, never reaching the tick.
                             Ok(crate::raw_payloads::Classified::Other(payload))
-                                if payload.channel == crate::lod_net::CHANNEL =>
+                                if payload.channel == crate::lod_net::CHANNEL
+                                    || payload.channel == crate::lod_net::SECTIONS_CHANNEL =>
                             {
                                 let kicked = self.far.as_ref().is_some_and(|seat| {
-                                    seat.request(&payload.data, now)
-                                        == crate::lod_net::Handled::Kick
+                                    let handled =
+                                        if payload.channel == crate::lod_net::SECTIONS_CHANNEL {
+                                            if !crate::raw_payloads::negotiated(
+                                                &self.payload_transport,
+                                                crate::lod_net::SECTIONS_CHANNEL,
+                                            ) {
+                                                return false;
+                                            }
+                                            seat.request_sections(&payload.data, now)
+                                        } else {
+                                            seat.request(&payload.data, now)
+                                        };
+                                    handled == crate::lod_net::Handled::Kick
                                 });
                                 return if kicked {
                                     let (reason, text) =

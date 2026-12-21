@@ -29,6 +29,7 @@ use super::{
     Bucket, MAX_DISTANCE, Offer, Request, SIDE,
     cache::TileCache,
     encode_tile, refusal, reply, reply_id,
+    sections::{self, Base, Frame, History, Query},
     throttle::Throttle,
     timing::{self, Worked},
 };
@@ -92,10 +93,22 @@ fn default_workers() -> usize {
 pub trait Wire: Send + Sync {
     /// Queue a `horizon:lod` payload for the player.
     fn send(&self, data: Vec<u8>);
+    fn send_sections(&self, data: Vec<u8>) {
+        self.send(data);
+    }
     /// Bytes queued for the player and not on the wire yet.
     fn backlog(&self) -> usize;
 }
 impl Wire for PlayerSender {
+    fn send_sections(&self, data: Vec<u8>) {
+        let packet = play::Clientbound::CustomPayload(CustomPayload {
+            channel: super::SECTIONS_CHANNEL.into(),
+            data,
+        });
+        if let Ok(body) = packet.try_encode() {
+            PlayerSender::send(self, body);
+        }
+    }
     fn send(&self, data: Vec<u8>) {
         let packet = play::Clientbound::CustomPayload(CustomPayload {
             channel: super::CHANNEL.into(),
@@ -147,7 +160,9 @@ struct Player {
     view: Option<View>,
     /// Requests admitted (they hold a slot) while there is no view, to be
     /// judged when there is one.
-    held: Vec<Request>,
+    held: Vec<(Request, Option<Query>)>,
+    sections: History<Weak<Vec<u8>>>,
+    section_blocked: bool,
     /// Replies sampled, not sent: no view, or the connection has a backlog.
     ready: VecDeque<Completed>,
     /// Listed in the queue's blocked players to be tried again.
@@ -162,6 +177,7 @@ enum Admit {
         Arc<dyn LodSource>,
         Option<Arc<crate::save::SaveDir>>,
         Request,
+        Option<SectionRead>,
     ),
     /// Waits for a view.
     Hold,
@@ -190,6 +206,8 @@ impl Player {
             strikes: 0,
             view: None,
             held: Vec::new(),
+            sections: History::default(),
+            section_blocked: false,
             ready: VecDeque::new(),
             retrying: false,
         }
@@ -199,10 +217,21 @@ impl Player {
     /// not; one with no token left, or unreadable, is a strike. A served one
     /// holds a slot until its reply leaves.
     fn admit(&mut self, distance: u32, data: &[u8], now: Instant) -> Admit {
+        self.admit_request(distance, now, || {
+            Request::decode(data).ok().map(|r| (r, None))
+        })
+    }
+
+    fn admit_request(
+        &mut self,
+        distance: u32,
+        now: Instant,
+        decode: impl FnOnce() -> Option<(Request, Option<Query>)>,
+    ) -> Admit {
         // The token goes first, so an unreadable request is charged too.
         let token = self.bucket.take(now);
-        let request = match Request::decode(data) {
-            Ok(request) if token => request,
+        let (request, query) = match decode() {
+            Some(request) if token => request,
             _ => {
                 self.strikes += 1;
                 return if self.strikes >= STRIKES {
@@ -217,24 +246,45 @@ impl Player {
         }
         if self.view.is_none() {
             self.in_flight += 1;
-            self.held.push(request);
+            self.held.push((request, query));
             return Admit::Hold;
         }
-        self.judge(distance, request)
+        self.judge(distance, request, query)
     }
 
     /// A readable request with a slot free, against the view.
-    fn judge(&mut self, distance: u32, request: Request) -> Admit {
+    fn judge(&mut self, distance: u32, request: Request, query: Option<Query>) -> Admit {
         let Some(view) = &self.view else {
             return Admit::Hold;
         };
         match &view.source {
             Some(source) if request.allowed(distance, view.position) => {
+                let read = if let Some(query) = query {
+                    let Some(frame) = self
+                        .sections
+                        .frame
+                        .as_ref()
+                        .filter(|f| f.id == query.marker)
+                    else {
+                        return Admit::Refuse(refusal(request.id), Refused::Other);
+                    };
+                    let base = self
+                        .sections
+                        .base(request)
+                        .filter(|b| Some(b.receipt) == query.receipt);
+                    Some(SectionRead {
+                        frame: frame.clone(),
+                        base,
+                    })
+                } else {
+                    None
+                };
                 let served = Admit::Serve(
                     view.level.clone(),
                     source.clone(),
                     view.save.clone(),
                     request,
+                    read,
                 );
                 self.in_flight += 1;
                 served
@@ -270,6 +320,10 @@ impl Player {
         let mut busy = false;
         for mut done in std::mem::take(&mut self.ready) {
             let tile = done.level == view.level
+                && done.proof.as_ref().is_none_or(|proof| {
+                    self.sections.current(&proof.frame)
+                        && proof.request.allowed(self.offer.distance, view.position)
+                })
                 && view
                     .source
                     .as_ref()
@@ -279,13 +333,33 @@ impl Player {
                 held.push_back(done);
                 continue;
             }
+            // Never scan changes every time a backlogged connection is
+            // retried. Check the saved footprint once, immediately before use.
+            let tile = tile
+                && done
+                    .proof
+                    .as_ref()
+                    .is_none_or(|proof| proof.unchanged(view.save.as_deref()));
             let data = if tile {
                 Some(std::mem::take(&mut done.data))
             } else {
                 reply_id(&done.data).map(refusal)
             };
             if let Some(data) = data {
-                wire.send(data);
+                if tile && let Some(proof) = done.proof {
+                    let limit = (super::caches().memory / 4).min(8 << 20);
+                    if let Some(bytes) = proof.tile.upgrade() {
+                        self.sections
+                            .keep(proof.request, proof.tile, bytes.len(), limit);
+                    }
+                    if sections::is_delta(&data) {
+                        wire.send_sections(data);
+                    } else {
+                        wire.send(data);
+                    }
+                } else {
+                    wire.send(data);
+                }
             }
             self.in_flight = self.in_flight.saturating_sub(1);
             if done.sampled {
@@ -330,9 +404,22 @@ impl Seat {
     /// (answered at once), queued for the sampling threads, or held until
     /// the tick settles the player (see the module docs).
     pub fn request(self: &Arc<Self>, data: &[u8], now: Instant) -> Handled {
+        self.receive(data, now, false)
+    }
+
+    pub(crate) fn request_sections(self: &Arc<Self>, data: &[u8], now: Instant) -> Handled {
+        self.receive(data, now, true)
+    }
+
+    fn receive(self: &Arc<Self>, data: &[u8], now: Instant, sections: bool) -> Handled {
         let Some(service) = self.service.upgrade() else {
             // The server is stopping: don't leave the client waiting.
-            if let Ok(request) = Request::decode(data) {
+            let decoded = if sections {
+                Query::decode(data).map(|(_, r)| r)
+            } else {
+                Request::decode(data)
+            };
+            if let Ok(request) = decoded {
                 self.wire.send(refusal(request.id));
             }
             return Handled::Ok;
@@ -341,13 +428,21 @@ impl Seat {
         if self.gone.load(Ordering::Acquire) {
             return Handled::Ok;
         }
-        let job = match player.admit(service.distance, data, now) {
-            Admit::Serve(level, source, save, request) => Some(Job {
+        let admit = if sections {
+            player.admit_request(service.distance, now, || {
+                Query::decode(data).ok().map(|(q, r)| (r, Some(q)))
+            })
+        } else {
+            player.admit(service.distance, data, now)
+        };
+        let job = match admit {
+            Admit::Serve(level, source, save, request, read) => Some(Job {
                 seat: self.clone(),
                 level,
                 source,
                 save,
                 request,
+                read,
             }),
             Admit::Hold => None,
             Admit::Refuse(reply, why) => {
@@ -388,12 +483,66 @@ impl Seat {
         source: Option<Arc<dyn LodSource>>,
         save: Option<Arc<crate::save::SaveDir>>,
     ) {
+        self.settle_maxless(position, level, source, save, None);
+    }
+
+    /// Called after the complete join record or matching teleport is queued.
+    /// Nothing is transmitted by this hook.
+    pub(crate) fn maxless_lod_placement(
+        &self,
+        id: i32,
+        origin: &crate::maxless::BigInt,
+        continuous: bool,
+    ) {
+        let mut player = lock(&self.player);
+        // Even a repeated join can follow an earlier settlement. Don't
+        // judge a request until this exact placement has been resolved.
+        player.view = None;
+        *lock(&self.at) = None;
+        player.sections.place(id, origin, continuous);
+        player.section_blocked = false;
+    }
+
+    pub fn settle_maxless(
+        self: &Arc<Self>,
+        position: [f64; 3],
+        level: &str,
+        source: Option<Arc<dyn LodSource>>,
+        save: Option<Arc<crate::save::SaveDir>>,
+        origin: Option<&crate::maxless::BigInt>,
+    ) {
         let Some(service) = self.service.upgrade() else {
             return;
         };
         let mut player = lock(&self.player);
         if self.gone.load(Ordering::Acquire) {
             return;
+        }
+        if let Some(frame) = &player.sections.frame {
+            if Some(&frame.origin) != origin {
+                player.sections = History::default();
+            } else if source.is_some()
+                && player.view.as_ref().is_some_and(|view| {
+                    view.level != level
+                        || match (&view.source, &source) {
+                            (Some(a), Some(b)) => !Arc::ptr_eq(a, b),
+                            (None, None) => false,
+                            _ => true,
+                        }
+                })
+            {
+                player.sections.discard();
+            }
+        }
+        if let Some(frame) = &player.sections.frame
+            && source.is_none() != player.section_blocked
+        {
+            self.wire
+                .send_sections(sections::access(frame.id, source.is_some()));
+            player.section_blocked = source.is_none();
+            if player.section_blocked {
+                player.sections.discard();
+            }
         }
         match &mut player.view {
             Some(view) if view.level == level => {
@@ -428,16 +577,17 @@ impl Seat {
             }
         }
         let mut jobs = Vec::new();
-        for request in std::mem::take(&mut player.held) {
+        for (request, query) in std::mem::take(&mut player.held) {
             // It took its slot when it was held: judging takes it again.
             player.in_flight -= 1;
-            match player.judge(service.distance, request) {
-                Admit::Serve(level, source, save, request) => jobs.push(Job {
+            match player.judge(service.distance, request, query) {
+                Admit::Serve(level, source, save, request, read) => jobs.push(Job {
                     seat: self.clone(),
                     level,
                     source,
                     save,
                     request,
+                    read,
                 }),
                 Admit::Refuse(reply, _) => {
                     lock(&service.report).refused += 1;
@@ -468,6 +618,7 @@ impl Seat {
         let mut player = lock(&self.player);
         player.held.clear();
         player.ready.clear();
+        player.sections = History::default();
     }
 
     /// A tile of this player's, made by a sampling thread.
@@ -542,6 +693,43 @@ pub struct Job {
     /// The level's save, whose changes drop the tiles made from it.
     save: Option<Arc<crate::save::SaveDir>>,
     request: Request,
+    read: Option<SectionRead>,
+}
+
+struct SectionRead {
+    frame: Arc<Frame>,
+    base: Option<Base<Weak<Vec<u8>>>>,
+}
+
+struct Proof {
+    frame: Arc<Frame>,
+    request: Request,
+    tile: Weak<Vec<u8>>,
+    sampled_at: Option<u64>,
+}
+
+impl Proof {
+    // A saved block can change between sampling and a backlogged send.
+    // Recheck only the cells in the tile footprint, even when the server
+    // has kept a slot name and returned to the same origin.
+    fn unchanged(&self, save: Option<&crate::save::SaveDir>) -> bool {
+        use crate::save::far_changes::Changed;
+        let (Some(save), Some(mut at)) = (save, self.sampled_at) else {
+            return save.is_none() && self.sampled_at.is_none();
+        };
+        if save.far_changes().end() == at {
+            return true;
+        }
+        let Changed::Chunks(changed) = save.far_changes().since(&mut at) else {
+            return false;
+        };
+        let x0 = self.request.x >> 4;
+        let z0 = self.request.z >> 4;
+        let size = self.request.stride as u32;
+        !changed
+            .into_iter()
+            .any(|(x, z)| (x.wrapping_sub(x0) as u32) < size && (z.wrapping_sub(z0) as u32) < size)
+    }
 }
 
 struct Completed {
@@ -550,12 +738,20 @@ struct Completed {
     /// while this connection waits for room.
     source: Weak<dyn LodSource>,
     data: Vec<u8>,
+    proof: Option<Proof>,
     /// When the job was pushed, and when its reply was ready.
     queued: Instant,
     finished: Instant,
     /// A tile was sampled for it. An unsampled refusal is counted as dropped,
     /// not in the sent tiles' totals and spans.
     sampled: bool,
+}
+
+struct Sample<'a> {
+    bytes: &'a [u8],
+    sampled_at: Option<u64>,
+    names: &'a [String],
+    indices: &'a HashMap<String, u16>,
 }
 
 impl Service {
@@ -717,9 +913,15 @@ impl WorkerShared {
         // the same.
         let mut samplers: HashMap<String, (Arc<dyn LodSource>, Box<dyn LodSampler>)> =
             HashMap::new();
+        let indices: HashMap<_, _> = biome_names
+            .iter()
+            .enumerate()
+            .filter_map(|(i, name)| Some((name.clone(), u16::try_from(i).ok()?)))
+            .collect();
         while let Some((job, queued, key)) = self.take(n, Instant::now()) {
             let taken = Instant::now();
             let r = job.request;
+            let sampled_at = job.save.as_ref().map(|save| save.far_changes().end());
             // Bound before the `if let`, so the cache lock is released before
             // `finish` delivers (which takes seat locks).
             let cached = {
@@ -731,7 +933,17 @@ impl WorkerShared {
             };
             if let Some(tile) = cached {
                 lock(&self.worked).hits += 1;
-                self.finish(key, &tile, job, queued);
+                self.finish_tile(
+                    key,
+                    Sample {
+                        bytes: &tile,
+                        sampled_at,
+                        names: biome_names,
+                        indices: &indices,
+                    },
+                    job,
+                    queued,
+                );
                 continue;
             }
             // A sampler that panics is dropped, and the tile refused
@@ -763,12 +975,25 @@ impl WorkerShared {
             // The tile, not this request's reply: a refusal kept is
             // one every request gets (`encode_tile`).
             if sampled {
-                lock(&self.tiles).put(&job.level, &job.source, &r, &tile);
+                let mut tiles = lock(&self.tiles);
+                if job.save.as_ref().map(|s| s.far_changes().end()) == sampled_at {
+                    tiles.put(&job.level, &job.source, &r, &tile);
+                }
             }
             lock(&self.worked)
                 .sample
                 .add(Instant::now().saturating_duration_since(taken));
-            self.finish(key, &tile, job, queued);
+            self.finish_tile(
+                key,
+                Sample {
+                    bytes: &tile,
+                    sampled_at,
+                    names: biome_names,
+                    indices: &indices,
+                },
+                job,
+                queued,
+            );
         }
     }
 
@@ -965,6 +1190,7 @@ impl WorkerShared {
                     level: job.level,
                     source: Arc::downgrade(&job.source),
                     data: refusal(job.request.id),
+                    proof: None,
                     queued,
                     finished: now,
                     sampled: false,
@@ -973,19 +1199,61 @@ impl WorkerShared {
         }
     }
 
-    /// `job`'s tile is `tile`: answer it and every job that waited for it,
-    /// each to its player, from here.
+    #[cfg(test)]
     fn finish(&self, key: TileKey, tile: &[u8], job: Job, queued: Instant) {
+        self.finish_tile(
+            key,
+            Sample {
+                bytes: tile,
+                sampled_at: None,
+                names: &[],
+                indices: &HashMap::new(),
+            },
+            job,
+            queued,
+        );
+    }
+    /// The sampling result may be shared. The authority to reuse a
+    /// receipt and the comparison against its contents are per viewer.
+    fn finish_tile(&self, key: TileKey, tile: Sample<'_>, job: Job, queued: Instant) {
         let waiting = lock(&self.queue).sampling.remove(&key).unwrap_or_default();
         let finished = Instant::now();
         lock(&self.worked).hits += waiting.len() as u64;
+        let mut snapshot = None;
         for (job, queued) in std::iter::once((job, queued)).chain(waiting) {
+            let mut data = reply(job.request.id, tile.bytes);
+            let proof = job
+                .read
+                .filter(|_| tile.bytes.first() == Some(&0) && data.len() > tile.bytes.len())
+                .map(|read| {
+                    if let Some(base) = read.base
+                        && let Some(packet) = sections::delta(
+                            job.request,
+                            &read.frame,
+                            &base,
+                            tile.bytes,
+                            tile.names,
+                            tile.indices,
+                        )
+                    {
+                        data = packet;
+                    }
+                    Proof {
+                        frame: read.frame,
+                        request: job.request,
+                        tile: snapshot
+                            .get_or_insert_with(|| lock(&self.tiles).receipt(tile.bytes))
+                            .clone(),
+                        sampled_at: tile.sampled_at,
+                    }
+                });
             job.seat.deliver(
                 self,
                 Completed {
                     level: job.level,
                     source: Arc::downgrade(&job.source),
-                    data: reply(job.request.id, tile),
+                    data,
+                    proof,
                     queued,
                     finished,
                     sampled: true,
@@ -1148,6 +1416,40 @@ mod tests {
             spent += 1;
         }
         (slots, spent)
+    }
+
+    #[test]
+    fn maxless_updates_and_v1_share_one_rate_and_one_set_of_slots() {
+        let now = Instant::now();
+        let (_, source) = counted();
+        let offer = Offer {
+            distance: 64,
+            in_flight: 1,
+            per_second: 1,
+        };
+        let mut p = player(offer, &source, now);
+        p.sections.place(12, &crate::maxless::BigInt::ZERO, false);
+        let query = || {
+            Some((
+                Request::decode(&request(1, 0)).unwrap(),
+                Some(Query {
+                    marker: 12,
+                    receipt: None,
+                }),
+            ))
+        };
+        assert!(matches!(p.admit_request(64, now, query), Admit::Serve(..)));
+        assert!(matches!(
+            p.admit(64, &request(2, 0), now),
+            Admit::Refuse(_, Refused::Full)
+        ));
+        for _ in 2..BURST_SECONDS as usize {
+            assert!(matches!(
+                p.admit_request(64, now, query),
+                Admit::Refuse(_, Refused::Full)
+            ));
+        }
+        assert!(matches!(p.admit(64, &request(3, 0), now), Admit::Ignore));
     }
 
     #[test]
@@ -1476,6 +1778,7 @@ mod tests {
             level: OVERWORLD.into(),
             source: source.clone(),
             save: None,
+            read: None,
             request: Request {
                 id,
                 x,
@@ -1876,6 +2179,41 @@ mod tests {
     }
 
     #[test]
+    fn maxless_section_jobs_cannot_cross_a_return_to_the_same_origin_and_source() {
+        let (gate, _, source) = gated(usize::MAX);
+        let service = Service::with_workers(64, Vec::new(), 1);
+        let (seat, tap) = seat(&service, 1, OVERWORLD, &source);
+        let zero = crate::maxless::BigInt::ZERO;
+        seat.maxless_lod_placement(7, &zero, false);
+        seat.settle_maxless([0.0; 3], OVERWORLD, Some(source.clone()), None, Some(&zero));
+        let query = Query {
+            marker: 7,
+            receipt: None,
+        }
+        .encode(Request::decode(&request(4, 0)).unwrap());
+        seat.request_sections(&query, Instant::now());
+        wait_for("old section sample", || gate.arrived() == 1);
+        for (id, y) in [(8, 128), (9, 0)] {
+            seat.unsettle();
+            let origin = crate::maxless::BigInt::from(y);
+            seat.maxless_lod_placement(id, &origin, true);
+            seat.settle_maxless(
+                [0.0; 3],
+                OVERWORLD,
+                Some(source.clone()),
+                None,
+                Some(&origin),
+            );
+        }
+        gate.open();
+        wait_for("stale section rejected", || tap.count() == 1);
+        assert_eq!(tap.replies(), [refusal(4)]);
+        seat.request_sections(&query, Instant::now());
+        assert_eq!(tap.replies(), [refusal(4), refusal(4)]);
+        assert_eq!(lock(&seat.player).in_flight, 0);
+    }
+
+    #[test]
     fn maxless_rebase_refuses_running_and_queued_tiles_of_the_old_overworld() {
         let (gate, old_samples, old) = gated(usize::MAX);
         let (new_samples, new) = counted();
@@ -2026,6 +2364,7 @@ mod tests {
                     level: level.into(),
                     source: Arc::downgrade(&source),
                     data: reply(id, b"tile"),
+                    proof: None,
                     queued: now,
                     finished: now,
                     sampled: true,

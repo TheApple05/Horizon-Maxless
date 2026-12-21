@@ -2317,6 +2317,17 @@ impl Game<'_> {
                 status["lod"]["verification_bytes"] = bytes.into();
             }
         }
+        if let Some(remote) = &self.remote {
+            let s = remote.session.far_section_stats();
+            status["lod"]["network"] = json!({
+                "section_requests": s.requests,
+                "delta_replies": s.deltas,
+                "confirmed_sections": s.confirmed,
+                "changed_sections": s.changed,
+                "request_payload_bytes": s.request_bytes,
+                "reply_payload_bytes": s.reply_bytes,
+            });
+        }
         if let Some((quads, bytes)) = self
             .renderer
             .as_ref()

@@ -14,6 +14,17 @@ impl Game<'_> {
             // ClientCommonPacketListenerImpl.handlePing runs on the game
             // thread, after all preceding packets (especially teleports).
             C::Ping(p) => self.send(S::Pong(p)),
+            C::CustomPayload(p) if p.channel == horizon_client::lod_net::SECTIONS_CHANNEL => {
+                // Unlike bulk tile replies, withdrawal must run in order with
+                // its origin and teleport and retire visible GPU data now.
+                if let Some(remote) = &self.remote
+                    && remote.maxless_origin.is_some()
+                    && remote.far_terrain.is_some()
+                    && remote.session.maxless_lod_access(&p.data) == Some(false)
+                {
+                    self.clear_lod();
+                }
+            }
             C::CustomPayload(p)
                 if p.channel
                     == horizon_protocol::packets::custom_payload::MAXLESS_ORIGIN_CHANNEL =>

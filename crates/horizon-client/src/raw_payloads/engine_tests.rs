@@ -82,6 +82,35 @@ fn a_horizon_peer_gets_the_channel_and_a_vanilla_peer_gets_unsupported_peer() {
 }
 
 #[test]
+fn maxless_sections_need_both_peers_and_a_play_epoch() {
+    let local = engine_only();
+    let both = accepted(&local, Some(&local.manifest));
+    // A peer with Maxless origin support but no section updates.
+    let older: Vec<_> = both
+        .iter()
+        .filter(|e| e.id() != crate::lod_net::SECTIONS_CHANNEL)
+        .cloned()
+        .collect();
+    for side in [Side::Client, Side::Server] {
+        let transport = Transport::new(local.clone(), side);
+        transport.accept(&both).unwrap();
+        assert!(!negotiated(&transport, crate::lod_net::SECTIONS_CHANNEL));
+        transport.finish_configuration().unwrap();
+        assert!(negotiated(&transport, crate::lod_net::SECTIONS_CHANNEL));
+        let packet = CustomPayload {
+            channel: crate::lod_net::SECTIONS_CHANNEL.into(),
+            data: vec![],
+        };
+        assert!(matches!(
+            Incoming::classify(&transport, Phase::Play, packet),
+            Ok(Classified::Other(_))
+        ));
+        let previous = playing(&local, side, &older);
+        assert!(!negotiated(&previous, crate::lod_net::SECTIONS_CHANNEL));
+    }
+}
+
+#[test]
 fn a_negotiated_engine_message_reaches_the_engine_decoder_and_nothing_else_does() {
     let local = engine_only();
     let both = accepted(&local, Some(&local.manifest));

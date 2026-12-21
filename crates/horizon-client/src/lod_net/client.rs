@@ -5,7 +5,10 @@
 //! packets: [`Inbox::requests`]), and waits for its reply, which the network
 //! thread hands over ([`Inbox::deliver`]), within the server's [`Offer`]. A
 //! tile refused, lost or unreadable comes back as no columns: `Lod` asks again.
-use super::{Bucket, Offer, Request, SIDE, decode_reply, reply_id};
+use super::{
+    Bucket, Offer, Request, SIDE, decode_reply, reply_id,
+    sections::{self, History, Query},
+};
 use crate::lod::{Column, Surface};
 use crate::streaming::{LodSampler, LodSource};
 use std::{
@@ -42,6 +45,27 @@ pub enum SinkOutcome {
 /// connection lock in there too), so a cancellation that completes first
 /// means the request is never sent.
 pub type Sink = Arc<dyn Fn(&[u8], &Inbox, u64) -> SinkOutcome + Send + Sync>;
+type RoutedSink = Arc<dyn Fn(&'static str, &[u8], &Inbox, u64) -> SinkOutcome + Send + Sync>;
+type Payload = (&'static str, Vec<u8>);
+
+/// Per connection, since login or reconfiguration. Bytes count custom
+/// payload bodies, excluding channel names, packet framing and compression.
+#[derive(Clone, Copy, Default)]
+pub struct SectionStats {
+    pub requests: u64,
+    pub deltas: u64,
+    pub confirmed: u64,
+    pub changed: u64,
+    pub request_bytes: u64,
+    pub reply_bytes: u64,
+}
+
+impl SectionStats {
+    fn sent(&mut self, channel: &str, len: usize) {
+        self.requests += u64::from(channel == super::SECTIONS_CHANNEL);
+        self.request_bytes += len as u64;
+    }
+}
 
 /// A connection's far terrain requests: their replies come in on the network
 /// thread ([`Self::deliver`]) and go to the sampler waiting for each. One per
@@ -52,7 +76,7 @@ pub struct Inbox {
     state: Mutex<InboxState>,
     changed: Condvar,
     /// Where requests go as soon as they are queued, once the connection is made.
-    sink: Mutex<Option<Sink>>,
+    sink: Mutex<Option<RoutedSink>>,
     /// Serializes a sink accepting a request ([`Inbox::send_if_current`],
     /// which holds it while the request goes onto the connection) with
     /// [`Inbox::cancel`] bumping the epoch: acceptance either happens wholly
@@ -66,7 +90,10 @@ struct InboxState {
     /// waiting for it (None once given up).
     waiting: HashMap<u32, (Instant, Option<mpsc::Sender<Vec<u8>>>)>,
     /// Requests for the game thread to send, by id.
-    outbox: Vec<(u32, Vec<u8>)>,
+    outbox: Vec<(u32, Payload)>,
+    sections: History<Arc<[Column]>>,
+    section_blocked: bool,
+    stats: SectionStats,
     /// Requests handed to the sink by [`Inbox::flush`] and not yet settled
     /// with it, by the inbox epoch they were handed at: cancellation bumps
     /// the epoch, so a declined hand-over from before it is known stale.
@@ -77,12 +104,22 @@ struct InboxState {
     epoch: u64,
 }
 impl Inbox {
+    pub fn section_stats(&self) -> SectionStats {
+        self.state.lock().unwrap().stats
+    }
     /// A reply from the server: to its sampler, and its slot freed.
     pub fn deliver(&self, data: Vec<u8>) {
+        self.deliver_on(data, false);
+    }
+    pub(crate) fn deliver_on(&self, data: Vec<u8>, sections: bool) {
+        if sections != sections::is_delta(&data) {
+            return;
+        }
         let Some(id) = reply_id(&data) else {
             return;
         };
         let mut state = self.state.lock().unwrap();
+        state.stats.reply_bytes += data.len() as u64;
         if let Some((_, Some(tx))) = state.waiting.remove(&id) {
             let _ = tx.send(data);
         }
@@ -92,12 +129,30 @@ impl Inbox {
     /// The requests to send now, from the game thread: those the sink
     /// couldn't take (or all of them, with no sink).
     pub fn requests(&self) -> Vec<Vec<u8>> {
+        self.pending()
+            .into_iter()
+            .map(|(_, payload)| payload)
+            .collect()
+    }
+    pub(crate) fn pending(&self) -> Vec<Payload> {
         let mut state = self.state.lock().unwrap();
-        state.outbox.drain(..).map(|(_, data)| data).collect()
+        let pending = std::mem::take(&mut state.outbox);
+        pending
+            .into_iter()
+            .map(|(_, data)| {
+                state.stats.sent(data.0, data.1.len());
+                data
+            })
+            .collect()
     }
     /// Requests go out through `sink` from now on, from the thread that queues
     /// each, instead of waiting for the game thread's next tick.
     pub fn attach(&self, sink: Sink) {
+        self.attach_routed(Arc::new(move |_, data, inbox, epoch| {
+            sink(data, inbox, epoch)
+        }));
+    }
+    pub(crate) fn attach_routed(&self, sink: RoutedSink) {
         *self.sink.lock().unwrap() = Some(sink);
     }
     /// Sends what is queued through the sink. What it declines stays queued
@@ -136,8 +191,8 @@ impl Inbox {
         let mut declined = Vec::new();
         let mut gone = Vec::new();
         for (id, data) in batch {
-            match sink(&data, self, epoch) {
-                SinkOutcome::Sent => sent.push(id),
+            match sink(data.0, &data.1, self, epoch) {
+                SinkOutcome::Sent => sent.push((id, data.0, data.1.len())),
                 SinkOutcome::Declined => declined.push((id, data)),
                 SinkOutcome::Gone => gone.push(id),
             }
@@ -145,7 +200,8 @@ impl Inbox {
         let mut released = false;
         {
             let mut state = self.state.lock().unwrap();
-            for id in sent {
+            for (id, channel, bytes) in sent {
+                state.stats.sent(channel, bytes);
                 state.sending.remove(&id);
             }
             for id in gone {
@@ -187,12 +243,38 @@ impl Inbox {
     /// stop waiting at once. Requests still at the server keep their slot
     /// until it answers; those not sent yet never go.
     pub fn cancel(&self) {
+        self.cancel_view(false);
+    }
+    pub(crate) fn placement(&self, id: i32, origin: &crate::maxless::BigInt, continuous: bool) {
+        let mut state = self.state.lock().unwrap();
+        state.sections.place(id, origin, continuous);
+        state.section_blocked = false;
+    }
+    pub(crate) fn section_access(&self, data: &[u8]) -> Option<bool> {
+        let (id, allowed) = sections::read_access(data)?;
+        let mut state = self.state.lock().unwrap();
+        if state.sections.frame.as_ref()?.id != id {
+            return None;
+        }
+        state.section_blocked = !allowed;
+        if !allowed {
+            state.sections.discard();
+        }
+        Some(allowed)
+    }
+    pub(crate) fn section_blocked(&self) -> bool {
+        self.state.lock().unwrap().section_blocked
+    }
+    pub(crate) fn cancel_view(&self, continuous: bool) {
         // Take the accept lock first, so a sink mid-acceptance finishes (or
         // is refused) before the epoch bumps: after cancel returns, no
         // not-yet-accepted request can be sent.
         let _accept = self.accept.lock().unwrap();
         let mut state = self.state.lock().unwrap();
         state.epoch += 1;
+        if !continuous {
+            state.sections.discard();
+        }
         for (id, _) in std::mem::take(&mut state.outbox) {
             state.waiting.remove(&id);
         }
@@ -210,6 +292,9 @@ impl Inbox {
         let mut state = self.state.lock().unwrap();
         state.waiting.clear();
         state.bucket = None;
+        state.sections = History::default();
+        state.section_blocked = false;
+        state.stats = SectionStats::default();
         drop(state);
         self.changed.notify_all();
     }
@@ -219,11 +304,15 @@ impl Inbox {
     /// A slot for `request` (its id set), within the offer's limits, once
     /// there is one, and the request queued; None once the far terrain of
     /// `epoch` was cancelled.
-    fn send(
+    fn send(&self, epoch: u64, offer: Offer, request: Request) -> Option<mpsc::Receiver<Vec<u8>>> {
+        self.send_on(epoch, offer, request, None)
+    }
+    fn send_on(
         &self,
         epoch: u64,
         offer: Offer,
         mut request: Request,
+        query: Option<Query>,
     ) -> Option<mpsc::Receiver<Vec<u8>>> {
         let mut state = self.state.lock().unwrap();
         loop {
@@ -246,7 +335,11 @@ impl Inbox {
                 state.next = state.next.wrapping_add(1);
                 let (tx, rx) = mpsc::channel();
                 state.waiting.insert(request.id, (now, Some(tx)));
-                state.outbox.push((request.id, request.encode()));
+                let payload = match query {
+                    Some(q) => (super::SECTIONS_CHANNEL, q.encode(request)),
+                    None => (super::CHANNEL, request.encode()),
+                };
+                state.outbox.push((request.id, payload));
                 drop(state);
                 self.flush();
                 return Some(rx);
@@ -265,6 +358,7 @@ impl Inbox {
 pub struct RemoteSource {
     inbox: Arc<Inbox>,
     epoch: u64,
+    sections: bool,
     offer: Offer,
     /// This client's biome indices by name.
     biomes: HashMap<String, u16>,
@@ -280,9 +374,19 @@ impl RemoteSource {
         biomes: HashMap<String, u16>,
         states: u32,
     ) -> Arc<Self> {
+        Self::for_view(inbox, offer, biomes, states, false)
+    }
+    pub(crate) fn for_view(
+        inbox: Arc<Inbox>,
+        offer: Offer,
+        biomes: HashMap<String, u16>,
+        states: u32,
+        sections: bool,
+    ) -> Arc<Self> {
         Arc::new(Self {
             epoch: inbox.epoch(),
             inbox,
+            sections,
             offer,
             biomes,
             states,
@@ -299,6 +403,9 @@ impl RemoteSource {
             stride,
             approximate,
         };
+        if self.sections {
+            return self.section_tile(request).unwrap_or_default();
+        }
         let Some(reply) = self.inbox.send(self.epoch, self.offer, request) else {
             return Vec::new();
         };
@@ -312,6 +419,50 @@ impl RemoteSource {
                 Vec::new()
             }
         }
+    }
+    fn section_tile(&self, mut request: Request) -> Option<Vec<Column>> {
+        let (frame, old) = {
+            let state = self.inbox.state.lock().unwrap();
+            if state.epoch != self.epoch || state.section_blocked {
+                return None;
+            }
+            (state.sections.frame.clone()?, state.sections.base(request))
+        };
+        let query = Query {
+            marker: frame.id,
+            receipt: old.as_ref().map(|b| b.receipt),
+        };
+        let reply = self
+            .inbox
+            .send_on(self.epoch, self.offer, request, Some(query))?;
+        let data = reply.recv_timeout(TIMEOUT).ok()?;
+        request.id = reply_id(&data)?;
+        let (columns, changed) = if sections::is_delta(&data) {
+            let (columns, count) =
+                sections::apply(&data, &frame, old.as_ref()?, &self.biomes, self.states)?;
+            (columns, Some(count))
+        } else {
+            // A missing server receipt returns an authorized v1 tile in
+            // this same slot. A refusal cannot be retried by another route.
+            (decode_reply(&data, &self.biomes, self.states).ok()??, None)
+        };
+        let kept: Arc<[Column]> = columns.as_slice().into();
+        let charge = std::mem::size_of_val(kept.as_ref())
+            + columns
+                .iter()
+                .map(|c| std::mem::size_of_val(c.spans.as_slice()))
+                .sum::<usize>();
+        let mut state = self.inbox.state.lock().unwrap();
+        if state.epoch != self.epoch || !state.sections.current(&frame) {
+            return None;
+        }
+        if let Some(count) = changed {
+            state.stats.deltas += 1;
+            state.stats.changed += u64::from(count);
+            state.stats.confirmed += crate::maxless::SLABS as u64 - u64::from(count);
+        }
+        state.sections.keep(request, kept, charge, 32 << 20);
+        Some(columns)
     }
 }
 impl LodSource for RemoteSource {

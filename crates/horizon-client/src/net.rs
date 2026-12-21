@@ -498,7 +498,7 @@ impl Session {
         let thread_play_epoch = play_epoch.clone();
         let far = Arc::new(crate::lod_net::Inbox::default());
         // The samplers' requests go out from their own threads, as `Session::send` does.
-        far.attach({
+        far.attach_routed({
             let (writer, configuring, play_epoch, client_play_epoch) = (
                 writer.clone(),
                 configuring.clone(),
@@ -506,10 +506,13 @@ impl Session {
                 client_play_epoch.clone(),
             );
             Arc::new(
-                move |data: &[u8], inbox: &crate::lod_net::Inbox, epoch: u64| {
+                move |channel: &'static str,
+                      data: &[u8],
+                      inbox: &crate::lod_net::Inbox,
+                      epoch: u64| {
                     use crate::lod_net::SinkOutcome;
                     let packet = play::Serverbound::CustomPayload(cfg::CustomPayload {
-                        channel: crate::lod_net::CHANNEL.into(),
+                        channel: channel.into(),
                         data: data.to_vec(),
                     });
                     let Ok(body) = packet.try_encode() else {
@@ -835,20 +838,57 @@ impl Session {
     ) -> Arc<crate::lod_net::RemoteSource> {
         crate::lod_net::RemoteSource::new(self.far.clone(), offer, biomes, states)
     }
+    /// The independent Play capability applies only within a confirmed
+    /// Maxless placement and never supplies or widens the ordinary offer.
+    pub fn maxless_far_terrain(
+        &self,
+        offer: crate::lod_net::Offer,
+        biomes: HashMap<String, u16>,
+        states: u32,
+    ) -> Arc<crate::lod_net::RemoteSource> {
+        let sections =
+            crate::raw_payloads::negotiated(&self.payloads, crate::lod_net::SECTIONS_CHANNEL);
+        crate::lod_net::RemoteSource::for_view(self.far.clone(), offer, biomes, states, sections)
+    }
+    pub fn maxless_lod_placement(
+        &self,
+        id: i32,
+        origin: &crate::maxless::BigInt,
+        continuous: bool,
+    ) {
+        if crate::raw_payloads::negotiated(&self.payloads, crate::lod_net::SECTIONS_CHANNEL) {
+            self.far.placement(id, origin, continuous);
+        }
+    }
+    pub fn maxless_lod_access(&self, data: &[u8]) -> Option<bool> {
+        if !crate::raw_payloads::negotiated(&self.payloads, crate::lod_net::SECTIONS_CHANNEL) {
+            return None;
+        }
+        self.far.section_access(data)
+    }
+    pub fn maxless_lod_blocked(&self) -> bool {
+        self.far.section_blocked()
+    }
     /// The far terrain requests its samplers queued go to the server, from
     /// the game thread, among its other packets.
     pub fn send_far_terrain(&self) {
-        for data in self.far.requests() {
+        for (channel, data) in self.far.pending() {
             self.send(play::Serverbound::CustomPayload(cfg::CustomPayload {
-                channel: crate::lod_net::CHANNEL.into(),
+                channel: channel.into(),
                 data,
             }));
         }
+    }
+    pub fn far_section_stats(&self) -> crate::lod_net::SectionStats {
+        self.far.section_stats()
     }
     /// The far terrain made with [`Self::far_terrain`] ends: its samplers
     /// stop waiting for the server.
     pub fn cancel_far_terrain(&self) {
         self.far.cancel();
+    }
+    pub fn rebase_far_terrain(&self) {
+        self.far.cancel_view(true);
     }
     /// The connection is configured again (a proxy's next server): requests
     /// the old server held never come back, so their slots are freed.
@@ -2068,6 +2108,16 @@ fn receive_play(
             // A far tile, straight to the sampler waiting for it.
             play::Clientbound::CustomPayload(p) if p.channel == crate::lod_net::CHANNEL => {
                 far.deliver(p.data);
+            }
+            play::Clientbound::CustomPayload(p)
+                if p.channel == crate::lod_net::SECTIONS_CHANNEL
+                    && crate::lod_net::is_delta(&p.data)
+                    && crate::raw_payloads::negotiated(
+                        payloads,
+                        crate::lod_net::SECTIONS_CHANNEL,
+                    ) =>
+            {
+                far.deliver_on(p.data, true);
             }
             play::Clientbound::CustomPayload(payload) => {
                 let endpoint = crate::raw_payloads::Endpoint::client(
