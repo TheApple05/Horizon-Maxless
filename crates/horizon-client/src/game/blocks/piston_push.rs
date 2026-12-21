@@ -540,7 +540,7 @@ impl Game<'_> {
         let Some(player) = self.player.as_ref() else {
             return;
         };
-        if player.spectator || !player.bounds().intersects(area) {
+        if player.spectator || self.maxless_motion_held() || !player.bounds().intersects(area) {
             return;
         }
         // A player's `noPhysics` is its spectating, checked above.
@@ -1181,7 +1181,7 @@ impl Game<'_> {
         match target {
             MoveWho::Player => {
                 let p = self.player.as_ref()?;
-                if p.spectator {
+                if p.spectator || self.maxless_motion_held() {
                     return None;
                 }
                 Some(Body {

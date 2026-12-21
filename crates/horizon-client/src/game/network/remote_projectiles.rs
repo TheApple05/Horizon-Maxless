@@ -803,6 +803,7 @@ impl Game<'_> {
             return;
         };
         if !self.clock.runs_normally()
+            || self.maxless_motion_held()
             || self.player.is_none()
             || !self.rockets.iter().any(|r| r.attached_to == Some(me))
         {

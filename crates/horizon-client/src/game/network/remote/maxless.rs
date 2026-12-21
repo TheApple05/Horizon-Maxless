@@ -124,6 +124,12 @@ impl super::Remote {
 }
 
 impl Game<'_> {
+    /// The server has parked the old frame. Its last block and entity
+    /// animations must not change the motion carried into the next frame.
+    pub(in crate::game) fn maxless_motion_held(&self) -> bool {
+        self.remote.as_ref().is_some_and(|r| r.maxless_hold)
+    }
+
     pub(in crate::game) fn remote_item_projection(&self) -> Option<Projection<'_>> {
         let remote = self.remote.as_ref()?;
         let origin = remote.maxless_origin.as_ref()?;
