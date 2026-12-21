@@ -1959,6 +1959,46 @@ fn maxless_world_list_distinguishes_saves_with_the_same_name_and_version() {
 }
 
 #[test]
+fn maxless_save_details_stay_inside_the_selected_row() {
+    let mut f = Fixture::new();
+    f.world("Sky", "Sky");
+    f.select();
+    let atlas =
+        crate::hud::HudAtlas::build(&horizon_assets::resource_source::ResourceSource::directory(
+            (Path::new("/nonexistent/horizon-test-assets")).to_owned(),
+        ))
+        .unwrap();
+    for experimental in [false, true] {
+        let Mode::Select { worlds, .. } = &mut f.title.mode else {
+            unreachable!()
+        };
+        let world = &mut worlds[0];
+        world.maxless = true;
+        world.game_mode = 3;
+        world.experimental = experimental;
+        if experimental {
+            world.version = "26.3 experimental preview with a long version string".into();
+        }
+        let spoken = world_info(world).plain();
+        assert!(spoken.starts_with("Maxless, Spectator Mode, Commands, "));
+        assert!(spoken.ends_with(&world.version));
+
+        let mut batch = HudBatch::scratch([480, 262]);
+        f.title
+            .draw(&atlas, &mut batch, (0.0, 0.0), true, &mut |_, _| {});
+        // At this size the row occupies x=105..375 and its third line starts
+        // at y=74. Check both regular and coloured glyphs, including shadows.
+        let details: Vec<_> = batch
+            .vertices
+            .iter()
+            .filter(|v| (74.0..=84.0).contains(&v.pos[1]) && v.pos[0] >= 142.0)
+            .collect();
+        assert!(details.iter().any(|v| v.color == rgba(128, 128, 128, 255)));
+        assert!(details.iter().all(|v| v.pos[0] <= 374.0));
+    }
+}
+
+#[test]
 fn a_world_from_before_difficulty_settings_still_shows_hardcore() {
     let f = Fixture::new();
     // A 1.21 world: level.dat has the legacy Difficulty, hardcore and

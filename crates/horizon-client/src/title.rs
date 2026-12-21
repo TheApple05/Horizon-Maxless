@@ -853,6 +853,10 @@ pub fn experimental_flag(name: &str) -> bool {
 /// LevelSummary.createInfo: a hardcore world's mode in red (CommonColors.RED),
 /// else `gameMode.` + its GameType name, then commands and the version.
 fn world_info(world: &WorldEntry) -> crate::text::Text {
+    world_summary(world, false)
+}
+
+fn world_summary(world: &WorldEntry, compact: bool) -> crate::text::Text {
     // LevelSummary.createInfo: a locked world says so in red (ChatFormatting.RED).
     if world.locked {
         return crate::text::Text::colored(
@@ -892,16 +896,23 @@ fn world_info(world: &WorldEntry) -> crate::text::Text {
             0xFF0000,
         );
     }
+    let (key, fallback) = match (compact, world.game_mode) {
+        (true, _) if world.hardcore => ("selectWorld.gameMode.hardcore", "Hardcore"),
+        (false, _) if world.hardcore => ("gameMode.hardcore", "Hardcore Mode"),
+        (true, 1) => ("selectWorld.gameMode.creative", "Creative"),
+        (true, 2) => ("selectWorld.gameMode.adventure", "Adventure"),
+        (true, 3) => ("selectWorld.gameMode.spectator", "Spectator"),
+        (true, _) => ("selectWorld.gameMode.survival", "Survival"),
+        (false, 1) => ("gameMode.creative", "Creative Mode"),
+        (false, 2) => ("gameMode.adventure", "Adventure Mode"),
+        (false, 3) => ("gameMode.spectator", "Spectator Mode"),
+        (false, _) => ("gameMode.survival", "Survival Mode"),
+    };
+    let mode = crate::text::Text::literal(lang::get_or(key, fallback));
     let mode = if world.hardcore {
-        crate::text::Text::colored(lang::get_or("gameMode.hardcore", "Hardcore Mode"), 0xFF0000)
+        mode.with_color(0xFF0000)
     } else {
-        let (key, fallback) = match world.game_mode {
-            1 => ("gameMode.creative", "Creative Mode"),
-            2 => ("gameMode.adventure", "Adventure Mode"),
-            3 => ("gameMode.spectator", "Spectator Mode"),
-            _ => ("gameMode.survival", "Survival Mode"),
-        };
-        crate::text::Text::literal(lang::get_or(key, fallback))
+        mode
     };
     let mode = if world.maxless {
         crate::text::Text::colored(

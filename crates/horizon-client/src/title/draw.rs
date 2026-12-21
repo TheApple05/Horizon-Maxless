@@ -540,14 +540,28 @@ impl Title {
                         true,
                     );
                     let details = world_info(world);
-                    batch.text_styled(
-                        atlas,
-                        &details,
-                        x + 35.0,
-                        y + 21.0,
-                        rgba(128, 128, 128, 255),
-                        true,
-                    );
+                    let start = x + 35.0;
+                    let end = left + ROW_WIDTH - 2.0;
+                    let color = rgba(128, 128, 128, 255);
+                    if world.maxless && atlas.font.width_text(&details) > end - start {
+                        // Keep the version and commands beside the Maxless tag.
+                        // Longer translations scroll within the same row.
+                        crate::ui::scrolling_text_around_at(
+                            batch,
+                            atlas,
+                            &world_summary(world, true),
+                            start,
+                            start,
+                            end,
+                            y,
+                            y + 32.0,
+                            y + 21.0,
+                            crate::hud_overlays::now_ms(),
+                            color,
+                        );
+                    } else {
+                        batch.text_styled(atlas, &details, start, y + 21.0, color, true);
+                    }
                     self.icon(atlas, batch, world, slot, x, y);
                     slot = (slot + 1) % crate::hud::WORLD_ICON_SLOTS;
                     // WorldListEntry.extractContent: a hovered row dims its
