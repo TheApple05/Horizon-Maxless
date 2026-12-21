@@ -1530,12 +1530,71 @@ def stability(report):
 
 def redirects(report):
     """The same local block coordinates belong to two independent writers."""
+    y = 85
+    high = HEIGHT + y
+    layers = (y, high)
+    targets = (str(y), str(high))
+
+    def matching_sites(rows, sites):
+        local = [layer - int(row["origin_y"]) for row, layer in zip(rows, sites)]
+        check(local[0] == local[1], f"Expected identical local block coordinates, got {local}")
+        return local[0]
+
+    def diamonds(pair):
+        return [game.call("inventory")["counts"].get("minecraft:diamond", 0) for game in pair]
+
+    def barrels(pair, sites, stage, *, withdraw=False):
+        rows = positions(pair, stage + "-positions", tuple(map(str, sites)))
+        local = matching_sites(rows, sites)
+        markers(pair, [(layer, "barrel") for layer in sites])
+        for client in pair:
+            client.call("interact", 1, local, 0)
+            client.call("wait-for", "screen", "container", "--timeout", 10)
+
+        def contents(client):
+            # A second stack distinguishes an empty first slot from a menu
+            # still waiting for its contents, and identifies the writer.
+            slots = {
+                s["slot"]: s
+                for s in client.call("screen").get("slots", [])
+                if 300 <= s.get("slot", 0) < 327
+            }
+            if 300 not in slots or slots.get(301, {}).get("item") != "minecraft:emerald":
+                return None
+            check(
+                slots[300].get("item") in (None, "minecraft:diamond")
+                and not any(s.get("item") for i, s in slots.items() if i > 301),
+                f"{client.name}: unexpected barrel contents",
+            )
+            return slots[300].get("count", 0), slots[301]["count"]
+
+        def inspect(label, expected):
+            stacks = wait_for(
+                label,
+                lambda: [contents(game) for game in pair],
+                lambda actual: actual == expected,
+                report.args.timeout,
+            )
+            report.record(
+                label, diamond_counts=[s[0] for s in stacks], emeralds=[s[1] for s in stacks]
+            )
+
+        expected = [(1, 7) if layer == y else (0, 9) for layer in sites]
+        if withdraw:
+            inspect("callback", [(1, 7), (9, 9)])
+            pair[1].call("click-slot", 300, "shift")
+        inspect(stage, expected)
+        for client in pair:
+            client.call("key", "esc", "tap")
+            client.call("wait", 8)
+        held = diamonds(pair)
+        report.record(stage + "-inventory", carried=held)
+        check(held == [0, 9], f"Wrong owner of the withdrawn stack: {held}")
+
     with connected(report, "first") as pair:
         host, peer = pair
         prepare(pair)
-        y = 85
-        high = HEIGHT + y
-        travel(pair, (str(y), str(high)), "redirect-targets")
+        matching_sites(travel(pair, targets, "redirect-targets"), layers)
         wrong = []
         for who, target, pitch in [(host, peer, -90), (peer, host, 90)]:
             # The players have equal local Y. In the global world each
@@ -1623,6 +1682,9 @@ def redirects(report):
             client.command(
                 f"item replace block 1 {layer} 0 container.0 with minecraft:diamond {count}"
             )
+            client.command(
+                f"item replace block 1 {layer} 0 container.1 with minecraft:emerald {count}"
+            )
             client.call("wait", 12)
         markers(pair, [(y, "barrel"), (high, "barrel")])
         host.command(
@@ -1630,27 +1692,11 @@ def redirects(report):
             f"at {peer.name} run setblock 2 ~ 0 gold_block"
         )
         host.call("wait", 16)
-        counts = []
-        for client, layer in zip(pair, (y, high)):
+        for client in pair:
             client.command("gamemode creative")
             client.call("wait", 8)
-            client.call("interact", 1, layer - int(client.snapshot()["origin_y"]), 0)
-            client.call("wait", 8)
-            items = client.call("screen").get("slots", [])
-            counts.append(
-                next(
-                    (
-                        s["count"]
-                        for s in items
-                        if s.get("slot") == 300 and s.get("item") == "minecraft:diamond"
-                    ),
-                    0,
-                )
-            )
-            client.call("key", "esc", "tap")
-        report.record("callback", diamond_counts=counts)
-        if counts != [1, 9]:
-            wrong.append("store success before at")
+        check(diamonds(pair) == [0, 0], "Expected fresh inventories")
+        barrels(pair, layers, "withdrawal", withdraw=True)
         # A command block has no player entity. Its local position still
         # belongs to the active upper writer, even for a relative teleport.
         peer.command("gamemode spectator")
@@ -1669,6 +1715,26 @@ def redirects(report):
             wrong.append("command block relative teleport")
         check(not wrong, f"Incorrect cross-window commands for {wrong}")
         report.data["stages"]["command-origins"] = "passed"
+        # Restore the guest's standing space before saving the two sites.
+        peer.command(f"setblock 3 {high} 0 air")
+        peer.teleport(str(high))
+        positions(pair, "before-save", targets)
+        peer.command("gamemode creative")
+        peer.call("wait", 8)
+        host.call("save", timeout=120)
+
+    with connected(report, "restart") as pair:
+        # No movement, inventory commands or marker repair before the first read.
+        barrels(pair, layers, "reopened")
+        for client in pair:
+            client.command("gamemode spectator")
+            client.call("wait", 8)
+        travel(pair, targets[::-1], "exchange-sites")
+        for client in pair:
+            client.command("gamemode creative")
+            client.call("wait", 8)
+        barrels(pair, layers[::-1], "swapped")
+        report.data["stages"]["barrel-ownership"] = "passed"
 
 
 def visibility(report):
@@ -2292,7 +2358,8 @@ def main():
         "Portal-stack checks stacked exits and two riders. Portal-boat retires the last rider's source. "
         "Portal-empty builds a new gate near a low local height. "
         "Lighting tests a roof in a separate vertical frame. Tower runs four headless players. "
-        "Stability checks a shared inventory at a placement tie. Redirects checks execute targets. "
+        "Stability checks a shared inventory at a placement tie. Redirects checks execute targets "
+        "and independent barrel inventories across a restart. "
         "Far-terrain checks mainland, void, cave and slot reuse across two heights. "
         "Power-anchors tests opposite one MiB signed positions with two clients and a restart. "
         "Visibility records solo flights across a saved platform at distance 8 or 12. "

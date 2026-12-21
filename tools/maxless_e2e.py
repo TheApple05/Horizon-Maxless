@@ -1292,6 +1292,19 @@ def check_checkpoint(launch, settle, interrupt, record):
         slot = next(s for s in slots if s.get("slot") == 300)
         return slot.get("count", 0) if slot.get("item") == item else 0
 
+    def checkpoint_position(call, destination, stage):
+        # The solo writer has retired and the player is stationary. A reload
+        # may use another frame but must restore the same absolute position.
+        position = settle(call)["player"]
+        carried = count(call)
+        record(stage, player=position, carried=carried)
+        origin = int(position["origin_y"])
+        local = Decimal(str(position["position"][1]))
+        bottom = position["window_min_y"]
+        assert bottom <= local < bottom + position["window_height"], position
+        assert Decimal(position["global_y"]) == destination == origin + local, position
+        return origin, carried
+
     def leave(call, process, destination):
         call("close")
         call("wait", 8)
@@ -1299,12 +1312,11 @@ def check_checkpoint(launch, settle, interrupt, record):
         call("wait", 6)
         call("command", f"tp @s 0.5 {destination} 0.5")
         call("wait", 14)
-        position = settle(call)["player"]
-        assert Decimal(position["global_y"]) == destination, position
-        assert abs(int(position["origin_y"])) >= 128
-        record("interrupt-after-arrival", player=position, carried=count(call))
+        origin, _ = checkpoint_position(call, destination, "interrupt-after-arrival")
+        assert abs(origin) >= 128
         interrupt(process)
 
+    near, far = 226, -(2**65)
     with launch("take", "--maxless") as (call, process, _):
         for text in (
             "gamemode spectator",
@@ -1323,9 +1335,9 @@ def check_checkpoint(launch, settle, interrupt, record):
         call("click-slot", 300, "shift")
         call("wait", 8)
         assert count(call) == 7
-        leave(call, process, 226)
+        leave(call, process, near)
     with launch("put") as (call, process, _):
-        carried = count(call)
+        _, carried = checkpoint_position(call, near, "withdrawal-position")
         stored = barrel(call)
         record("withdrawal-recovered", carried=carried, stored=stored)
         assert (carried, stored) == (7, 0), (carried, stored)
@@ -1336,9 +1348,9 @@ def check_checkpoint(launch, settle, interrupt, record):
         call("click-slot", slot, "shift")
         call("wait", 8)
         assert count(call) == 0
-        leave(call, process, -(2**65))
+        leave(call, process, far)
     with launch("verify") as (call, _, _sample):
-        carried = count(call)
+        _, carried = checkpoint_position(call, far, "deposit-position")
         stored = barrel(call)
         record("deposit-recovered", carried=carried, stored=stored)
         assert (carried, stored) == (0, 7), (carried, stored)
