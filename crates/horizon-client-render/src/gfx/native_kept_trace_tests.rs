@@ -492,10 +492,10 @@ fn a_traced_pack_makes_its_layouts_and_groups_once() {
         ];
         Some(counts.map(|c| c.read() as usize))
     };
-    // The counts are of live objects: every frame's groups are held to the end, so a group
-    // remade counts as made rather than netting to nothing.
-    let mut held = Vec::new();
-    let mut made = |manifest: &str, files: &[(&str, &str)]| {
+    let made = |manifest: &str, files: &[(&str, &str)]| {
+        // Keep every frame's groups alive so replacements count. Release them
+        // between packs so wgpu cannot reuse the first pack's tonemap layout.
+        let mut held = Vec::new();
         let mut counts = vec![count()?];
         let mut pack = pack(&device, &queue, &scene, manifest, files);
         counts.push(count()?);
