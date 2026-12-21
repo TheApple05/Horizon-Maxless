@@ -134,10 +134,8 @@ impl<M> Tiles<M> {
     }
 
     pub(in crate::gfx) fn get_drawn_mut(&mut self, key: &DrawKey) -> Option<&mut Tile<M>> {
-        if let Some(ref mut previous) = self.retained
-            && previous.visible
-        {
-            return previous.scene.get_drawn_mut(key);
+        if self.retained.as_ref().is_some_and(|old| old.visible) {
+            return self.retained.as_mut()?.scene.get_drawn_mut(key);
         }
         if key.dy == 0 {
             self.get_mut(&key.tile)

@@ -16,6 +16,7 @@ mod mesh;
 pub(crate) use mesh::{far_look, far_top_vertex};
 pub mod packed;
 mod retirement;
+pub(crate) mod reuse;
 pub use retirement::Retirement;
 mod samples;
 mod vertical;
@@ -2970,6 +2971,7 @@ struct Wanted {
     level: u8,
 }
 struct Shared {
+    previous: Arc<reuse::Previous>,
     jobs: Mutex<VecDeque<Job>>,
     /// Tile meshes, nearest and most urgent first.
     mesh_jobs: Mutex<std::collections::BinaryHeap<MeshQueued>>,
@@ -3276,7 +3278,11 @@ impl Lod {
     ) -> Self {
         let top = shape.min_y + shape.height;
         let mut lod = Self::assemble(Some(source), Some(context.clone()), true, Some(top));
-        lod.vertical = adjacent.map(|open| Box::new(vertical::Vertical::new(shape, open, context)));
+        lod.vertical = adjacent.map(|open| {
+            let mut v = vertical::Vertical::new(shape, open, context);
+            v.previous = lod.shared.previous.clone();
+            Box::new(v)
+        });
         lod
     }
     /// Scheduler-only instance for tests: no worker threads, so a test can
@@ -3298,6 +3304,7 @@ impl Lod {
         let waiting = source.as_ref().and_then(|source| source.waiting_samplers());
         let sampler_threads = sampler_threads(cores, waiting);
         let shared = Arc::new(Shared {
+            previous: Default::default(),
             jobs: Mutex::new(VecDeque::new()),
             mesh_jobs: Mutex::new(std::collections::BinaryHeap::new()),
             observed: Mutex::new(FxHashMap::default()),
@@ -3360,8 +3367,10 @@ impl Lod {
                                 let edges = input.edges();
                                 mesher.looks = shared.looks.load(Ordering::Relaxed);
                                 mesher.shader_pack = shared.shader_pack.load(Ordering::Relaxed);
-                                let mut mesh = mesher.mesh(
+                                let mut mesh = shared.previous.build(
+                                    &mut mesher,
                                     job.key,
+                                    0,
                                     &columns,
                                     &job.covered,
                                     job.bounds,
@@ -8939,6 +8948,103 @@ mod tests {
         let _ = lod.removed();
     }
     /// The prepared resources' far-terrain worker context and block facts.
+    #[test]
+    #[ignore = "daily"]
+    fn maxless_unchanged_mesh_skips_only_the_confirmed_interior() -> crate::Result<()> {
+        use super::reuse::{Geometry, Previous};
+        let (context, _) = test_context()?;
+        let key = TileKey {
+            x: -1,
+            z: 2,
+            level: 2,
+        };
+        let stone = context
+            .assets
+            .registry
+            .default_state("minecraft:stone")
+            .unwrap();
+        let span = Span {
+            min: 76,
+            max: 92,
+            state: stone,
+            biome: 0,
+            light: 240,
+        };
+        let mut edges: [Vec<mesh::EdgeColumn<'_>>; 4] = Default::default();
+        let empty = FxHashSet::default();
+        let mut mesher = mesh::Mesher::new(true);
+        let build = |cache: &Previous,
+                     mesher: &mut mesh::Mesher,
+                     s: Span,
+                     bounds,
+                     edges: &[Vec<mesh::EdgeColumn<'_>>; 4]| {
+            let column = [s];
+            let columns = [column.as_slice(); CELLS * CELLS];
+            cache.build(
+                mesher,
+                key,
+                0,
+                &columns,
+                &empty,
+                bounds,
+                &context,
+                edges,
+                &[],
+            )
+        };
+        let initial = build(&Previous::default(), &mut mesher, span, None, &edges);
+        assert!(!initial.solid.is_empty());
+        let record = Arc::new(Geometry {
+            solid: initial.solid.into_boxed_slice(),
+            water: initial.translucent.into_boxed_slice(),
+            packed: false,
+            inputs: initial.far_inputs,
+        });
+        let previous = Previous::default();
+        previous.set_test_entry(key, &record, -128);
+        let moved = Span {
+            min: -52,
+            max: -36,
+            ..span
+        };
+        let expected = build(&Previous::default(), &mut mesher, moved, None, &edges);
+        let actual = build(&previous, &mut mesher, moved, None, &edges);
+        let vertices = |m: &SectionMesh| {
+            let mut sorted: Vec<[u8; size_of::<crate::mesher::TerrainVertex>()]> =
+                m.solid.iter().map(|v| bytemuck::cast(*v)).collect();
+            sorted.sort_unstable();
+            sorted
+        };
+        assert_eq!(vertices(&expected), vertices(&actual));
+        assert_eq!(previous.work(), (0, 1));
+        for variant in [
+            Span { light: 16, ..moved },
+            Span { max: -35, ..moved },
+            span,
+        ] {
+            build(&previous, &mut mesher, variant, None, &edges);
+        }
+        build(
+            &previous,
+            &mut mesher,
+            moved,
+            Some([-64, 128, -48, 144]),
+            &edges,
+        );
+        edges[0].push(mesh::EdgeColumn {
+            start: 0,
+            end: 64,
+            spans: &[],
+            unknown: true,
+        });
+        build(&previous, &mut mesher, moved, None, &edges);
+        edges[0].clear();
+        drop(record);
+        build(&previous, &mut mesher, moved, None, &edges);
+        assert_eq!(previous.work(), (6, 1));
+        Ok(())
+    }
+
     fn test_context() -> crate::Result<(Arc<WorkerContext>, BlockFacts)> {
         use crate::{assets::Assets, biome::Biomes, light::LightTables, mesher::MeshTables};
         let root = std::path::PathBuf::from(

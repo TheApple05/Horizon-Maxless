@@ -2,17 +2,12 @@
 //! vertex streams, including cutouts, lighting, atlas and liquid geometry.
 //! A cache miss costs an ordinary upload. No hash is used to approve a hit.
 use super::{DrawKey, FxHashMap, Renderer, SectionMesh, Tile, Tiles};
+use crate::lod::reuse::Geometry;
 use crate::mesher::TerrainVertex;
-use std::time::Instant;
+use std::{sync::Arc, time::Instant};
 
 const MAX_BYTES: usize = 48 * 1024 * 1024;
 const MAX_ENTRIES: usize = 8192;
-
-struct Geometry {
-    solid: Box<[TerrainVertex]>,
-    water: Box<[TerrainVertex]>,
-    packed: bool,
-}
 
 impl Geometry {
     fn supported(mesh: &SectionMesh) -> bool {
@@ -26,6 +21,9 @@ impl Geometry {
 
     fn bytes(&self) -> usize {
         (self.solid.len() + self.water.len()) * size_of::<TerrainVertex>()
+            + Self::input_bytes(&self.inputs)
+            + size_of::<Self>()
+            + 2 * size_of::<usize>()
     }
 
     fn matches(&self, mesh: &SectionMesh, dy: i32) -> bool {
@@ -51,7 +49,7 @@ impl Geometry {
 #[derive(Default)]
 pub(super) struct History {
     enabled: bool,
-    records: FxHashMap<DrawKey, Geometry>,
+    records: FxHashMap<DrawKey, Arc<Geometry>>,
     bytes: usize,
     pub(super) reused: u64,
     pub(super) quads: u64,
@@ -67,7 +65,7 @@ impl History {
         self.enabled
     }
     pub(super) fn heap_bytes(&self) -> usize {
-        self.bytes + self.records.capacity() * (size_of::<(DrawKey, Geometry)>() + 1)
+        self.bytes + self.records.capacity() * (size_of::<(DrawKey, Arc<Geometry>)>() + 1)
     }
 
     pub(super) fn forget(&mut self, key: DrawKey) {
@@ -78,7 +76,7 @@ impl History {
 
     pub(super) fn forget_vertical(&mut self) {
         self.records.retain(|key, _| key.dy == 0);
-        self.bytes = self.records.values().map(Geometry::bytes).sum();
+        self.bytes = self.records.values().map(|g| g.bytes()).sum();
     }
 
     pub(super) fn record(&mut self, key: DrawKey, mesh: &SectionMesh) {
@@ -90,16 +88,20 @@ impl History {
         if self.records.len() >= MAX_ENTRIES || !Geometry::supported(mesh) {
             return;
         }
-        let bytes = (mesh.solid.len() + mesh.translucent.len()) * size_of::<TerrainVertex>();
+        let bytes = (mesh.solid.len() + mesh.translucent.len()) * size_of::<TerrainVertex>()
+            + Geometry::input_bytes(&mesh.far_inputs)
+            + size_of::<Geometry>()
+            + 2 * size_of::<usize>();
         if self.bytes + bytes <= MAX_BYTES {
             self.bytes += bytes;
             self.records.insert(
                 key,
-                Geometry {
+                Arc::new(Geometry {
                     solid: mesh.solid.clone().into_boxed_slice(),
                     water: mesh.translucent.clone().into_boxed_slice(),
                     packed: mesh.packed_far,
-                },
+                    inputs: mesh.far_inputs.clone(),
+                }),
             );
         }
     }
@@ -199,6 +201,30 @@ impl<M> Tile<M> {
 }
 
 impl Renderer {
+    pub fn seed_window_meshes(&self, lod: &crate::lod::Lod) {
+        let Some(old) = &self.lods.retained else {
+            return;
+        };
+        let eligible = old
+            .scene
+            .history
+            .records
+            .iter()
+            .filter_map(|(&key, geometry)| {
+                geometry.inputs.as_ref()?;
+                let tile = old.scene.get_drawn(&key)?;
+                (tile.shown.is_some() && tile.dying.is_none() && tile.previous.is_none()).then(
+                    || {
+                        (
+                            (key.tile, key.dy),
+                            (Arc::downgrade(geometry), tile.gpu_y - old.shift),
+                        )
+                    },
+                )
+            });
+        lod.seed_previous_tiles(eligible.collect());
+    }
+
     pub fn track_vertical_lods(&mut self, enabled: bool) {
         if enabled {
             self.lods.history.enabled = true;

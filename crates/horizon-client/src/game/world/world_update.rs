@@ -208,10 +208,7 @@ impl Game<'_> {
             if self.lod.is_some()
                 || self.lod_source_attempted
                 || self.waiting_for_lod()
-                || self
-                    .renderer
-                    .as_ref()
-                    .is_some_and(|r| r.has_far_reserve())
+                || self.renderer.as_ref().is_some_and(|r| r.has_far_reserve())
             {
                 // Turning far terrain off drops its tiles here, not through
                 // `Lod::removed`: that drop is the unload the pending
@@ -366,6 +363,9 @@ impl Game<'_> {
             } else {
                 Lod::new(source, self.worker_context())
             };
+            if vertical && let Some(renderer) = &self.renderer {
+                renderer.seed_window_meshes(&lod);
+            }
             if arm_first_load {
                 lod.arm_first_load();
             }

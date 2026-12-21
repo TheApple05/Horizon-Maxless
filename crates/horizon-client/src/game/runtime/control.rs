@@ -2308,6 +2308,11 @@ impl Game<'_> {
         if self.remote_y_origin().is_some() {
             let (reused, generated) = horizon_client::maxless::terrain::natural_sections();
             status["lod"]["natural_sections_reused"] = reused.into();
+            if let Some(lod) = &self.lod {
+                let (built, reused) = lod.window_mesh_work();
+                status["lod"]["window_meshes_built"] = built.into();
+                status["lod"]["window_meshes_reused"] = reused.into();
+            }
             status["lod"]["natural_sections_generated"] = generated.into();
             if let Some(renderer) = &self.renderer {
                 let (tiles, quads, uploads, bytes) = renderer.lod_residency();

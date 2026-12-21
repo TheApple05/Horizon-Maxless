@@ -1,0 +1,220 @@
+//! Only a fresh authorized sample can request a previous mesh. The index
+//! never owns a view, its samplers, resources or GPU allocations. Losing
+//! the old scene at any point simply makes the worker build the mesh.
+use super::{FxHashMap, FxHashSet, Lod, SectionMesh, Span, TileKey, WorkerContext, mesh};
+use crate::mesher::TerrainVertex;
+use std::sync::{
+    Arc, OnceLock, Weak,
+    atomic::{AtomicU64, Ordering},
+};
+
+// Avoid retaining large column sets for unusual, highly fragmented tiles.
+// The renderer also charges the exact occupied bytes against its scene cap.
+const MAX_INPUT: usize = 64 << 10;
+
+pub(crate) struct Inputs {
+    assets: Weak<crate::assets::Assets>,
+    render: Weak<crate::assets::RenderAssets>,
+    tables: Weak<crate::mesher::MeshTables>,
+    biomes: Weak<crate::biome::Biomes>,
+    first: i16,
+    cells: Box<[u8]>,
+}
+
+impl Inputs {
+    fn append(buf: &mut Vec<u8>, column: &[Span], first: i16) -> Option<()> {
+        if column.len() > MAX_INPUT / 12 || buf.len() + 2 + 12 * column.len() > MAX_INPUT {
+            return None;
+        }
+        buf.extend((column.len() as u16).to_le_bytes());
+        for s in column {
+            buf.extend(s.min.checked_sub(first)?.to_le_bytes());
+            buf.extend(s.max.checked_sub(first)?.to_le_bytes());
+            buf.extend(s.state.0.to_le_bytes());
+            buf.extend(s.biome.to_le_bytes());
+            buf.extend(s.light.to_le_bytes());
+        }
+        Some(())
+    }
+
+    // An injective description, not a digest. Only Y is relative. Unknown
+    // neighbors and a known-empty neighbor have different side geometry.
+    fn new(
+        key: TileKey,
+        columns: &[&[Span]],
+        bounds: Option<[i32; 4]>,
+        context: &WorkerContext,
+        edges: &[Vec<mesh::EdgeColumn<'_>>; 4],
+        finer: &[TileKey],
+        mesher: &mesh::Mesher,
+    ) -> Option<Self> {
+        let cuts = mesher.window?;
+        if mesher.looks != 0 || mesher.shader_pack || finer.len() > MAX_INPUT / 9 {
+            return None;
+        }
+        let [x, _, z] = key.origin();
+        // A near hole can split a coarse cell even when no span was cut.
+        // Never infer an equivalent full-detail mask from the column data.
+        if bounds.is_some_and(|[x0, z0, x1, z1]| {
+            x < x1 && x + key.size() > x0 && z < z1 && z + key.size() > z0
+        }) {
+            return None;
+        }
+        let first = columns.iter().find_map(|c| c.first())?.min;
+        let mut buf = Vec::with_capacity(4096);
+        for cut in [cuts.bottom, cuts.top] {
+            buf.extend(
+                cut.map_or(i32::MIN, |y| i32::from(y) - i32::from(first))
+                    .to_le_bytes(),
+            );
+        }
+        buf.extend((columns.len() as u32).to_le_bytes());
+        for column in columns {
+            Self::append(&mut buf, column, first)?;
+        }
+        for side in edges {
+            buf.extend((side.len() as u32).to_le_bytes());
+            for edge in side {
+                buf.extend(edge.start.to_le_bytes());
+                buf.extend(edge.end.to_le_bytes());
+                buf.push(u8::from(edge.unknown));
+                Self::append(&mut buf, edge.spans, first)?;
+            }
+        }
+        if buf.len() + 9 * finer.len() > MAX_INPUT {
+            return None;
+        }
+        for sub in finer {
+            buf.extend(sub.x.to_le_bytes());
+            buf.extend(sub.z.to_le_bytes());
+            buf.push(sub.level);
+        }
+        Some(Self {
+            assets: Arc::downgrade(&context.assets),
+            render: Arc::downgrade(&context.render),
+            tables: Arc::downgrade(&context.tables),
+            biomes: Arc::downgrade(&context.biomes),
+            first,
+            cells: buf.into_boxed_slice(),
+        })
+    }
+
+    fn unchanged(&self, other: &Self, dy: i32) -> bool {
+        i32::from(self.first) + dy == i32::from(other.first)
+            && self.assets.ptr_eq(&other.assets)
+            && self.render.ptr_eq(&other.render)
+            && self.tables.ptr_eq(&other.tables)
+            && self.biomes.ptr_eq(&other.biomes)
+            && self.cells == other.cells
+    }
+}
+
+pub(crate) struct Geometry {
+    pub(crate) solid: Box<[TerrainVertex]>,
+    pub(crate) water: Box<[TerrainVertex]>,
+    pub(crate) packed: bool,
+    pub(crate) inputs: Option<Arc<Inputs>>,
+}
+
+impl Geometry {
+    pub(crate) fn input_bytes(inputs: &Option<Arc<Inputs>>) -> usize {
+        inputs.as_ref().map_or(0, |p| {
+            size_of::<Inputs>() + 2 * size_of::<usize>() + p.cells.len()
+        })
+    }
+
+    fn recover(&self, proof: &Inputs, dy: i32) -> Option<SectionMesh> {
+        if !self.inputs.as_ref()?.unchanged(proof, dy) {
+            return None;
+        }
+        // Keep an ordinary, uploadable fallback in case the old allocation
+        // expires or is replaced between this worker and the render thread.
+        let mut mesh = SectionMesh {
+            solid: self.solid.to_vec(),
+            translucent: self.water.to_vec(),
+            ..Default::default()
+        };
+        for v in mesh.solid.iter_mut().chain(&mut mesh.translucent) {
+            v.pos[1] += dy as f32;
+        }
+        Some(mesh)
+    }
+}
+
+pub(crate) type Index = FxHashMap<(TileKey, i32), (Weak<Geometry>, i32)>;
+
+#[derive(Default)]
+pub(super) struct Previous {
+    tiles: OnceLock<Index>,
+    meshes: AtomicU64,
+    reused: AtomicU64,
+}
+
+impl Previous {
+    #[cfg(test)]
+    pub(super) fn set_test_entry(&self, key: TileKey, geometry: &Arc<Geometry>, dy: i32) {
+        assert!(
+            self.tiles
+                .set(
+                    [((key, 0), (Arc::downgrade(geometry), dy))]
+                        .into_iter()
+                        .collect()
+                )
+                .is_ok()
+        );
+    }
+
+    pub(super) fn work(&self) -> (u64, u64) {
+        (
+            self.meshes.load(Ordering::Relaxed),
+            self.reused.load(Ordering::Relaxed),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn build(
+        &self,
+        mesher: &mut mesh::Mesher,
+        key: TileKey,
+        band: i32,
+        columns: &[&[Span]],
+        covered: &FxHashSet<(i32, i32)>,
+        bounds: Option<[i32; 4]>,
+        context: &WorkerContext,
+        edges: &[Vec<mesh::EdgeColumn<'_>>; 4],
+        finer: &[TileKey],
+    ) -> SectionMesh {
+        if mesher.window.is_none() {
+            return mesher.mesh(key, columns, covered, bounds, context, edges, finer);
+        }
+        let proof = if !covered.is_empty() && bounds.is_none() {
+            None
+        } else {
+            Inputs::new(key, columns, bounds, context, edges, finer).map(Arc::new)
+        };
+        let mut result = if let Some(inputs) = &proof
+            && let Some((entry, dy)) = self.tiles.get().and_then(|index| index.get(&(key, band)))
+            && let Some(geometry) = entry.upgrade()
+            && let Some(mesh) = geometry.recover(inputs, *dy)
+        {
+            self.reused.fetch_add(1, Ordering::Relaxed);
+            mesh
+        } else {
+            self.meshes.fetch_add(1, Ordering::Relaxed);
+            mesher.mesh(key, columns, covered, bounds, context, edges, finer)
+        };
+        result.far_inputs = proof;
+        result
+    }
+}
+
+impl Lod {
+    pub(crate) fn seed_previous_tiles(&self, tiles: Index) {
+        let _ = self.shared.previous.tiles.set(tiles);
+    }
+
+    /// Worker results per active view, including intermediate refinements.
+    pub fn window_mesh_work(&self) -> (u64, u64) {
+        self.shared.previous.work()
+    }
+}

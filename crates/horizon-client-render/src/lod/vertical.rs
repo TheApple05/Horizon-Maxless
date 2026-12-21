@@ -372,7 +372,11 @@ struct Worker {
 }
 
 impl Worker {
-    fn start(source: VerticalSource, context: Arc<WorkerContext>) -> std::io::Result<Self> {
+    fn start(
+        source: VerticalSource,
+        context: Arc<WorkerContext>,
+        previous: Arc<super::reuse::Previous>,
+    ) -> std::io::Result<Self> {
         let (tx, rx) = mpsc::sync_channel::<Request>(AHEAD);
         let (done, finished) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
@@ -421,8 +425,10 @@ impl Worker {
                                 shore.build(part, sampler, &liquids, &quit, |columns, edges| {
                                     let refs: [&[super::Span]; CELLS * CELLS] =
                                         std::array::from_fn(|i| columns[i].spans.as_slice());
-                                    let mesh = mesher.mesh(
+                                    let mesh = previous.build(
+                                        &mut mesher,
                                         part.key,
+                                        part.dy,
                                         &refs,
                                         &FxHashSet::default(),
                                         None,
@@ -490,6 +496,7 @@ fn coarser(columns: &[Column; CELLS * CELLS], width: usize) -> Vec<Column> {
 }
 
 pub(super) struct Vertical {
+    pub(super) previous: Arc<super::reuse::Previous>,
     shape: LevelShape,
     source: VerticalSource,
     context: Arc<WorkerContext>,
@@ -524,6 +531,7 @@ impl Vertical {
             shape,
             source,
             context,
+            previous: Default::default(),
             worker: None,
             view: None,
             focus: None,
@@ -589,7 +597,11 @@ impl Vertical {
             if self.queue.is_empty() {
                 return true;
             }
-            self.worker = match Worker::start(self.source.clone(), self.context.clone()) {
+            self.worker = match Worker::start(
+                self.source.clone(),
+                self.context.clone(),
+                self.previous.clone(),
+            ) {
                 Ok(worker) => Some(worker),
                 Err(e) => {
                     log::warn!("Cannot start vertical terrain worker: {e}");
@@ -718,6 +730,7 @@ impl Lod {
         if let Some(v) = self.vertical.as_mut() {
             v.revoke(renderer);
             **v = Vertical::new(v.shape, source, v.context.clone());
+            v.previous = self.shared.previous.clone();
         }
     }
 
