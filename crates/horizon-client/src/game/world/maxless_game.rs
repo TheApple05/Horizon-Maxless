@@ -1168,7 +1168,7 @@ impl Game<'_> {
             let old = fresh;
             drop(old.world);
             let world_done = elapsed_ms();
-            drop(old.streaming);
+            old.streaming.retire_for_window();
             (world_done, elapsed_ms())
         };
         self.streaming.release_previous_window(columns);

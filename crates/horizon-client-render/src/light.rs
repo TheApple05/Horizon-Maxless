@@ -4418,6 +4418,24 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn maxless_window_keeps_scratch_until_the_last_streamer_closes() {
+        let (_assets, mut old) = crate::streaming::reload_tests::noop_streaming();
+        let next = old.fork();
+        // Let another move overtake an outstanding column disposal.
+        let column = Arc::new(Chunk::empty(0, 0));
+        let retired = Arc::downgrade(&column);
+        old.release_previous_window(vec![column]);
+        // This thread's relight buffers share the trim path with the
+        // global pool, without racing other tests that can empty it.
+        RELIGHT_SCRATCH.with_borrow_mut(|s| s.sky_seeds.reserve(256));
+        old.retire_for_window();
+        assert!(retired.upgrade().is_none());
+        RELIGHT_SCRATCH.with_borrow(|s| assert!(s.sky_seeds.capacity() >= 256));
+        drop(next);
+        RELIGHT_SCRATCH.with_borrow(|s| assert_eq!(s.sky_seeds.capacity(), 0));
+    }
+
+    #[test]
     fn release_scratch_frees_light_and_relight_scratch() {
         let mut w = world(|c| {
             c.set(8, 0, 8, TORCH);

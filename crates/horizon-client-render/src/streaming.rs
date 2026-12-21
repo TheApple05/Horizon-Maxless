@@ -1103,6 +1103,8 @@ pub struct Streaming {
     /// This streamer's place in the shared pool (`horizon_threads::jobs`);
     /// dropping it waits for its running jobs.
     jobs: Registration,
+    /// A replacement in the same live world can reuse the bounded light pool.
+    keep_light_scratch: bool,
     /// The workers its in-flight work is sized for.
     workers: usize,
     /// When the last update scheduled jobs: the next one keeps as many
@@ -1890,6 +1892,7 @@ impl Streaming {
             caches,
             forget_starts,
             jobs,
+            keep_light_scratch: false,
             workers,
             scheduled_at: None,
             order: 0,
@@ -2180,6 +2183,13 @@ impl Streaming {
             self.submit(None, 0, Job::Free(meshes));
         }
     }
+    /// A new Maxless frame has already taken over. Drop this streamer's
+    /// registration and finish writes normally, but let the incoming light
+    /// jobs reuse the pool. Idle workers and final world exit still trim it.
+    pub fn retire_for_window(mut self) {
+        self.keep_light_scratch = true;
+    }
+
     /// Called once on the arriving streamer. There is at most one batch
     /// per transition. If another move or shutdown overtakes it the old
     /// streamer's queue and registration drain it before the next handoff.
@@ -4863,7 +4873,9 @@ impl Drop for Streaming {
         // gone nobody calls `all_idle` again, so the shared light scratch
         // pool would keep its full height buffers into the title screen
         // (#19332); free them here, the next world's jobs build them again.
-        crate::light::release_scratch();
+        if !self.keep_light_scratch {
+            crate::light::release_scratch();
+        }
     }
 }
 /// The queued jobs' priorities computed again from each one's column
@@ -8435,7 +8447,7 @@ mod cover_tests {
 }
 
 #[cfg(test)]
-mod reload_tests {
+pub(crate) mod reload_tests {
     use super::*;
 
     #[test]
@@ -9030,7 +9042,7 @@ mod reload_tests {
         assert!(!streaming.generating.contains(&(1, 0)));
     }
 
-    fn noop_streaming() -> (crate::mesher::source_tests::Scratch, Streaming) {
+    pub(crate) fn noop_streaming() -> (crate::mesher::source_tests::Scratch, Streaming) {
         struct NoopGen;
         impl ChunkGenerator for NoopGen {
             type Worker = ();
