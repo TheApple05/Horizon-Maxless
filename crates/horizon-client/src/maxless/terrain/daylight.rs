@@ -98,13 +98,13 @@ impl MainlandShade {
         let Some(layer) = terrain.first_sky else {
             return light;
         };
-        let &(bottom, sky) = self.0.get_or_insert_with(|| {
+        let (bottom, sky) = *self.0.get_or_insert_with(|| {
             let Some(land) = layer.land(x, z) else {
                 return (i32::MIN, 0xf0);
             };
-            let mut nearest = 15;
-            for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
-                let open = |n| layer.land(x + n * dx, z + n * dz).is_none();
+            let mut nearest: i64 = 15;
+            for (dx, dz) in [(1_i64, 0_i64), (-1, 0), (0, 1), (0, -1)] {
+                let open = |n: i64| layer.land(x + n * dx, z + n * dz).is_none();
                 let mut lower = 0;
                 // Stop as soon as this direction cannot beat the best
                 // known opening. Probe intermediate gaps across arches.
