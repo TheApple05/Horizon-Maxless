@@ -17,6 +17,7 @@ pub(crate) use mesh::{far_look, far_top_vertex};
 pub mod packed;
 mod retirement;
 pub(crate) mod reuse;
+pub(crate) mod slices;
 pub use retirement::Retirement;
 mod samples;
 mod vertical;
@@ -3342,6 +3343,14 @@ impl Lod {
                                 // compact records (`lod::packed`) are laid out
                                 // immediately below.
                                 if mesh.far_match.is_none() {
+                                    if mesher.window.is_some()
+                                        && !mesher.shader_pack
+                                        && mesher.looks == 0
+                                        && !keep_finer
+                                        && !tile_overlaps_covered(job.key, &job.covered, job.bounds)
+                                    {
+                                        mesh.group_maxless_faces();
+                                    }
                                     mesh.sort_solid_for_lod();
                                     crate::lod::packed::lay_out(&mut mesh);
                                 }

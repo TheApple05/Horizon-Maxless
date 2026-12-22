@@ -47,6 +47,9 @@ pub(in crate::gfx) struct Tiles<M = SectionGpu> {
     /// The bounded set of donor tiles has no overlap with the active
     /// height range. It shares neither cells nor the column fade tracker.
     pub(super) vertical: FxHashMap<DrawKey, Tile<M>>,
+    /// Disjoint solid pieces of horizontal tiles. Their lifetime and
+    /// publication are tied to the horizontal parent, not the donor bands.
+    pub(super) slices: FxHashMap<DrawKey, Tile<M>>,
     /// One immutable preceding scene can stand in while this frame is
     /// populating. Its own map never has another retained scene.
     pub(super) retained: Option<Box<super::handoff::Retained<M>>>,
@@ -62,6 +65,7 @@ impl<M> Default for Tiles<M> {
             coarse: Default::default(),
             fine: Default::default(),
             vertical: Default::default(),
+            slices: Default::default(),
             retained: None,
             len: 0,
         }
@@ -109,7 +113,10 @@ impl<M> Tiles<M> {
     }
 
     pub(in crate::gfx) fn is_empty(&self) -> bool {
-        self.base_is_empty() && self.vertical.is_empty() && self.retained.is_none()
+        self.base_is_empty()
+            && self.vertical.is_empty()
+            && self.slices.is_empty()
+            && self.retained.is_none()
     }
 
     pub(in crate::gfx) fn base_is_empty(&self) -> bool {
@@ -143,6 +150,8 @@ impl<M> Tiles<M> {
         }
         if key.dy == 0 {
             self.get(&key.tile)
+        } else if key.is_slice() {
+            self.slices.get(key)
         } else {
             self.vertical.get(key)
         }
@@ -156,6 +165,8 @@ impl<M> Tiles<M> {
         }
         if key.dy == 0 {
             self.lookup_mut(&key.tile)
+        } else if key.is_slice() {
+            self.slices.get_mut(key)
         } else {
             self.vertical.get_mut(key)
         }
@@ -168,9 +179,12 @@ impl<M> Tiles<M> {
     }
 
     pub(super) fn active_tiles(&self) -> impl Iterator<Item = (DrawKey, &Tile<M>)> {
-        self.iter()
-            .map(|(&key, tile)| (key.into(), tile))
-            .chain(self.vertical.iter().map(|(&key, tile)| (key, tile)))
+        self.iter().map(|(&key, tile)| (key.into(), tile)).chain(
+            self.vertical
+                .iter()
+                .chain(&self.slices)
+                .map(|(&key, tile)| (key, tile)),
+        )
     }
 
     // Memory censuses and compaction must include both scenes even
@@ -193,6 +207,7 @@ impl<M> Tiles<M> {
             .values_mut()
             .chain(self.fine.values_mut().flat_map(|c| c.tiles.values_mut()))
             .chain(self.vertical.values_mut())
+            .chain(self.slices.values_mut())
             .chain(self.retained.iter_mut().flat_map(|old| {
                 let tiles = &mut old.scene;
                 tiles
@@ -200,6 +215,7 @@ impl<M> Tiles<M> {
                     .values_mut()
                     .chain(tiles.fine.values_mut().flat_map(|c| c.tiles.values_mut()))
                     .chain(tiles.vertical.values_mut())
+                    .chain(tiles.slices.values_mut())
             }))
     }
 
@@ -214,6 +230,7 @@ impl<M> Tiles<M> {
             .into_values()
             .chain(self.fine.into_values().flat_map(|c| c.tiles.into_values()))
             .chain(self.vertical.into_values())
+            .chain(self.slices.into_values())
     }
 
     /// Gives back the capacity a larger far view grew the maps to but the
@@ -224,6 +241,7 @@ impl<M> Tiles<M> {
         self.coarse.shrink_to_fit();
         self.fine.shrink_to_fit();
         self.vertical.shrink_to_fit();
+        self.slices.shrink_to_fit();
         for cell in self.fine.values_mut() {
             cell.tiles.shrink_to_fit();
         }
@@ -240,7 +258,8 @@ impl<M> Tiles<M> {
             + self.sorted.capacity() * size_of::<Visible>()
             + capacity * (size_of::<TileKey>() + size_of::<Tile<M>>() + 1)
             + self.fine.capacity() * (size_of::<Coord>() + size_of::<Cell<M>>() + 1)
-            + self.vertical.capacity() * (size_of::<DrawKey>() + size_of::<Tile<M>>() + 1)
+            + (self.vertical.capacity() + self.slices.capacity())
+                * (size_of::<DrawKey>() + size_of::<Tile<M>>() + 1)
             + self
                 .retained
                 .as_ref()
@@ -275,7 +294,7 @@ impl<M> Tiles<M> {
         }
         // The cell broad phase assumes y=0. Test each translated mesh at
         // its own origin, even directly above or below full-detail terrain.
-        for (&key, tile) in &self.vertical {
+        for (&key, tile) in self.vertical.iter().chain(&self.slices) {
             if let Some(v) = tile.visible(key, camera, view, now, whole) {
                 settled &= v.fade == 0;
                 out.push(v);

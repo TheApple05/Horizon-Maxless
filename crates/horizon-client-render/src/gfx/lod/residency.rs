@@ -11,7 +11,8 @@ const MAX_ENTRIES: usize = 8192;
 
 impl Geometry {
     fn supported(mesh: &SectionMesh) -> bool {
-        (!mesh.solid.is_empty() || !mesh.translucent.is_empty())
+        mesh.far_slices.is_empty()
+            && (!mesh.solid.is_empty() || !mesh.translucent.is_empty())
             && mesh.solid_sources.is_empty()
             && mesh.translucent_sources.is_empty()
             && mesh.solid_looks.is_empty()
@@ -61,6 +62,8 @@ pub(super) struct History {
     bytes: usize,
     pub(super) reused: u64,
     pub(super) quads: u64,
+    pub(super) slices: u64,
+    pub(super) slice_quads: u64,
     uploaded: u64,
 }
 
@@ -83,7 +86,7 @@ impl History {
     }
 
     pub(super) fn forget_vertical(&mut self) {
-        self.records.retain(|key, _| key.dy == 0);
+        self.records.retain(|key, _| key.dy == 0 || key.is_slice());
         self.bytes = self.records.values().map(|g| g.bytes()).sum();
     }
 
@@ -121,6 +124,8 @@ impl History {
             enabled: self.enabled,
             reused: self.reused,
             quads: self.quads,
+            slices: self.slices,
+            slice_quads: self.slice_quads,
             uploaded: self.uploaded,
             ..Default::default()
         }
@@ -141,6 +146,19 @@ impl<M> Tiles<M> {
             && record.matches(mesh, tile.gpu_y - shift)
     }
 
+    /// Several jobs may refine the new mesh while the old view is still
+    /// the presented one. Look in the working set, not the visible set.
+    pub(super) fn same_active_slice(&self, key: DrawKey, mesh: &SectionMesh) -> bool {
+        self.slices
+            .get(&key)
+            .is_some_and(|tile| tile.dying.is_none())
+            && self
+                .history
+                .records
+                .get(&key)
+                .is_some_and(|record| record.matches(mesh, 0))
+    }
+
     /// A neighbour notification or new cutout can leave every vertex of
     /// this tile unchanged. Preserve the translated allocation even after
     /// a crossing. While another scene is visible, get_drawn addresses that
@@ -154,21 +172,30 @@ impl<M> Tiles<M> {
     /// Move, never alias, the allocation and its cull slot. Reinsert so
     /// cell bounds include the same translation as the individual tile.
     pub(super) fn transfer(&mut self, from: &mut Tiles<M>, key: DrawKey, shift: i32) {
+        let Some((source, shift)) = key.donor(shift) else {
+            return;
+        };
         let tile = if key.dy == 0 {
-            from.remove(&key.tile)
+            from.remove(&source.tile)
+        } else if key.is_slice() {
+            from.slices.remove(&source)
         } else {
-            from.vertical.remove(&key)
+            from.vertical.remove(&source)
         };
         let Some(mut tile) = tile else { return };
         self.invalidate_visible();
         tile.gpu_y -= shift;
         tile.bounds.min.y -= shift as f32;
         tile.bounds.max.y -= shift as f32;
-        if let Some(record) = from.history.records.remove(&key) {
+        if let Some(record) = from.history.records.remove(&source) {
             let bytes = record.bytes();
             from.history.bytes -= bytes;
             self.history.reused += 1;
             self.history.quads += (record.solid_quads + record.water.len() / 4) as u64;
+            if key.is_slice() {
+                self.history.slices += 1;
+                self.history.slice_quads += record.solid_quads as u64;
+            }
             if self.history.enabled
                 && self.history.bytes + bytes <= MAX_BYTES
                 && self.history.records.len() < MAX_ENTRIES
@@ -180,6 +207,10 @@ impl<M> Tiles<M> {
         if key.dy == 0 {
             debug_assert!(self.get(&key.tile).is_none());
             self.insert(key.tile, tile);
+        } else if key.is_slice() {
+            debug_assert!(!self.slices.contains_key(&key));
+            self.slices.insert(key, tile);
+            self.sync_slices(key.tile);
         } else {
             debug_assert!(!self.vertical.contains_key(&key));
             self.vertical.insert(key, tile);
@@ -198,7 +229,10 @@ impl<M> Tiles<M> {
             return false;
         };
         old.confirmed.remove(&key);
-        if !old.scene.matching_tile(key, old.shift, mesh) {
+        let Some((source, translation)) = key.donor(old.shift) else {
+            return false;
+        };
+        if !old.scene.matching_tile(source, translation, mesh) {
             return false;
         }
         if old.visible {
@@ -262,11 +296,13 @@ impl Renderer {
         }
     }
 
-    pub fn lod_residency(&self) -> (u64, u64, u64, usize) {
+    pub fn lod_residency(&self) -> (u64, u64, u64, u64, u64, usize) {
         let h = &self.lods.history;
         (
             h.reused,
             h.quads,
+            h.slices,
+            h.slice_quads,
             h.uploaded,
             h.heap_bytes()
                 + self

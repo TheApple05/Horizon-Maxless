@@ -15,6 +15,7 @@ use std::{
 mod cells;
 mod handoff;
 mod residency;
+mod slices;
 mod vertical;
 pub(super) use cells::Tiles;
 
@@ -206,7 +207,7 @@ impl LodTracker {
             .collect()
     }
 
-    fn expire_previous<M>(&mut self, lods: &mut Tiles<M>, start: Instant) -> Vec<M> {
+    fn expire_previous<M>(&mut self, lods: &mut Tiles<M>, start: Instant) -> Vec<(TileKey, M)> {
         if self.previous.is_empty() {
             return Vec::new();
         }
@@ -222,7 +223,7 @@ impl LodTracker {
                 .since
                 .is_some_and(|since| start.saturating_duration_since(since) >= FADE)
             {
-                expired.push(tile.previous.take().unwrap().mesh);
+                expired.push((*key, tile.previous.take().unwrap().mesh));
                 return false;
             }
             true
@@ -270,6 +271,7 @@ impl LodTracker {
                 for &key in &unshown {
                     if let Some(tile) = lods.get_mut(&key) {
                         tile.shown = Some(whole);
+                        lods.sync_slices(key);
                     }
                 }
             } else {
@@ -282,6 +284,7 @@ impl LodTracker {
                             whole
                         };
                         tile.shown = Some(shown);
+                        lods.sync_slices(key);
                     }
                 }
             }
@@ -318,6 +321,7 @@ impl LodTracker {
                         tile.dying = Some(start);
                         tile.alone = alone;
                         self.mark_dying(key);
+                        lods.sync_slices(key);
                     }
                 }
             }
@@ -646,7 +650,18 @@ impl Renderer {
         {
             return;
         }
-        let fallback = mesh.far_fallback();
+        // A stand-in owns all its visible parts until expire_previous.
+        // The next mesh stays whole in that uncommon case.
+        let stand_in = self
+            .lods
+            .get(&key)
+            .is_some_and(|old| old.dying.is_none() && (keep || old.previous.is_some()));
+        let fallback = if !mesh.far_slices.is_empty() && (self.capture_copies.is_some() || stand_in)
+        {
+            Some(mesh.joined_maxless_faces())
+        } else {
+            mesh.far_fallback()
+        };
         let mesh = fallback.as_ref().unwrap_or(mesh);
         if let Some(copies) = &mut self.capture_copies {
             copies.tile(key.into(), mesh);
@@ -697,8 +712,13 @@ impl Renderer {
                         cull_slot,
                     },
                 );
+                if !stand_in && !self.upload_slices(key, mesh) {
+                    self.release_slices(key);
+                    self.upload_lod(key, &mesh.joined_maxless_faces(), false);
+                }
             }
             None => {
+                self.release_slices(key);
                 self.lod_tracker.remove(&key);
                 if let Some(previous) = previous {
                     self.release_mesh(previous.mesh);
@@ -716,6 +736,7 @@ impl Renderer {
     }
 
     pub fn remove_lod(&mut self, key: TileKey) {
+        self.release_slices(key);
         self.lods.forget_reuse(key.into());
         if let Some(copies) = &mut self.capture_copies {
             copies.forget_tile(key.into());
@@ -796,7 +817,8 @@ impl Renderer {
         for key in self.lod_tracker.collect_faded(&self.lods, start) {
             self.remove_lod(key);
         }
-        for previous in self.lod_tracker.expire_previous(&mut self.lods, start) {
+        for (key, previous) in self.lod_tracker.expire_previous(&mut self.lods, start) {
+            self.release_slices(key);
             self.release_mesh(previous);
         }
         let Some(pending) = self.lod_pending.as_ref() else {
@@ -1385,7 +1407,7 @@ mod tests {
             tracker.remove(&key);
         }
         let released = tracker.expire_previous(&mut lods, after);
-        assert_eq!(released, vec![42]);
+        assert_eq!(released, vec![(standin_key, 42)]);
         assert!(tracker.dying.is_empty());
         assert!(tracker.previous.is_empty());
         assert!(tracker.unshown.is_empty());
@@ -1617,7 +1639,7 @@ mod tests {
         assert!(tracker.has_fading(), "previous mesh is still fading");
 
         let expired = tracker.expire_previous(&mut lods, t0 + FADE);
-        assert_eq!(expired, [0]);
+        assert_eq!(expired, [(key, 0)]);
         assert!(!tracker.has_fading());
 
         tracker.finish_batch(&mut lods, [key].into_iter().collect(), None, &empty, t0);

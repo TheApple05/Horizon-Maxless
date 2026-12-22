@@ -593,6 +593,8 @@ pub struct SectionMesh {
     /// Exact Maxless mesh dependencies. Unused by ordinary and near meshes.
     pub(crate) far_inputs: Option<std::sync::Arc<crate::lod::reuse::Inputs>>,
     pub(crate) far_match: Option<Box<crate::lod::reuse::Confirmed>>,
+    /// Disjoint Maxless solid ranges. Never nested.
+    pub(crate) far_slices: Box<[(i32, SectionMesh)]>,
     pub solid: Vec<TerrainVertex>,
     /// One source per quad when a shader pack meshes terrain; independent of its sprite
     /// and geometry. Empty on native/default meshes and on distant terrain.
@@ -644,6 +646,7 @@ impl Default for SectionMesh {
         Self {
             far_inputs: None,
             far_match: None,
+            far_slices: Box::default(),
             solid: Vec::new(),
             solid_sources: Vec::new(),
             sides: Sides::default(),
@@ -688,6 +691,9 @@ impl SectionMesh {
 
     /// Retain geometry capacity after an upload, but none of its old contents.
     pub fn clear(&mut self) {
+        self.far_match = None;
+        self.far_inputs = None;
+        self.far_slices = Box::default();
         self.solid.clear();
         self.solid_sources.clear();
         self.translucent.clear();
@@ -707,7 +713,14 @@ impl SectionMesh {
         self.keep = false;
     }
     pub(crate) fn capacity_bytes(&self) -> usize {
-        self.solid.capacity() * std::mem::size_of::<TerrainVertex>()
+        std::mem::size_of_val(&*self.far_slices)
+            + self
+                .far_slices
+                .iter()
+                .map(|(_, mesh)| mesh.capacity_bytes())
+                .sum::<usize>()
+            + crate::lod::reuse::Geometry::input_bytes(&self.far_inputs)
+            + self.solid.capacity() * std::mem::size_of::<TerrainVertex>()
             + self.translucent.capacity() * std::mem::size_of::<TerrainVertex>()
             + (self.solid_sources.capacity() + self.translucent_sources.capacity())
                 * std::mem::size_of::<TerrainSource>()

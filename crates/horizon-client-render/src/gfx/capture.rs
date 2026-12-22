@@ -87,6 +87,7 @@ fn copy(mesh: &SectionMesh) -> SectionMesh {
         // Captures retain only the translated mesh, never a live window.
         far_inputs: None,
         far_match: None,
+        far_slices: Box::default(),
         solid: mesh.solid.clone(),
         solid_sources: mesh.solid_sources.clone(),
         sides: mesh.sides,

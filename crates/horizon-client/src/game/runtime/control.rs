@@ -2315,7 +2315,9 @@ impl Game<'_> {
             }
             status["lod"]["natural_sections_generated"] = generated.into();
             if let Some(renderer) = &self.renderer {
-                let (tiles, quads, uploads, bytes) = renderer.lod_residency();
+                let (tiles, quads, slices, slice_quads, uploads, bytes) = renderer.lod_residency();
+                status["lod"]["gpu_slices_reused"] = slices.into();
+                status["lod"]["gpu_slice_quads_reused"] = slice_quads.into();
                 status["lod"]["gpu_tiles_reused"] = tiles.into();
                 status["lod"]["gpu_quads_reused"] = quads.into();
                 status["lod"]["gpu_tiles_uploaded"] = uploads.into();

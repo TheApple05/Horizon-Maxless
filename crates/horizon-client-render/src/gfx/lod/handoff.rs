@@ -197,12 +197,8 @@ impl Renderer {
         let mut quads = 0u64;
         let mut bytes = 0u64;
         let mut rejected = Vec::new();
-        for (&key, tile) in old.scene.iter() {
-            if tile.shown.is_none()
-                || tile.previous.is_some()
-                || tile.dying.is_some()
-                || !allowed(key, [tile.bounds.min.y, tile.bounds.max.y])
-            {
+        for (key, tile, eligible) in old.scene.shared_pieces(allowed) {
+            if !eligible {
                 rejected.push(key);
             } else {
                 let gpu = &tile.mesh;
@@ -223,8 +219,13 @@ impl Renderer {
             self.release_tile(tile);
         }
         for key in rejected {
-            old.scene.history.forget(key.into());
-            if let Some(tile) = old.scene.remove(&key) {
+            old.scene.history.forget(key);
+            let rejected = if key.is_slice() {
+                old.scene.slices.remove(&key)
+            } else {
+                old.scene.remove(&key.tile)
+            };
+            if let Some(tile) = rejected {
                 self.lod_cull_free.push(tile.cull_slot);
                 self.release_tile(tile);
             }
@@ -482,6 +483,137 @@ mod tests {
             });
         }
         mesh
+    }
+
+    #[test]
+    fn maxless_slices_keep_the_actual_geometry_and_water_order() {
+        fn faces(vertices: &[TerrainVertex]) -> Vec<Vec<u8>> {
+            let mut records: Vec<_> = vertices
+                .chunks_exact(4)
+                .map(|quad| bytemuck::cast_slice::<_, u8>(quad).to_vec())
+                .collect();
+            records.sort();
+            records
+        }
+        let mut mesh = quad(63);
+        mesh.solid[2].pos[1] = 65.;
+        mesh.solid[3].pos[1] = 65.;
+        mesh.translucent.extend(quad(-65).translucent);
+        for base in crate::lod::slices::LEVELS {
+            for y in 1..=18 {
+                let mut q = quad(base + y);
+                q.solid[0].light = y as u16;
+                mesh.solid.extend(q.solid);
+            }
+        }
+        let expected = faces(&mesh.solid);
+        let water = bytemuck::cast_slice::<_, u8>(&mesh.translucent).to_vec();
+        mesh.group_maxless_faces();
+        assert_eq!(mesh.solid.len(), 4, "unbroken crossing face");
+        assert_eq!(mesh.far_slices.len(), 5);
+        for (_, piece) in &mesh.far_slices {
+            assert!(piece.bounds.is_some());
+            assert_eq!(piece.solid.len(), 18 * 4);
+            assert!(piece.solid.iter().all(|v| (1.0..=18.0).contains(&v.pos[1])));
+            assert!(piece.translucent.is_empty());
+        }
+        mesh.sort_solid_for_lod();
+        let joined = mesh.joined_maxless_faces();
+        assert_eq!(faces(&joined.solid), expected);
+        assert_eq!(bytemuck::cast_slice::<_, u8>(&joined.translucent), water);
+        mesh.clear();
+        assert!(mesh.far_slices.is_empty());
+        for y in -22..=2 {
+            mesh.solid.extend(quad(y).solid);
+        }
+        mesh.group_maxless_faces();
+        assert_eq!(mesh.solid.len(), 25 * 4);
+        assert!(mesh.far_slices.is_empty(), "preserve a real primary upload");
+    }
+
+    #[test]
+    fn maxless_slices_are_culled_by_the_shared_grant_in_original_world_space() {
+        let now = Instant::now();
+        let mut lods = Tiles::default();
+        let inside = DrawKey { tile: KEY, dy: 64 };
+        let outside = DrawKey {
+            tile: KEY,
+            dy: -192,
+        };
+        lods.insert(KEY, tile(1, now));
+        lods.slices.insert(inside, tile(2, now));
+        lods.slices.insert(outside, tile(3, now));
+        let shown = |lods: &Tiles<u32>| {
+            lods.shared_pieces(|key, [lo, hi]| key == KEY && lo > 63. && hi < 81.)
+                .filter_map(|(key, _, allowed)| allowed.then_some(key))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(shown(&lods), [inside]);
+        lods.get_mut(&KEY).unwrap().dying = Some(now);
+        assert!(shown(&lods).is_empty());
+        lods.sync_slices(KEY);
+        assert_eq!(lods.slices[&inside].dying, Some(now));
+        lods.remove(&KEY);
+        lods.slices.get_mut(&inside).unwrap().dying = None;
+        assert!(shown(&lods).is_empty(), "orphan was never eligible");
+    }
+
+    #[test]
+    fn maxless_slices_relocate_only_the_same_opaque_faces_in_both_directions() {
+        let now = Instant::now();
+        for (shift, before, after) in [(128, 64, -64), (-128, -64, 64)] {
+            for hidden in [false, true] {
+                let source = DrawKey {
+                    tile: KEY,
+                    dy: before,
+                };
+                let target = DrawKey {
+                    tile: KEY,
+                    dy: after,
+                };
+                let mut piece = quad(11);
+                piece.translucent.clear();
+                let mut lods = Tiles::default();
+                lods.history.enable();
+                lods.insert(KEY, tile(1, now));
+                lods.slices.insert(source, tile(2, now));
+                lods.history.record(source, &piece);
+                lods.retain_scene(shift, (0, 0), now, 2, 192);
+                lods.retained.as_mut().unwrap().visible = !hidden;
+                let mut root = tile(3, now);
+                root.shown = None;
+                lods.insert(KEY, root);
+                assert!(!lods.claim(source, &piece), "different absolute height");
+                piece.solid[2].light ^= 1;
+                assert!(!lods.claim(target, &piece));
+                piece.solid[2].light ^= 1;
+                assert!(lods.claim(target, &piece));
+                assert_eq!(lods.slices.contains_key(&target), hidden);
+                let mut old = lods.retained.take().unwrap();
+                for key in old.confirmed.drain() {
+                    lods.transfer(&mut old.scene, key, old.shift);
+                }
+                let moved = &lods.slices[&target];
+                assert_eq!(moved.cull_slot, 2);
+                assert!(moved.shown.is_none(), "must wait for its parent");
+                assert_eq!(moved.gpu_y(), 0);
+                assert!(old.scene.slices.is_empty());
+                assert_eq!((lods.history.slices, lods.history.slice_quads), (1, 1));
+                lods.get_mut(&KEY).unwrap().shown = Some(now);
+                lods.sync_slices(KEY);
+                assert_eq!(lods.slices[&target].shown, Some(now));
+                let mut out = Vec::new();
+                lods.visible(
+                    DVec3::new(0., 3., 0.),
+                    &Frustum::boxed(Vec3::splat(-1000.), Vec3::splat(1000.)),
+                    now + FADE,
+                    &mut out,
+                );
+                let shown = out.iter().find(|v| v.key == target).unwrap();
+                assert_eq!(shown.origin[1], (after - 3) as f32);
+                assert!(lods.same_active_slice(target, &piece));
+            }
+        }
     }
 
     #[test]
