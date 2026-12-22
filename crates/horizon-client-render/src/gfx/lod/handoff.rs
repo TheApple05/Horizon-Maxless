@@ -11,6 +11,8 @@ const ARENA_BYTES: u64 = 128 * 1024 * 1024;
 const TILES: usize = 8192;
 const TIMEOUT: Duration = Duration::from_secs(6);
 
+mod budget;
+
 fn vertex_bytes(gpu: &super::SectionGpu) -> u64 {
     let slots = gpu
         .solid_slots
@@ -138,7 +140,7 @@ impl Renderer {
             .map(|scene| (scene.quads, scene.bytes))
     }
 
-    fn far_scene_cost(&self) -> Option<(u64, u64)> {
+    fn whole_scene_cost(&self) -> Option<(u64, u64)> {
         let mut bytes = 0u64;
         let mut quads = 0u64;
         for (index, (_, tile)) in self.lods.active_tiles().enumerate() {
@@ -174,7 +176,7 @@ impl Renderer {
         if let Some(old) = self.lods.retained.take() {
             self.free_far_scene(old.scene);
         }
-        let Some((quads, bytes)) = self.far_scene_cost() else {
+        let Some((quads, bytes)) = self.bounded_scene(center) else {
             self.clear_lods();
             return;
         };
@@ -288,7 +290,7 @@ impl Renderer {
             }
             self.free_far_scene(previous.scene);
         }
-        let Some((quads, bytes)) = self.far_scene_cost() else {
+        let Some((quads, bytes)) = self.bounded_scene(center) else {
             self.clear_lods();
             return;
         };

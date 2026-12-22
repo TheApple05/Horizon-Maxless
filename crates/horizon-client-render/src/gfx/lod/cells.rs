@@ -222,14 +222,17 @@ impl<M> Tiles<M> {
         let retained = self.retained.take();
         self.into_active()
             .chain(retained.into_iter().flat_map(|old| old.scene.into_active()))
+            .map(|(_, tile)| tile)
     }
 
-    fn into_active(self) -> impl Iterator<Item = Tile<M>> {
+    pub(super) fn into_active(self) -> impl Iterator<Item = (DrawKey, Tile<M>)> {
+        debug_assert!(self.retained.is_none());
         self.coarse
-            .into_values()
-            .chain(self.fine.into_values().flat_map(|c| c.tiles.into_values()))
-            .chain(self.vertical.into_values())
-            .chain(self.slices.into_values())
+            .into_iter()
+            .chain(self.fine.into_values().flat_map(|c| c.tiles))
+            .map(|(key, tile)| (key.into(), tile))
+            .chain(self.vertical)
+            .chain(self.slices)
     }
 
     /// Gives back the capacity a larger far view grew the maps to but the
