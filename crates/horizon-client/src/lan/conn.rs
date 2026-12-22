@@ -40,7 +40,7 @@ use std::{
     net::TcpStream,
     sync::{
         Arc, Mutex, PoisonError,
-        atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicUsize, Ordering},
+        atomic::{AtomicI32, AtomicI64, AtomicU8, AtomicU32, AtomicUsize, Ordering},
         mpsc::{RecvTimeoutError, Sender, channel},
     },
     time::{Duration, Instant},
@@ -522,7 +522,7 @@ pub struct PlayerSender {
     pub pending: Arc<AtomicUsize>,
     held: Arc<Mutex<Vec<Body>>>,
     /// Ordered packets wait for a mod ruling, a player checkpoint or both.
-    staging: Arc<std::sync::atomic::AtomicU8>,
+    staging: Arc<AtomicU8>,
     /// Prepared payloads (a mod's plugin messages) published while staging: each waits with the
     /// position it was sent at in the staged order, and goes out in that place when
     /// [`Self::release_ruled`] hands the packets over, so it neither overtakes a held packet nor
