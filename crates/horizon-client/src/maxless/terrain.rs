@@ -1057,7 +1057,9 @@ impl Terrain {
             // Light belongs to an altitude, independent of where the current
             // window clips the top of a long span such as a spring bank.
             let mut emit = |low: i32, high: i32, light| {
-                out.spans.push(Span {
+                // A stone cap can match its underlying rock. Use the
+                // same contiguous runs as a view assembled from bands.
+                out.push(Span {
                     min: low as i16,
                     max: (high + 1) as i16,
                     state,
