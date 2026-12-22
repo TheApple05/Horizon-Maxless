@@ -35,6 +35,11 @@ impl Log {
 }
 
 impl FarChanges {
+    #[cfg(test)]
+    pub(crate) fn test_save(&self, chunk: (i32, i32)) {
+        self.push([chunk]);
+    }
+
     fn log(&self) -> std::sync::MutexGuard<'_, Log> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }

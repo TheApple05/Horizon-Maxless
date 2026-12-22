@@ -379,7 +379,7 @@ impl Game<'_> {
             let distance = self.lod_distance();
             if let Some(old) = self.lod_host.take()
                 && let Some((shift, center)) = old.step
-                && let Some(new) = &host_view
+                && let Some(new) = &mut host_view
                 && let Some(grant) = new.overlap(&old.view, shift, center)
                 && let Some(renderer) = &mut self.renderer
             {
@@ -1065,7 +1065,7 @@ impl Game<'_> {
                 if renderer.has_far_reserve() {
                     let shared = renderer.shared_lod_handoff()
                         && (self.integrated.is_none()
-                            || self.lod_host.as_ref().is_some_and(|h| h.view.current()));
+                            || self.lod_host.as_mut().is_some_and(|h| h.view.current()));
                     let vertical = lod.vertical_progress();
                     // An unconfirmed reserve is never visible. Release its
                     // remaining allocations as soon as the replacement lands.

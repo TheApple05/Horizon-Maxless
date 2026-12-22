@@ -54,6 +54,22 @@ impl WindowOverlap {
         Some(since)
     }
 
+    /// A later save inside the hole already removed at confirmation
+    /// cannot affect a retained face. Never move the cursor on failure.
+    fn still_valid(self, log: &FarChanges, since: &mut u64) -> bool {
+        if log.end() == *since {
+            return true;
+        }
+        let mut checked = self;
+        if let Some(now) = checked.exclude_writes(log, *since)
+            && checked.exclude == self.exclude
+        {
+            *since = now;
+            return true;
+        }
+        false
+    }
+
     fn encode(self) -> Vec<u8> {
         let mut w = Writer::new();
         w.u8(0);
@@ -138,7 +154,10 @@ pub struct IntegratedView {
     owner: Weak<NaturalGrids>,
     scope: Weak<()>,
     log: Arc<FarChanges>,
+    // Retain the initial cursor for the next rebase. Advancing a
+    // presentation lease cannot erase writes from the next comparison.
     began: u64,
+    display: Option<(WindowOverlap, u64)>,
 }
 
 impl IntegratedView {
@@ -149,17 +168,24 @@ impl IntegratedView {
             owner,
             scope: Arc::downgrade(scope),
             began: log.end(),
+            display: None,
             log,
         })
     }
 
-    pub fn current(&self) -> bool {
-        self.scope.strong_count() != 0 && self.log.end() == self.began
+    pub fn current(&mut self) -> bool {
+        if self.scope.strong_count() == 0 {
+            return false;
+        }
+        match &mut self.display {
+            Some((grant, since)) => grant.still_valid(&self.log, since),
+            None => self.log.end() == self.began,
+        }
     }
 
     /// Caller has already paired the exact old and new origins with their
     /// player placements. Only unchanged rows of the central frame qualify.
-    pub fn overlap(&self, old: &Self, shift: i32, center: (i32, i32)) -> Option<WindowOverlap> {
+    pub fn overlap(&mut self, old: &Self, shift: i32, center: (i32, i32)) -> Option<WindowOverlap> {
         if !self.current()
             || !Weak::ptr_eq(&self.owner, &old.owner)
             || self.owner.strong_count() == 0
@@ -177,7 +203,8 @@ impl IntegratedView {
             exclude: -1,
         };
         grant.exclude_writes(&old.log, old.began)?;
-        grant.exclude_writes(&self.log, 0)?;
+        let since = grant.exclude_writes(&self.log, 0)?;
+        self.display = Some((grant, since));
         Some(grant)
     }
 }
@@ -251,17 +278,9 @@ impl Lease {
     pub fn withdraw(&mut self, save: Option<&SaveDir>) -> Option<Vec<u8>> {
         if let Some(save) = save
             && std::time::Instant::now() < self.until
+            && self.grant.still_valid(save.far_changes(), &mut self.since)
         {
-            if self.since == save.far_changes().end() {
-                return None;
-            }
-            let excluded = self.grant.exclude;
-            if let Some(now) = self.grant.exclude_writes(save.far_changes(), self.since)
-                && excluded == self.grant.exclude
-            {
-                self.since = now;
-                return None;
-            }
+            return None;
         }
         let mut w = Writer::new();
         w.u8(0);
@@ -278,6 +297,44 @@ pub(super) fn withdrawn(data: &[u8], marker: i32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn maxless_overlap_ignores_only_writes_inside_the_already_excluded_square() {
+        let scope = Arc::new(());
+        let log = Arc::new(FarChanges::default());
+        let grant = WindowOverlap {
+            from: 0,
+            to: 1,
+            shift: 128,
+            center: (-2, 7),
+            exclude: 2,
+        };
+        let mut view = IntegratedView {
+            owner: Weak::new(),
+            scope: Arc::downgrade(&scope),
+            log: log.clone(),
+            began: 0,
+            display: Some((grant, 0)),
+        };
+        let mut remote = 0;
+        for chunk in [(-2, 7), (-4, 9), (0, 5)] {
+            log.test_save(chunk);
+            assert!(view.current());
+            assert!(grant.still_valid(&log, &mut remote));
+        }
+        assert_eq!(view.began, 0);
+        assert_eq!(remote, 3);
+        let mut unscoped = view.clone();
+        log.test_save((-5, 7));
+        assert!(!view.current());
+        assert!(!view.current());
+        assert!(!grant.still_valid(&log, &mut remote));
+        assert_eq!(remote, 3);
+        unscoped.display = Some((grant, log.end()));
+        assert!(unscoped.current());
+        drop(scope);
+        assert!(!unscoped.current());
+    }
 
     #[test]
     fn maxless_overlap_needs_a_current_continuous_placement_once() {
