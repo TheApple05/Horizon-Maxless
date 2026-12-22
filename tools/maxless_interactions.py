@@ -681,6 +681,12 @@ def far_flight(launch, settle, record, capture):
 
     crossed = None
 
+    def check_range(lod):
+        # A retained buffer can be completely hidden by the near fog and
+        # clip planes during the gap between the old and new samplers.
+        if lod.get("carried_quads"):
+            assert lod["terrain_distance"] >= lod["effective_distance"], lod
+
     def settled(label):
         nonlocal crossed
         samples = []
@@ -691,11 +697,13 @@ def far_flight(launch, settle, record, capture):
             lod = state["lod"]
             outer = lod.get("vertical")
             if crossed is not None:
+                check_range(lod)
                 samples.append({
                     "seconds": round(time.monotonic() - crossed, 4),
                     "y": state["player"].get("global_y"),
                     "resident": lod.get("resident_quads", 0),
                     "carried": lod.get("carried_quads", 0),
+                    "range": lod["terrain_distance"],
                     "sampled": lod.get("sampled_target_tiles", 0),
                     "total": lod.get("target_tiles", 0),
                     "outside": (outer or {}).get("ready", 0),
@@ -732,12 +740,14 @@ def far_flight(launch, settle, record, capture):
                 call("wait", 2)
                 after = call("status")
                 lod = after["lod"]
+                check_range(lod)
                 motion.append({
                     "seconds": round(time.monotonic() - start, 4),
                     "tick": after["ticks"],
                     "y": after["player"].get("global_y"),
                     "resident": lod.get("resident_quads", 0),
                     "carried": lod.get("carried_quads", 0),
+                    "range": lod["terrain_distance"],
                 })
                 if prior != int(after["player"]["origin_y"]):
                     crossed = time.monotonic()

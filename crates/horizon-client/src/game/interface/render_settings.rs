@@ -272,9 +272,20 @@ impl Game<'_> {
         distance.min(horizon_client::lod::MAX_CHUNKS)
     }
 
+    /// The previous scene is still drawn while its sampler retires. Its
+    /// projection and fog must survive the gap between samplers too. A
+    /// hidden multiplayer reserve never counts as displayed terrain.
+    pub(super) fn displays_far_terrain(&self) -> bool {
+        self.lod.is_some()
+            || self
+                .renderer
+                .as_ref()
+                .is_some_and(|r| r.lod_handoff().is_some())
+    }
+
     /// Only enabled LOD worlds extend the renderer's range, never simulation.
     pub(super) fn terrain_distance(&self) -> i32 {
-        if self.lod.is_some() {
+        if self.displays_far_terrain() {
             self.streaming.radius.max(self.lod_distance() as i32)
         } else {
             self.streaming.radius
