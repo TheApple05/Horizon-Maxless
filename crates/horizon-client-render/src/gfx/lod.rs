@@ -14,6 +14,7 @@ use std::{
 
 mod cells;
 mod handoff;
+mod regions;
 mod residency;
 mod slices;
 mod vertical;

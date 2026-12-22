@@ -11593,7 +11593,6 @@ impl Renderer {
         // Sections went back to front (`visible` is sorted by distance, then
         // key): tiles' water only needs sorting in when there is some.
         let section_translucent = self.translucent_draws.len();
-        let (_, lod_eye) = self.lods.presentation(camera);
         for (i, v) in visible_lods.iter().enumerate() {
             let instance = visible.len() + i;
             let (gpu_y, s) = self.lods.water_mesh(&v.key);
@@ -11623,7 +11622,7 @@ impl Renderer {
                 let scheduled = (instance + count - self.translucency_cursor) % count < budget;
                 if (!s.sort.is_sorted() || scheduled)
                     && let Some(indices) = s.sort.update_lod(
-                        lod_eye.to_array(),
+                        camera.to_array(),
                         draw_origin,
                         &mut self.translucent_sorter,
                     )

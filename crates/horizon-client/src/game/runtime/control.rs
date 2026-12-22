@@ -2347,6 +2347,11 @@ impl Game<'_> {
                 .as_ref()
                 .is_some_and(|r| r.shared_lod_handoff())
                 .into();
+            status["lod"]["published_regions"] = self
+                .renderer
+                .as_ref()
+                .map_or(0, |r| r.lod_published_regions())
+                .into();
             status["lod"]["carried_quads"] = quads.into();
             status["lod"]["carried_vertex_bytes"] = bytes.into();
         }

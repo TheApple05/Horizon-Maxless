@@ -78,6 +78,7 @@ impl<M> Tiles<M> {
     }
 
     pub(super) fn insert(&mut self, key: TileKey, tile: Tile<M>) {
+        self.admit_level(key);
         self.invalidate_visible();
         let Some(coord) = cell(key) else {
             self.len += usize::from(self.coarse.insert(key, tile).is_none());
@@ -143,10 +144,8 @@ impl<M> Tiles<M> {
     }
 
     pub(in crate::gfx) fn get_drawn(&self, key: &DrawKey) -> Option<&Tile<M>> {
-        if let Some(ref previous) = self.retained
-            && previous.visible
-        {
-            return previous.scene.get_drawn(key);
+        if let Some((source, _)) = self.previous_draw(*key) {
+            return self.retained.as_ref()?.scene.get_drawn(&source);
         }
         if key.dy == 0 {
             self.get(&key.tile)
@@ -160,8 +159,8 @@ impl<M> Tiles<M> {
     // The only live caller sorts water indices within an existing mesh.
     // Publication, fade and bounds changes go through invalidating methods.
     pub(super) fn get_drawn_mut(&mut self, key: &DrawKey) -> Option<&mut Tile<M>> {
-        if self.retained.as_ref().is_some_and(|old| old.visible) {
-            return self.retained.as_mut()?.scene.get_drawn_mut(key);
+        if let Some((source, _)) = self.previous_draw(*key) {
+            return self.retained.as_mut()?.scene.get_drawn_mut(&source);
         }
         if key.dy == 0 {
             self.lookup_mut(&key.tile)
@@ -260,10 +259,12 @@ impl<M> Tiles<M> {
             + self.fine.capacity() * (size_of::<Coord>() + size_of::<Cell<M>>() + 1)
             + (self.vertical.capacity() + self.slices.capacity())
                 * (size_of::<DrawKey>() + size_of::<Tile<M>>() + 1)
-            + self
-                .retained
-                .as_ref()
-                .map_or(0, |old| size_of_val(&**old) + old.scene.heap_bytes())
+            + self.retained.as_ref().map_or(0, |old| {
+                size_of_val(&**old)
+                    + old.scene.heap_bytes()
+                    + old.regions.heap_bytes()
+                    + old.confirmed.capacity() * (size_of::<DrawKey>() + 1)
+            })
     }
 
     pub(in crate::gfx) fn visible(
@@ -274,6 +275,14 @@ impl<M> Tiles<M> {
         out: &mut Vec<Visible>,
     ) -> bool {
         if self.retained.as_ref().is_some_and(|old| old.visible) {
+            if self.retained.as_ref().is_some_and(|s| s.regions.mixed()) {
+                let whole = now.checked_sub(super::FADE);
+                out.extend(
+                    self.presented_tiles(camera)
+                        .filter_map(|(key, tile, eye)| tile.visible(key, eye, view, now, whole)),
+                );
+                return false;
+            }
             let (scene, eye) = self.presentation(camera);
             return scene.visible(eye, view, now, out);
         }
@@ -342,8 +351,9 @@ impl<M> Tiles<M> {
 
 impl Tiles<SectionGpu> {
     pub(in crate::gfx) fn water_mesh(&mut self, key: &DrawKey) -> (i32, &mut SectionGpu) {
+        let shift = self.previous_draw(*key).map_or(0, |(_, dy)| dy);
         let tile = self.get_drawn_mut(key).expect("visible resident tile");
-        (tile.gpu_y(), tile.drawn_mut())
+        (tile.gpu_y() - shift, tile.drawn_mut())
     }
 }
 

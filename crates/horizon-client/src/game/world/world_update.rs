@@ -1073,6 +1073,9 @@ impl Game<'_> {
                             && lod.window_meshes_ready()
                             && vertical.is_none_or(|(wanted, done, _, _)| wanted == done);
                         renderer.present_lods(camera, complete);
+                        if !complete {
+                            renderer.publish_lod_regions(lod);
+                        }
                     } else {
                         renderer.release_lod_handoff();
                     }

@@ -46,6 +46,7 @@ impl Renderer {
         let Some(draw) = DrawKey::vertical(key, dy) else {
             return false;
         };
+        self.lods.admit_level(key);
         if self.capture_copies.is_none() && self.lods.already_drawn(draw, mesh) {
             return true;
         }

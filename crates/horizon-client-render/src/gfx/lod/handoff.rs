@@ -25,6 +25,7 @@ pub(super) struct Retained<M> {
     pub(super) visible: bool,
     shared: bool,
     pub(super) confirmed: FxHashSet<DrawKey>,
+    pub(super) regions: super::regions::Regions,
     since: Instant,
     quads: u64,
     bytes: u64,
@@ -50,6 +51,14 @@ impl<M> Retained<M> {
             return false;
         }
         // Never renew the lifetime or attach a second old scene.
+        self.regions = Default::default();
+        self.regions.accommodate(
+            self.scene
+                .active_tiles()
+                .map(|(k, _)| k.tile.level)
+                .max()
+                .unwrap_or(0),
+        );
         self.confirmed.clear();
         self.shift = shift;
         true
@@ -70,18 +79,6 @@ impl<M> Tiles<M> {
         }
     }
 
-    /// The same view supplies terrain, shadows and capture keys. In
-    /// particular, an invisible reservation has no presentation rights.
-    pub(in crate::gfx) fn presented_tiles(
-        &self,
-        camera: DVec3,
-    ) -> impl Iterator<Item = (DrawKey, &super::Tile<M>, DVec3)> {
-        let (scene, eye) = self.presentation(camera);
-        scene
-            .active_tiles()
-            .map(move |(key, tile)| (key, tile, eye))
-    }
-
     fn retain_scene(
         &mut self,
         shift: i32,
@@ -93,11 +90,20 @@ impl<M> Tiles<M> {
         debug_assert!(self.retained.is_none());
         let scene = std::mem::take(self);
         self.history = scene.history.next();
+        let mut regions = super::regions::Regions::default();
+        regions.accommodate(
+            scene
+                .active_tiles()
+                .map(|(k, _)| k.tile.level)
+                .max()
+                .unwrap_or(0),
+        );
         self.retained = Some(Box::new(Retained {
             scene,
             visible: true,
             shared: false,
             confirmed: Default::default(),
+            regions,
             center,
             shift,
             since: now,
@@ -290,7 +296,7 @@ impl Renderer {
         self.reset_lod_batches();
     }
 
-    /// Switch both terrain groups together. Expiry is independent of
+    /// Finish remaining regions together. Expiry is independent of
     /// successful sampling, so a permanently missing tile cannot pin memory.
     pub fn present_lods(&mut self, camera: [f64; 3], ready: bool) {
         let Some(old) = &self.lods.retained else {
@@ -430,6 +436,63 @@ mod tests {
             assert_eq!(lods.values().count(), 2);
             assert_eq!(*lods[&upper].mesh, 104);
         }
+    }
+
+    #[test]
+    fn maxless_scene_handoff_publishes_only_complete_regions_and_reverses_without_a_copy() {
+        let now = Instant::now();
+        let mut lods = Tiles::default();
+        lods.history.enable();
+        let left = super::super::TileKey { x: -1, ..KEY };
+        let band = DrawKey { tile: KEY, dy: 640 };
+        let island = DrawKey { tile: KEY, dy: 64 };
+        let relocated = DrawKey { tile: KEY, dy: -64 };
+        lods.insert(left, tile(1, now));
+        lods.insert(KEY, tile(2, now));
+        lods.vertical.insert(band, tile(3, now));
+        lods.slices.insert(island, tile(4, now));
+        let mut faces = quad(5);
+        faces.translucent.clear();
+        lods.history.record(island, &faces);
+        lods.retain_scene(128, (0, 0), now, 4, 96);
+        lods.insert(left, tile(5, now));
+        lods.insert(KEY, tile(6, now));
+        lods.vertical.insert(band, tile(7, now));
+        assert!(lods.claim(relocated, &faces));
+        let camera = DVec3::new(0.5, 20., 0.5);
+        let all = Frustum::boxed(Vec3::splat(-2048.), Vec3::splat(2048.));
+        let layers = |lods: &mut Tiles<u32>| {
+            let mut visible = Vec::new();
+            lods.visible(camera, &all, now + FADE, &mut visible);
+            let mut draws = visible
+                .iter()
+                .map(|v| {
+                    let slot = lods[&v.key].cull_slot;
+                    assert_eq!(slot, lods.get_drawn_mut(&v.key).unwrap().cull_slot);
+                    (slot, v.origin[1] as i32)
+                })
+                .collect::<Vec<_>>();
+            draws.sort_unstable();
+            let mut shadows = lods
+                .presented_tiles(camera)
+                .map(|(k, t, eye)| (t.cull_slot, k.dy - eye.y as i32))
+                .collect::<Vec<_>>();
+            shadows.sort_unstable();
+            assert_eq!(draws, shadows);
+            draws
+        };
+        let before = layers(&mut lods);
+        assert_eq!(before, [(1, -148), (2, -148), (3, 492), (4, -84)]);
+        let regions = &mut lods.retained.as_mut().unwrap().regions;
+        regions.accommodate(2);
+        regions.publish(&[(left, true), (KEY, true), (KEY.parent(), false)]);
+        assert_eq!(layers(&mut lods), [(2, -148), (3, 492), (4, -84), (5, -20)]);
+        let regions = &mut lods.retained.as_mut().unwrap().regions;
+        regions.publish(&[(left, false), (KEY, true), (KEY.parent(), true)]);
+        assert_eq!(layers(&mut lods), [(4, -84), (5, -20), (6, -20), (7, 620)]);
+        assert_eq!(lods[&relocated].cull_slot, 4);
+        assert!(lods.retained.as_mut().unwrap().follow(-128, (0, 0), now));
+        assert_eq!(layers(&mut lods), [(1, -20), (2, -20), (3, 620), (4, 44)]);
     }
 
     #[test]

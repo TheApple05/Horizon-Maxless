@@ -993,6 +993,35 @@ impl Lod {
         })
     }
 
+    /// X/Z footprints for a single publication pass. Overlapping bands
+    /// and the main window form one decision even when their LOD differs.
+    pub(crate) fn window_targets(&self) -> Option<Vec<(TileKey, bool)>> {
+        if self.cutout_pending.is_some() || self.reselect || self.plan.nodes.is_empty() {
+            return None;
+        }
+        let mut out = Vec::with_capacity(self.plan.nodes.len());
+        for &key in self.plan.nodes.iter() {
+            if !self.plan.split.contains(&key) {
+                out.push((
+                    key,
+                    self.ready.contains_key(&key) && self.active.contains(&key),
+                ));
+            }
+        }
+        out.extend(self.unmeshed.iter().map(|&key| (key, false)));
+        if let Some(v) = &self.vertical {
+            if !v.source.current() {
+                return None;
+            }
+            out.extend(
+                v.wanted
+                    .iter()
+                    .map(|piece| (piece.key, v.loaded.contains(piece))),
+            );
+        }
+        Some(out)
+    }
+
     /// Target tiles, finished (including empty), pending and failed.
     pub fn vertical_progress(&self) -> Option<(usize, usize, usize, usize)> {
         self.vertical.as_ref().map(|v| {
