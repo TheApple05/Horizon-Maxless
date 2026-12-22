@@ -619,11 +619,15 @@ impl Game<'_> {
     /// The LAN tick already ruled on outgoing packets. A watched Hold must
     /// get its turn before a slow save, while the level is still intact.
     /// A listener can move or remove a player, invalidating our assignment.
-    fn rule_maxless_holds(&mut self, occupants: &[Occupant], holds: &[u32]) -> bool {
+    fn rule_maxless_holds(
+        &mut self,
+        occupants: &[Occupant],
+        holds: &[lan::hub::maxless::TravelHold],
+    ) -> bool {
         let Some(host) = &self.lan else { return false };
         if !holds
             .iter()
-            .any(|&conn| host.hub.guest(conn).is_some_and(|g| g.sender.staging()))
+            .any(|h| host.hub.guest(h.conn).is_some_and(|g| g.sender.staging()))
         {
             return true;
         }
@@ -633,6 +637,7 @@ impl Game<'_> {
             return false;
         };
         if host.hub.guests.len() == count
+            && holds.iter().all(|h| h.current(&host.hub))
             && occupants.iter().all(|p| {
                 host.hub.guest(p.conn).is_some_and(|g| {
                     g.placed == p.placed
@@ -644,15 +649,8 @@ impl Game<'_> {
         {
             return true;
         }
-        // No writer has changed hands. Release the other clients in the
-        // current frame unless a listener already sent a new position.
-        for &conn in holds {
-            if let Some(i) = host.hub.guests.find_index_by_conn(conn, |g| {
-                g.placed && !g.dead && !g.disconnect_pending && g.awaiting_teleport.is_none()
-            }) {
-                let at = host.hub.guests[i].position;
-                host.hub.teleport_keeping_motion(i, at);
-            }
+        for hold in holds {
+            hold.release(&mut host.hub);
         }
         false
     }
@@ -822,8 +820,11 @@ impl Game<'_> {
         };
         let mut holds = Vec::new();
         for (guest, origin) in occupants.iter().zip(&origins) {
-            if guest.keep && leaving(guest, origin) && host.hub.maxless_hold(guest.conn) {
-                holds.push(guest.conn);
+            if guest.keep
+                && leaving(guest, origin)
+                && let Some(hold) = host.hub.maxless_hold(guest.conn)
+            {
+                holds.push(hold);
             }
         }
         if !holds.is_empty() && !self.rule_maxless_holds(&occupants, &holds) {

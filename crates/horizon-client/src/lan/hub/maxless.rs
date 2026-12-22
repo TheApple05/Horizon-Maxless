@@ -48,6 +48,31 @@ fn negotiated(g: &Guest) -> bool {
     raw_payloads::negotiated(g.sender.payload_transport(), MAXLESS_ORIGIN_CHANNEL)
 }
 
+/// Any PlayerPosition sent after a Hold unpauses that client. A packet
+/// listener can turn the player in place without changing its coordinates.
+pub struct TravelHold {
+    pub conn: u32,
+    teleport: i32,
+}
+
+impl TravelHold {
+    pub fn current(&self, hub: &Hub) -> bool {
+        hub.guest(self.conn)
+            .is_some_and(|g| g.teleport_counter == self.teleport)
+    }
+
+    /// The old writer is still active. Release only players who have not
+    /// already received a position since the hold was sent.
+    pub fn release(&self, hub: &mut Hub) {
+        if let Some(i) = hub.guests.find_index_by_conn(self.conn, |g| {
+            g.placed && !g.dead && !g.disconnect_pending && g.teleport_counter == self.teleport
+        }) {
+            let at = hub.guests[i].position;
+            hub.teleport_keeping_motion(i, at);
+        }
+    }
+}
+
 /// Ordered play data. A Join binds the optional private supplement. A
 /// move binds exactly one absolute PlayerPosition to the frame it enters.
 /// A hold alone can never move the player.
@@ -281,8 +306,7 @@ impl Hub {
 
     /// Sent before waiting on storage. This marker names the current
     /// origin, has no destination and cannot commit a position change.
-    /// Return whether this peer was eligible for a marker.
-    pub fn maxless_hold(&self, conn: u32) -> bool {
+    pub fn maxless_hold(&self, conn: u32) -> Option<TravelHold> {
         if let Some(g) = self.guest(conn)
             && !g.credits_pending
             && negotiated(g)
@@ -292,9 +316,12 @@ impl Hub {
                 channel: MAXLESS_ORIGIN_CHANNEL.into(),
                 data: encode(Change::Hold, 0, origin, None),
             }));
-            return true;
+            return Some(TravelHold {
+                conn,
+                teleport: g.teleport_counter,
+            });
         }
-        false
+        None
     }
 
     /// Stop riding before saving, so a privately ridden tree is written with
@@ -624,6 +651,39 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_same_position_teleport_during_a_ruling_releases_only_its_own_maxless_hold() {
+        use crate::lan::Ruling;
+        let (mut hub, _old) = hub_with_a_guest();
+        let rx = peer(&mut hub, 0, &[MAXLESS_ORIGIN_CHANNEL]);
+        hub.guests.update(0, |g| g.maxless_origin = Some(0.into()));
+        let conn = hub.guests[0].conn;
+        let at = hub.guests[0].position;
+        let sender = hub.guests[0].sender.clone();
+        sender.set_staging(true);
+        let pending = hub.maxless_hold(conn).unwrap();
+        let staged = sender.take_staged();
+        assert!(pending.current(&hub));
+        // A listener keeps the marker and moves the player back to the
+        // same place. Its ordinary position packet goes behind the marker.
+        hub.teleport_command(0, at, [false; 3]);
+        sender.release_ruled(staged.into_iter().map(|b| (b, Ruling::Keep)));
+        assert!(matches!(next(&rx), C::CustomPayload(p) if p.channel == MAXLESS_ORIGIN_CHANNEL));
+        assert!(matches!(next(&rx), C::PlayerPosition(p) if p.position == at));
+        assert!(!pending.current(&hub));
+        pending.release(&mut hub);
+        assert!(rx.try_recv().is_err());
+
+        // An earlier unacknowledged teleport cannot release a later hold.
+        let fresh = hub.maxless_hold(conn).unwrap();
+        assert!(fresh.current(&hub));
+        fresh.release(&mut hub);
+        assert!(matches!(next(&rx), C::CustomPayload(p) if p.channel == MAXLESS_ORIGIN_CHANNEL));
+        assert!(matches!(next(&rx), C::PlayerPosition(p) if p.position == at));
+        assert!(!fresh.current(&hub));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
     fn negotiated_rebase_preserves_motion_and_requeues_the_same_xz() {
         use play::relative::{DELTA_X, DELTA_Y, DELTA_Z, X, Y, Z};
         let (mut hub, _old) = hub_with_a_guest();
@@ -650,7 +710,8 @@ pub(super) mod tests {
         assert!(hub.guests[0].sent_chunks.contains(&(0, 0)));
         hub.guests
             .update(0, |g| g.maxless_origin = Some(BigInt::from(1u128 << 64)));
-        hub.maxless_hold(hub.guests[0].conn);
+        let pending = hub.maxless_hold(hub.guests[0].conn).unwrap();
+        assert!(pending.current(&hub));
         let C::CustomPayload(hold) = next(&rx) else {
             panic!("missing pre-save hold")
         };
