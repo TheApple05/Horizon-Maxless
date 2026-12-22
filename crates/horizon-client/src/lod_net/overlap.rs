@@ -310,6 +310,53 @@ mod tests {
     }
 
     #[test]
+    fn maxless_overlap_revocation_is_per_view_and_reopening_needs_fresh_confirmation() {
+        use super::super::{Inbox, sections::access};
+
+        let grant = WindowOverlap {
+            from: 8,
+            to: 9,
+            shift: -16,
+            center: (-1, 4),
+            exclude: -1,
+        };
+        let bytes = grant.encode();
+        let base = -(BigInt::from(1) << 207usize);
+        let first = Inbox::default();
+        let second = Inbox::default();
+        for inbox in [&first, &second] {
+            inbox.placement(8, &base, false);
+            inbox.placement(9, &(&base - 16_i32), true);
+        }
+        assert_eq!(first.section_access(&access(8, false)), None);
+        assert!(!first.section_blocked());
+        assert_eq!(first.section_access(&access(9, false)), Some(false));
+        assert!(first.section_blocked());
+        assert!(first.overlap(&bytes).is_none());
+        assert_eq!(first.section_access(&access(9, true)), Some(true));
+        assert!(!first.section_blocked());
+        assert!(first.overlap(&bytes).is_none());
+        assert_eq!(second.overlap(&bytes), Some(grant));
+
+        first.placement(10, &base, true);
+        let returned = WindowOverlap {
+            from: 9,
+            to: 10,
+            shift: 16,
+            ..grant
+        };
+        let mut lease = Lease {
+            grant: returned,
+            since: 0,
+            until: std::time::Instant::now() + std::time::Duration::from_secs(6),
+        };
+        let revoke = lease.withdraw(None).unwrap();
+        assert!(!second.withdraw_overlap(&revoke));
+        assert!(first.withdraw_overlap(&revoke));
+        assert!(first.overlap(&returned.encode()).is_none());
+    }
+
+    #[test]
     fn maxless_overlap_excludes_edits_boundary_faces_and_points_beyond_the_offer() {
         let mut grant = WindowOverlap {
             from: 10,
