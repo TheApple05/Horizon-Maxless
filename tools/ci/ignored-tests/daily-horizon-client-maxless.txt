@@ -20,6 +20,7 @@ horizon-client game::remote::movement_input_tests::player_world_edge_tests::maxl
 horizon-client game::remote::movement_input_tests::player_world_edge_tests::maxless_hold_preserves_a_gliders_velocity_under_an_attached_rocket lib daily resources
 horizon-client game::remote::tests::maxless_recovery_compass_finds_an_unreachable_login_marker_after_travel lib daily resources
 horizon-client game::remote::tests::maxless_recovery_compass_follows_rebases_and_loses_distant_targets lib daily resources
+horizon-client game::server_travel::hold_tests::a_failed_maxless_checkpoint_does_not_send_a_placement_on_disconnect lib daily resources
 horizon-client game::server_travel::hold_tests::a_falling_maxless_player_keeps_the_first_move_after_acknowledgment lib daily resources
 horizon-client game::server_travel::hold_tests::a_falling_maxless_player_resumes_only_after_the_player_checkpoint lib daily resources
 horizon-client game::server_travel::hold_tests::maxless_credits_return_from_a_missing_bed_waits_for_the_world_spawn_window lib daily resources

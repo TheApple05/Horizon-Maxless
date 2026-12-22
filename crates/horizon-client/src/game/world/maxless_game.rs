@@ -193,11 +193,11 @@ pub(super) struct Trip {
 }
 
 /// Keep the already announced travel hold in effect until the retiring
-/// writer's players have reached disk. The normal LAN batch preserves the
-/// ordering of the origin marker, teleport and any subsequent packets.
+/// writer's players have reached disk. A failed save discards the pending
+/// placement before shutdown can flush it to the client.
 struct Departure {
     players: std::collections::BTreeSet<u32>,
-    packets: lan::Holding,
+    packets: lan::CheckpointBatch,
 }
 
 struct Occupant {
@@ -579,10 +579,7 @@ impl Game<'_> {
         // together after the old writer's container and item writes.
         if let Some(Departure { players, packets }) = departure {
             self.checkpoint_maxless_players(&players)?;
-            drop(packets);
-            if let Some(host) = &self.lan {
-                lan::flush_all(host.hub.guests.iter().map(|g| &g.sender));
-            }
+            packets.commit();
         }
         Ok(())
     }
@@ -864,10 +861,12 @@ impl Game<'_> {
         // The client resumes physics on receipt of the teleport. Sending it
         // while the server still waits on the player file lets a falling
         // player land and exit before the server can process the impact.
-        if !checkpoints.is_empty() {
+        if !checkpoints.is_empty()
+            && let Some(host) = &self.lan
+        {
             *departure = Some(Departure {
                 players: checkpoints,
-                packets: lan::Holding::start(),
+                packets: lan::CheckpointBatch::start(host.hub.guests.iter().map(|g| &g.sender)),
             });
         }
         let mut moved_beds = std::collections::HashMap::new();

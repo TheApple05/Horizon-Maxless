@@ -73,7 +73,7 @@ pub mod virtual_op;
 pub mod waypoints;
 
 pub use body::{Body, OneOrMany};
-pub use conn::{Holding, PlayerSender, Ruling, flush_all};
+pub use conn::{Holding, PlayerSender, Ruling, flush_all, placement::CheckpointBatch};
 use horizon_protocol::packets::play;
 use horizon_protocol::{
     GAME_VERSION, PROTOCOL_VERSION, crypto::uuid_string, packets::configuration::ClientInformation,

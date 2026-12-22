@@ -435,32 +435,65 @@ fn a_hold_places_the_player_once_the_chunks_are_lit() {
     );
 }
 
+fn positions(rx: &mpsc::Receiver<Out>) -> Vec<[f64; 3]> {
+    use horizon_protocol::{buf::Reader, packets::play::Clientbound as C};
+    rx.try_iter()
+        .flat_map(|out| match out {
+            Out::Packet(body) => vec![body],
+            Out::Packets(bodies) => bodies,
+            Out::Disconnect(_) => panic!("disconnected during rebase"),
+        })
+        .filter_map(|body| {
+            let mut r = Reader::new(&body);
+            match C::decode(r.varint().unwrap(), r.rest()).unwrap() {
+                C::PlayerPosition(p) => Some(p.position),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+/// A failed player write terminates the tick. Shutdown kicks the guests,
+/// which ordinarily flushes packets queued before the disconnect reason.
+#[test]
+#[ignore = "daily"]
+fn a_failed_maxless_checkpoint_does_not_send_a_placement_on_disconnect() {
+    crate::game::region_teleport_tests::on_server_stack(|| {
+        let mut resources = None;
+        let dir = tempfile::tempdir().unwrap();
+        let (mut game, rx) = server(&mut resources);
+        let _guard = crate::game::world_loading::dimension_facts_test_lock();
+        super::maxless_boost_tests::open_maxless(&mut game, dir.path());
+        let hub = &mut game.lan.as_mut().unwrap().hub;
+        hub.update_guest(CONN, |g| {
+            g.maxless_origin = Some(0.into());
+            g.position[1] = 31.5;
+        })
+        .unwrap();
+        // A directory in place of the file prevents the durable rename on
+        // Windows and Unix, without relying on permissions or a racing lock.
+        let file = horizon_client::lan::playerdata::path(dir.path(), 77);
+        std::fs::create_dir_all(&file).unwrap();
+        std::fs::write(file.join("occupied"), b"fixture").unwrap();
+        let err = game.tick_maxless().unwrap_err().to_string();
+        assert!(err.contains("is not saved"), "{err}");
+        assert!(positions(&rx).is_empty());
+        let hub = &mut game.lan.as_mut().unwrap().hub;
+        assert_eq!(hub.guest(CONN).unwrap().position[1], 159.5);
+        hub.disconnect_all();
+        assert!(matches!(rx.try_recv(), Ok(Out::Disconnect(_))));
+        assert!(rx.try_recv().is_err());
+    });
+}
+
 /// A slow save must not give the client time to land in the next window
 /// while the server is still writing its airborne checkpoint.
 #[test]
 #[ignore = "daily"]
 fn a_falling_maxless_player_resumes_only_after_the_player_checkpoint() {
     use horizon_client::{lan::playerdata, save};
-    use horizon_protocol::{buf::Reader, packets::play::Clientbound as C};
     use mod_api::{Hooks, PlayerSaveToFileEvent, ServerHost};
     use std::sync::Mutex;
-
-    fn positions(rx: &mpsc::Receiver<Out>) -> Vec<[f64; 3]> {
-        rx.try_iter()
-            .flat_map(|out| match out {
-                Out::Packet(body) => vec![body],
-                Out::Packets(bodies) => bodies,
-                Out::Disconnect(_) => panic!("disconnected during rebase"),
-            })
-            .filter_map(|body| {
-                let mut r = Reader::new(&body);
-                match C::decode(r.varint().unwrap(), r.rest()).unwrap() {
-                    C::PlayerPosition(p) => Some(p.position),
-                    _ => None,
-                }
-            })
-            .collect()
-    }
 
     struct Probe {
         wire: Arc<Mutex<mpsc::Receiver<Out>>>,

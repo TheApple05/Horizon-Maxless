@@ -8,6 +8,7 @@
 //! keep-alive schedule on their own so a long tick never times a client out.
 mod cauldron_wire;
 mod payloads;
+pub(super) mod placement;
 use super::config_payloads::{
     ConfigIo, LockedConfigSink, negotiation_disconnect, payload_disconnect, receive_configuration,
     send_payload_control,
@@ -520,10 +521,8 @@ pub struct PlayerSender {
     /// The bytes of the bodies sent and not framed yet.
     pub pending: Arc<AtomicUsize>,
     held: Arc<Mutex<Vec<Body>>>,
-    /// A packet of an id a mod watches ([`super::outgoing_watch`]) was sent: it and what follows stay
-    /// in `held` until [`Self::release_ruled`], which the game calls once a tick and which ends it.
-    /// Off, a send reads one relaxed atomic more than before.
-    staging: Arc<AtomicBool>,
+    /// Ordered packets wait for a mod ruling, a player checkpoint or both.
+    staging: Arc<std::sync::atomic::AtomicU8>,
     /// Prepared payloads (a mod's plugin messages) published while staging: each waits with the
     /// position it was sent at in the staged order, and goes out in that place when
     /// [`Self::release_ruled`] hands the packets over, so it neither overtakes a held packet nor
@@ -956,16 +955,6 @@ impl PlayerSender {
             self.deliver_held();
         }
     }
-    /// Whether the held packets wait for the game's ruling.
-    pub fn staging(&self) -> bool {
-        self.staging.load(Ordering::Relaxed)
-    }
-    /// Start or stop holding every packet sent to this player (also outside a tick's [`Holding`])
-    /// for the mods' `server_packet` ruling. A send of a watched packet id starts it (see
-    /// [`super::outgoing_watch`]); the game's tick ends it when it takes the packets.
-    pub fn set_staging(&self, on: bool) {
-        self.staging.store(on, Ordering::Relaxed);
-    }
     /// A watched packet starts staging: it and everything sent after it wait, so nothing overtakes
     /// it. What was sent before it is already out (or held by the tick, and ruled with it).
     fn stage_if_watched(&self, body: &Body) {
@@ -1135,7 +1124,8 @@ impl PlayerSender {
     }
     fn deliver_held(&self) {
         let mut held = self.held();
-        if held.is_empty() {
+        // A prepared payload can race the start of a placement.
+        if held.is_empty() || self.checkpoint_pending() {
             return;
         }
         match &self.to {
@@ -1158,14 +1148,7 @@ impl PlayerSender {
     /// then close.
     pub fn disconnect(&self, reason: horizon_core::nbt::Tag) {
         self.payload_transport.close();
-        {
-            // What was held and the payloads parked behind it, in the order they were sent.
-            let mut late = self.late.lock().unwrap_or_else(PoisonError::into_inner);
-            let late_now = std::mem::take(&mut *late);
-            let held = std::mem::take(&mut *self.held());
-            let taken = self.taken.swap(0, Ordering::Relaxed);
-            self.deliver_in_order(held, late_now, |at| at.saturating_sub(taken));
-        }
+        self.before_disconnect();
         match &self.to {
             To::Disabled => {}
             To::Virtual(sink) => sink.record_disconnect(&reason),
