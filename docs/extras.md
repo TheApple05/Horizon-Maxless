@@ -329,12 +329,11 @@ of P1: the others follow P1's answer.
 - Rebound click-then-press on the Extras page (Escape unbinds it), and stored in `horizon-extras.txt` beside `lastShaderPack` so the toggled-off state and remembered pack survive restarting.
 - Shared with the Shader Packs screen via `Settings::set_shader_pick`; `HORIZON_SHADER_PACK` overrides the pick and leaves the key a no-op.
 
-### Finer far terrain while zoomed (`lodZoomDetail`, default off)
-- No Extras page entry yet: set `lodZoomDetail:true` in `horizon-extras.txt` with
-  the game closed. While a zoom magnifies far terrain (LOD Distance on), its tiles
-  are planned finer, at the cost of more tiles while the zoom is held
-  (`lod::ZoomAim`, `fov.rs`). Off until a measurement shows those tiles arrive
-  while the zoom is still held.
+### Finer far terrain while zoomed (`lodZoomDetail`, default on)
+
+With **LOD Distance** enabled, a spyglass or other field-of-view zoom asks for finer tiles in the part of the world it magnifies. The planner uses the player's pitch and viewport. A steep look up or down limits how far the view can reach across the ground. Detail may take a moment to arrive.
+
+Existing profiles keep their saved choice. With the game closed, set `lodZoomDetail:true` in `horizon-extras.txt` to enable this in a profile that previously saved `false`. Set it to `false` to keep normal detail during zoom. There is no separate Extras page control for this setting.
 
 ### 3D title banner parallax (`titleBannerParallax`, default off)
 - Off — the default — the title screen's 3D `"RUST EDITION"` banner stays at neutral
