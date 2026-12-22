@@ -193,6 +193,7 @@ type Detail = FxHashMap<Piece, u8>;
 /// a small mouse movement doesn't churn a stationary view's request queue.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Focus {
+    eye: Option<[i32; 3]>,
     dir: [i32; 3],
     tangent: i32,
     focal_px: i32,
@@ -210,7 +211,8 @@ impl Focus {
         {
             return None;
         }
-        let angle = |v: f32| ((v / 4.).round() * 4.).to_radians();
+        let bin = (fov / 16.).clamp(0.125, 4.);
+        let angle = |v: f32| ((v / bin).round() * bin).to_radians();
         let (ys, yc) = angle(yaw).sin_cos();
         let (ps, pc) = angle(pitch.clamp(-90., 90.))
             .clamp(-std::f32::consts::FRAC_PI_2, std::f32::consts::FRAC_PI_2)
@@ -219,11 +221,22 @@ impl Focus {
         let half = ((fov * 2.).round().max(1.) / 4.).to_radians().min(1.56);
         let radius = half.tan() * (w / h).hypot(1.);
         Some(Self {
+            eye: None,
             dir: [-ys * pc, -ps, yc * pc].map(|v| (v * 4096.).round() as i32),
             tangent: ((radius + 0.05) * 4096.).round() as i32,
             focal_px: (0.5 * h / half.tan()).round() as i32,
             narrow: half.tan() < 0.25,
         })
+    }
+
+    /// Coverage moves in large cells. A magnified ray at the edge of
+    /// such a cell can miss a whole island if cast from its centre.
+    pub fn from_eye(mut self, camera: [f64; 3]) -> Self {
+        let step = if self.narrow { 4. } else { 16. };
+        if camera.iter().all(|v| v.is_finite()) {
+            self.eye = Some(camera.map(|v| ((v / step).round() * step) as i32));
+        }
+        self
     }
 
     /// Nearest point on the aim ray to this vertical column, limited to
@@ -232,8 +245,10 @@ impl Focus {
     fn score(self, view: View, p: Piece, band: &Band, held: bool) -> Option<i64> {
         let [x, _, z] = p.key.origin();
         let width = p.key.size() as f64;
-        let eye: [f64; 3] =
-            std::array::from_fn(|i| f64::from(view.at[i]) + 0.5 * f64::from(CAMERA_STEP[i]));
+        let eye = self.eye.map_or_else(
+            || std::array::from_fn(|i| f64::from(view.at[i]) + 0.5 * f64::from(CAMERA_STEP[i])),
+            |at| at.map(f64::from),
+        );
         let [dx, dy, dz] = self.dir.map(|v| f64::from(v) / 4096.);
         let x = f64::from(x) + 0.5 * width - eye[0];
         let z = f64::from(z) + 0.5 * width - eye[2];
@@ -540,6 +555,7 @@ pub(super) struct Vertical {
     priority: Vec<Piece>,
     dispatched: u64,
     plan: u64,
+    footprints: Vec<Piece>,
     wanted: FxHashSet<Piece>,
     loaded: FxHashSet<Piece>,
     failed: FxHashSet<Piece>,
@@ -572,6 +588,7 @@ impl Vertical {
             priority: Vec::new(),
             dispatched: 0,
             plan: 0,
+            footprints: Vec::new(),
             wanted: FxHashSet::default(),
             loaded: FxHashSet::default(),
             failed: FxHashSet::default(),
@@ -584,20 +601,31 @@ impl Vertical {
         if self.view == Some(view) && self.focus == focus {
             return;
         }
-        self.view = Some(view);
+        // Mouse, spyglass and subcell eye movement can change focus many
+        // times within the same coverage cell. Keep the sorted footprints,
+        // live readers and already scheduled coverage in that case.
+        let moved = self.view != Some(view);
         self.focus = focus;
-        self.plan = self.plan.wrapping_add(1);
-        let plan = view.plan(self.shape, &self.source.bands);
-        self.wanted = plan.iter().copied().collect();
-        self.sharpen = refinement_set(view, focus, &plan, &self.source.bands, &self.sharpen);
-        self.loaded.retain(|piece| {
-            if self.wanted.contains(piece) {
-                return true;
-            }
-            piece.retire(renderer, self.refined.remove(piece).unwrap_or_default());
-            false
-        });
-        self.failed.clear();
+        if moved {
+            self.view = Some(view);
+            self.plan = self.plan.wrapping_add(1);
+            self.footprints = view.plan(self.shape, &self.source.bands);
+            self.wanted = self.footprints.iter().copied().collect();
+            self.loaded.retain(|piece| {
+                if self.wanted.contains(piece) {
+                    return true;
+                }
+                piece.retire(renderer, self.refined.remove(piece).unwrap_or_default());
+                false
+            });
+            self.failed.clear();
+        }
+        let plan = &self.footprints;
+        let next_focus = refinement_set(view, focus, plan, &self.source.bands, &self.sharpen);
+        if !moved && self.sharpen == next_focus {
+            return;
+        }
+        self.sharpen = next_focus;
         // Preserve the oldest still-visible work across camera cell changes.
         // Every fourth pop takes the oldest one even during a long flight.
         let mut next = FxHashSet::default();
@@ -605,6 +633,7 @@ impl Vertical {
         for &piece in self.queue.iter().chain(plan.iter()) {
             if self.wanted.contains(&piece)
                 && !self.pending.contains(&piece)
+                && !self.failed.contains(&piece)
                 && (!self.loaded.contains(&piece)
                     || self.sharpen.get(&piece) != self.refined.get(&piece))
                 && next.insert(piece)
@@ -613,7 +642,9 @@ impl Vertical {
             }
         }
         self.queue = queue;
-        self.priority = plan.into_iter().filter(|p| next.contains(p)).collect();
+        self.priority.clear();
+        self.priority
+            .extend(plan.iter().copied().filter(|p| next.contains(p)));
         self.priority
             .sort_by_key(|p| (self.loaded.contains(p), !self.sharpen.contains_key(p)));
         self.priority.reverse();
@@ -743,6 +774,7 @@ impl Vertical {
     fn revoke(&mut self, renderer: &mut Renderer) {
         if self.view.take().is_some() {
             self.stop();
+            self.footprints.clear();
             self.wanted.clear();
             self.loaded.clear();
             self.failed.clear();
@@ -1057,6 +1089,32 @@ mod tests {
         assert!(upward.values().all(|&depth| depth == 1));
         assert!(Focus::new(0., 0., f32::NAN, [600, 800]).is_none());
         assert!(Focus::new(0., 0., 10., [600, 0]).is_none());
+    }
+
+    #[test]
+    fn maxless_vertical_zoom_follows_the_eye_inside_one_coverage_cell() {
+        let left = [0.5, 128., 0.5];
+        let right = [62., 128., 62.];
+        let view = View::new(left, 32, false);
+        assert_eq!(view, View::new(right, 32, false));
+        let bands = bands(SHAPE, |_| -192..448);
+        let plan = view.plan(SHAPE, &bands);
+        let aim = Focus::new(0., -90., 7., [1920, 1080]).unwrap();
+        let at = |eye| {
+            refinement_set(
+                view,
+                Some(aim.from_eye(eye)),
+                &plan,
+                &bands,
+                &Detail::default(),
+            )
+        };
+        assert_eq!(at(left), at([0.7, 128.2, 0.7]));
+        let west = at(left);
+        let east = at(right);
+        assert!(west.keys().any(|p| p.key.x < 0 && p.key.z < 0));
+        assert!(east.keys().any(|p| p.key.x > 0 && p.key.z > 0));
+        assert_ne!(west, east);
     }
 
     #[test]

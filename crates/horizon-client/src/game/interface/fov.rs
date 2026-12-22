@@ -301,6 +301,7 @@ impl Game<'_> {
             return (None, None);
         };
         let viewport = [r.config.width, r.config.height];
+        let camera = self.eye_position().unwrap_or(camera);
         let zoom = self.settings.extras.lod_zoom_detail;
         let fov = if zoom {
             self.fov_degrees(1.0, camera)
@@ -309,7 +310,8 @@ impl Game<'_> {
         };
         let outer = lod
             .vertical_progress()
-            .and_then(|_| VerticalAim::new(self.yaw, self.pitch, fov, viewport));
+            .and_then(|_| VerticalAim::new(self.yaw, self.pitch, fov, viewport))
+            .map(|aim| aim.from_eye(camera));
         let reach = if self.pitch >= 0. {
             camera[1] - f64::from(self.world.shape.min_y)
         } else {
