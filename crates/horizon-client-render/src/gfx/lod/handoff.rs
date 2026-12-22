@@ -44,6 +44,20 @@ impl<M> Retained<M> {
             && !self.expired(now)
     }
 
+    // In a private world the one-chunk guard rejects a jump between
+    // frames. Normal forward flight can cover several chunks before
+    // the new landscape finishes. The time and memory caps still apply.
+    // A server grant remains anchored to the placement it confirmed.
+    fn track(&mut self, center: (i32, i32), now: Instant) -> bool {
+        if !self.valid(center, now) {
+            return false;
+        }
+        if !self.shared {
+            self.center = center;
+        }
+        true
+    }
+
     pub(super) fn forget_column(&mut self, key: super::TileKey) {
         self.confirmed.remove(&key.into());
         for dy in self.scene.grid.shifted(self.shift).levels() {
@@ -310,7 +324,7 @@ impl Renderer {
     /// Finish remaining regions together. Expiry is independent of
     /// successful sampling, so a permanently missing tile cannot pin memory.
     pub fn present_lods(&mut self, camera: [f64; 3], ready: bool) {
-        let Some(old) = &self.lods.retained else {
+        let Some(old) = &mut self.lods.retained else {
             return;
         };
         let now = Instant::now();
@@ -318,7 +332,7 @@ impl Renderer {
             (camera[0].floor() as i32) >> 4,
             (camera[2].floor() as i32) >> 4,
         );
-        if !old.valid(center, now)
+        if !old.track(center, now)
             || (ready && self.lod_pending.is_none() && !self.lod_tracker.has_fading())
             || self.capture_copies.is_some()
         {
@@ -564,6 +578,28 @@ mod tests {
                 tracker.collect_faded(&lods, now).contains(&parent),
                 displaying_old
             );
+        }
+    }
+
+    #[test]
+    fn maxless_rapid_shifts_follow_private_flight_without_extending_a_grant() {
+        let now = Instant::now();
+        for shared in [false, true] {
+            let mut lods = Tiles::default();
+            lods.insert(KEY, tile(1, now));
+            lods.retain_scene(128, (-1, -1), now, 1, 24);
+            let old = lods.retained.as_mut().unwrap();
+            old.shared = shared;
+            assert!(old.track((0, 0), now + Duration::from_millis(500)));
+            assert_eq!(old.track((1, 1), now + Duration::from_secs(1)), !shared);
+            if shared {
+                assert_eq!(old.center, (-1, -1));
+            } else {
+                assert!(old.track((2, 1), now + Duration::from_secs(2)));
+                assert!(!old.track((4, 1), now + Duration::from_secs(3)));
+                assert_eq!(old.center, (2, 1));
+            }
+            assert!(!old.track(old.center, now + TIMEOUT));
         }
     }
 
