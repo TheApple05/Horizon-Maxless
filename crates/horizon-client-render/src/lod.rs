@@ -7892,7 +7892,6 @@ mod tests {
             lod.snapshot()
                 .visited_source(-16, -16, 2)
                 .unwrap()
-                .get()
                 .iter()
                 .map(|span| (span.min, span.max, span.state))
                 .collect::<Vec<_>>()
@@ -9584,7 +9583,7 @@ mod tests {
                 let (cx, cz) = ((x - ox) / stride, (z - oz) / stride);
                 let (wx, wz) = (ox + cx * stride, oz + cz * stride);
                 Some(match snapshot.visited_source(wx, wz, stride) {
-                    Some(source) => source.get().to_vec(),
+                    Some(source) => source.to_vec(),
                     None => lod.ready[&key]
                         .spans((cz * CELLS as i32 + cx) as usize)
                         .to_vec(),
