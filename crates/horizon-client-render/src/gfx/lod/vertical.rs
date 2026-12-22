@@ -75,6 +75,7 @@ impl Renderer {
     }
 
     fn release_vertical_lod(&mut self, draw: DrawKey) {
+        self.lods.invalidate_visible();
         self.lods.forget_reuse(draw);
         if let Some(tile) = self.lods.vertical.remove(&draw) {
             self.lod_cull_free.push(tile.cull_slot);
@@ -96,6 +97,7 @@ impl Renderer {
     /// Release all translated donors, preserving the active window's tiles.
     pub fn clear_vertical_lods(&mut self) {
         self.release_lod_handoff();
+        self.lods.invalidate_visible();
         self.lods.history.forget_vertical();
         if self.lods.vertical.is_empty() {
             return;

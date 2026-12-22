@@ -256,6 +256,58 @@ mod tests {
     };
 
     #[test]
+    fn maxless_settled_view_rechecks_fades_translation_visibility_and_order() {
+        let now = Instant::now();
+        let all = Frustum::boxed(Vec3::splat(-10_000.), Vec3::splat(10_000.));
+        let below = Frustum::boxed(Vec3::splat(-10_000.), Vec3::splat(-32.));
+        let mut scene = Tiles::default();
+        let mut scratch = Vec::new();
+        let mut draw = |scene: &mut Tiles<u32>, eye: DVec3, view: Option<&Frustum>, t| {
+            let visible = scene.take_visible(eye, view, t, &mut scratch);
+            let observed = visible
+                .iter()
+                .map(|v| (v.key, v.origin, v.fade))
+                .collect::<Vec<_>>();
+            let mut fresh = Vec::new();
+            if let Some(view) = view {
+                scene.visible(eye, view, t, &mut fresh);
+                fresh.sort_unstable_by_key(|v| (v.distance, v.key));
+            }
+            assert_eq!(
+                observed,
+                fresh
+                    .iter()
+                    .map(|v| (v.key, v.origin, v.fade))
+                    .collect::<Vec<_>>()
+            );
+            scene.restore_visible(visible);
+            observed
+        };
+        for x in -150..=150 {
+            scene.insert(TileKey { x, ..KEY }, tile((x + 151) as u32, now));
+        }
+        let up = DrawKey { tile: KEY, dy: 640 };
+        scene.vertical.insert(up, tile(380, now));
+        let eye = DVec3::ZERO;
+        for _ in 0..2 {
+            assert_eq!(draw(&mut scene, eye, Some(&all), now).len(), 302);
+        }
+        scene.get_mut(&KEY).unwrap().shown = Some(now);
+        draw(&mut scene, eye, Some(&all), now);
+        draw(&mut scene, eye, Some(&all), now + FADE);
+        scene.remove(&KEY);
+        assert_eq!(draw(&mut scene, eye, Some(&all), now + FADE).len(), 301);
+        assert!(draw(&mut scene, eye, Some(&below), now + FADE).is_empty());
+        assert!(draw(&mut scene, eye, None, now + FADE).is_empty());
+        draw(&mut scene, eye, Some(&all), now + FADE);
+        scene.retain_scene(128, (0, 0), now, 2, 192);
+        let moved = draw(&mut scene, DVec3::Y * -128., Some(&all), now + FADE);
+        assert_eq!(moved.iter().find(|(k, _, _)| *k == up).unwrap().1[1], 640.);
+        scene.retained.as_mut().unwrap().visible = false;
+        assert!(draw(&mut scene, DVec3::Y * -128., Some(&all), now + FADE).is_empty());
+    }
+
+    #[test]
     fn maxless_scene_handoff_preserves_camera_space_and_slot_identity() {
         let now = Instant::now();
         let upper = DrawKey { tile: KEY, dy: 640 };

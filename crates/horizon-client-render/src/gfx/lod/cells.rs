@@ -40,6 +40,8 @@ impl<M> Cell<M> {
 
 pub(in crate::gfx) struct Tiles<M = SectionGpu> {
     pub(super) history: super::residency::History,
+    sorted: Vec<Visible>,
+    settled: Option<(DVec3, [glam::Vec4; 6])>,
     coarse: Members<M>,
     fine: FxHashMap<Coord, Cell<M>>,
     /// The bounded set of donor tiles has no overlap with the active
@@ -55,6 +57,8 @@ impl<M> Default for Tiles<M> {
     fn default() -> Self {
         Self {
             history: Default::default(),
+            sorted: Vec::new(),
+            settled: None,
             coarse: Default::default(),
             fine: Default::default(),
             vertical: Default::default(),
@@ -65,7 +69,12 @@ impl<M> Default for Tiles<M> {
 }
 
 impl<M> Tiles<M> {
+    pub(super) fn invalidate_visible(&mut self) {
+        self.settled = None;
+    }
+
     pub(super) fn insert(&mut self, key: TileKey, tile: Tile<M>) {
+        self.invalidate_visible();
         let Some(coord) = cell(key) else {
             self.len += usize::from(self.coarse.insert(key, tile).is_none());
             return;
@@ -84,6 +93,7 @@ impl<M> Tiles<M> {
     }
 
     pub(super) fn remove(&mut self, key: &TileKey) -> Option<Tile<M>> {
+        self.invalidate_visible();
         let tile = if let Some(coord) = cell(*key) {
             let group = self.fine.get_mut(&coord)?;
             let tile = group.tiles.remove(key)?;
@@ -114,6 +124,11 @@ impl<M> Tiles<M> {
     }
 
     pub(in crate::gfx) fn get_mut(&mut self, key: &TileKey) -> Option<&mut Tile<M>> {
+        self.invalidate_visible();
+        self.lookup_mut(key)
+    }
+
+    fn lookup_mut(&mut self, key: &TileKey) -> Option<&mut Tile<M>> {
         match cell(*key) {
             Some(coord) => self.fine.get_mut(&coord)?.tiles.get_mut(key),
             None => self.coarse.get_mut(key),
@@ -133,12 +148,14 @@ impl<M> Tiles<M> {
         }
     }
 
-    pub(in crate::gfx) fn get_drawn_mut(&mut self, key: &DrawKey) -> Option<&mut Tile<M>> {
+    // The only live caller sorts water indices within an existing mesh.
+    // Publication, fade and bounds changes go through invalidating methods.
+    pub(super) fn get_drawn_mut(&mut self, key: &DrawKey) -> Option<&mut Tile<M>> {
         if self.retained.as_ref().is_some_and(|old| old.visible) {
             return self.retained.as_mut()?.scene.get_drawn_mut(key);
         }
         if key.dy == 0 {
-            self.get_mut(&key.tile)
+            self.lookup_mut(&key.tile)
         } else {
             self.vertical.get_mut(key)
         }
@@ -171,6 +188,7 @@ impl<M> Tiles<M> {
     }
 
     pub(in crate::gfx) fn values_mut(&mut self) -> impl Iterator<Item = &mut Tile<M>> {
+        self.invalidate_visible();
         self.coarse
             .values_mut()
             .chain(self.fine.values_mut().flat_map(|c| c.tiles.values_mut()))
@@ -202,6 +220,7 @@ impl<M> Tiles<M> {
     /// tiles that left no longer use (`Renderer::release_settled_memory`,
     /// #19332): the tiles that stay keep theirs.
     pub(in crate::gfx) fn shrink_to_fit(&mut self) {
+        self.sorted.shrink_to_fit();
         self.coarse.shrink_to_fit();
         self.fine.shrink_to_fit();
         self.vertical.shrink_to_fit();
@@ -218,6 +237,7 @@ impl<M> Tiles<M> {
                 .map(|c| c.tiles.capacity())
                 .sum::<usize>();
         self.history.heap_bytes()
+            + self.sorted.capacity() * size_of::<Visible>()
             + capacity * (size_of::<TileKey>() + size_of::<Tile<M>>() + 1)
             + self.fine.capacity() * (size_of::<Coord>() + size_of::<Cell<M>>() + 1)
             + self.vertical.capacity() * (size_of::<DrawKey>() + size_of::<Tile<M>>() + 1)
@@ -233,12 +253,12 @@ impl<M> Tiles<M> {
         view: &Frustum,
         now: Instant,
         out: &mut Vec<Visible>,
-    ) {
+    ) -> bool {
         if self.retained.as_ref().is_some_and(|old| old.visible) {
             let (scene, eye) = self.presentation(camera);
-            scene.visible(eye, view, now, out);
-            return;
+            return scene.visible(eye, view, now, out);
         }
+        let mut settled = true;
         let whole = now.checked_sub(super::FADE);
         let fine = self.fine.iter().filter_map(|(&coord, group)| {
             group
@@ -248,6 +268,7 @@ impl<M> Tiles<M> {
         for tiles in std::iter::once(&self.coarse).chain(fine) {
             for (&key, tile) in tiles {
                 if let Some(v) = tile.visible(key.into(), camera, view, now, whole) {
+                    settled &= v.fade == 0;
                     out.push(v);
                 }
             }
@@ -256,9 +277,54 @@ impl<M> Tiles<M> {
         // its own origin, even directly above or below full-detail terrain.
         for (&key, tile) in &self.vertical {
             if let Some(v) = tile.visible(key, camera, view, now, whole) {
+                settled &= v.fade == 0;
                 out.push(v);
             }
         }
+        settled
+    }
+
+    /// Take ownership through presentation, as for the shadow and near lists.
+    /// Only the CPU frustum candidates are reusable. Occlusion, solid and
+    /// translucent draws still use live mesh data and the current frame.
+    pub(in crate::gfx) fn take_visible(
+        &mut self,
+        camera: DVec3,
+        view: Option<&Frustum>,
+        now: Instant,
+        scratch: &mut Vec<Visible>,
+    ) -> Vec<Visible> {
+        let mut out = std::mem::take(&mut self.sorted);
+        let previous = self.settled.take();
+        let Some(view) = view else {
+            out.clear();
+            return out;
+        };
+        // A mod's warp can change independently of its clip planes.
+        let fixed =
+            (view.warp.is_none() && self.retained.is_none()).then_some((camera, view.planes));
+        if !out.is_empty() && fixed.is_some() && previous == fixed {
+            self.settled = fixed;
+            return out;
+        }
+        out.clear();
+        let settled = self.visible(camera, view, now, &mut out);
+        super::sort_visible(&mut out, scratch);
+        if settled {
+            self.settled = fixed;
+        }
+        out
+    }
+
+    pub(in crate::gfx) fn restore_visible(&mut self, sorted: Vec<Visible>) {
+        self.sorted = sorted;
+    }
+}
+
+impl Tiles<SectionGpu> {
+    pub(in crate::gfx) fn water_mesh(&mut self, key: &DrawKey) -> (i32, &mut SectionGpu) {
+        let tile = self.get_drawn_mut(key).expect("visible resident tile");
+        (tile.gpu_y(), tile.drawn_mut())
     }
 }
 

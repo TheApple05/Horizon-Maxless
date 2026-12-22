@@ -2348,7 +2348,6 @@ pub struct Renderer {
     multi_draw_limit: u32,
     /// Per-frame scratch, kept to avoid allocating every frame.
     visible: Vec<resident::Visible>,
-    visible_lods: Vec<lod::Visible>,
     /// Far tiles the shadow camera's box sees, for the shadow pass's solid list.
     shadow_lods: Vec<lod::Visible>,
     /// The sections a shader pack's shadow camera sees (`external::ShadowView`).
@@ -5848,7 +5847,6 @@ impl Renderer {
             multi_draw,
             multi_draw_limit,
             visible: Vec::new(),
-            visible_lods: Vec::new(),
             shadow_lods: Vec::new(),
             shadow_visible: Vec::new(),
             translucent_draws: Vec::new(),
@@ -7473,8 +7471,6 @@ impl Renderer {
         // next frame refills it at the new size.
         self.visible.clear();
         self.visible.shrink_to_fit();
-        self.visible_lods.clear();
-        self.visible_lods.shrink_to_fit();
         self.shadow_lods.clear();
         self.shadow_lods.shrink_to_fit();
         self.shadow_visible.clear();
@@ -8039,7 +8035,6 @@ impl Renderer {
         self.phase2_runs.shrink_to_fit();
         self.shadow_runs.shrink_to_fit();
         self.visible.shrink_to_fit();
-        self.visible_lods.shrink_to_fit();
         self.shadow_lods.shrink_to_fit();
         self.shadow_visible.shrink_to_fit();
         self.translucent_draws.shrink_to_fit();
@@ -10896,14 +10891,18 @@ impl Renderer {
             "the walk reads the graph GPU culling was given"
         );
         let now = std::time::Instant::now();
-        let mut visible_lods = std::mem::take(&mut self.visible_lods);
-        visible_lods.clear();
         if frame.title {
             visible.clear();
-        } else if !self.lod_tracker.waiting_for_batch(&self.lods) {
-            self.lods.visible(camera, &view, now, &mut visible_lods);
-            visible_lods.sort_unstable_by_key(|v| (v.distance, v.key));
         }
+        let draw_lods = !frame.title && !self.lod_tracker.waiting_for_batch(&self.lods);
+        let visible_lods = crate::spans::time("lod_visibility", || {
+            self.lods.take_visible(
+                camera,
+                draw_lods.then_some(&view),
+                now,
+                &mut self.shadow_lods,
+            )
+        });
         let mut shadow_visible = std::mem::take(&mut self.shadow_visible);
         shadow_visible.clear();
         let mut shadow_lods = std::mem::take(&mut self.shadow_lods);
@@ -11598,13 +11597,9 @@ impl Renderer {
         let (_, lod_eye) = self.lods.presentation(camera);
         for (i, v) in visible_lods.iter().enumerate() {
             let instance = visible.len() + i;
-            let tile = self
-                .lods
-                .get_drawn_mut(&v.key)
-                .expect("visible resident tile");
+            let (gpu_y, s) = self.lods.water_mesh(&v.key);
             let mut draw_origin = v.key.origin();
-            draw_origin[1] += tile.gpu_y();
-            let s = tile.drawn_mut();
+            draw_origin[1] += gpu_y;
             if let Some((index_page, index_start)) = s.sorted_indices {
                 any_opaque_translucent |= s.has_opaque_translucent;
                 let (page, first) = s.translucent_at;
@@ -16261,7 +16256,7 @@ impl Renderer {
     fn restore_drawn_world(&mut self, world: Option<DrawnWorld>) {
         if let Some(world) = world {
             self.visible = world.visible;
-            self.visible_lods = world.visible_lods;
+            self.lods.restore_visible(world.visible_lods);
             self.shadow_lods = world.shadow_lods;
             self.shadow_visible = world.shadow_visible;
         }

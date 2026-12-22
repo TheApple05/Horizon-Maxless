@@ -160,6 +160,7 @@ impl<M> Tiles<M> {
             from.vertical.remove(&key)
         };
         let Some(mut tile) = tile else { return };
+        self.invalidate_visible();
         tile.gpu_y -= shift;
         tile.bounds.min.y -= shift as f32;
         tile.bounds.max.y -= shift as f32;

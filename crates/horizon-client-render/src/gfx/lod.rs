@@ -451,6 +451,7 @@ impl DrawKey {
     }
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct Visible {
     pub key: DrawKey,
     pub distance: u64,
@@ -460,6 +461,52 @@ pub(super) struct Visible {
     /// after theirs (`Renderer::render`'s water tiers), so depth leaves it only
     /// where they have none yet.
     pub old: bool,
+}
+
+/// Order by squared distance, breaking ties by tile. Scatter into the
+/// shadow list before it is needed. The high bits in use vary with the
+/// camera height and can span more than forty powers of two. A bucket
+/// never changes the order: comparisons inside it use every bit.
+pub(super) fn sort_visible(out: &mut Vec<Visible>, scratch: &mut Vec<Visible>) {
+    let order =
+        |a: &Visible, b: &Visible| a.distance.cmp(&b.distance).then_with(|| a.key.cmp(&b.key));
+    if out.len() < 200 || out.len() > u32::MAX as usize {
+        out.sort_unstable_by(order);
+        return;
+    }
+    let (lo, hi) = out.iter().fold((u64::MAX, 0), |(lo, hi), v| {
+        (lo.min(v.distance), hi.max(v.distance))
+    });
+    let mut bins = [0u32; 4096];
+    let width = out.len().min(bins.len()).next_power_of_two();
+    let ends = &mut bins[..width];
+    let bits = u64::BITS - (hi - lo).leading_zeros();
+    let shift = bits.saturating_sub(width.ilog2());
+    let bucket = |v: &Visible| ((v.distance - lo) >> shift) as usize;
+    for v in &*out {
+        ends[bucket(v)] += 1;
+    }
+    let mut start = 0;
+    for offset in &mut *ends {
+        let count = *offset;
+        *offset = start;
+        start += count;
+    }
+    scratch.resize(out.len(), out[0]);
+    for &v in &*out {
+        let offset = &mut ends[bucket(&v)];
+        scratch[*offset as usize] = v;
+        *offset += 1;
+    }
+    let mut start = 0;
+    for &end in &*ends {
+        let end = end as usize;
+        if end > start + 1 {
+            scratch[start..end].sort_unstable_by(order);
+        }
+        start = end;
+    }
+    std::mem::swap(out, scratch);
 }
 
 impl Tile {
