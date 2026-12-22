@@ -72,7 +72,7 @@ impl<T> Lift for Vec<T> {
     }
 }
 struct ItemStack { item: String }
-struct Remote { entity_id: i32, maxless_hold: bool }
+struct Remote { entity_id: i32, maxless_hold_since: Option<u64> }
 mod horizon_core {
     pub mod random {
         // Gaussians in turn from a list.
@@ -112,7 +112,7 @@ METHODS
 fn rocket() -> Option<ItemStack> { Some(ItemStack { item: "minecraft:firework_rocket".into() }) }
 fn game(runs: bool) -> Game {
     Game {
-        remote: Some(Remote { entity_id: 7, maxless_hold: false }),
+        remote: Some(Remote { entity_id: 7, maxless_hold_since: None }),
         clock: Clock { runs },
         // Where the player's own tick has just moved it, facing west.
         player: Some(Player {
@@ -180,13 +180,13 @@ fn main() {
 
     // The level keeps ticking while the server holds the outgoing frame.
     let mut g = game(true);
-    g.remote.as_mut().unwrap().maxless_hold = true;
+    g.remote.as_mut().unwrap().maxless_hold_since = Some(0);
     let rocket_pos = g.rockets[0].position;
     g.tick_own_rockets();
     assert!(g.particles.added.is_empty());
     assert_eq!(g.player.as_ref().unwrap().velocity, Vec3::new(0.0, -0.2, 1.0));
     assert_eq!(g.rockets[0].position, rocket_pos);
-    g.remote.as_mut().unwrap().maxless_hold = false;
+    g.remote.as_mut().unwrap().maxless_hold_since = None;
     g.tick_own_rockets();
     assert!(near(at(g.player.as_ref().unwrap().velocity), boosted));
     assert!(near(at(g.rockets[0].position), right));
