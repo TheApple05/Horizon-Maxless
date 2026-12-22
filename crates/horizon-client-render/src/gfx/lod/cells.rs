@@ -149,6 +149,12 @@ impl<M> Tiles<M> {
         if let Some((source, _)) = self.previous_draw(*key) {
             return self.retained.as_ref()?.scene.get_drawn(&source);
         }
+        self.get_active(key)
+    }
+
+    // Upload decisions must use the allocation that owns the record,
+    // even while presentation still points at the previous scene.
+    pub(super) fn get_active(&self, key: &DrawKey) -> Option<&Tile<M>> {
         if key.dy == 0 {
             self.get(&key.tile)
         } else if key.is_slice() {

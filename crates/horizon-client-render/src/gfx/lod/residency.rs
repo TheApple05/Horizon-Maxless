@@ -31,6 +31,10 @@ impl Geometry {
     }
 
     fn matches(self: &Arc<Self>, mesh: &SectionMesh, dy: i32) -> bool {
+        self.pieces.is_empty() && mesh.far_slices.is_empty() && self.matches_body(mesh, dy)
+    }
+
+    fn matches_body(self: &Arc<Self>, mesh: &SectionMesh, dy: i32) -> bool {
         if let Some(found) = &mesh.far_match {
             return found.dy == dy && Arc::ptr_eq(self, &found.prior);
         }
@@ -46,9 +50,7 @@ impl Geometry {
                         && old.color == new.color
                 })
         }
-        self.pieces.is_empty()
-            && mesh.far_slices.is_empty()
-            && self.packed == mesh.packed_far
+        self.packed == mesh.packed_far
             && Self::supported(mesh)
             && self.solid_quads * 4 == mesh.solid.len()
             && same(&self.water, &mesh.translucent, dy)
@@ -244,31 +246,53 @@ impl<M> Tiles<M> {
         let Some(record) = self.history.records.get(&key) else {
             return false;
         };
-        let Some(tile) = self.get_drawn(&key) else {
+        let Some(tile) = self.get_active(&key) else {
             return false;
         };
-        tile.shown.is_some()
-            && tile.previous.is_none()
-            && tile.dying.is_none()
-            && record.matches(mesh, tile.gpu_y - shift)
-            && mesh.far_match.as_ref().is_none_or(|proof| {
-                proof.pieces.iter().all(|(dy, expected)| {
-                    let band = DrawKey {
-                        dy: *dy + shift,
-                        ..key
-                    };
-                    self.slices.get(&band).is_some_and(|piece| {
-                        piece.shown.is_some()
-                            && piece.previous.is_none()
-                            && piece.dying.is_none()
-                            && piece.gpu_y == 0
-                    }) && self
-                        .history
-                        .records
-                        .get(&band)
-                        .is_some_and(|actual| Arc::ptr_eq(expected, actual))
-                })
-            })
+        let delta = tile.gpu_y - shift;
+        if tile.shown.is_none()
+            || tile.previous.is_some()
+            || tile.dying.is_some()
+            || !record.matches_body(mesh, delta)
+        {
+            return false;
+        }
+        let current = |dy: i32| {
+            let band = DrawKey {
+                dy: dy.checked_add(shift)?,
+                ..key
+            };
+            let piece = self.slices.get(&band)?;
+            if piece.shown.is_none()
+                || piece.previous.is_some()
+                || piece.dying.is_some()
+                || piece.gpu_y != 0
+            {
+                return None;
+            }
+            self.history.records.get(&band)
+        };
+        if let Some(proof) = &mesh.far_match {
+            return mesh.far_slices.is_empty()
+                && proof.pieces.len() == record.pieces.len()
+                && proof.pieces.iter().all(|(dy, expected)| {
+                    current(*dy).is_some_and(|actual| Arc::ptr_eq(expected, actual))
+                });
+        }
+        // A changed input can regenerate the exact same output. Check the
+        // slab-local faces, not just the primary stream, and require the
+        // original set at the translated heights. Relocation of the root
+        // alone is insufficient even when all its water is unchanged.
+        mesh.far_slices.len() == record.pieces.len()
+            && mesh.far_slices.iter().zip(&record.pieces).all(
+                |((dy, part), (initial, expected))| {
+                    initial.checked_add(delta) == Some(*dy)
+                        && current(*dy).is_some_and(|actual| {
+                            std::ptr::eq(expected.as_ptr(), Arc::as_ptr(actual))
+                                && actual.matches(part, 0)
+                        })
+                },
+            )
     }
 
     /// Several jobs may refine the new mesh while the old view is still
@@ -286,11 +310,14 @@ impl<M> Tiles<M> {
 
     /// A neighbour notification or new cutout can leave every vertex of
     /// this tile unchanged. Preserve the translated allocation even after
-    /// a crossing. While another scene is visible, get_drawn addresses that
-    /// scene instead, so defer to the normal claim path in that case.
+    /// a crossing. Only consult the current working set here. A borrowed
+    /// tile must continue through the ordinary confirmation path.
     pub(super) fn already_drawn(&self, key: DrawKey, mesh: &SectionMesh) -> bool {
         self.history.enabled
-            && !self.retained.as_ref().is_some_and(|old| old.visible)
+            && !self
+                .retained
+                .as_ref()
+                .is_some_and(|old| old.confirmed.contains(&key))
             && self.matching_tile(key, 0, mesh)
     }
 
@@ -364,12 +391,20 @@ impl<M> Tiles<M> {
         }
         // A full match includes every slab. Either all are still available
         // and move together, or the caller renders a complete fallback.
-        let bands = mesh.far_match.iter().flat_map(|proof| {
-            proof
-                .pieces
-                .iter()
-                .map(|(dy, _)| DrawKey { dy: *dy, ..key })
-        });
+        let bands = mesh
+            .far_match
+            .iter()
+            .flat_map(|proof| {
+                proof
+                    .pieces
+                    .iter()
+                    .map(|(dy, _)| DrawKey { dy: *dy, ..key })
+            })
+            .chain(
+                mesh.far_slices
+                    .iter()
+                    .map(|(dy, _)| DrawKey { dy: *dy, ..key }),
+            );
         if old.visible {
             // Until the single scene switch the old view still draws it.
             old.confirmed.insert(key);
