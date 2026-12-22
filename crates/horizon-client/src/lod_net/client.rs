@@ -9,7 +9,7 @@ use super::{
     Bucket, Offer, Request, SIDE, decode_reply, reply_id,
     sections::{self, History, Query},
 };
-use crate::lod::{Column, Surface};
+use crate::lod::{Column, Surface, TileColumns};
 use crate::streaming::{LodSampler, LodSource};
 use std::{
     collections::HashMap,
@@ -91,7 +91,7 @@ struct InboxState {
     waiting: HashMap<u32, (Instant, Option<mpsc::Sender<Vec<u8>>>)>,
     /// Requests for the game thread to send, by id.
     outbox: Vec<(u32, Payload)>,
-    sections: History<Arc<[Column]>>,
+    sections: History<Arc<TileColumns>>,
     section_blocked: bool,
     stats: SectionStats,
     /// Requests handed to the sink by [`Inbox::flush`] and not yet settled
@@ -446,12 +446,8 @@ impl RemoteSource {
             // this same slot. A refusal cannot be retried by another route.
             (decode_reply(&data, &self.biomes, self.states).ok()??, None)
         };
-        let kept: Arc<[Column]> = columns.as_slice().into();
-        let charge = std::mem::size_of_val(kept.as_ref())
-            + columns
-                .iter()
-                .map(|c| std::mem::size_of_val(c.spans.as_slice()))
-                .sum::<usize>();
+        let kept = Arc::new(TileColumns::pack_grid(&columns)?);
+        let charge = kept.heap_bytes();
         let mut state = self.inbox.state.lock().unwrap();
         if state.epoch != self.epoch || !state.sections.current(&frame) {
             return None;

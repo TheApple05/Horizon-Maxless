@@ -756,7 +756,7 @@ fn reduce_spans_into<'a>(
 /// total spans exceed 65,535), and optional compact [`Surface`] storage for
 /// `Lod::surface` / `Lod::ground`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct TileColumns {
+pub struct TileColumns {
     spans: Vec<Span>,
     offsets: SpanOffsets,
     surface: TileSurface,
@@ -1181,6 +1181,18 @@ impl TileColumns {
         Self::from_cells(CELLS * CELLS, |_| (column.spans.as_slice(), column.surface))
     }
 
+    /// Pack an exact sampler grid. Network history can retain the same
+    /// compact layout as the quadtree without keeping 256 inline span arrays
+    /// alive per receipt. Do not accept partial rows as empty cells.
+    pub fn pack_grid(columns: &[Column]) -> Option<Self> {
+        (columns.len() == CELLS * CELLS).then(|| Self::from_columns(columns))
+    }
+
+    /// Borrow the exact saved column data in row-major sampler order.
+    pub fn cells(&self) -> impl ExactSizeIterator<Item = (Option<Surface>, &[Span])> {
+        (0..self.len()).map(|i| (self.surface(i), self.spans(i)))
+    }
+
     pub(crate) fn from_columns(columns: &[Column]) -> Self {
         Self::from_cells(columns.len(), |i| {
             let col = &columns[i];
@@ -1355,7 +1367,7 @@ impl TileColumns {
         }
     }
 
-    pub(crate) fn heap_bytes(&self) -> usize {
+    pub fn heap_bytes(&self) -> usize {
         std::mem::size_of::<Self>()
             + self.spans.capacity() * std::mem::size_of::<Span>()
             + match &self.offsets {

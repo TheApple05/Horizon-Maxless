@@ -236,10 +236,13 @@ fn maxless_sections_confine_empty_receipts_to_one_view_and_reject_invalid_masks(
     let frame = history.frame.as_ref().unwrap();
     let names = HashMap::new();
     let delta = sections::delta(request, frame, &base, &body, &[], &names).unwrap();
+    let retained = crate::lod::TileColumns::pack_grid(&empty).unwrap();
+    assert!(retained.heap_bytes() < std::mem::size_of::<Column>() * SIDE);
+    assert!(crate::lod::TileColumns::pack_grid(&empty[1..]).is_none());
     let kept = sections::Base {
         receipt: 89,
         dy: -16,
-        tile: empty.clone().into(),
+        tile: Arc::new(retained),
     };
     assert_eq!(
         sections::apply(&delta, frame, &kept, &names, 8),

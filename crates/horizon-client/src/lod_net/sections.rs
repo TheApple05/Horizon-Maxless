@@ -223,8 +223,8 @@ fn shifted(mut s: Surface, dy: i32) -> Surface {
 
 /// Split only at slab boundaries. Clip to the current frame before
 /// narrowing to i16. Equality includes biome, material and packed light.
-fn parts(col: &Column, dy: i32) -> impl Iterator<Item = (usize, Span)> + '_ {
-    col.spans.iter().flat_map(move |span| {
+fn parts(spans: &[Span], dy: i32) -> impl Iterator<Item = (usize, Span)> + '_ {
+    spans.iter().flat_map(move |span| {
         let low = (i32::from(span.min) - dy).max(BOTTOM);
         let high = (i32::from(span.max) - dy).min(TOP);
         let first = (low - BOTTOM) / SLAB_HEIGHT;
@@ -244,8 +244,8 @@ fn parts(col: &Column, dy: i32) -> impl Iterator<Item = (usize, Span)> + '_ {
 }
 
 fn changed(old: &Column, new: &Column, dy: i32) -> u64 {
-    let mut a = parts(old, dy).peekable();
-    let mut b = parts(new, 0).peekable();
+    let mut a = parts(old.spans.as_slice(), dy).peekable();
+    let mut b = parts(new.spans.as_slice(), 0).peekable();
     let mut mask = 0;
     loop {
         let n = a
@@ -303,7 +303,7 @@ pub(super) fn delta(
         if surfaces[i / 8] & (1 << (i % 8)) != 0 {
             out.surface = col.surface;
         }
-        for (section, span) in parts(col, 0) {
+        for (section, span) in parts(col.spans.as_slice(), 0) {
             if replace & (1 << section) != 0 {
                 out.push(span);
             }
@@ -313,7 +313,16 @@ pub(super) fn delta(
     }
     // A noncanonical source may contain adjacent equal runs. If section
     // joining would change the v1 result, use the original reply verbatim.
-    if compose(&before, old.dy, replace, &surfaces, &patch).as_deref() != Some(now.as_slice()) {
+    if compose(
+        before.iter().map(|c| (c.surface, c.spans.as_slice())),
+        old.dy,
+        replace,
+        &surfaces,
+        &patch,
+    )
+    .as_deref()
+        != Some(now.as_slice())
+    {
         return None;
     }
     let mut w = Writer::new();
@@ -339,26 +348,36 @@ pub(super) fn delta(
     (w.data.len() <= MAX_REPLY).then_some(w.data)
 }
 
-fn compose(
-    old: &[Column],
+fn compose<'a>(
+    old: impl ExactSizeIterator<Item = (Option<Surface>, &'a [Span])>,
     dy: i32,
     replace: u64,
     surfaces: &[u8; CELLS / 8],
     patch: &[Column],
 ) -> Option<Vec<Column>> {
-    if !valid(old) || !valid(patch) || replace & !FULL != 0 || (replace | overlap(dy)) != FULL {
+    if old.len() != CELLS
+        || !valid(patch)
+        || replace & !FULL != 0
+        || (replace | overlap(dy)) != FULL
+    {
         return None;
     }
     let mut total = 0;
     let mut result = Vec::with_capacity(CELLS);
-    for (i, (a, b)) in old.iter().zip(patch).enumerate() {
+    for (i, ((surface, spans), b)) in old.zip(patch).enumerate() {
+        if spans
+            .iter()
+            .any(|s| i32::from(s.min) < BOTTOM || i32::from(s.max) > TOP)
+        {
+            return None;
+        }
         let surface = if surfaces[i / 8] & (1 << (i % 8)) != 0 {
             b.surface
         } else {
             if b.surface.is_some() {
                 return None;
             }
-            a.surface.map(|s| shifted(s, dy))
+            surface.map(|s| shifted(s, dy))
         };
         if surface.is_some_and(|s| {
             !super::HEIGHTS.contains(&s.height)
@@ -370,10 +389,10 @@ fn compose(
             surface,
             ..Column::default()
         };
-        let mut kept = parts(a, dy)
+        let mut kept = parts(spans, dy)
             .filter(|(n, _)| replace & (1 << n) == 0)
             .peekable();
-        for (n, s) in parts(b, 0) {
+        for (n, s) in parts(b.spans.as_slice(), 0) {
             if replace & (1 << n) == 0 {
                 return None;
             }
@@ -397,7 +416,7 @@ fn compose(
 pub(super) fn apply(
     data: &[u8],
     frame: &Frame,
-    old: &Base<Arc<[Column]>>,
+    old: &Base<Arc<crate::lod::TileColumns>>,
     biomes: &HashMap<String, u16>,
     states: u32,
 ) -> Option<(Vec<Column>, u32)> {
@@ -425,6 +444,6 @@ pub(super) fn apply(
     } else {
         return None;
     };
-    let columns = compose(&old.tile, old.dy, replace, &surfaces, &patch)?;
+    let columns = compose(old.tile.cells(), old.dy, replace, &surfaces, &patch)?;
     Some((columns, replace.count_ones()))
 }
