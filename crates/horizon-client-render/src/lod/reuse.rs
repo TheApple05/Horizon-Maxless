@@ -10,7 +10,7 @@ use std::sync::{
 
 // Avoid retaining large column sets for unusual, highly fragmented tiles.
 // The renderer also charges the exact occupied bytes against its scene cap.
-const MAX_INPUT: usize = 64 << 10;
+pub(super) const MAX_INPUT: usize = 64 << 10;
 
 pub(crate) struct Inputs {
     assets: Weak<crate::assets::Assets>,
@@ -53,10 +53,13 @@ impl Inputs {
             return None;
         }
         let [x, _, z] = key.origin();
-        // A near hole can split a coarse cell even when no span was cut.
-        // Never infer an equivalent full-detail mask from the column data.
+        // A near cutout can split a coarse cell. An adjacent near chunk
+        // also changes the opaque side seal, even when no cell was cut.
+        // A corner alone does not participate in either test.
         if bounds.is_some_and(|[x0, z0, x1, z1]| {
-            x < x1 && x + key.size() > x0 && z < z1 && z + key.size() > z0
+            let (right, south) = (x + key.size(), z + key.size());
+            (x < x1 && right > x0 && z <= z1 && south >= z0)
+                || (z < z1 && south > z0 && x <= x1 && right >= x0)
         }) {
             return None;
         }

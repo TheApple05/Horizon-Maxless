@@ -4,7 +4,7 @@
 use super::{CELLS, Direction, EdgeColumn, FaceKey, Rect, Segment, TileKey, WorkerContext};
 use crate::{
     lod::{
-        reuse::{Inputs, Previous},
+        reuse::{Inputs, MAX_INPUT, Previous},
         slices::Grid,
     },
     mesher::SectionMesh,
@@ -123,7 +123,7 @@ impl Parts {
             let Some(band) = Grid::interior(base) else {
                 continue;
             };
-            if describe(band, columns, edges, &mut bytes).is_none() {
+            if describe(band, columns, edges, &mut bytes).is_none() || bytes.len() > MAX_INPUT {
                 continue;
             }
             let inputs = Arc::new(Inputs::encoded(context, 0, &bytes));

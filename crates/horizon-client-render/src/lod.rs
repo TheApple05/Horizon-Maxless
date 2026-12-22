@@ -9228,8 +9228,22 @@ mod tests {
                 &[],
             )
         };
+        // The east side meets an unknown far neighbor until a near
+        // chunk appears just across the edge (no overlap with the tile).
+        edges[1].push(mesh::EdgeColumn {
+            start: 0,
+            end: 64,
+            spans: &[],
+            unknown: true,
+        });
         let initial = build(&Previous::default(), &mut mesher, span, None, &edges);
         assert!(!initial.solid.is_empty());
+        let east_seal = |m: &SectionMesh| {
+            m.solid
+                .chunks_exact(4)
+                .any(|face| face.iter().all(|v| v.pos[0] == 64.))
+        };
+        assert!(!east_seal(&initial));
         let record = Arc::new(Geometry {
             solid: Geometry::solid_words(&initial).into(),
             solid_quads: initial.solid.len() / 4,
@@ -9260,6 +9274,31 @@ mod tests {
         );
         drop(actual);
         assert_eq!(previous.work(), (0, 1));
+        let near = [(0, 8)].into_iter().collect();
+        let column = [moved];
+        let adjacent = previous.build(
+            &mut mesher,
+            key,
+            0,
+            &[column.as_slice(); CELLS * CELLS],
+            &near,
+            Some([0, 128, 16, 144]),
+            &context,
+            &edges,
+            &[],
+        );
+        assert!(east_seal(&adjacent));
+        assert!(adjacent.far_inputs.is_none());
+        // Diagonal contact still accepts the exact old mesh.
+        let corner = build(
+            &previous,
+            &mut mesher,
+            moved,
+            Some([0, 192, 16, 208]),
+            &edges,
+        );
+        assert!(corner.far_match.is_some());
+        drop(corner);
         for variant in [
             Span { light: 16, ..moved },
             Span { max: -35, ..moved },
@@ -9284,7 +9323,7 @@ mod tests {
         edges[0].clear();
         drop(record);
         build(&previous, &mut mesher, moved, None, &edges);
-        assert_eq!(previous.work(), (6, 1));
+        assert_eq!(previous.work(), (7, 2));
         Ok(())
     }
 
