@@ -158,8 +158,8 @@ impl<M> Tiles<M> {
         }
     }
 
-    // The only live caller sorts water indices within an existing mesh.
-    // Publication, fade and bounds changes go through invalidating methods.
+    // Live views only sort water indices here. A hidden shared view may
+    // also shrink a tile after invalidating the list for the whole scene.
     pub(super) fn get_drawn_mut(&mut self, key: &DrawKey) -> Option<&mut Tile<M>> {
         if let Some((source, _)) = self.previous_draw(*key) {
             return self.retained.as_mut()?.scene.get_drawn_mut(&source);

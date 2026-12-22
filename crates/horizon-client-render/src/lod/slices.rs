@@ -77,7 +77,7 @@ fn slot(grid: Grid, face: &[TerrainVertex]) -> Option<usize> {
 impl SectionMesh {
     /// A split tile, a stand-in and a restored mesh can be visible
     /// independently. Each has to wake the sprites it actually contains.
-    pub(super) fn rebuild_far_layers(&mut self) {
+    pub(crate) fn rebuild_far_layers(&mut self) {
         self.sprite_layers.clear();
         for i in (0..self.solid.len()).step_by(4) {
             self.note_sprite_layer(self.solid[i].layer);
