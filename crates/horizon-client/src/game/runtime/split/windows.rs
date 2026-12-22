@@ -85,7 +85,8 @@ pub(super) struct Surface {
     pub(super) key: u8,
     pub(super) placement: Placement,
     pub(super) window: Arc<Window>,
-    pub(super) compositor: Compositor,
+    /// Hidden offscreen seats are read directly from their render textures.
+    pub(super) compositor: Option<Compositor>,
     pub(super) size: PhysicalSize<u32>,
     pub(super) focused: bool,
     /// The title it was last given.
@@ -580,7 +581,9 @@ impl<'a> Split<'a> {
                     // wait breaks on a frame submitted meanwhile: drain every queue first.
                     self.wait_queues();
                     let renderer = self.host.renderer.as_ref().ok_or("no renderer")?;
-                    Ok::<_, Box<dyn std::error::Error>>((w.clone(), renderer.compositor(w)?))
+                    let compositor =
+                        for_display(self.offscreen, || renderer.compositor(w.clone()))?;
+                    Ok::<_, Box<dyn std::error::Error>>((w, compositor))
                 });
             if let (Ok((window, _)), Some((at, size))) = (&made, cover) {
                 // macOS moves a new window under the menu bar: place it again, size first (it
@@ -684,10 +687,14 @@ pub(super) fn window_shown(in_use: bool, offscreen: bool) -> bool {
     in_use && !offscreen
 }
 
-/// Whether the compositors present the players' frames on their windows: not in an
-/// `--offscreen` run, whose frames are read from the players' offscreen textures.
-pub(super) fn presents(offscreen: bool) -> bool {
-    !offscreen
+/// Offscreen runs read the seats' render textures. Do not even configure
+/// a swapchain for a hidden test window: the driver can wait on it during
+/// setup, before the first guest has had a chance to join.
+pub(super) fn for_display<T, E>(
+    offscreen: bool,
+    create: impl FnOnce() -> std::result::Result<T, E>,
+) -> std::result::Result<Option<T>, E> {
+    (!offscreen).then(create).transpose()
 }
 
 /// The surface whose presenting waits for the display (vsync), and whose monitor's refresh rate
@@ -715,14 +722,15 @@ mod paced_tests {
 
 #[cfg(test)]
 mod shown_tests {
-    use super::{presents, window_shown};
+    use super::{for_display, window_shown};
 
     #[test]
     fn an_offscreen_run_shows_no_splitscreen_window() {
         // The two answers every splitscreen window path asks: shown, and presented.
         assert!(!window_shown(true, true), "a window in use stays hidden");
         assert!(!window_shown(false, true));
-        assert!(!presents(true), "nothing presented maps a Wayland window");
+        let hidden = for_display::<(), ()>(true, || panic!("created a hidden swapchain"));
+        assert_eq!(hidden, Ok(None));
     }
 
     #[test]
@@ -732,6 +740,7 @@ mod shown_tests {
             !window_shown(false, false),
             "Window 1 hidden while nobody plays in it"
         );
-        assert!(presents(false));
+        assert_eq!(for_display(false, || Ok::<_, ()>(7)), Ok(Some(7)));
+        assert_eq!(for_display(false, || Err::<(), _>("lost")), Err("lost"));
     }
 }

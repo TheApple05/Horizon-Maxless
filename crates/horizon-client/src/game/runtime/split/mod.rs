@@ -391,15 +391,16 @@ impl<'a> Split<'a> {
             }
         };
         // A window it can't present on: P1 keeps drawing on it as before.
-        let compositor = match old.compositor(window.clone()) {
-            Ok(c) => c,
-            Err(e) => {
-                drop(renderer);
-                old.recreate_surface()?;
-                self.host.renderer = Some(old);
-                return Err(e);
-            }
-        };
+        let compositor =
+            match windows::for_display(self.offscreen, || old.compositor(window.clone())) {
+                Ok(c) => c,
+                Err(e) => {
+                    drop(renderer);
+                    old.recreate_surface()?;
+                    self.host.renderer = Some(old);
+                    return Err(e);
+                }
+            };
         self.host.renderer = Some(renderer);
         self.host.forget_atlas_slots();
         self.host.split_window = !self.offscreen;
@@ -447,7 +448,9 @@ impl<'a> Split<'a> {
         self.window1_shown = true;
         self.host.window = Some(window.clone());
         let old = self.host.renderer.take().ok_or("no renderer")?;
-        old.take_back(main.compositor);
+        if let Some(compositor) = main.compositor {
+            old.take_back(compositor);
+        }
         let api = self.host.settings.horizon.effective_api();
         let batching = self.host.settings.horizon.translucent_batching;
         let shader_pack = super::shader_packs::picked_pack_shape(&self.host.settings);
@@ -473,7 +476,7 @@ impl<'a> Split<'a> {
             Ok(r) => r,
             Err(e) => {
                 // P1 stays offscreen, presented as before (alone now).
-                let compositor = old.compositor(window)?;
+                let compositor = windows::for_display(self.offscreen, || old.compositor(window))?;
                 self.surfaces.push(Surface { compositor, ..main });
                 self.host.renderer = Some(old);
                 return Err(e);
@@ -579,7 +582,10 @@ impl<'a> Split<'a> {
         for (k, surface) in self.surfaces.iter_mut().enumerate() {
             // Wayland shows a window once something is presented on it. On a shared window,
             // keep skipped players' last textures alongside any newly drawn views.
-            if !windows::presents(self.offscreen) || !surface_updated(k, &views, drawn) {
+            let Some(compositor) = &mut surface.compositor else {
+                continue;
+            };
+            if !surface_updated(k, &views, drawn) {
                 continue;
             }
             let frames: Vec<_> = renderers
@@ -588,11 +594,11 @@ impl<'a> Split<'a> {
                 .filter(|(_, v)| v.0 == k)
                 .filter_map(|(r, v)| Some((r.as_ref()?.offscreen_frame()?, v.1)))
                 .collect();
-            surface.compositor.set_vsync(vsync && k == paced);
+            compositor.set_vsync(vsync && k == paced);
             // Credit the display with pacing only where presenting waits
             // for it: a VSync that fell back to Mailbox/Immediate on a
             // surface offering no Fifo leaves the software limiter on.
-            if surface.compositor.present(&frames) && surface.compositor.waits_for_display() {
+            if compositor.present(&frames) && compositor.waits_for_display() {
                 let refresh = surface
                     .window
                     .current_monitor()
@@ -660,7 +666,9 @@ impl ApplicationHandler for Split<'_> {
             WindowEvent::Resized(size) => {
                 let s = &mut self.surfaces[surface];
                 s.size = size;
-                s.compositor.resize(size.width, size.height);
+                if let Some(compositor) = &mut s.compositor {
+                    compositor.resize(size.width, size.height);
+                }
                 self.relayout(event_loop);
             }
             // The views draw themselves offscreen; the compositors present in about_to_wait.
