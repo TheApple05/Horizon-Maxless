@@ -202,8 +202,8 @@ pub fn pack(quad: &[TerrainVertex; 4]) -> Option<[u32; 6]> {
             .map(|v| v.pos[k])
             .fold(f32::NEG_INFINITY, f32::max)
     });
-    // Every axis and winding the mesher can have emitted; the round trip below
-    // says which one it was, so nothing here has to work it out.
+    // Select the winding by the first corner. The final bit comparison
+    // still rejects every face the record cannot reproduce exactly.
     for axis in Axis::ALL {
         let (plane, u, v) = match axis {
             Axis::Y => (1, 0, 2),
@@ -224,32 +224,31 @@ pub fn pack(quad: &[TerrainVertex; 4]) -> Option<[u32; 6]> {
         if du > MAX_EXTENT || dv > MAX_EXTENT {
             continue;
         }
-        for reversed in [false, true] {
-            let mirror = match axis {
-                Axis::Y => (quad[0].uv[1] > quad[2].uv[1]) != reversed,
-                _ => (quad[0].uv[0] > quad[1].uv[0]) != (axis == Axis::X),
-            };
-            let face = Face {
-                axis,
-                reversed,
-                mirror,
-                plane,
-                u0,
-                v0,
-                du: du as u32,
-                dv: dv as u32,
-                layer: first.layer,
-                light: first.light,
-                color: first.color,
-            };
-            let words = face.words();
-            // The record is kept only where it gives the quad back exactly, so
-            // a quad this layout cannot hold is spilled rather than altered.
-            if bytemuck::cast::<_, [[u32; 6]; 4]>(face.vertices())
-                == bytemuck::cast::<_, [[u32; 6]; 4]>(*quad)
-            {
-                return Some(words);
-            }
+        let reversed = quad[0].pos[v] == lo[v];
+        let mirror = match axis {
+            Axis::Y => (quad[0].uv[1] > quad[2].uv[1]) != reversed,
+            _ => (quad[0].uv[0] > quad[1].uv[0]) != (axis == Axis::X),
+        };
+        let face = Face {
+            axis,
+            reversed,
+            mirror,
+            plane,
+            u0,
+            v0,
+            du: du as u32,
+            dv: dv as u32,
+            layer: first.layer,
+            light: first.light,
+            color: first.color,
+        };
+        let words = face.words();
+        // The record is kept only where it gives the quad back exactly, so
+        // a quad this layout cannot hold is spilled rather than altered.
+        if bytemuck::cast::<_, [[u32; 6]; 4]>(face.vertices())
+            == bytemuck::cast::<_, [[u32; 6]; 4]>(*quad)
+        {
+            return Some(words);
         }
     }
     None
@@ -336,8 +335,9 @@ pub fn lay_out(mesh: &mut crate::mesher::SectionMesh) {
 /// be smaller than the vertices.
 pub fn layout(solid: &[TerrainVertex]) -> Vec<[u32; 6]> {
     let quads = solid.as_chunks::<4>().0;
-    let records: Vec<Option<[u32; 6]>> = quads.iter().map(pack).collect();
-    packed::place(&records, quads)
+    let mut out = Vec::new();
+    packed::write_records(quads, &mut out, |_, q| pack(q));
+    out
 }
 
 #[cfg(test)]
@@ -509,6 +509,34 @@ mod tests {
             ..face()
         };
         assert!(pack(&wide.vertices()).is_none(), "wider than the field");
+    }
+
+    /// Check every padding length, early abandonment and offsets for
+    /// interleaved unrepresentable faces at the start and end of a tile.
+    #[test]
+    fn packing_directly_matches_every_small_spill_placement() {
+        for n in 0..=9 {
+            for mask in 0..(1 << n) {
+                let quads: Vec<_> = (0..n)
+                    .map(|i| {
+                        let mut q = Face {
+                            plane: i - 5,
+                            layer: i as u16,
+                            reversed: i % 2 == 1,
+                            ..face()
+                        }
+                        .vertices();
+                        if mask & (1 << i) != 0 {
+                            q[3].light ^= 1;
+                        }
+                        q
+                    })
+                    .collect();
+                let records: Vec<_> = quads.iter().map(pack).collect();
+                let expected = packed::place(&records, &quads);
+                assert_eq!(layout(quads.as_flattened()), expected, "n={n} mask={mask}");
+            }
+        }
     }
 
     /// A tile of quads that all pack takes a quarter of the slots its vertices

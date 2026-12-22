@@ -11,7 +11,6 @@ use crate::{
 use horizon_assets::model::Direction;
 use horizon_core::position::BlockPos;
 use horizon_world::registry::BlockStateId;
-use std::collections::BTreeMap;
 
 const CELLS: usize = 16;
 
@@ -468,7 +467,36 @@ struct Rect {
     v1: f32,
 }
 /// Faces by what they merge by: their key and their look (`Look`).
-type Faces<L> = BTreeMap<(FaceKey, L), Vec<Rect>>;
+type FaceOrder = (u64, u64);
+type Faces<L> = Vec<((FaceOrder, L), Rect)>;
+impl FaceKey {
+    // Store the fields in comparison order, so equal planes can
+    // be grouped with two word comparisons and no per-group allocation.
+    fn order(self) -> FaceOrder {
+        debug_assert!(self.overlay < 16 && (self.direction as u8) < 16);
+        let hi = (self.direction as u64) << 52
+            | u64::from(self.plane) << 20
+            | u64::from(self.overlay) << 16
+            | u64::from(self.layer);
+        let lo = u64::from(self.light) << 40
+            | u64::from(self.color) << 8
+            | u64::from(self.translucent) << 1
+            | u64::from(self.mirror);
+        (hi, lo)
+    }
+    fn from_order((hi, lo): FaceOrder) -> Self {
+        Self {
+            direction: Direction::ALL[((hi >> 52) & 15) as usize],
+            plane: (hi >> 20) as u32,
+            overlay: ((hi >> 16) & 15) as u8,
+            layer: hi as u16,
+            light: (lo >> 40) as u16,
+            color: (lo >> 8) as u32,
+            translucent: lo & 2 != 0,
+            mirror: lo & 1 != 0,
+        }
+    }
+}
 fn add_face<L: Look>(
     faces: &mut Faces<L>,
     direction: Direction,
@@ -493,7 +521,7 @@ fn add_face<L: Look>(
                     Direction::Up | Direction::North | Direction::East
                 ),
         };
-        faces.entry((key, paint.look)).or_default().push(rect);
+        faces.push(((key.order(), paint.look), rect));
     }
 }
 
@@ -944,10 +972,22 @@ fn mesh_tile<L: Look>(
         }
     }
     let mut mesh = SectionMesh::default();
-    for (key, mut rects) in faces {
+    // Keep the exact key and encounter order. Reuse the same plane
+    // scratch allocation through every cut, including single tall walls.
+    faces.sort_by_key(|&(key, _)| key);
+    let mut rects = Vec::new();
+    for group in faces.chunk_by(|a, b| a.0 == b.0) {
+        let ((order, look), first) = group[0];
+        let key = (FaceKey::from_order(order), look);
+        if group.len() == 1 && parts.is_none() {
+            emit(&mut mesh, key, first);
+            continue;
+        }
+        rects.clear();
+        rects.extend(group.iter().map(|&(_, rect)| rect));
         let grid = parts.as_ref().and_then(|p| p.partition(key.0, &mut rects));
         merge(&mut rects, grid);
-        for rect in rects {
+        for &rect in &rects {
             emit(&mut mesh, key, rect)
         }
     }
@@ -1964,6 +2004,43 @@ mod tests {
     /// before looks (6904ad3cd5: 12, 28, 48 and 16 bytes), and mesh as they did: the same quads
     /// as grouped with a look that is none, and no looks.
     #[test]
+    fn far_face_word_order_preserves_keys_light_cutouts_and_looks() {
+        let mut keys = Vec::new();
+        for direction in Direction::ALL {
+            for i in 0..512u32 {
+                let key = FaceKey {
+                    direction,
+                    plane: i.wrapping_mul(0x9e37_79b1),
+                    overlay: (i % 2) as u8,
+                    translucent: i >= 256,
+                    mirror: i & 4 != 0,
+                    layer: u16::MAX - i as u16,
+                    light: (i.rotate_left(8) | 0x73) as u16,
+                    color: i.wrapping_mul(0xffaa_9635),
+                };
+                for item in [
+                    key,
+                    FaceKey { color: 0, ..key },
+                    FaceKey {
+                        translucent: !key.translucent,
+                        ..key
+                    },
+                    FaceKey {
+                        mirror: !key.mirror,
+                        ..key
+                    },
+                ] {
+                    assert!(FaceKey::from_order(item.order()) == item);
+                    keys.push((item, [1u32, i]));
+                    keys.push((item, [0, i]));
+                }
+            }
+        }
+        keys.sort_unstable();
+        assert!(keys.into_iter().map(|(k, v)| (k.order(), v)).is_sorted());
+    }
+
+    #[test]
     fn far_cutout_cube_uses_the_leaf_models_texture_axes() {
         let rect = Rect {
             u0: 2.,
@@ -1987,9 +2064,9 @@ mod tests {
             };
             let mut faces = Faces::new();
             add_face(&mut faces, direction, 1., rect, mat);
-            let (key, rects) = faces.pop_first().unwrap();
+            let ((order, look), rect) = faces[0];
             let mut mesh = SectionMesh::default();
-            emit_quad(&mut mesh, key, rects[0], 1.);
+            emit_quad(&mut mesh, (FaceKey::from_order(order), look), rect, 1.);
             let quad: &[TerrainVertex; 4] = mesh.solid.as_slice().try_into().unwrap();
             for v in quad {
                 let [x, y, z] = v.pos;

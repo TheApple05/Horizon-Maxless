@@ -394,9 +394,21 @@ pub fn layout(solid: &[TerrainVertex], tints: &[u32]) -> Vec<[u32; 6]> {
 /// reusing `out`'s allocation with no intermediate scratch buffer and aborting early once
 /// too many quads spill to beat the uncompressed vertex layout.
 pub fn layout_into(solid: &[TerrainVertex], tints: &[u32], out: &mut Vec<[u32; 6]>) {
-    out.clear();
     let quads = solid.as_chunks::<4>().0;
     let n = quads.len().min(tints.len());
+    write_records(&quads[..n], out, |i, q| pack_quad(q, tints[i]));
+}
+
+/// The near and distant codecs differ, but both pad the record range and
+/// store unrepresentable quads after it. Encode directly into that range
+/// without allocating another list as large as the mesh.
+pub(crate) fn write_records(
+    quads: &[[TerrainVertex; 4]],
+    out: &mut Vec<[u32; 6]>,
+    mut encode: impl FnMut(usize, &[TerrainVertex; 4]) -> Option<[u32; 6]>,
+) {
+    out.clear();
+    let n = quads.len();
     let pad = n.next_multiple_of(4) - n;
     if n + pad >= 4 * n {
         return;
@@ -405,8 +417,8 @@ pub fn layout_into(solid: &[TerrainVertex], tints: &[u32], out: &mut Vec<[u32; 6
     let had_cap = out.capacity() > 0;
     out.reserve(n + pad);
     let mut full = 0usize;
-    for (q, &t) in quads[..n].iter().zip(&tints[..n]) {
-        match pack_quad(q, t) {
+    for (i, q) in quads.iter().enumerate() {
+        match encode(i, q) {
             Some(words) => out.push(words),
             None => {
                 full += 1;
@@ -428,7 +440,7 @@ pub fn layout_into(solid: &[TerrainVertex], tints: &[u32], out: &mut Vec<[u32; 6
     }
     out.reserve_exact(4 * full);
     let mut next = n + pad;
-    for (i, q) in quads[..n].iter().enumerate() {
+    for (i, q) in quads.iter().enumerate() {
         if out[i][5] == FULL {
             out[i][0] = (next - i) as u32;
             next += 4;
