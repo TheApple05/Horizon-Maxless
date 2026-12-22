@@ -718,16 +718,27 @@ def far_flight(launch, settle, record, capture):
                 return state
         raise RuntimeError(f"Scene took too long to settle at {label}")
 
-    def cross(label, button, dy):
+    def cross(label, button, dy, *, reverse=False):
         nonlocal crossed
-        before = settled(label + "-ready")
+        before = call("status") if reverse else settled(label + "-ready")
         prior = int(before["player"]["origin_y"])
-        capture(call, label + "-before")
+        if not reverse:
+            capture(call, label + "-before")
+        start = time.monotonic()
+        motion = []
         call("key", button, "down")
         try:
-            for _ in range(40):
+            for _ in range(85 if reverse else 40):
                 call("wait", 2)
                 after = call("status")
+                lod = after["lod"]
+                motion.append({
+                    "seconds": round(time.monotonic() - start, 4),
+                    "tick": after["ticks"],
+                    "y": after["player"].get("global_y"),
+                    "resident": lod.get("resident_quads", 0),
+                    "carried": lod.get("carried_quads", 0),
+                })
                 if prior != int(after["player"]["origin_y"]):
                     crossed = time.monotonic()
                     break
@@ -736,10 +747,13 @@ def far_flight(launch, settle, record, capture):
         finally:
             call("key", button, "up")
         lod = after["lod"]
-        record(label, stats=lod, origin=after["player"]["origin_y"])
+        record(label, stats=lod, origin=after["player"]["origin_y"], motion=motion)
         assert int(after["player"]["origin_y"]) == prior + dy
-        assert 0 < lod.get("carried_quads", 0)
-        assert 0 < lod["carried_vertex_bytes"] <= 128 * 1024 * 1024
+        # Reuse can finish before the first poll. A nonempty covering view
+        # must remain present at every sample, including a quick reversal.
+        assert all(s["resident"] or s["carried"] for s in motion), motion
+        if lod.get("carried_quads"):
+            assert 0 < lod["carried_vertex_bytes"] <= 128 * 1024 * 1024
         capture(call, label + "-during")
 
     with launch("flight", "--maxless", "--maxless-spacing", "512") as (call, _, _):
@@ -765,6 +779,13 @@ def far_flight(launch, settle, record, capture):
         cross("descent", "shift", -128)
         settled("returned")
         capture(call, "descent-after")
+        call("command", "tp @s 0.5 217.5 0.5 -24 23")
+        call("wait", 24)
+        assert settle(call)["player"]["origin_y"] == "0"
+        cross("reverse-up", "space", 128)
+        cross("reverse-down", "shift", -128, reverse=True)
+        settled("reverse-returned")
+        capture(call, "reverse-after")
         call("command", "tp @s 0.5 4217.5 0.5 -24 23")
         call("wait", 15)
         jumped = call("status")
@@ -873,6 +894,24 @@ def vertical_view(launch, settle, record, capture):
         photo("above", base + 390, 90, visible=True)
         photo("swapped", base + 4486, 90)
         photo("below", base - 390, -90, visible=True)
+        # Use the real item and camera. Stay below the deck at the same
+        # position and look straight at its underside through the spyglass.
+        cmd("gamemode creative")
+        cmd("attribute @s minecraft:gravity base set 0")
+        cmd(f"tp @s 0.5 {base - 390} 0.5 0 -90", 15)
+        cmd("item replace entity @s weapon.mainhand with minecraft:spyglass")
+        call("mouse", "right", "down")
+        try:
+            call("wait", 24)
+            assert call("state").get("using")
+            state = call("status")
+            assert Decimal(state["player"]["global_y"]) == base - 390
+            capture(call, "spyglass")
+            record("spyglass", stats=state["lod"], y=state["player"]["global_y"])
+        finally:
+            call("mouse", "right", "up")
+        cmd("gamemode spectator")
+        cmd("attribute @s minecraft:gravity base set 0.08")
         photo("returned", base + 390, 90, visible=True)
         photo("mainland", 560, 75)
         photo("close", base + 161, 90, visible=True)
