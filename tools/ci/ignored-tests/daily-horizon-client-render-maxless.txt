@@ -1,0 +1,2 @@
+# Maxless needs a real block registry and atlas for the mesh reuse check.
+horizon-client-render lod::tests::maxless_unchanged_mesh_skips_only_the_confirmed_interior lib daily resources
