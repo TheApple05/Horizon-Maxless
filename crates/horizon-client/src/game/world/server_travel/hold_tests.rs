@@ -435,8 +435,19 @@ fn a_hold_places_the_player_once_the_chunks_are_lit() {
     );
 }
 
-fn positions(rx: &mpsc::Receiver<Out>) -> Vec<[f64; 3]> {
-    use horizon_protocol::{buf::Reader, packets::play::Clientbound as C};
+#[derive(Debug, PartialEq)]
+enum Placement {
+    Hold,
+    Rebase(i32),
+    Position(i32, [f64; 3]),
+}
+
+fn placements(rx: &mpsc::Receiver<Out>) -> Vec<Placement> {
+    use horizon_client::lan::hub::maxless::{Change, decode};
+    use horizon_protocol::{
+        buf::Reader,
+        packets::{custom_payload::MAXLESS_ORIGIN_CHANNEL, play::Clientbound as C},
+    };
     rx.try_iter()
         .flat_map(|out| match out {
             Out::Packet(body) => vec![body],
@@ -446,7 +457,15 @@ fn positions(rx: &mpsc::Receiver<Out>) -> Vec<[f64; 3]> {
         .filter_map(|body| {
             let mut r = Reader::new(&body);
             match C::decode(r.varint().unwrap(), r.rest()).unwrap() {
-                C::PlayerPosition(p) => Some(p.position),
+                C::CustomPayload(p) if p.channel == MAXLESS_ORIGIN_CHANNEL => {
+                    let marker = decode(&p.data, Some(&0.into())).unwrap();
+                    Some(match marker.change {
+                        Change::Hold => Placement::Hold,
+                        Change::Rebase => Placement::Rebase(marker.id),
+                        other => panic!("unexpected change {other:?}"),
+                    })
+                }
+                C::PlayerPosition(p) => Some(Placement::Position(p.teleport, p.position)),
                 _ => None,
             }
         })
@@ -477,7 +496,7 @@ fn a_failed_maxless_checkpoint_does_not_send_a_placement_on_disconnect() {
         std::fs::write(file.join("occupied"), b"fixture").unwrap();
         let err = game.tick_maxless().unwrap_err().to_string();
         assert!(err.contains("is not saved"), "{err}");
-        assert!(positions(&rx).is_empty());
+        assert!(placements(&rx).is_empty());
         let hub = &mut game.lan.as_mut().unwrap().hub;
         assert_eq!(hub.guest(CONN).unwrap().position[1], 159.5);
         hub.disconnect_all();
@@ -491,13 +510,28 @@ fn a_failed_maxless_checkpoint_does_not_send_a_placement_on_disconnect() {
 #[test]
 #[ignore = "daily"]
 fn a_falling_maxless_player_resumes_only_after_the_player_checkpoint() {
-    use horizon_client::{lan::playerdata, save};
+    falling_checkpoint(false);
+}
+
+#[test]
+#[ignore = "daily"]
+fn a_watched_maxless_hold_reaches_the_wire_before_the_checkpoint() {
+    falling_checkpoint(true);
+}
+
+fn falling_checkpoint(watched: bool) {
+    use horizon_client::{
+        lan::playerdata,
+        raw_payloads::{Side, Transport},
+        save,
+    };
+    use horizon_protocol::packets::custom_payload::MAXLESS_ORIGIN_CHANNEL;
     use mod_api::{Hooks, PlayerSaveToFileEvent, ServerHost};
     use std::sync::Mutex;
 
     struct Probe {
         wire: Arc<Mutex<mpsc::Receiver<Out>>>,
-        at_save: Arc<Mutex<Vec<Vec<[f64; 3]>>>>,
+        at_save: Arc<Mutex<Vec<Vec<Placement>>>>,
     }
 
     #[mod_api::__subscriptions]
@@ -508,13 +542,13 @@ fn a_falling_maxless_player_resumes_only_after_the_player_checkpoint() {
             event: &mut PlayerSaveToFileEvent<'_>,
         ) {
             if event.player == 77 {
-                let sent = positions(&self.wire.lock().unwrap());
+                let sent = placements(&self.wire.lock().unwrap());
                 self.at_save.lock().unwrap().push(sent);
             }
         }
     }
 
-    crate::game::region_teleport_tests::on_server_stack(|| {
+    crate::game::region_teleport_tests::on_server_stack(move || {
         let mut resources = None;
         let dir = tempfile::tempdir().unwrap();
         let (mut game, rx) = server(&mut resources);
@@ -528,6 +562,31 @@ fn a_falling_maxless_player_resumes_only_after_the_player_checkpoint() {
         game.player_autosaves
             .enqueue(hub.guest(CONN).unwrap(), &game.world_root);
         hub.update_guest(CONN, |g| g.position[1] = 31.5).unwrap();
+        let rx = if watched {
+            let transport = Transport::capture(Side::Server).unwrap();
+            let accepted: Vec<_> = transport
+                .local
+                .manifest
+                .entries()
+                .iter()
+                .filter(|e| e.id() == MAXLESS_ORIGIN_CHANNEL)
+                .cloned()
+                .collect();
+            assert_eq!(accepted.len(), 1);
+            transport.accept(&accepted).unwrap();
+            transport.finish_configuration().unwrap();
+            let (tx, wire) = mpsc::channel();
+            hub.update_guest(CONN, |g| {
+                g.sender = PlayerSender::new_with_payload_transport(tx, Arc::default(), transport);
+                // A pending packet watch applies to this sender only. Do
+                // not switch on a process-wide watch in parallel tests.
+                g.sender.set_staging(true);
+            })
+            .unwrap();
+            wire
+        } else {
+            rx
+        };
         let wire = Arc::new(Mutex::new(rx));
         let at_save = Arc::new(Mutex::new(Vec::new()));
         let probe = Probe {
@@ -540,9 +599,18 @@ fn a_falling_maxless_player_resumes_only_after_the_player_checkpoint() {
 
         let observations = at_save.lock().unwrap();
         assert_eq!(observations.len(), 2);
-        assert!(observations.iter().all(Vec::is_empty), "{observations:?}");
         let at = [0.5, 159.5, 0.5];
-        assert_eq!(positions(&wire.lock().unwrap()), [at]);
+        let id = game.lan.as_ref().unwrap().hub.guests[0].teleport_counter;
+        let mut expected = vec![];
+        if watched {
+            assert_eq!(observations[0], [Placement::Hold]);
+            expected.push(Placement::Rebase(id));
+        } else {
+            assert!(observations[0].is_empty());
+        }
+        assert!(observations[1].is_empty());
+        expected.push(Placement::Position(id, at));
+        assert_eq!(placements(&wire.lock().unwrap()), expected);
         let mut saved = save::Level::default();
         saved.read_player(&save::read_player_dat(&playerdata::path(dir.path(), 77)).unwrap());
         assert_eq!(saved.maxless_player_origin, Some((-128).into()));

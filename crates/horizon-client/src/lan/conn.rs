@@ -634,6 +634,14 @@ impl PlayerSender {
     }
     /// A sender whose packets go to `tx` (a test's).
     pub fn new(tx: Sender<Out>, pending: Arc<AtomicUsize>) -> Self {
+        Self::new_with_payload_transport(tx, pending, Transport::empty())
+    }
+    /// A channel sender with the same payload negotiation as a connected peer.
+    pub fn new_with_payload_transport(
+        tx: Sender<Out>,
+        pending: Arc<AtomicUsize>,
+        transport: Arc<Transport>,
+    ) -> Self {
         Self {
             undrained: Arc::default(),
             pending,
@@ -644,7 +652,7 @@ impl PlayerSender {
             framing: horizon_protocol::connection::Framing::Network(None),
             to: To::Channel(tx),
             wire: None,
-            payload_transport: Transport::empty(),
+            payload_transport: transport,
             hidden_cauldron_kind: None,
             datapack_offer: None,
             data_map_generation: Arc::default(),
@@ -656,16 +664,6 @@ impl PlayerSender {
             older_client: None,
             far: Arc::default(),
         }
-    }
-    #[cfg(test)]
-    pub(crate) fn new_with_payload_transport(
-        tx: Sender<Out>,
-        pending: Arc<AtomicUsize>,
-        transport: Arc<Transport>,
-    ) -> Self {
-        let mut sender = Self::new(tx, pending);
-        sender.payload_transport = transport;
-        sender
     }
     /// Real bounded output queue without socket adoption, for executor tests.
     #[cfg(test)]
