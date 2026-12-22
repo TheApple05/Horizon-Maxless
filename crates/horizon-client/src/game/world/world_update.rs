@@ -175,7 +175,14 @@ impl Game<'_> {
                 renderer.clear_lods();
             }
         }
-        if had_lod && let Some(server) = &self.integrated {
+        // A continuous placement retires this viewer's sampler, not the
+        // other players' level caches. A new writer has its own SaveDir.
+        // Existing writers invalidate changed columns in far_saved and
+        // retire idle decodes with the usual per-level count and age caps.
+        if had_lod
+            && shift.is_none()
+            && let Some(server) = &self.integrated
+        {
             server.post(|g| {
                 g.save.clear_lod_caches();
                 g.levels.clear_lod_caches();
