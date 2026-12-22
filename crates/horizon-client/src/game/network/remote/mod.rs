@@ -633,8 +633,8 @@ pub(super) struct Remote {
     maxless_recovery: maxless::Recovery,
     /// Briefly suspend walking during an acknowledged replacement of a mount.
     maxless_seat_wait: u8,
-    /// Only a position or level reset can end a server's frame change.
-    maxless_hold: bool,
+    /// First client tick of the current server hold. No local timeout.
+    maxless_hold_since: Option<u64>,
     /// A predicted held use may outlive a window swap until its reply arrives.
     maxless_use: maxless::UsePrediction,
     /// Recent local endpoints awaiting a continuous coordinate translation.

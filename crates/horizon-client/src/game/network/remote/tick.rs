@@ -189,9 +189,9 @@ impl Game<'_> {
             // slow open can outlast any number of local ticks. Only the seat
             // lookup after placement is allowed to time out.
             if self.screen == Screen::Dead {
-                remote.maxless_hold = false;
+                remote.maxless_hold_since = None;
             }
-            remote.maxless_hold
+            remote.maxless_hold_since.is_some()
                 || super::maxless::wait_for_window(
                     &mut remote.maxless_seat_wait,
                     self.riding.is_some() || self.screen == Screen::Dead,

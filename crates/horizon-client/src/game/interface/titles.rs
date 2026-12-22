@@ -33,6 +33,21 @@ impl Game<'_> {
         let background = self.settings.text_background(0.0);
         let font = &self.gui.atlas.font;
         let draws = self.titles.overlay_message(w, h, partial, font, background);
+        // A real action bar always wins. Render this wait without starting a
+        // message timer that could survive placement or a change of screen.
+        #[cfg(feature = "horizon-extras")]
+        let draws = if draws.is_empty()
+            && self.screen == super::Screen::Playing
+            && self.maxless_terrain_delayed()
+        {
+            let mut status = Titles::default();
+            let label = self
+                .translate_with_fallback("multiplayer.downloadingTerrain", "Loading terrain...");
+            status.set_overlay(Text::literal(label), false);
+            status.overlay_message(w, h, partial, font, background)
+        } else {
+            draws
+        };
         hud_layout::paint(batch, &self.gui.atlas, &draws);
     }
     /// `Hud.extractTitle`.

@@ -127,7 +127,18 @@ impl Game<'_> {
     /// The server has parked the old frame. Its last block and entity
     /// animations must not change the motion carried into the next frame.
     pub(in crate::game) fn maxless_motion_held(&self) -> bool {
-        self.remote.as_ref().is_some_and(|r| r.maxless_hold)
+        self.remote
+            .as_ref()
+            .is_some_and(|r| r.maxless_hold_since.is_some())
+    }
+
+    /// Keep quick crossings quiet. A repeated hold belongs to the same wait.
+    #[cfg(feature = "horizon-extras")]
+    pub(in crate::game) fn maxless_terrain_delayed(&self) -> bool {
+        self.remote
+            .as_ref()
+            .and_then(|r| r.maxless_hold_since)
+            .is_some_and(|start| self.ticks.saturating_sub(start) >= 20)
     }
 
     pub(in crate::game) fn remote_item_projection(&self) -> Option<Projection<'_>> {
@@ -228,7 +239,7 @@ impl Game<'_> {
             decode(&data, remote.maxless_origin.as_ref()).ok_or("invalid Maxless origin")?;
         remote.maxless_recovery.origin(change, id);
         if change == Change::Hold {
-            remote.maxless_hold = true;
+            remote.maxless_hold_since.get_or_insert(self.ticks);
             return Ok(());
         }
         if let Change::Join(spacing) = change {
@@ -391,7 +402,7 @@ impl Game<'_> {
                 .with_quart_origin_y(horizon_client::maxless::biome_quart_y(&origin));
             remote.set_maxless_origin(Some(origin));
             self.world.vertical_window = true;
-            remote.maxless_hold = false;
+            remote.maxless_hold_since = None;
             remote.maxless_seat_wait = if change == Change::Remount { 20 } else { 0 };
             remote.maxless_steps.clear();
             remote.predictions.clear();

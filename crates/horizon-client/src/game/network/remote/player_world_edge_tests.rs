@@ -66,7 +66,13 @@ fn maxless_descent_waits_for_position_through_a_long_frame_change() {
         game.receive_maxless_origin(HOLD).unwrap();
 
         // Eight seconds of client ticks while the server opens the next frame.
-        for _ in 0..160 {
+        for elapsed in 0..160 {
+            if elapsed == 19 {
+                game.receive_maxless_origin(HOLD).unwrap();
+            }
+            #[cfg(feature = "horizon-extras")]
+            assert_eq!(game.maxless_terrain_delayed(), elapsed >= 20);
+            game.ticks += 1;
             game.tick_remote_player(true, false).unwrap();
             assert_eq!(game.player.as_ref().unwrap().position, at);
             assert_eq!(game.previous_position, at, "camera repeats the last step");
@@ -77,7 +83,12 @@ fn maxless_descent_waits_for_position_through_a_long_frame_change() {
         game.tick_remote_player(true, false).unwrap();
         assert_eq!(game.player.as_ref().unwrap().position, at);
         assert_eq!(game.remote_y_origin(), Some(&BigInt::ZERO));
+        #[cfg(feature = "horizon-extras")]
+        assert!(game.maxless_terrain_delayed());
         commit_descent(game, at);
+        assert!(!game.maxless_motion_held());
+        #[cfg(feature = "horizon-extras")]
+        assert!(!game.maxless_terrain_delayed());
         let position = game.player.as_ref().unwrap().position;
         assert_eq!(game.remote_y_origin(), Some(&BigInt::from(-128)));
         assert_eq!(position.y - 128.0, at.y);
