@@ -90,7 +90,10 @@ impl VerticalSource {
     }
 }
 
-const AHEAD: usize = 4;
+// Addresses are cheap. A frame may admit a run of small or empty tiles
+// while the worker is still bounded by the actual geometry it can stage.
+const AHEAD: usize = 64;
+const NEAR_AHEAD: usize = 4;
 const MAX_CHUNKS: u32 = 64;
 const MAX_QUADS: usize = 4096;
 const CAMERA_STEP: [i32; 3] = [64, 32, 64];
@@ -336,7 +339,7 @@ fn refinement_set(
 fn job_limit(loading: bool) -> usize {
     // The near streamer has priority. Continuous flight must still be
     // able to cover the next band instead of waiting for a stationary frame.
-    if loading { 1 } else { AHEAD }
+    if loading { NEAR_AHEAD } else { AHEAD }
 }
 
 fn take_next(
@@ -348,7 +351,7 @@ fn take_next(
 ) -> Option<Piece> {
     // Under near pressure cover any remaining holes first. Once covered,
     // a continuously moving camera can still make refinement progress
-    // with at most one outstanding job.
+    // with at most one batch of ordinary tiles outstanding.
     let covering = loading && queue.iter().any(|p| !loaded.contains(p));
     let eligible = |p: &Piece| !covering || !loaded.contains(p);
     if turn % 4 != 3 {
@@ -372,6 +375,7 @@ struct Request {
 }
 
 struct ResultTile {
+    quads: usize,
     piece: Piece,
     plan: u64,
     refine: u8,
@@ -401,11 +405,57 @@ impl BandSamplers {
     }
 }
 
+/// One producer. It waits only when it cannot fit a worst-case result.
+/// The render thread never blocks. A refund is sent only for nonempty
+/// geometry, so at most MAX_STAGED_QUADS messages can accumulate.
+struct Staging {
+    free: usize,
+    refunds: mpsc::Receiver<usize>,
+}
+
+impl Staging {
+    fn new() -> (Self, mpsc::Sender<usize>) {
+        let (tx, refunds) = mpsc::channel();
+        (
+            Self {
+                free: MAX_STAGED_QUADS,
+                refunds,
+            },
+            tx,
+        )
+    }
+
+    fn wait_for_space(&mut self, refine: u8) -> Option<usize> {
+        let capacity = if refine == 0 {
+            MAX_QUADS
+        } else {
+            MAX_STAGED_QUADS
+        };
+        while self.free < capacity {
+            self.free += self.refunds.recv().ok()?;
+            debug_assert!(self.free <= MAX_STAGED_QUADS);
+        }
+        Some(capacity)
+    }
+}
+
+/// Return space after use, including a cancelled or superseded upload.
+struct Refund<'a>(&'a mpsc::Sender<usize>, usize);
+
+impl Drop for Refund<'_> {
+    fn drop(&mut self) {
+        if self.1 > 0 {
+            let _ = self.0.send(self.1);
+        }
+    }
+}
+
 /// Retire the channel before joining. A worker is never more than one
 /// in-progress grid away from stopping, even after a large teleport.
 struct Worker {
     jobs: Option<mpsc::SyncSender<Request>>,
     finished: mpsc::Receiver<ResultTile>,
+    refunds: Option<mpsc::Sender<usize>>,
     stop: Arc<AtomicBool>,
     handle: Option<thread::JoinHandle<()>>,
 }
@@ -418,6 +468,7 @@ impl Worker {
     ) -> std::io::Result<Self> {
         let (tx, rx) = mpsc::sync_channel::<Request>(AHEAD);
         let (done, finished) = mpsc::channel();
+        let (mut stage, refunds) = Staging::new();
         let stop = Arc::new(AtomicBool::new(false));
         let quit = stop.clone();
         let handle = thread::Builder::new()
@@ -444,6 +495,12 @@ impl Worker {
                             continue;
                         }
                     };
+                    let Some(capacity) = stage.wait_for_space(request.refine) else {
+                        break;
+                    };
+                    if quit.load(Ordering::Acquire) {
+                        break;
+                    }
                     let piece = request.piece;
                     let Some(band) = source.band(piece.dy) else {
                         break;
@@ -454,9 +511,9 @@ impl Worker {
                     mesher.window = Some(band.cuts);
                     mesher.looks = request.looks;
                     mesher.shader_pack = request.shader_pack;
+                    let mut quads_left = capacity;
                     let meshes = sampler.and_then(|sampler| {
                         let mut result = Vec::with_capacity(1 << (request.refine * 2));
-                        let mut quads_left = MAX_STAGED_QUADS;
                         for part in piece.parts(request.refine) {
                             if !source.current() || quit.load(Ordering::Acquire) {
                                 return None;
@@ -492,7 +549,14 @@ impl Worker {
                         }
                         Some(result)
                     });
+                    let quads = if meshes.is_some() {
+                        capacity - quads_left
+                    } else {
+                        0
+                    };
+                    stage.free -= quads;
                     let result = ResultTile {
+                        quads,
                         piece,
                         plan: request.plan,
                         refine: request.refine,
@@ -507,6 +571,7 @@ impl Worker {
         Ok(Self {
             jobs: Some(tx),
             finished,
+            refunds: Some(refunds),
             stop,
             handle: Some(handle),
         })
@@ -514,6 +579,8 @@ impl Worker {
 
     fn stop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        // Wake both possible waits before joining the worker.
+        self.refunds.take();
         self.jobs.take();
     }
 }
@@ -676,6 +743,7 @@ impl Vertical {
         let start = Instant::now();
         while start.elapsed() < Duration::from_millis(1) {
             let ResultTile {
+                quads,
                 piece,
                 plan,
                 refine,
@@ -685,6 +753,7 @@ impl Vertical {
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => return false,
             };
+            let _refund = Refund(worker.refunds.as_ref().unwrap(), quads);
             self.pending.remove(&piece);
             if !self.wanted.contains(&piece) || !self.source.current() {
                 continue;
@@ -749,7 +818,9 @@ impl Vertical {
             } else {
                 0
             };
-            if refine > 0 && !self.pending.is_empty() {
+            // Bound speculative zoom work too. Turning away should not
+            // strand the new view behind a long run of refinements.
+            if refine > 0 && self.pending.len() >= NEAR_AHEAD {
                 self.queue.push_front(piece);
                 break;
             }
@@ -765,9 +836,6 @@ impl Vertical {
                 return false;
             }
             self.pending.insert(piece);
-            if refine > 0 {
-                break;
-            }
         }
         true
     }
@@ -1146,6 +1214,27 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn maxless_stages_small_pieces_without_a_frame_roundtrip_and_returns_space_on_drop() {
+        let (mut stage, tx) = Staging::new();
+        // An entire burst of small meshes fits before the first frame.
+        for _ in 0..AHEAD {
+            assert_eq!(stage.wait_for_space(0), Some(MAX_QUADS));
+            stage.free -= 128;
+        }
+        let charged = AHEAD * 128;
+        assert_eq!(stage.free, MAX_STAGED_QUADS - charged);
+        for _ in 0..AHEAD {
+            drop(Refund(&tx, 128));
+        }
+        drop(tx);
+        // A dense refinement needs the entire budget back.
+        assert_eq!(stage.wait_for_space(2), Some(MAX_STAGED_QUADS));
+        stage.free -= MAX_STAGED_QUADS;
+        // Stop wakes a blocked producer, even if nothing else was uploaded.
+        assert_eq!(stage.wait_for_space(0), None);
     }
 
     #[test]
