@@ -475,6 +475,9 @@ pub(super) struct Visible {
     /// after theirs (`Renderer::render`'s water tiers), so depth leaves it only
     /// where they have none yet.
     pub old: bool,
+    /// Updated during solid draw preparation even on a cached view.
+    /// The water pass only has to look up meshes with sorted indices.
+    pub translucent: bool,
 }
 
 /// Order by squared distance, breaking ties by tile. Scatter into the
@@ -590,6 +593,7 @@ impl<M> Tile<M> {
                 .to_array(),
             fade,
             old: self.dying.is_some() || self.previous.is_some(),
+            translucent: false,
         })
     }
 
@@ -624,6 +628,7 @@ impl<M> Tile<M> {
                 .to_array(),
             fade,
             old: self.dying.is_some() || self.previous.is_some(),
+            translucent: false,
         })
     }
 }

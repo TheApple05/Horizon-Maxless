@@ -10895,7 +10895,7 @@ impl Renderer {
             visible.clear();
         }
         let draw_lods = !frame.title && !self.lod_tracker.waiting_for_batch(&self.lods);
-        let visible_lods = crate::spans::time("lod_visibility", || {
+        let mut visible_lods = crate::spans::time("lod_visibility", || {
             self.lods.take_visible(
                 camera,
                 draw_lods.then_some(&view),
@@ -11381,9 +11381,10 @@ impl Renderer {
         }
         // Distant terrain tiles are occlusion tested as sections are, with their meshes'
         // bounds, but for those fading or with a stand-in (`lod::Tile::cull_bounds`).
-        for (i, v) in visible_lods.iter().enumerate() {
+        for (i, v) in visible_lods.iter_mut().enumerate() {
             let tile = &self.lods[&v.key];
             let s = tile.drawn();
+            v.translucent = s.sorted_indices.is_some();
             let index = visible.len() + i;
             let tested = cull.as_ref().and(tile.cull_bounds(v.fade));
             let slot = cull::TILE | tile.cull_slot;
@@ -11594,6 +11595,9 @@ impl Renderer {
         // key): tiles' water only needs sorting in when there is some.
         let section_translucent = self.translucent_draws.len();
         for (i, v) in visible_lods.iter().enumerate() {
+            if !v.translucent {
+                continue;
+            }
             let instance = visible.len() + i;
             let (gpu_y, s) = self.lods.water_mesh(&v.key);
             let mut draw_origin = v.key.origin();
