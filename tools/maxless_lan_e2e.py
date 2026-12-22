@@ -2067,7 +2067,9 @@ def far_frame(game, source, solid, label):
             lod["source"] == source
             and lod["target_tiles"] > 0
             and lod["sampled_target_tiles"] == lod["target_tiles"]
-            and bool(lod["resident_quads"]) == solid
+            and not lod.get("has_reserve")
+            and not lod.get("pending_upload")
+            and bool(lod.get("presentable_quads", lod["resident_quads"])) == solid
         )
 
     game.call("wait", 15)

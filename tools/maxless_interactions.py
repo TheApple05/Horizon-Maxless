@@ -684,6 +684,8 @@ def far_flight(launch, settle, record, capture):
     def check_range(lod):
         # A retained buffer can be completely hidden by the near fog and
         # clip planes during the gap between the old and new samplers.
+        if "presentable_quads" in lod:
+            assert lod["presentable_quads"] > 0, lod
         if lod.get("carried_quads"):
             assert lod["terrain_distance"] >= lod["effective_distance"], lod
 
@@ -702,6 +704,8 @@ def far_flight(launch, settle, record, capture):
                     "seconds": round(time.monotonic() - crossed, 4),
                     "y": state["player"].get("global_y"),
                     "resident": lod.get("resident_quads", 0),
+                    "drawable": lod.get("presentable_quads"),
+                    "published": lod.get("published_regions", 0),
                     "carried": lod.get("carried_quads", 0),
                     "range": lod["terrain_distance"],
                     "sampled": lod.get("sampled_target_tiles", 0),
@@ -713,8 +717,10 @@ def far_flight(launch, settle, record, capture):
                 outer
                 and outer["ready"] == outer["target"]
                 and not outer["failed"]
+                and not lod.get("has_reserve")
+                and not lod.get("pending_upload")
                 and not lod.get("carried_quads")
-                and lod["resident_quads"]
+                and lod.get("presentable_quads", lod["resident_quads"])
                 and lod["sampled_target_tiles"] == lod["target_tiles"]
                 and lod["target_tiles"]
             ):
@@ -746,6 +752,8 @@ def far_flight(launch, settle, record, capture):
                     "tick": after["ticks"],
                     "y": after["player"].get("global_y"),
                     "resident": lod.get("resident_quads", 0),
+                    "drawable": lod.get("presentable_quads"),
+                    "published": lod.get("published_regions", 0),
                     "carried": lod.get("carried_quads", 0),
                     "range": lod["terrain_distance"],
                 })

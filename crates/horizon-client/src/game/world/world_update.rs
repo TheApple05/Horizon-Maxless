@@ -1061,12 +1061,17 @@ impl Game<'_> {
                 horizon_client::spans::time("lod_upload", || {
                     renderer.upload_lods(std::time::Duration::from_millis(2))
                 });
-                if renderer.lod_handoff().is_some() {
+                if renderer.has_far_reserve() {
                     let shared = renderer.shared_lod_handoff()
                         && (self.integrated.is_none()
                             || self.lod_host.as_ref().is_some_and(|h| h.view.current()));
                     let vertical = lod.vertical_progress();
-                    if shared || (solo && !renderer.shared_lod_handoff() && vertical.is_some()) {
+                    // An unconfirmed reserve is never visible. Release its
+                    // remaining allocations as soon as the replacement lands.
+                    if renderer.lod_handoff().is_none()
+                        || shared
+                        || (solo && !renderer.shared_lod_handoff() && vertical.is_some())
+                    {
                         let (total, sampled) = lod.progress();
                         let complete = total > 0
                             && total == sampled

@@ -117,6 +117,19 @@ impl<M> Tiles<M> {
 }
 
 impl Renderer {
+    /// Count only the current presentation owners, before frustum and
+    /// occlusion tests. Allocated buffers include hidden reservations.
+    pub fn presentable_lod_quads(&self) -> u64 {
+        self.lods
+            .presented_tiles(DVec3::ZERO)
+            .filter(|(_, tile, _)| tile.shown.is_some() || (tile.alone && tile.dying.is_some()))
+            .map(|(_, tile, _)| {
+                let mesh = tile.drawn();
+                u64::from(mesh.solid) + u64::from(mesh.translucent)
+            })
+            .sum()
+    }
+
     pub fn lod_published_regions(&self) -> usize {
         self.lods
             .retained
