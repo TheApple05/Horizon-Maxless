@@ -540,6 +540,9 @@ mod tests {
         mesh.solid[2].pos[1] = 65.;
         mesh.solid[3].pos[1] = 65.;
         mesh.translucent.extend(quad(-65).translucent);
+        for v in &mut mesh.translucent {
+            v.layer = 5;
+        }
         for base in crate::lod::slices::LEVELS {
             for y in 1..=18 {
                 let mut q = quad(base + y);
@@ -552,15 +555,18 @@ mod tests {
         mesh.group_maxless_faces();
         assert_eq!(mesh.solid.len(), 4, "unbroken crossing face");
         assert_eq!(mesh.far_slices.len(), 5);
+        assert_eq!(mesh.sprite_layers, [3, 5]);
         for (_, piece) in &mesh.far_slices {
             assert!(piece.bounds.is_some());
             assert_eq!(piece.solid.len(), 18 * 4);
             assert!(piece.solid.iter().all(|v| (1.0..=18.0).contains(&v.pos[1])));
             assert!(piece.translucent.is_empty());
+            assert_eq!(piece.sprite_layers, [3]);
         }
         mesh.sort_solid_for_lod();
         let joined = mesh.joined_maxless_faces();
         assert_eq!(faces(&joined.solid), expected);
+        assert_eq!(joined.sprite_layers, [3, 5]);
         assert_eq!(bytemuck::cast_slice::<_, u8>(&joined.translucent), water);
         mesh.clear();
         assert!(mesh.far_slices.is_empty());

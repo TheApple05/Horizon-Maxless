@@ -174,6 +174,7 @@ impl SectionMesh {
         for v in mesh.solid.iter_mut().chain(&mut mesh.translucent) {
             v.pos[1] += found.dy as f32;
         }
+        mesh.rebuild_far_layers();
         mesh.sort_solid_for_lod();
         super::packed::lay_out(&mut mesh);
         Some(mesh)

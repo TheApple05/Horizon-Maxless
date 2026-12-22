@@ -23,6 +23,19 @@ fn slot(face: &[TerrainVertex]) -> Option<usize> {
 }
 
 impl SectionMesh {
+    /// A split tile, a stand-in and a restored mesh can be visible
+    /// independently. Each has to wake the sprites it actually contains.
+    pub(super) fn rebuild_far_layers(&mut self) {
+        self.sprite_layers.clear();
+        for i in (0..self.solid.len()).step_by(4) {
+            self.note_sprite_layer(self.solid[i].layer);
+        }
+        for i in (0..self.translucent.len()).step_by(4) {
+            self.note_sprite_layer(self.translucent[i].layer);
+        }
+        self.finish_sprite_layers();
+    }
+
     /// The base upload anchors the existing replacement, fade and water
     /// lifecycle. Leave at least one solid group there when it has no
     /// crossing faces or water. This never manufactures a placeholder.
@@ -90,6 +103,7 @@ impl SectionMesh {
             }
         }
         self.solid = rest;
+        self.rebuild_far_layers();
         self.far_inputs = None;
         self.far_slices = LEVELS
             .into_iter()
@@ -102,6 +116,7 @@ impl SectionMesh {
                     solid,
                     ..Default::default()
                 };
+                mesh.rebuild_far_layers();
                 mesh.sort_solid_for_lod();
                 super::packed::lay_out(&mut mesh);
                 Some((base, mesh))
@@ -131,6 +146,7 @@ impl SectionMesh {
                 v
             }));
         }
+        whole.rebuild_far_layers();
         whole.sort_solid_for_lod();
         super::packed::lay_out(&mut whole);
         whole
