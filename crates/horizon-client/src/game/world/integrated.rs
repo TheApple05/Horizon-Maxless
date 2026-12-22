@@ -602,6 +602,7 @@ impl Game<'_> {
         // A launch option applies only to the requested world. Subsequent
         // title-screen choices and existing saves use their own recipe.
         self.options.maxless = None;
+        self.options.maxless_guest_lod = None;
         // A server without a console: no local player, no window, no control socket.
         // Compatibility for gameplay checks outside startup/world loading.
         options.dedicated = Some(Vec::new());
@@ -1113,7 +1114,16 @@ impl Game<'_> {
                 })
             }))
         });
+        // Limit the opt-in to the named Maxless save and this launch. The
+        // server still places each guest and enforces protection and rate limits.
+        let lod_distance = self
+            .options
+            .maxless_guest_lod
+            .take()
+            .filter(|(folder, _)| *folder == launch.folder && self.level.maxless.is_some())
+            .map_or(0, |(_, distance)| distance);
         let net = NetConfig {
+            lod_distance,
             // No network until it is opened to the LAN; the memory connection
             // is not compressed (`Connection.isMemoryConnection`).
             listen: false,
