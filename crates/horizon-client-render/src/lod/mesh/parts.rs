@@ -20,6 +20,9 @@ struct Part {
 pub(super) struct Parts {
     grid: Grid,
     hits: u8,
+    // A mixed band reuses its opaque upload, but still walks the
+    // segments that feed the root's ordered translucent pass.
+    wet: u8,
     parts: Vec<Part>,
 }
 
@@ -32,9 +35,10 @@ fn describe<L>(
     columns: &[Vec<Segment<'_, L>>],
     edges: &[Vec<EdgeColumn<'_>>; 4],
     bytes: &mut Vec<u8>,
-) -> Option<()> {
+) -> Option<bool> {
     bytes.clear();
     let mut occupied = false;
+    let mut wet = false;
     for (i, column) in columns.iter().enumerate() {
         if i == CELLS * CELLS && !occupied {
             return None;
@@ -56,9 +60,12 @@ fn describe<L>(
             if hi < band.start || lo >= band.end {
                 continue;
             }
-            // Do not separate water or transparent materials from
-            // the tile's original sort domain.
-            if segment.material.fluid != 0
+            // Water only contributes to the translucent root. Keep
+            // its exact span in the dependency record. Lava has a
+            // fractional opaque cap, so retain the unsplit path for it.
+            if segment.material.fluid == 1 {
+                wet |= i < CELLS * CELLS;
+            } else if segment.material.fluid != 0
                 || segment
                     .material
                     .faces
@@ -77,7 +84,8 @@ fn describe<L>(
                 (lo.max(band.start) - band.start + 1) as u8,
                 (hi.min(band.end) - band.start) as u8,
                 u8::from(segment.bottom && lo >= band.start)
-                    | (u8::from(segment.top && hi < band.end) << 1),
+                    | (u8::from(segment.top && hi < band.end) << 1)
+                    | (u8::from(segment.material.fluid == 1 && segment.top && hi == band.end) << 2),
             ]);
             bytes.extend(span.state.0.to_le_bytes());
             bytes.extend(span.biome.to_le_bytes());
@@ -96,7 +104,7 @@ fn describe<L>(
             bytes.push(u8::from(edge.unknown));
         }
     }
-    Some(())
+    Some(wet)
 }
 
 impl Parts {
@@ -111,6 +119,7 @@ impl Parts {
         let mut result = Self {
             grid,
             hits: 0,
+            wet: 0,
             parts: Vec::new(),
         };
         let mut bytes = Vec::new();
@@ -126,8 +135,14 @@ impl Parts {
             let Some(band) = Grid::interior(base) else {
                 continue;
             };
-            if describe(band, columns, edges, &mut bytes).is_none() || bytes.len() > MAX_INPUT {
+            let Some(wet) = describe(band, columns, edges, &mut bytes) else {
                 continue;
+            };
+            if bytes.len() > MAX_INPUT {
+                continue;
+            }
+            if wet {
+                result.wet |= bit;
             }
             let inputs = Arc::new(Inputs::encoded(context, 0, &bytes));
             let found = previous.recover_part(key, base, &inputs);
@@ -149,7 +164,7 @@ impl Parts {
 
     pub(super) fn includes(&self, low: i16, high: i16) -> bool {
         let mask = self.grid.mask(low, high);
-        mask & !self.hits == 0
+        mask & (!self.hits | self.wet) == 0
     }
 
     /// Split before the horizontal merge so the geometry on one
@@ -228,13 +243,15 @@ impl Parts {
                 hit.far_inputs = Some(part.inputs);
                 pieces.push((part.base, hit));
             } else if let Some((_, slot)) = pieces.iter_mut().find(|(y, _)| *y == part.base) {
-                // Any transparent paint in this interval stays on the
-                // primary. Never let its opaque sibling replace both.
+                // The mixed path always rebuilds transparent faces.
+                // A dry hit can skip whole segments, so it still needs
+                // to exclude any incidental translucent paint.
                 let range = Grid::interior(part.base).unwrap();
-                if !mesh
-                    .translucent
-                    .iter()
-                    .any(|v| v.pos[1] >= range.start as f32 && v.pos[1] <= range.end as f32)
+                if self.wet & self.grid.bit(part.base as i16) != 0
+                    || !mesh
+                        .translucent
+                        .iter()
+                        .any(|v| v.pos[1] >= range.start as f32 && v.pos[1] <= range.end as f32)
                 {
                     slot.far_inputs = Some(part.inputs);
                 }
@@ -269,6 +286,7 @@ mod tests {
         let mut parts = Parts {
             grid: Grid::default(),
             hits: 0,
+            wet: 0,
             parts: Vec::new(),
         };
         let mut rects = vec![wall];
