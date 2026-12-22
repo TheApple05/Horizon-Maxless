@@ -819,6 +819,49 @@ fn spawn_is_dry_open_and_supported_across_seeds() {
 }
 
 #[test]
+fn maxless_far_keel_keeps_native_stone_bands_and_takes_the_shadow_below_it() {
+    let seed = 671233;
+    let cfg = crate::maxless::Settings {
+        spacing: 512,
+        ..settings()
+    };
+    let a = terrain(seed, &BigInt::ZERO, &cfg);
+    let b = Terrain::test_lod(seed, &BigInt::from(128), &cfg);
+    let layer = a.layers[0];
+    let (x, z, land) = (-256..=256)
+        .step_by(4)
+        .flat_map(|x| (-256..=256).step_by(4).map(move |z| (x, z)))
+        .find_map(|(x, z)| {
+            let island = layer.land(x, z)?;
+            (island.bottom > MAINLAND_REACH
+                && island.top - island.bottom > 28
+                && (-14..=14_i64).all(|dx| {
+                    let d = 14 - dx.abs();
+                    (-d..=d).all(|dz| layer.land(x + dx, z + dz).is_some())
+                }))
+            .then_some((x as i32, z as i32, island))
+        })
+        .expect("wide island");
+    let native = a.base_column(x >> 4, z >> 4);
+    let column = a.far_column(x, z);
+    let moved = b.far_column(x, z);
+    let sky = |c: &Column, y: i32| {
+        c.spans
+            .iter()
+            .find(|s| i32::from(s.min) <= y && y < i32::from(s.max))
+            .map(|s| s.light & 0xff)
+    };
+    assert_eq!(sky(&column, land.bottom), Some(0));
+    assert_eq!(sky(&column, land.top), Some(0xf0));
+    for y in land.bottom..=land.top {
+        let state = far_state(&column, y);
+        assert_eq!(state, native.get(x, y, z), "mismatched layer at {y}");
+        assert_eq!(state, far_state(&moved, y - 128));
+        assert_eq!(sky(&column, y), sky(&moved, y - 128));
+    }
+}
+
+#[test]
 fn distant_sky_islands_have_open_air_above_and_below() {
     let origin = BigInt::from(1) << 200_usize;
     let terrain = terrain(9, &origin, &settings());

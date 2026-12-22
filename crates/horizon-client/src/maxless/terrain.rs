@@ -949,8 +949,7 @@ impl Terrain {
 
     fn island_lane(&self, buf: &mut Buffer, lane: usize, x: i64, z: i64, land: Land, seed: u64) {
         let (low, high) = (buf.layout.min_y(), buf.layout.max_y() - 1);
-        let bedding = noise::noise(seed ^ 7963, x, z, 47);
-        let band = land.top - 11 - (5.0 * bedding) as i32;
+        let bedding = land::Bedding::new(seed, x, z, land.top);
         for y in land.bottom.max(low)..=land.top.min(high) {
             if land
                 .arch
@@ -958,17 +957,7 @@ impl Terrain {
             {
                 continue;
             }
-            let stone = if (band..band + 2).contains(&y) {
-                if bedding > 0.42 {
-                    Block::Calcite
-                } else {
-                    Block::Tuff
-                }
-            } else if y < band && bedding < -0.12 {
-                Block::Andesite
-            } else {
-                Block::Stone
-            };
+            let stone = bedding.stone(y);
             buf.blocks[(y - buf.layout.min_y()) as usize * 256 + lane] =
                 land.block(y, stone).token();
         }
@@ -1103,9 +1092,8 @@ impl Terrain {
             spans: Spans::new(),
             surface: None,
         };
-        let mut shade = daylight::MainlandShade::default();
-        let mut span = |low: i32, high: i32, block: Block, biome: Biome| {
-            let full_top = high;
+        let lit = (surface - 2).max(ground.top - 12);
+        let mut emit_run = |low: i32, high: i32, block: Block, biome: Biome, sky: u16| {
             let edge = i32::from(block != Block::Bedrock);
             let low = low.max(rows.start).max(self.floor + edge);
             let high = high.min(rows.end - 1).min(self.ceiling - edge);
@@ -1116,7 +1104,7 @@ impl Terrain {
             let biome = self.biomes.id(biome);
             // Light belongs to an altitude, independent of where the current
             // window clips the top of a long span such as a spring bank.
-            let mut emit = |low: i32, high: i32, light| {
+            let mut emit = |low: i32, high: i32, light: u16| {
                 // A stone cap can match its underlying rock. Use the
                 // same contiguous runs as a view assembled from bands.
                 out.push(Span {
@@ -1124,10 +1112,9 @@ impl Terrain {
                     max: (high + 1) as i16,
                     state,
                     biome,
-                    light: shade.limit(self, x, z, full_top, light),
+                    light: (light & 0xff00) | (light & 0xff).min(sky),
                 });
             };
-            let lit = (surface - 2).max(ground.top - 12);
             if block == Block::Lava {
                 emit(low, high, 0xf000 | self.far_sky.light(low));
             } else {
@@ -1150,6 +1137,15 @@ impl Terrain {
                     water: None,
                 });
             }
+        };
+        let mut shade = daylight::MainlandShade::default();
+        let mut span = |low: i32, high: i32, block: Block, biome: Biome| {
+            let sky = if low <= high && high >= lit && high >= rows.start && low < rows.end {
+                shade.limit(self, x, z, high, 0xf0)
+            } else {
+                0xf0
+            };
+            emit_run(low, high, block, biome, sky)
         };
         span(self.floor, self.floor, Block::Bedrock, ground.biome);
         // Sample the same eight-block groups whether or not this slice
@@ -1214,17 +1210,51 @@ impl Terrain {
             if rows.intersects(layer.datum)
                 && let Some(land) = layer.land(x, z)
             {
-                if let Some((lo, hi)) = land.arch {
-                    span(land.bottom, lo - 1, Block::Stone, land.biome);
-                    span(hi + 1, land.top - 2, Block::Stone, land.biome);
-                } else {
-                    span(land.bottom, land.top - 2, Block::Stone, land.biome);
+                if land.top < rows.start || land.bottom >= rows.end {
+                    continue;
                 }
-                span(land.top - 1, land.top, land.skin, land.biome);
+                let bedding = land::Bedding::new(layer.seed, x, z, land.top);
+                let underside = shade.underside(*layer, x, z);
+                // Split at changes in native material, preserving the real
+                // passage through the cliff. The side mesher can still
+                // brighten an open wall from the adjacent sunlit column.
+                let mut rock = |mut low: i32, end: i32| {
+                    for limit in [
+                        bedding.base,
+                        bedding.base + 2,
+                        land.top - 3,
+                        land.top - 1,
+                        land.top,
+                        land.top + 1,
+                    ] {
+                        let high = (limit - 1).min(end);
+                        if low <= high {
+                            let block = land.block(low, bedding.stone(low));
+                            let sky = if low < land.top - 3 { underside } else { 0xf0 };
+                            emit_run(low, high, block, land.biome, sky);
+                            low = high + 1;
+                        }
+                        if low > end {
+                            break;
+                        }
+                    }
+                };
+                if let Some((lo, hi)) = land.arch {
+                    rock(land.bottom, lo - 1);
+                    rock(hi + 1, land.top);
+                } else {
+                    rock(land.bottom, land.top);
+                }
             }
         }
         if self.ceiling != self.floor {
-            span(self.ceiling, self.ceiling, Block::Bedrock, ground.biome);
+            emit_run(
+                self.ceiling,
+                self.ceiling,
+                Block::Bedrock,
+                ground.biome,
+                0xf0,
+            );
         }
         out
     }

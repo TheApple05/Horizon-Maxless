@@ -34,6 +34,43 @@ impl Land {
     }
 }
 
+/// The two-block mineral band in a floating island, shared by the
+/// section writer and the far column sampler.
+pub(super) struct Bedding {
+    pub(super) base: i32,
+    stripe: Block,
+    lower: Block,
+}
+
+impl Bedding {
+    pub(super) fn new(seed: u64, x: i64, z: i64, top: i32) -> Self {
+        let n = noise(seed ^ 7963, x, z, 47);
+        Self {
+            base: top - 11 - (5.0 * n) as i32,
+            stripe: if n > 0.42 {
+                Block::Calcite
+            } else {
+                Block::Tuff
+            },
+            lower: if n < -0.12 {
+                Block::Andesite
+            } else {
+                Block::Stone
+            },
+        }
+    }
+
+    pub(super) fn stone(&self, y: i32) -> Block {
+        if y < self.base {
+            self.lower
+        } else if y < self.base + 2 {
+            self.stripe
+        } else {
+            Block::Stone
+        }
+    }
+}
+
 /// A single continental surface with low coastal flats, wooded foothills and
 /// a ridged alpine belt. Climate and relief vary on different scales.
 pub fn mainland(seed: u64, zero: i32, x: i64, z: i64) -> Land {

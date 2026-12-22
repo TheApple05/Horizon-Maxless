@@ -91,6 +91,50 @@ impl FarSky {
 pub(super) struct MainlandShade(Option<(i32, u16)>);
 
 impl MainlandShade {
+    /// Reuse the natural shadow already projected on the mainland.
+    /// Upper belts have their own independent daylight source.
+    pub(super) fn underside(&self, layer: SkyLayer, x: i64, z: i64) -> u16 {
+        if layer.first
+            && let Some((_, sky)) = self.0
+        {
+            return sky;
+        }
+        Self::under(layer, x, z)
+    }
+
+    fn under(layer: SkyLayer, x: i64, z: i64) -> u16 {
+        let mut nearest: i64 = 15;
+        for (dx, dz) in [(1_i64, 0_i64), (-1, 0), (0, 1), (0, -1)] {
+            let open = |n: i64| layer.land(x + n * dx, z + n * dz).is_none();
+            let mut lower = 0;
+            // Stop as soon as this direction cannot beat the best
+            // known opening. Probe intermediate gaps across arches.
+            for step in [3, 8, 14] {
+                let upper = step.min(nearest - 1);
+                if upper <= lower {
+                    break;
+                }
+                if open(upper) {
+                    nearest = upper;
+                    while lower + 1 < nearest {
+                        let mid = (lower + nearest) / 2;
+                        if open(mid) {
+                            nearest = mid;
+                        } else {
+                            lower = mid;
+                        }
+                    }
+                    break;
+                }
+                lower = upper;
+            }
+            if nearest == 1 {
+                break;
+            }
+        }
+        ((15 - nearest) as u16) << 4
+    }
+
     pub(super) fn limit(&mut self, terrain: &Terrain, x: i64, z: i64, y: i32, light: u16) -> u16 {
         if light & 0xff == 0 || y > terrain.zero + MAINLAND_REACH + 32 {
             return light;
@@ -102,36 +146,7 @@ impl MainlandShade {
             let Some(land) = layer.land(x, z) else {
                 return (i32::MIN, 0xf0);
             };
-            let mut nearest: i64 = 15;
-            for (dx, dz) in [(1_i64, 0_i64), (-1, 0), (0, 1), (0, -1)] {
-                let open = |n: i64| layer.land(x + n * dx, z + n * dz).is_none();
-                let mut lower = 0;
-                // Stop as soon as this direction cannot beat the best
-                // known opening. Probe intermediate gaps across arches.
-                for step in [3, 8, 14] {
-                    let upper = step.min(nearest - 1);
-                    if upper <= lower {
-                        break;
-                    }
-                    if open(upper) {
-                        nearest = upper;
-                        while lower + 1 < nearest {
-                            let mid = (lower + nearest) / 2;
-                            if open(mid) {
-                                nearest = mid;
-                            } else {
-                                lower = mid;
-                            }
-                        }
-                        break;
-                    }
-                    lower = upper;
-                }
-                if nearest == 1 {
-                    break;
-                }
-            }
-            (land.bottom, ((15 - nearest) as u16) << 4)
+            (land.bottom, Self::under(layer, x, z))
         });
         if y < bottom {
             (light & 0xff00) | (light & 0xff).min(sky)
