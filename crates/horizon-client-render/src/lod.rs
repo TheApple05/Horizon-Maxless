@@ -3917,6 +3917,13 @@ impl Lod {
                         && (x + 1) * 16 >= ox
                         && z * 16 <= oz + size
                         && (z + 1) * 16 >= oz
+                        // At strides through a chunk, clipping only reads
+                        // the cell and its four faces. A diagonal touches
+                        // neither. Keep the conservative path for wider
+                        // cells whose step also depends on covered_bounds.
+                        && (level > 4
+                            || kx == x >> level
+                            || kz == z >> level)
                         && self.active.contains(&key)
                     {
                         self.mark_mesh(key);
@@ -5020,6 +5027,7 @@ impl Lod {
                 ],
             })
         });
+        let first_change = self.next_version;
         for &(x, z) in &changes {
             self.invalidate_chunk(x, z);
         }
@@ -5040,15 +5048,16 @@ impl Lod {
             self.refresh_path(TileKey { x, z, level: 0 });
         }
         self.cutout_pending = Some(self.covered.clone());
-        // Every active tile whose mesh clips an old/new covered column is
-        // dirty now; the cutout waits for their replacement meshes, not for
-        // every later job.
-        self.cutout_waiting.extend(
-            self.dirty
-                .keys()
-                .filter(|key| self.active.contains(key))
-                .copied(),
-        );
+        // Wait for affected faces and any selection changes they triggered.
+        // An older dirty entry keeps its scheduling age, so compare the
+        // latest revision instead. Unrelated far refinements can take many
+        // frames and must not pin retiring near sections that whole time.
+        self.cutout_waiting
+            .extend(self.dirty.keys().copied().filter(|key| {
+                self.mesh_version
+                    .get(key)
+                    .is_some_and(|&v| v >= first_change)
+            }));
     }
     /// A waiting tile that left the selection is replaced by its active
     /// descendants; the cutout must wait for those meshes instead.
@@ -8864,6 +8873,74 @@ mod tests {
             3,
             south
         ));
+    }
+
+    #[test]
+    fn coverage_invalidates_faces_but_skips_diagonal_fine_tiles() {
+        for (x, z) in [(-1, -1), (0, 0), (3, -4), (-2, 6)] {
+            let mut lod = Lod::scheduler_for_test();
+            for level in 0..=4 {
+                for kx in (x >> level) - 1..=(x >> level) + 1 {
+                    for kz in (z >> level) - 1..=(z >> level) + 1 {
+                        lod.active.insert(TileKey {
+                            x: kx,
+                            z: kz,
+                            level,
+                        });
+                    }
+                }
+            }
+            lod.invalidate_chunk(x, z);
+            for &key in &lod.active {
+                let [ox, _, oz] = key.origin();
+                let gap = |a: i32, b: i32| (b - a - 15).max(a - b - key.size() + 1).max(0);
+                let reads_cut = gap(x * 16, ox) + gap(z * 16, oz) <= 1;
+                assert_eq!(
+                    lod.dirty.contains_key(&key),
+                    reads_cut,
+                    "{key:?} at {x},{z}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_cutout_waits_for_its_fresh_edges_even_if_they_were_dirty_before() {
+        let mut lod = Lod::scheduler_for_test();
+        let edge = TileKey {
+            x: -2,
+            z: -1,
+            level: 0,
+        };
+        let far = TileKey {
+            x: 80,
+            z: 1,
+            level: 1,
+        };
+        let corner = TileKey {
+            x: -2,
+            z: -2,
+            level: 0,
+        };
+        lod.active.extend([edge, corner, far]);
+        for key in [edge, corner, far] {
+            lod.mark_mesh(key);
+        }
+        let previous = lod.mesh_version[&edge];
+        lod.full.insert((-1, -1));
+        lod.leave_out();
+        assert_eq!(lod.dirty[&edge], previous);
+        let current = lod.mesh_version[&edge];
+        assert!(current > previous);
+        assert_eq!(lod.cutout_waiting, [edge].into_iter().collect());
+        let mut output = Vec::new();
+        lod.accept_mesh(edge, previous, SectionMesh::default(), false, &mut output);
+        lod.publish_cutout_if_ready();
+        assert!(lod.take_cutout().is_none());
+        lod.accept_mesh(edge, current, SectionMesh::default(), false, &mut output);
+        lod.publish_cutout_if_ready();
+        assert_eq!(lod.take_cutout(), Some([(-1, -1)].into_iter().collect()));
+        assert!(lod.dirty.contains_key(&far) && lod.dirty.contains_key(&corner));
     }
 
     #[test]
