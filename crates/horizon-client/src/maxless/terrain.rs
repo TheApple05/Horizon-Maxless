@@ -133,6 +133,7 @@ pub struct Terrain {
     // Far samplers need neither decorated blocks nor caves above the mainland.
     // Daylight probes and detailed generation can still request either field.
     caves: OnceLock<Box<Caves>>,
+    mouths: OnceLock<Box<Caves>>,
     deposits: OnceLock<Deposits>,
     mat: Materials,
     biomes: BiomeIds,
@@ -403,6 +404,7 @@ impl Terrain {
             layers,
             first_sky,
             caves: OnceLock::new(),
+            mouths: OnceLock::new(),
             deposits: OnceLock::new(),
             mat,
             biomes,
@@ -1050,49 +1052,65 @@ impl Terrain {
             .flatten()
             .and_then(|site| landmarks::SpringLane::at(site, x, z, ground.top));
         let (x, z) = (i64::from(x), i64::from(z));
-        // The native generator relaxes the upper thirteen rows only in
-        // entrance regions. Keep these rows exact instead of sealing the
-        // mouth with a full grass cap. The same lattice supplies the rock
-        // below, including when a band cuts through the surface.
+        // The native generator relaxes only the upper thirteen rows.
+        // If all thirteen are air, carry direct sunlight down to the
+        // exposed floor. Probe in the mainland's own coordinate frame:
+        // a vertical cut can include the floor without the rim.
+        const DEPTH: i32 = 64;
         let entrance = spring.is_none()
             && ground.top >= rows.start
-            && ground.top - 12 < rows.end
+            && ground.top - DEPTH < rows.end
             && ground.top > self.floor
-            && ground.top - 12 < self.ceiling
+            && ground.top - DEPTH < self.ceiling
             && self.entrances(ground, x, z);
-        let throat = ground.top - 12;
-        let line = entrance.then(|| self.caves().line(x, z));
-        let mouth = line.as_ref().map(|line| {
-            let caves = self.caves();
-            std::array::from_fn::<_, 13, _>(|i| {
-                let y = throat + i as i32;
-                let sample = caves.sample(line, y, ground.top - y, true);
-                if sample.open() {
-                    Block::Air
-                } else {
-                    ground.block(
-                        y,
-                        if sample.tuff() {
-                            Block::Tuff
-                        } else if sample.andesite() {
-                            Block::Andesite
-                        } else {
-                            Block::Stone
-                        },
-                    )
+        let mut throat = ground.top - 12;
+        let mut surface = ground.top;
+        let mut mouth = [Block::Air; DEPTH as usize + 1];
+        let mut line = None;
+        if entrance {
+            // Entrance candidates are at least six blocks above the
+            // sea, so these samples stay inside the mainland lattice.
+            let caves = if self.zero == 0 {
+                self.caves()
+            } else {
+                self.mouths
+                    .get_or_init(|| Box::new(Caves::new(self.seed, &BigInt::ZERO)))
+            };
+            let column = caves.line(x, z);
+            let deep = self.zero + (8. * noise::noise(self.seed ^ 907, x, z, 47)) as i32;
+            surface = ground.top - DEPTH - 1;
+            for d in 0..=DEPTH {
+                let y = ground.top - d;
+                let sample = caves.sample(&column, y - self.zero, d, true);
+                if !sample.open() {
+                    let rock = if sample.tuff() {
+                        Block::Tuff
+                    } else if sample.andesite() {
+                        Block::Andesite
+                    } else if y < deep {
+                        Block::Deepslate
+                    } else {
+                        Block::Stone
+                    };
+                    mouth[(DEPTH - d) as usize] = ground.block(y, rock);
+                    surface = surface.max(y);
                 }
-            })
-        });
-        let surface = mouth.as_ref().map_or(ground.top, |m| {
-            m.iter()
-                .rposition(|&s| s != Block::Air)
-                .map_or(throat - 1, |i| throat + i as i32)
-        });
+                // A closed roof still shades the cavity beneath it.
+                // Include two supporting rows beneath the first solid.
+                if d >= 12 && y <= surface - 2 {
+                    break;
+                }
+            }
+            throat = throat.min(surface - 2).max(ground.top - DEPTH);
+            if self.zero == 0 {
+                line = Some(column);
+            }
+        }
         let mut out = Column {
             spans: Spans::new(),
             surface: None,
         };
-        let lit = (surface - 2).max(ground.top - 12);
+        let lit = (surface - 2).max(throat);
         let mut emit_run = |low: i32, high: i32, block: Block, biome: Biome, sky: u16| {
             let edge = i32::from(block != Block::Bedrock);
             let low = low.max(rows.start).max(self.floor + edge);
@@ -1183,9 +1201,10 @@ impl Terrain {
                 span(start, rock_end, previous, ground.biome);
             }
         }
-        if let Some(mouth) = mouth {
+        if entrance {
             let mut y = throat;
-            for run in mouth.chunk_by(|a, b| a == b) {
+            let start = (throat - ground.top + DEPTH) as usize;
+            for run in mouth[start..].chunk_by(|a, b| a == b) {
                 let end = y + run.len() as i32;
                 if run[0] != Block::Air {
                     span(y, end - 1, run[0], ground.biome);
