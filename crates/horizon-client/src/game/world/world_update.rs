@@ -894,13 +894,14 @@ impl Game<'_> {
         };
         self.view_arriving = view_arriving;
         let arriving = view_arriving || self.remote_backlog_delays_frame();
-        // Read this seat's projection before borrowing its renderer. A
-        // normal view can approach a band even without a horizontal zoom.
-        let (lod_aim, outer_aim) = self
-            .player
-            .as_ref()
-            .map(|p| self.lod_aims([p.position.x, p.position.y, p.position.z]))
-            .unwrap_or_default();
+        let (lod_aim, outer_aim) = match (&self.player, &self.renderer, &self.lod) {
+            (Some(p), Some(r), Some(lod)) => self.lod_aims(
+                [p.position.x, p.position.y, p.position.z],
+                [r.config.width, r.config.height],
+                lod.vertical_progress().is_some(),
+            ),
+            _ => (None, None),
+        };
         let waiting = self.waiting_for_lod();
         let solo = (self.lod.is_some() || waiting)
             && self

@@ -287,45 +287,57 @@ impl Game<'_> {
             vanilla
         }
     }
-    /// Each seat reads its own rendered viewport and actual FOV once. This
-    /// handles the spyglass, native zoom and mod-supplied changes together.
+    /// Use the last rendered projection, including perspective, spectator
+    /// rotation and camera hooks. This also avoids calling mod FOV hooks
+    /// again on terrain ticks. Disregard a stale player view after a jump
+    /// or rebase. Only refinement uses this, coverage follows the player.
+    fn lod_projection(&self, player: [f64; 3]) -> ([f64; 3], f32, f32, f32) {
+        let zoom = self.settings.extras.lod_zoom_detail;
+        if let Some((eye, yaw, pitch, fov)) = self.locator_camera
+            && yaw.is_finite()
+            && pitch.is_finite()
+            && fov > 0.
+            && fov < 180.
+            && eye.iter().all(|v| v.is_finite())
+            && ((0..3).all(|i| (eye[i] - player[i]).abs() < 16.)
+                || self.studio.flying()
+                || self.control_camera.is_some()
+                || self.spectated_camera_snapshot().is_some())
+        {
+            return (eye, yaw, pitch, if zoom { fov } else { self.settings.fov });
+        }
+        let eye = self.camera_eye_position().unwrap_or(player);
+        let fov = if zoom {
+            self.fov_degrees(1., eye)
+        } else {
+            self.settings.fov
+        };
+        (eye, self.yaw, self.pitch, fov)
+    }
     pub(super) fn lod_aims(
         &self,
-        camera: [f64; 3],
+        player: [f64; 3],
+        viewport: [u32; 2],
+        vertical: bool,
     ) -> (
         Option<horizon_client::lod::ZoomAim>,
         Option<horizon_client::lod::VerticalAim>,
     ) {
         use horizon_client::lod::{VerticalAim, ZoomAim};
-        let (Some(r), Some(lod)) = (&self.renderer, &self.lod) else {
-            return (None, None);
-        };
-        let viewport = [r.config.width, r.config.height];
-        let camera = self.eye_position().unwrap_or(camera);
+        let (camera, yaw, pitch, fov) = self.lod_projection(player);
         let zoom = self.settings.extras.lod_zoom_detail;
-        let fov = if zoom {
-            self.fov_degrees(1.0, camera)
+        let outer = if vertical {
+            VerticalAim::new(yaw, pitch, fov, viewport).map(|aim| aim.from_eye(camera))
         } else {
-            self.settings.fov
+            None
         };
-        let outer = lod
-            .vertical_progress()
-            .and_then(|_| VerticalAim::new(self.yaw, self.pitch, fov, viewport))
-            .map(|aim| aim.from_eye(camera));
-        let reach = if self.pitch >= 0. {
+        let reach = if pitch >= 0. {
             camera[1] - f64::from(self.world.shape.min_y)
         } else {
             f64::from(self.world.shape.max_y()) - camera[1]
         };
         let inner = if zoom {
-            ZoomAim::for_view(
-                self.yaw,
-                self.pitch,
-                fov,
-                self.settings.fov,
-                viewport,
-                reach,
-            )
+            ZoomAim::for_view(yaw, pitch, fov, self.settings.fov, viewport, reach)
         } else {
             None
         };
@@ -617,6 +629,44 @@ mod tests {
     /// `DeltaTracker.getGameTimeDeltaTicks`, so at `/tick rate 10` a 100 ms
     /// frame eases by one game tick (100 ms over the 100 ms tick target),
     /// whatever the frame's raw length in twentieths was.
+    #[test]
+    #[ignore = "daily"]
+    fn lod_projection_follows_the_rendered_seat_and_forgets_a_distant_frame() {
+        use horizon_client::lod::ZoomAim;
+        let mut resources = None;
+        let mut game = crate::game::game_tests::tests::server_game(&mut resources);
+        game.settings.extras.lod_zoom_detail = true;
+        let feet = [3., 124., -7.];
+        let eye = [3., 125.5, -7.];
+        let size = [1280, 540];
+        game.yaw = -90.;
+        game.pitch = -70.;
+        game.locator_camera = Some((eye, 90., 32., 7.));
+        let expected = ZoomAim::for_view(
+            90.,
+            32.,
+            7.,
+            game.settings.fov,
+            size,
+            eye[1] - f64::from(game.world.shape.min_y),
+        );
+        assert!(expected.is_some());
+        let (inner, outer) = game.lod_aims(feet, size, true);
+        assert_eq!(inner, expected);
+        assert_eq!(
+            outer,
+            horizon_client::lod::VerticalAim::new(90., 32., 7., size).map(|v| v.from_eye(eye))
+        );
+        assert!(game.lod_aims(feet, size, false).1.is_none());
+        game.settings.extras.lod_zoom_detail = false;
+        assert_eq!(
+            game.lod_projection(feet),
+            (eye, 90., 32., game.settings.fov)
+        );
+        let (_, yaw, pitch, _) = game.lod_projection([3., -4., -7.]);
+        assert_eq!((yaw, pitch), (-90., -70.));
+    }
+
     #[test]
     #[ignore = "daily"]
     fn spyglass_easing_uses_game_time_delta_ticks() {
