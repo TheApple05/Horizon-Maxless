@@ -11,6 +11,13 @@ fn column(entities: Vec<Tag>) -> NamedTag {
     ])
 }
 
+fn fragment(slot: usize, root: NamedTag) -> NamedTag {
+    let mut parts = slabs::split("entities", KEY, root).unwrap();
+    let part = parts[slot].take().unwrap();
+    assert!(parts.iter().all(Option::is_none));
+    part
+}
+
 fn boat(y: f64, item: i32) -> NamedTag {
     let rider = Tag::compound([
         ("Pos", vector(y + 1.5)),
@@ -142,7 +149,7 @@ fn a_signed_zero_in_a_passenger_does_not_get_reencoded() {
     ])]);
     // Compare before serialization. Horizon's NBT reader folds -0.0 to 0.0.
     let slot = ((112 - BOTTOM) / HEIGHT) as usize;
-    assert!(slabs::normalized_entities(slot, &tag).is_none());
+    assert!(slabs::normalized_entities(slot, &fragment(slot, tag)).is_none());
 }
 
 #[test]
@@ -155,7 +162,7 @@ fn normalized_positions_match_a_single_translation_to_each_possible_view() {
             low + 1.375,
             (low + f64::from(HEIGHT)).next_down(),
         ] {
-            let raw = column(vec![Tag::compound([("Pos", vector(y))])]);
+            let raw = fragment(source, column(vec![Tag::compound([("Pos", vector(y))])]));
             let Some((stored, rebased)) = slabs::normalized_entities(source, &raw) else {
                 // The zero slot already has its final representation. The
                 // smallest negative fractions need their original exponent.
@@ -163,7 +170,7 @@ fn normalized_positions_match_a_single_translation_to_each_possible_view() {
                 continue;
             };
             for dest in 0..COUNT {
-                let mut actual = items(&rebased.tag, "Entities")[0].clone();
+                let mut actual = items(rebased.tag.get("Entities").unwrap(), "values")[0].clone();
                 if stored != dest {
                     slabs::shift_entity(&mut actual, (dest as i32 - stored as i32) * HEIGHT)
                         .unwrap();
@@ -199,7 +206,8 @@ fn older_reader_specific_anchors_keep_the_writer_slot() {
             ("Pos", vector(64.0)),
             ("Passengers", Tag::List(vec![rider])),
         ]);
-        assert!(slabs::normalized_entities(source, &column(vec![body])).is_none());
+        let part = fragment(source, column(vec![body]));
+        assert!(slabs::normalized_entities(source, &part).is_none());
     }
 }
 

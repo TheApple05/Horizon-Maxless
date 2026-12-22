@@ -228,7 +228,8 @@ pub(super) fn normalized_entities(source: usize, original: &NamedTag) -> Option<
         exact: true,
     };
     let mut root = original.clone();
-    let Tag::List(entities) = root.tag.get_mut("Entities")? else {
+    // split() has already paired each list with its original ordinals.
+    let Tag::List(entities) = root.tag.get_mut("Entities")?.get_mut("values")? else {
         return None;
     };
     for entity in entities {
