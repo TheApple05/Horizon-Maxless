@@ -156,8 +156,11 @@ impl Game<'_> {
                             || r.level_players.contains_key(&p.entity_id)
                     });
                 if present {
-                    self.debug_subscriber
-                        .update_entity(self.world.game_time, p.entity_id, &p.update);
+                    self.debug_subscriber.update_entity(
+                        self.world.game_time,
+                        p.entity_id,
+                        &p.update,
+                    );
                 }
             }
             C::Login(p) => {
@@ -168,7 +171,11 @@ impl Game<'_> {
                 }
                 // Configuration's tags, over the block ids the parts just bound.
                 self.install_remote_tags();
-                if let Some(bytes) = self.remote.as_mut().and_then(|r| r.initial_data_maps.take()) {
+                if let Some(bytes) = self
+                    .remote
+                    .as_mut()
+                    .and_then(|r| r.initial_data_maps.take())
+                {
                     self.install_remote_data_maps(&bytes)?;
                 }
                 self.refresh_render_visibility();
@@ -1091,9 +1098,13 @@ impl Game<'_> {
                 // the loop so a spawn carrying both the stack and the flag
                 // keeps the flag whatever order they arrive in.
                 let item_no_gravity = p.values.iter().find_map(|(index, _, value)| {
-                    (*index == 5)
-                        .then_some(value)
-                        .and_then(|v| if let Value::Bool(b) = v { Some(*b) } else { None })
+                    (*index == 5).then_some(value).and_then(|v| {
+                        if let Value::Bool(b) = v {
+                            Some(*b)
+                        } else {
+                            None
+                        }
+                    })
                 });
                 for (index, _, value) in &p.values {
                     // Entity.DATA_NO_GRAVITY: Entity.isNoGravity for dropped
@@ -1119,8 +1130,7 @@ impl Game<'_> {
                     // A flag-only packet for an item that already spawned.
                     if *index == 5
                         && let Value::Bool(no_gravity) = value
-                        && let Some(item) =
-                            self.dropped.iter_mut().find(|d| d.id == p.id as u32)
+                        && let Some(item) = self.dropped.iter_mut().find(|d| d.id == p.id as u32)
                     {
                         item.no_gravity = *no_gravity;
                     }
