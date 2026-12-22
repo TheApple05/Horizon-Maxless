@@ -43,7 +43,10 @@ fn describe<L>(
         let (position, sky) = match top {
             None => (0, 0),
             Some(s) if i32::from(s.max) < band.start => (1, s.light as u8),
-            Some(s) if i32::from(s.max) > band.end => (2, s.light as u8),
+            // add_side clamps the sky transition to the wall. At the
+            // upper plane the result below it is identical to a higher
+            // transition. The next layer still checks the actual cap.
+            Some(s) if i32::from(s.max) >= band.end => (2, s.light as u8),
             Some(s) => (3, s.light as u8),
         };
         bytes.extend([position, sky]);
