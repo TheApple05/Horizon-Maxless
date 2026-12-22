@@ -74,14 +74,7 @@ impl<M> Retained<M> {
             return false;
         }
         // Never renew the lifetime or attach a second old scene.
-        self.regions = Default::default();
-        self.regions.accommodate(
-            self.scene
-                .active_tiles()
-                .map(|(k, _)| k.tile.level)
-                .max()
-                .unwrap_or(0),
-        );
+        self.regions = super::regions::Regions::for_scene(&self.scene);
         self.confirmed.clear();
         self.shift = shift;
         true
@@ -114,14 +107,7 @@ impl<M> Tiles<M> {
         let scene = std::mem::take(self);
         self.history = scene.history.next();
         self.grid = scene.grid.shifted(shift);
-        let mut regions = super::regions::Regions::default();
-        regions.accommodate(
-            scene
-                .active_tiles()
-                .map(|(k, _)| k.tile.level)
-                .max()
-                .unwrap_or(0),
-        );
+        let regions = super::regions::Regions::for_scene(&scene);
         self.retained = Some(Box::new(Retained {
             scene,
             visible: true,
@@ -509,7 +495,6 @@ mod tests {
         let before = layers(&mut lods);
         assert_eq!(before, [(1, -148), (2, -148), (3, 492), (4, -76)]);
         let regions = &mut lods.retained.as_mut().unwrap().regions;
-        regions.accommodate(2);
         regions.publish(&[(left, true), (KEY, true), (KEY.parent(), false)]);
         assert_eq!(layers(&mut lods), [(2, -148), (3, 492), (4, -76), (5, -20)]);
         let regions = &mut lods.retained.as_mut().unwrap().regions;

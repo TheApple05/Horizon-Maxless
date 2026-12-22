@@ -296,7 +296,7 @@ impl<M> Tiles<M> {
         let Some(old) = &mut self.retained else {
             return false;
         };
-        old.regions.accommodate(key.tile.level);
+        old.regions.admit(key.tile);
         old.confirmed.remove(&key);
         let Some((source, translation)) = key.donor(old.shift) else {
             return false;
