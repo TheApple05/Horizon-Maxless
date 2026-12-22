@@ -386,6 +386,10 @@ mod tests {
                 assert_eq!(visible(&lods)[0].origin[1], (dy - 64) as f32);
                 assert_eq!(lods.history.reused, 1);
                 assert_eq!(lods.history.quads, 2);
+                assert!(lods.already_drawn(key, &quad(-78)));
+                assert!(!lods.already_drawn(key, &quad(50)));
+                assert!(!lods.already_drawn(key, &edited));
+                assert!(!lods.already_drawn(key, &changed));
                 lods.retain_scene(-128, (0, 0), now, 2, 192);
                 assert!(lods.claim(key, &quad(50)));
                 lods.forget_reuse(key);

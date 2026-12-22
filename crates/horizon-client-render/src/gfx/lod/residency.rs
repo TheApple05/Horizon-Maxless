@@ -141,6 +141,16 @@ impl<M> Tiles<M> {
             && record.matches(mesh, tile.gpu_y - shift)
     }
 
+    /// A neighbour notification or new cutout can leave every vertex of
+    /// this tile unchanged. Preserve the translated allocation even after
+    /// a crossing. While another scene is visible, get_drawn addresses that
+    /// scene instead, so defer to the normal claim path in that case.
+    pub(super) fn already_drawn(&self, key: DrawKey, mesh: &SectionMesh) -> bool {
+        self.history.enabled
+            && !self.retained.as_ref().is_some_and(|old| old.visible)
+            && self.matching_tile(key, 0, mesh)
+    }
+
     /// Move, never alias, the allocation and its cull slot. Reinsert so
     /// cell bounds include the same translation as the individual tile.
     pub(super) fn transfer(&mut self, from: &mut Tiles<M>, key: DrawKey, shift: i32) {

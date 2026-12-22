@@ -3602,6 +3602,14 @@ impl Lod {
     pub fn kept(&self) -> (usize, usize) {
         (self.kept.len(), self.kept.bytes())
     }
+    /// A sampled leaf can still be queued for its first mesh, or await a
+    /// revised neighbour edge. Do not retire the covering window until the
+    /// newest meshes and their near-terrain cutout have been passed to gfx.
+    /// The renderer separately waits for the upload batch and fade.
+    pub fn window_meshes_ready(&self) -> bool {
+        self.unmeshed.is_empty() && self.cutout_pending.is_none()
+    }
+
     pub fn progress(&self) -> (usize, usize) {
         let mut desired = 0;
         let mut sampled = 0;
@@ -9777,8 +9785,10 @@ mod tests {
             .unwrap();
         };
         let mut visible = Vec::new();
+        assert!(!lod.window_meshes_ready());
         complete(first);
         lod.receive(&mut visible);
+        assert!(!lod.window_meshes_ready());
         assert_eq!(visible.len(), 1);
         assert!(lod.unmeshed.contains(&key));
         lod.dispatch_meshes([0, 0]);
@@ -9792,6 +9802,11 @@ mod tests {
         assert_eq!(lod.shown_version[&key], newest);
         assert_eq!(lod.outstanding_meshes, 0);
         assert!(lod.unmeshed.is_empty() && lod.dirty.is_empty());
+        assert!(lod.window_meshes_ready());
+        lod.cutout_pending = Some(Arc::default());
+        assert!(!lod.window_meshes_ready());
+        lod.publish_cutout_if_ready();
+        assert!(lod.window_meshes_ready());
     }
 
     #[test]

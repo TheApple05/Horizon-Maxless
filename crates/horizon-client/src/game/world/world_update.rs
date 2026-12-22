@@ -1033,7 +1033,9 @@ impl Game<'_> {
                 if renderer.lod_handoff().is_some() {
                     if solo && lod.vertical_progress().is_some() {
                         let (total, sampled) = lod.progress();
-                        let complete = total == sampled
+                        let complete = total > 0
+                            && total == sampled
+                            && lod.window_meshes_ready()
                             && lod
                                 .vertical_progress()
                                 .is_some_and(|(wanted, done, _, _)| wanted == done);
