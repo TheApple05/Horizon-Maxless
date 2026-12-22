@@ -41,6 +41,7 @@ use horizon_world::registry::BlockStateId;
 use std::{collections::HashMap, time::Instant};
 
 mod cache;
+mod changes;
 mod client;
 mod overlap;
 pub use overlap::{IntegratedView, WindowOverlap};

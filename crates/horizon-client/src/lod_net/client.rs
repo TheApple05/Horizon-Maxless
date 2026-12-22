@@ -56,6 +56,7 @@ pub struct SectionStats {
     pub deltas: u64,
     pub overlaps: u64,
     pub withdrawals: u64,
+    pub refreshes: u64,
     pub confirmed: u64,
     pub changed: u64,
     pub request_bytes: u64,
@@ -286,6 +287,16 @@ impl Inbox {
         state.stats.reply_bytes += data.len() as u64;
         state.stats.withdrawals += 1;
         true
+    }
+    pub(crate) fn section_changes(&self, data: &[u8]) -> Option<[i32; 4]> {
+        let mut state = self.state.lock().unwrap();
+        if state.section_blocked {
+            return None;
+        }
+        let area = super::changes::read(data, state.sections.frame.as_ref()?.id)?;
+        state.stats.reply_bytes += data.len() as u64;
+        state.stats.refreshes += 1;
+        Some(area)
     }
     pub(crate) fn section_access(&self, data: &[u8]) -> Option<bool> {
         let (id, allowed) = sections::read_access(data)?;

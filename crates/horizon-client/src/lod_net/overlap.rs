@@ -157,6 +157,8 @@ pub struct IntegratedView {
     // Retain the initial cursor for the next rebase. Advancing a
     // presentation lease cannot erase writes from the next comparison.
     began: u64,
+    // Independent of the handoff cursor, including after a lease retires.
+    sampled: u64,
     display: Option<(WindowOverlap, u64)>,
 }
 
@@ -164,13 +166,20 @@ impl IntegratedView {
     pub fn new(save: &SaveDir, scope: &Arc<()>) -> Option<Self> {
         let owner = Arc::downgrade(save.maxless_store()?.natural.as_ref()?);
         let log = save.far_change_log();
+        let began = log.end();
         Some(Self {
             owner,
             scope: Arc::downgrade(scope),
-            began: log.end(),
+            began,
+            sampled: began,
             display: None,
             log,
         })
+    }
+
+    pub fn saved_changes(&mut self) -> Option<[i32; 4]> {
+        self.scope.upgrade()?;
+        super::changes::local(&self.log, &mut self.sampled)
     }
 
     pub fn current(&mut self) -> bool {
@@ -314,6 +323,7 @@ mod tests {
             scope: Arc::downgrade(&scope),
             log: log.clone(),
             began: 0,
+            sampled: 0,
             display: Some((grant, 0)),
         };
         let mut remote = 0;
@@ -322,6 +332,8 @@ mod tests {
             assert!(view.current());
             assert!(grant.still_valid(&log, &mut remote));
         }
+        assert_eq!(view.saved_changes(), Some([-64, 80, 16, 160]));
+        assert_eq!(view.saved_changes(), None);
         assert_eq!(view.began, 0);
         assert_eq!(remote, 3);
         let mut unscoped = view.clone();

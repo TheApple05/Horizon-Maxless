@@ -1013,6 +1013,11 @@ impl Game<'_> {
                 log::info!("{}", horizon_threads::release_summary());
             }
             if let (Some(lod), Some(player)) = (&mut self.lod, &self.player) {
+                if let Some(host) = &mut self.lod_host
+                    && let Some(area) = host.view.saved_changes()
+                {
+                    lod.refresh_saved_window(area);
+                }
                 let lod_distance = far_distance.min(horizon_client::lod::MAX_CHUNKS);
                 lod.set_near_loading(self.streaming.terrain_loading());
                 lod.set_reduced_detail(far_reduced);

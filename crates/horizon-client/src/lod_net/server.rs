@@ -164,6 +164,7 @@ struct Player {
     /// judged when there is one.
     held: Vec<(Request, Option<Query>)>,
     sections: History<Weak<Receipt>>,
+    changes: super::changes::Watch,
     section_blocked: bool,
     departure: Option<super::overlap::Departure>,
     lease: Option<super::overlap::Lease>,
@@ -211,6 +212,7 @@ impl Player {
             view: None,
             held: Vec::new(),
             sections: History::default(),
+            changes: super::changes::Watch::default(),
             section_blocked: false,
             departure: None,
             lease: None,
@@ -353,6 +355,7 @@ impl Player {
             };
             if let Some(data) = data {
                 if tile && let Some(proof) = done.proof {
+                    self.changes.sent(proof.request, proof.sampled_at);
                     let limit = (super::caches().memory / 4).min(8 << 20);
                     if let Some(bytes) = proof.tile.upgrade() {
                         self.sections
@@ -509,6 +512,7 @@ impl Seat {
             player.departure = None;
         }
         player.lease = None;
+        player.changes = super::changes::Watch::default();
         player.sections.place(id, origin, continuous);
         player.section_blocked = false;
     }
@@ -557,14 +561,24 @@ impl Seat {
                 player.sections.discard();
             }
         }
-        let current = player.lease.is_some()
-            && player.view.as_ref().is_some_and(|view| {
-                view.level == level
-                    && matches!((&view.source, &source), (Some(a), Some(b)) if Arc::ptr_eq(a, b))
-                    && matches!((&view.save, &save), (Some(a), Some(b)) if Arc::ptr_eq(a, b))
-            });
+        let same_writer = player.view.as_ref().is_some_and(|view| {
+            view.level == level
+                && matches!((&view.source, &source), (Some(a), Some(b)) if Arc::ptr_eq(a, b))
+                && matches!((&view.save, &save), (Some(a), Some(b)) if Arc::ptr_eq(a, b))
+        });
+        if !same_writer || player.section_blocked || player.sections.frame.is_none() {
+            player.changes = super::changes::Watch::default();
+        } else if let (Some(marker), Some(writer)) =
+            (player.sections.frame.as_ref().map(|f| f.id), save.as_ref())
+            && let Some(packet) =
+                player
+                    .changes
+                    .poll(writer.far_changes(), marker, service.distance, position)
+        {
+            self.wire.send_sections(packet);
+        }
         if let Some(lease) = &mut player.lease
-            && let Some(packet) = lease.withdraw(save.as_deref().filter(|_| current))
+            && let Some(packet) = lease.withdraw(save.as_deref().filter(|_| same_writer))
         {
             self.wire.send_sections(packet);
             player.lease = None;
@@ -687,6 +701,7 @@ impl Seat {
         player.ready.clear();
         player.departure = None;
         player.lease = None;
+        player.changes = super::changes::Watch::default();
         player.sections = History::default();
     }
 

@@ -860,6 +860,12 @@ impl Session {
             self.far.placement(id, origin, continuous);
         }
     }
+    pub fn maxless_lod_changes(&self, data: &[u8]) -> Option<[i32; 4]> {
+        if !crate::raw_payloads::negotiated(&self.payloads, crate::lod_net::SECTIONS_CHANNEL) {
+            return None;
+        }
+        self.far.section_changes(data)
+    }
     pub fn maxless_lod_withdrawn(&self, data: &[u8]) -> bool {
         crate::raw_payloads::negotiated(&self.payloads, crate::lod_net::SECTIONS_CHANNEL)
             && self.far.withdraw_overlap(data)

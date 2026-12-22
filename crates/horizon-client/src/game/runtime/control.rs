@@ -2335,6 +2335,7 @@ impl Game<'_> {
                 "delta_replies": s.deltas,
                 "overlap_confirmations": s.overlaps,
                 "overlap_withdrawals": s.withdrawals,
+                "save_refreshes": s.refreshes,
                 "confirmed_sections": s.confirmed,
                 "changed_sections": s.changed,
                 "request_payload_bytes": s.request_bytes,

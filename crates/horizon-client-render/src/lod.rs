@@ -1911,6 +1911,7 @@ fn summarize_global_section(
 /// The parts of a chunk a queued summary reads: the outer `Chunk` stays
 /// uniquely owned by the chunk map while the worker holds this snapshot.
 struct ObservedChunk {
+    observed_at: u64,
     min_y: i32,
     sky: Option<Arc<SkyFrame>>,
     sections: Box<[Arc<Section>]>,
@@ -1919,6 +1920,7 @@ struct ObservedChunk {
 impl ObservedChunk {
     fn from_chunk(chunk: &Chunk) -> Self {
         Self {
+            observed_at: 0,
             min_y: chunk.min_y(),
             sky: chunk.sky_frame.clone(),
             sections: chunk.sections.iter().cloned().collect(),
@@ -2761,6 +2763,7 @@ struct MeshInput<'a> {
 }
 struct ReducedColumns {
     columns: Arc<TileColumns>,
+    observed_at: u64,
     /// The chunk reduced to cells 2, 4, 8 and 16 blocks wide, each built the
     /// first time a tile of that width asks for it.
     ///
@@ -2779,6 +2782,7 @@ impl ReducedColumns {
     fn from_tile(columns: Arc<TileColumns>) -> Self {
         Self {
             columns,
+            observed_at: 0,
             levels: std::array::from_fn(|_| std::sync::OnceLock::new()),
         }
     }
@@ -3074,6 +3078,7 @@ fn summarize_observed(
     key: (i32, i32),
 ) -> Option<Done> {
     let observed = shared.observed.lock().unwrap().remove(&key)?;
+    let observed_at = observed.observed_at;
     let kinds = shared.kinds.get()?;
     // Release the snapshot's section handles before I/O or pyramid reduction
     // extends their lifetime.
@@ -3082,10 +3087,10 @@ fn summarize_observed(
         observed.summarize(kinds)
     };
     sampler.observed(key, &columns);
-    Some(Done::Observed(
-        key,
-        ReducedColumns::new(columns).warm(shared.detail_widths.load(Ordering::Relaxed)),
-    ))
+    let mut reduced =
+        ReducedColumns::new(columns).warm(shared.detail_widths.load(Ordering::Relaxed));
+    reduced.observed_at = observed_at;
+    Some(Done::Observed(key, reduced))
 }
 /// A background worker, sampling and meshing threads, and a bounded queue of
 /// sample jobs (`sample_jobs`). Only the current view's quadtree and a
@@ -3932,6 +3937,25 @@ impl Lod {
             }
         }
     }
+    /// A write in the active Maxless window supersedes summaries of
+    /// previous visits, unlike background generation. Keep local, fully
+    /// detailed columns and retiring meshes until their own handoff.
+    /// Leave the current far tile visible until a real replacement arrives.
+    pub fn refresh_saved_window(&mut self, area: [i32; 4]) {
+        if self.window_top.is_none() {
+            return;
+        }
+        self.saved_order.retain(|&(x, z)| {
+            let fine = TileKey { x, z, level: 0 };
+            if self.covered.contains(&(x, z)) || !fine.overlaps(area) {
+                return true;
+            }
+            self.saved.remove(&(x, z));
+            self.reduced.remove(&(x, z));
+            false
+        });
+        self.refresh(area, (1, i32::MAX));
+    }
     /// The source has new data for the blocks `[x0, z0, x1, z1)`, drawn in
     /// cells `widths` `(min, max)` blocks wide: the tiles of those cells over
     /// them or beside (`refreshed_by`) are sampled again, and their chunks'
@@ -4022,7 +4046,8 @@ impl Lod {
             return;
         }
         self.shared.kinds.get_or_init(|| state_kinds(facts));
-        let snapshot = ObservedChunk::from_chunk(chunk);
+        let mut snapshot = ObservedChunk::from_chunk(chunk);
+        snapshot.observed_at = self.refreshes;
         let replaced = self.shared.observed.lock().unwrap().insert(key, snapshot);
         let already_queued = replaced.is_some();
         drop(replaced);
@@ -4103,6 +4128,14 @@ impl Lod {
             if *count == 0 {
                 self.summarizing.remove(&key);
             }
+        }
+        // An old near summary can finish after the server has already
+        // saved an edit and refreshed the now distant tile.
+        if self.window_top.is_some()
+            && !self.covered.contains(&key)
+            && self.refreshed_since(key, columns.observed_at)
+        {
+            return;
         }
         if let Some(saved) = self.saved.get(&key).cloned()
             && *saved == *columns.columns
@@ -9872,6 +9905,44 @@ mod tests {
     }
     const AREA: [i32; 4] = [0, 0, 128, 128];
     const ALL: (i32, i32) = (1, i32::MAX);
+
+    #[test]
+    fn maxless_section_saved_edits_replace_old_visits_but_not_live_columns() {
+        let mut lod = Lod::scheduler_for_test();
+        lod.window_top = Some(448);
+        let key = TileKey {
+            x: -1,
+            z: 0,
+            level: 0,
+        };
+        let data = |height| {
+            ReducedColumns::from_tile(Arc::new(TileColumns::from_columns(&samples(height))))
+        };
+        Arc::make_mut(&mut lod.plan.nodes).insert(key);
+        lod.active.insert(key);
+        lod.finish_observed((-1, 0), data(74));
+        lod.finish_observed((0, 0), data(75));
+        lod.finish_observed((9, 0), data(76));
+        Arc::make_mut(&mut lod.covered).insert((0, 0));
+        let before = lod.ready[&key].clone();
+        assert!(lod.saved.contains_key(&(-1, 0)));
+        lod.summarizing.insert((-1, 0), 1);
+        lod.refresh_saved_window([-16, 0, 16, 16]);
+        assert!(!lod.saved.contains_key(&(-1, 0)));
+        assert!(!lod.reduced.contains_key(&(-1, 0)));
+        assert!(lod.saved.contains_key(&(0, 0)));
+        assert!(lod.saved.contains_key(&(9, 0)));
+        assert_eq!(lod.saved_order.len(), 2);
+        assert!(Arc::ptr_eq(&before, &lod.ready[&key]));
+        assert!(lod.stale.contains(&key));
+        lod.finish_observed((-1, 0), data(74));
+        assert!(!lod.saved.contains_key(&(-1, 0)));
+        assert!(!lod.summarizing.contains_key(&(-1, 0)));
+        assert_eq!(queued(&mut lod), [key]);
+        lod.finish_sample(key, samples(89));
+        assert_eq!(lod.ready[&key].spans(0)[0].max, 89);
+        assert!(!lod.stale.contains(&key));
+    }
 
     /// A tile refreshed while its sample is in flight is sampled once more:
     /// that sample read the old data. Samples equal to the drawn ones mesh

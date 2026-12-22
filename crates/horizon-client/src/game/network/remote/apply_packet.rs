@@ -30,6 +30,12 @@ impl Game<'_> {
                             renderer.release_lod_handoff();
                         }
                     } else if self.integrated.is_none()
+                        && let Some(area) = remote.session.maxless_lod_changes(&p.data)
+                    {
+                        if let Some(lod) = &mut self.lod {
+                            lod.refresh_saved_window(area);
+                        }
+                    } else if self.integrated.is_none()
                         && let Some(grant) = remote.session.maxless_lod_overlap(&p.data)
                     {
                         let distance = self.lod_distance();
