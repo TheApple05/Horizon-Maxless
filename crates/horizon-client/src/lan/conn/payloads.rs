@@ -163,26 +163,24 @@ impl PreparedPayload {
         let To::Pool(outbox, _) = &self.sender.to else {
             unreachable!()
         };
-        {
-            // Under the late list's lock, which `release_ruled` keeps until staging has ended.
-            let mut late = self
-                .sender
-                .late
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if self.sender.staging() {
-                // Packets wait for a ruling: this one waits behind exactly the ones sent before it.
-                if !outbox.alive() {
-                    return Err(PayloadSendError::Disconnected);
-                }
-                let bytes = self.bytes.take().expect("prepared bytes");
-                let at = self.sender.taken.load(Ordering::Relaxed) + self.sender.held().len();
-                late.push(LatePayload {
-                    at,
-                    body: LatePayloadBody::Single(bytes, self.cost),
-                });
-                return Ok(());
+        // Checkpoint start uses this lock too. Keep it through direct publication.
+        let mut late = self
+            .sender
+            .late
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if self.sender.staging() {
+            // Packets wait for a ruling: this one waits behind exactly the ones sent before it.
+            if !outbox.alive() {
+                return Err(PayloadSendError::Disconnected);
             }
+            let bytes = self.bytes.take().expect("prepared bytes");
+            let at = self.sender.taken.load(Ordering::Relaxed) + self.sender.held().len();
+            late.push(LatePayload {
+                at,
+                body: LatePayloadBody::Single(bytes, self.cost),
+            });
+            return Ok(());
         }
         self.sender.deliver_held();
         let bytes = self.bytes.take().expect("prepared bytes");
@@ -214,24 +212,23 @@ impl PreparedBundle {
         let To::Pool(outbox, _) = &self.sender.to else {
             unreachable!()
         };
-        {
-            let mut late = self
-                .sender
-                .late
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if self.sender.staging() {
-                if !outbox.alive() {
-                    return Err(PayloadSendError::Disconnected);
-                }
-                let packets = self.packets.take().expect("prepared bundle");
-                let at = self.sender.taken.load(Ordering::Relaxed) + self.sender.held().len();
-                late.push(LatePayload {
-                    at,
-                    body: LatePayloadBody::Bundle(packets),
-                });
-                return Ok(());
+        // Checkpoint start uses this lock too. Keep it through direct publication.
+        let mut late = self
+            .sender
+            .late
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if self.sender.staging() {
+            if !outbox.alive() {
+                return Err(PayloadSendError::Disconnected);
             }
+            let packets = self.packets.take().expect("prepared bundle");
+            let at = self.sender.taken.load(Ordering::Relaxed) + self.sender.held().len();
+            late.push(LatePayload {
+                at,
+                body: LatePayloadBody::Bundle(packets),
+            });
+            return Ok(());
         }
         self.sender.deliver_held();
         let packets = self.packets.take().expect("prepared bundle");

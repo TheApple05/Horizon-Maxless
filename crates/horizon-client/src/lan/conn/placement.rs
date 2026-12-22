@@ -14,6 +14,9 @@ impl CheckpointBatch {
     pub fn start<'a>(senders: impl Iterator<Item = &'a PlayerSender>) -> Self {
         let mut batch = Self(Vec::new());
         for sender in senders {
+            // A network worker publishing a prepared reply must either
+            // finish handing it over or see this checkpoint and queue it.
+            let _late = sender.late.lock().unwrap_or_else(PoisonError::into_inner);
             if sender.staging.fetch_or(CHECKPOINT, Ordering::Relaxed) & CHECKPOINT == 0 {
                 batch.0.push(sender.clone());
             }
@@ -134,6 +137,44 @@ mod tests {
         assert!(out[1].ends_with(&[77, 88]));
         assert_eq!(out[2], [4]);
         assert!(!sender.staging());
+    }
+
+    #[test]
+    fn maxless_worker_replies_keep_their_places_across_a_checkpoint() {
+        let (sender, queued) = PlayerSender::payload_executor_test_sender(Transport::empty());
+        let id = PayloadId("test:worker".into());
+        let before = sender.prepare_payload(vec![71, 72], &id).unwrap();
+        let during = sender
+            .prepare_bundle(vec![(vec![73, 74], id.clone())])
+            .unwrap();
+        let after = sender.prepare_payload(vec![75, 76], &id).unwrap();
+
+        std::thread::spawn(move || before.publish())
+            .join()
+            .unwrap()
+            .unwrap();
+        let batch = CheckpointBatch::start(std::iter::once(&sender));
+        sender.send(vec![3]);
+        std::thread::spawn(move || during.publish())
+            .join()
+            .unwrap()
+            .unwrap();
+        sender.send(vec![4]);
+        assert_eq!(queued().len(), 1);
+        batch.commit();
+        std::thread::spawn(move || after.publish())
+            .join()
+            .unwrap()
+            .unwrap();
+
+        let out = queued();
+        assert_eq!(out.len(), 7, "{out:?}");
+        assert!(out[0].ends_with(&[71, 72]));
+        assert_eq!(out[1], [3]);
+        assert_eq!(out[2], out[4]); // Bundle delimiters.
+        assert!(out[3].ends_with(&[73, 74]));
+        assert_eq!(out[5], [4]);
+        assert!(out[6].ends_with(&[75, 76]));
     }
 
     #[test]
