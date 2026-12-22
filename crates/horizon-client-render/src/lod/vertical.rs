@@ -1002,9 +1002,14 @@ impl Lod {
         let mut out = Vec::with_capacity(self.plan.nodes.len());
         for &key in self.plan.nodes.iter() {
             if !self.plan.split.contains(&key) {
+                // A complete near column intentionally has no far mesh.
+                // It counts once its cutout is published. A retiring
+                // column may still be an empty stand-in waiting for its
+                // observed summary, even though it remains in "covered".
+                let near = key.level == 0 && self.full.contains(&(key.x, key.z));
                 out.push((
                     key,
-                    self.ready.contains_key(&key) && self.active.contains(&key),
+                    self.ready.contains_key(&key) && (near || self.active.contains(&key)),
                 ));
             }
         }
@@ -1047,6 +1052,34 @@ mod tests {
         logical_height: 640,
         ..LevelShape::OVERWORLD
     };
+
+    #[test]
+    fn maxless_vertical_publication_counts_near_coverage_only_until_it_retires() {
+        let mut lod = Lod::scheduler_for_test();
+        let near = TileKey {
+            x: -3,
+            z: 7,
+            level: 0,
+        };
+        let missing = TileKey { x: -4, ..near };
+        let column = (near.x, near.z);
+        Arc::make_mut(&mut lod.plan.nodes).extend([near, missing]);
+        lod.reselect = false;
+        lod.cover(Some([column].into_iter().collect()));
+        assert!(!lod.active.contains(&near));
+        assert!(lod.window_targets().is_none(), "cutout still pending");
+        lod.publish_cutout_if_ready();
+        assert!(lod.take_cutout().unwrap().contains(&column));
+        let settled = lod.window_targets().unwrap();
+        assert!(settled.contains(&(near, true)));
+        assert!(settled.contains(&(missing, false)));
+
+        lod.cover(Some(Default::default()));
+        assert!(lod.covered.contains(&column) && lod.retiring.contains(&column));
+        assert!(lod.window_targets().unwrap().contains(&(near, false)));
+        lod.cover(Some([column].into_iter().collect()));
+        assert!(lod.window_targets().unwrap().contains(&(near, true)));
+    }
 
     #[test]
     fn maxless_vertical_readers_cannot_pin_or_reuse_a_revoked_view() {
