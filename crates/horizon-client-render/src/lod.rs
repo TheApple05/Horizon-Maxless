@@ -3731,22 +3731,27 @@ impl Lod {
     /// Neighbours only along the sides this footprint touches: a large
     /// changed tile otherwise marks the whole world.
     fn mark_side_neighbors_of(&mut self, key: TileKey) {
+        self.mark_changed_edges(key, key, 0b1111);
+    }
+    fn mark_changed_edges(&mut self, mut node: TileKey, key: TileKey, sides: u8) {
+        if sides == 0 {
+            return;
+        }
         let [kx, _, kz] = key.origin();
         let size = key.size();
-        let mut node = key;
         loop {
             let [nx, _, nz] = node.origin();
             let extent = node.size();
-            if kx == nx {
+            if sides & 1 != 0 && kx == nx {
                 self.mark_side_neighbors(node, 0, key);
             }
-            if kx + size == nx + extent {
+            if sides & 2 != 0 && kx + size == nx + extent {
                 self.mark_side_neighbors(node, 1, key);
             }
-            if kz == nz {
+            if sides & 4 != 0 && kz == nz {
                 self.mark_side_neighbors(node, 2, key);
             }
-            if kz + size == nz + extent {
+            if sides & 8 != 0 && kz + size == nz + extent {
                 self.mark_side_neighbors(node, 3, key);
             }
             if node.level == MAX_LEVEL {
@@ -4142,6 +4147,36 @@ impl Lod {
             cell < samples.len() && samples.is_empty_column(cell)
         });
     }
+    /// The side sampler reads only spans on the outer ring, including
+    /// their light and material. A corner is shared with both neighbours.
+    fn cell_edges(index: usize) -> u8 {
+        let x = index % CELLS;
+        let z = index / CELLS;
+        u8::from(x == 0)
+            | (u8::from(x == CELLS - 1) << 1)
+            | (u8::from(z == 0) << 2)
+            | (u8::from(z == CELLS - 1) << 3)
+    }
+
+    fn changed_edges(old: &TileColumns, new: &TileColumns) -> u8 {
+        if old.len() != CELLS * CELLS || new.len() != CELLS * CELLS {
+            return 0b1111;
+        }
+        let mut mask = 0;
+        for i in 0..CELLS {
+            for at in [i * CELLS, (i + 1) * CELLS - 1, i, (CELLS - 1) * CELLS + i] {
+                let edge = Self::cell_edges(at);
+                if mask & edge != edge && old.spans(at) != new.spans(at) {
+                    mask |= edge;
+                    if mask == 0b1111 {
+                        return mask;
+                    }
+                }
+            }
+        }
+        mask
+    }
+
     /// A chunk's own columns as its level-0 tile; the same columns again
     /// (asked again after a `refresh`) mesh nothing.
     fn apply_fine(&mut self, (cx, cz): (i32, i32), columns: &Arc<TileColumns>) {
@@ -4157,9 +4192,15 @@ impl Lod {
         if self.ready.get(&fine).is_some_and(|old| **old == **columns) {
             return;
         }
-        let existed = self.ready.insert(fine, Arc::clone(columns)).is_some();
+        let previous = self.ready.insert(fine, Arc::clone(columns));
         self.sync_sample(fine);
-        self.refresh_ready(fine, existed);
+        self.refresh_path(fine);
+        if let Some(old) = previous
+            && self.active.contains(&fine)
+        {
+            self.mark_mesh(fine);
+            self.mark_changed_edges(fine, fine, Self::changed_edges(&old, columns));
+        }
     }
     fn apply_detail(&mut self, (cx, cz): (i32, i32), columns: &ReducedColumns) {
         self.apply_fine((cx, cz), &columns.columns);
@@ -4193,6 +4234,7 @@ impl Lod {
             let mask = self.detail_masks.entry(key).or_default();
             let mut changed = 0usize;
             let mut only_changed = 0usize;
+            let mut sides = 0u8;
             let mut same_len = true;
             for z in z0..z1 {
                 for x in x0..x1 {
@@ -4205,6 +4247,7 @@ impl Lod {
                     if !samples.column_matches(index, col_spans, None) {
                         changed += 1;
                         only_changed = index;
+                        sides |= Self::cell_edges(index);
                         if samples.spans(index).len() != col_spans.len() {
                             same_len = false;
                         }
@@ -4270,12 +4313,24 @@ impl Lod {
                         *samples = Arc::new(updated);
                     }
                 }
-                modified.push(key);
+                modified.push((key, sides));
             }
         }
-        for key in modified {
+        for (key, sides) in modified {
             self.sync_sample(key);
-            self.mark_data_changed(key);
+            self.mark_mesh(key);
+            self.mark_changed_edges(
+                key,
+                TileKey {
+                    x: cx,
+                    z: cz,
+                    level: 0,
+                },
+                sides,
+            );
+            if self.active.contains(&key) {
+                self.mark_active_descendants(key);
+            }
         }
     }
     #[cfg(test)]
@@ -8252,6 +8307,90 @@ mod tests {
         lod.replan([-10, 0], 0, 1, 0, None);
         assert!(lod.plan.nodes.contains(&a) && !lod.plan.nodes.contains(&b));
         assert!(lod.dirty.contains_key(&a), "its east wall is drawn now");
+    }
+
+    #[test]
+    fn detail_edges_rebuild_only_neighbours_that_read_a_changed_span() {
+        let mut lod = Lod::scheduler_for_test();
+        let key = TileKey {
+            x: -3,
+            z: -2,
+            level: 0,
+        };
+        let west = TileKey {
+            x: key.x - 1,
+            ..key
+        };
+        let east = TileKey {
+            x: key.x + 1,
+            ..key
+        };
+        let north = TileKey {
+            z: key.z - 1,
+            ..key
+        };
+        let south = TileKey {
+            z: key.z + 1,
+            ..key
+        };
+        let tiles = [key, west, east, north, south];
+        Arc::make_mut(&mut lod.plan.nodes).extend(tiles);
+        for tile in tiles {
+            lod.finish_sample(tile, samples(70));
+        }
+        let mut next = samples(70);
+        let mut edit = |at: usize, affected: &[TileKey]| {
+            lod.dirty.clear();
+            next[at].spans[0].light = 240;
+            lod.apply_fine((key.x, key.z), &Arc::new(TileColumns::from_columns(&next)));
+            assert_eq!(lod.dirty.len(), affected.len(), "cell {at}");
+            for k in affected {
+                assert!(lod.dirty.contains_key(k), "{at} should update {k:?}");
+            }
+        };
+        edit(5 * CELLS + 5, &[key]);
+        edit(0, &[key, west, north]);
+        edit(CELLS * CELLS - 1, &[key, east, south]);
+        edit(4 * CELLS, &[key, west]);
+        edit(5, &[key, north]);
+    }
+
+    #[test]
+    fn detail_edges_only_wake_a_coarse_neighbour_when_its_border_changes() {
+        let mut lod = Lod::scheduler_for_test();
+        let key = TileKey {
+            x: -1,
+            z: -1,
+            level: 1,
+        };
+        let west = TileKey { x: -2, ..key };
+        let north = TileKey { z: -2, ..key };
+        let tiles = [key, west, north];
+        Arc::make_mut(&mut lod.plan.nodes).extend(tiles);
+        for tile in tiles {
+            lod.finish_sample(tile, samples(70));
+        }
+        let base = samples(70);
+        let mut input: [Column; 256] = std::array::from_fn(|i| base[i].clone());
+        lod.apply_detail((-2, -2), &ReducedColumns::new(Arc::new(input.clone())));
+        // This chunk touches west and north, but its changed cell does not.
+        let mut apply = |cell: usize, adjacent: &[TileKey]| {
+            input[cell] = Column::default();
+            input[cell + 1] = Column::default();
+            input[cell + CELLS] = Column::default();
+            input[cell + CELLS + 1] = Column::default();
+            lod.dirty.clear();
+            lod.apply_detail((-2, -2), &ReducedColumns::new(Arc::new(input.clone())));
+            assert!(lod.dirty.contains_key(&key));
+            assert_eq!(lod.dirty.len(), 1 + adjacent.len(), "cell {cell}");
+            for side in adjacent {
+                assert!(lod.dirty.contains_key(side));
+            }
+        };
+        apply(4 * CELLS + 4, &[]);
+        apply(4 * CELLS, &[west]);
+        apply(6, &[north]);
+        apply(0, &[west, north]);
     }
 
     #[test]
