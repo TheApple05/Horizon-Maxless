@@ -234,6 +234,11 @@ pub(crate) fn compass_spawn_y(from: &BigInt, y: i32, to: &BigInt) -> i32 {
 }
 
 impl Window {
+    /// Low 20 bits of the absolute section at local zero, in SectionPos order.
+    pub fn packed_section_offset(&self) -> u32 {
+        (compact::low64(&self.origin) >> 4) as u32 & 0xF_FFFF
+    }
+
     /// A writer and a view have equal width. Every intersection removes
     /// a prefix or a suffix (or both), leaving at most one interval. Return
     /// that interval in the adjacent frame's own local coordinates.

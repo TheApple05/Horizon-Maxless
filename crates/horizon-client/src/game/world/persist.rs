@@ -544,9 +544,9 @@ pub(in crate::game) fn block_entity_pos(tag: &Tag) -> [i32; 3] {
 /// `EntitySectionStorage.getExistingSectionsInChunk`: a chunk's sections in
 /// packed `SectionPos` order, whose low 20 bits are the section Y: section 0
 /// upward, then the negative sections. A record without a position goes last.
-fn section_order(tag: &Tag) -> u32 {
+fn section_order(tag: &Tag, section_offset: u32) -> u32 {
     entity_nbt::position(tag).map_or(u32::MAX, |at| {
-        ((at.y.floor() as i32 >> 4) as u32) & 0xF_FFFF
+        ((at.y.floor() as i32 >> 4) as u32).wrapping_add(section_offset) & 0xF_FFFF
     })
 }
 
@@ -2572,11 +2572,18 @@ impl Game<'_> {
             .filter(|item| keys.contains(&chunk_of(item.position)))
             .map(|item| (item.join, item.section_order))
             .collect();
+        // Use the same packed section for a root seen from either window.
+        let section_offset = self
+            .maxless_frame(self.dim)
+            .map_or(0, |frame| frame.packed_section_offset());
         {
             let admission = self.resident_entities.table.get_mut().admission_order();
             for tags in roots.values_mut() {
                 tags.sort_by_cached_key(|(id, join, tag)| {
-                    (section_order(tag), admission(*id).unwrap_or(*join))
+                    (
+                        section_order(tag, section_offset),
+                        admission(*id).unwrap_or(*join),
+                    )
                 });
             }
         }
@@ -2602,7 +2609,7 @@ impl Game<'_> {
                     if let Some(&entry) = entries.get(join)
                         && self.saved_entity_is_root(tag)
                     {
-                        let order = (section_order(tag), entry);
+                        let order = (section_order(tag, section_offset), entry);
                         moved.push((order, std::mem::replace(tag, Tag::End)));
                         slots.push(tag);
                     }

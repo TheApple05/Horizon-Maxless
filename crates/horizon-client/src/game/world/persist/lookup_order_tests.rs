@@ -155,6 +155,55 @@ fn chunk_loaded_families_keep_vanilla_lookup_and_save_order() {
     });
 }
 
+/// Moving the view through local zero must not reverse the two sections.
+/// Item slots have a second sort, independent of the mixed root sort.
+#[test]
+#[ignore = "daily"]
+fn maxless_save_order_survives_a_shift_across_local_zero() {
+    use horizon_client::maxless::{BigInt, SHAPE, Window};
+
+    let far = BigInt::from(1) << 8192_usize;
+    for (base, shift) in [
+        (BigInt::default(), 0),
+        (BigInt::default(), 128),
+        (far.clone(), -128),
+        (-far, 128),
+    ] {
+        with_game(|game| {
+            let mut view = Window::new(Default::default()).unwrap();
+            view.origin = base + shift;
+            game.level.maxless = Some(view);
+            game.level_shapes.overworld = SHAPE;
+            let key = (0, 0);
+            game.world
+                .chunks
+                .insert(key, Arc::new(Chunk::with_layout(0, 0, SHAPE.column())));
+            let low = -40.5 - f64::from(shift);
+            let high = 40.5 - f64::from(shift);
+            let item = |id, y| {
+                let stack = Tag::compound([
+                    ("id", Tag::String("minecraft:stone".into())),
+                    ("count", Tag::Int(1)),
+                ]);
+                saved("minecraft:item", id, [2.5, y, 2.5], vec![("Item", stack)])
+            };
+            game.world.queue_entity_nbt(
+                key,
+                vec![
+                    item(1, low),
+                    saved("minecraft:pig", 2, [4.5, high, 4.5], vec![]),
+                    item(3, high),
+                    saved("minecraft:pig", 4, [5.5, low, 5.5], vec![]),
+                ],
+            );
+            game.spawn_loaded_entities();
+            let saved = game.entity_chunks(&HashSet::from([key]), true);
+            let order: Vec<_> = saved[0].1.iter().map(name).collect();
+            assert_eq!(order, [2, 3, 1, 4], "frame shift {shift}");
+        });
+    }
+}
+
 #[test]
 #[ignore = "daily"]
 fn orbs_keep_their_section_entry_order_after_reload() {
