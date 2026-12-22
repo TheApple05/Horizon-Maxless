@@ -3186,7 +3186,8 @@ pub struct Lod {
     active: FxHashSet<TileKey>,
     /// The active tiles' `ready` samples, as mesh jobs read them (`sync_sample`).
     mesh_samples: samples::Samples,
-    /// Tiles needing a mesh, with the revision their job must carry.
+    /// First outstanding change for each tile. A newer edit preserves
+    /// this age, with the current job revision in mesh_version.
     dirty: FxHashMap<TileKey, u64>,
     /// The newest revision of each active tile's mesh.
     mesh_version: FxHashMap<TileKey, u64>,
@@ -3715,7 +3716,7 @@ impl Lod {
         }
         let version = self.next_version;
         self.next_version += 1;
-        self.dirty.insert(key, version);
+        self.dirty.entry(key).or_insert(version);
         self.mesh_version.insert(key, version);
         self.meshed.remove(&key);
         self.unmeshed.insert(key);
@@ -4904,13 +4905,15 @@ impl Lod {
         {
             return;
         }
+        // Even an intermediate result frees this key for its one
+        // outstanding update. Retired keys cancel their exact token.
+        self.mesh_cancel.remove(&key);
         self.shown_version.insert(key, version);
         meshes.push((key, mesh));
         self.meshed.insert(key);
         // Only the newest revision settles the tile; an older one fills the
         // frame and stays dirty, so the pending job still runs.
         if newest {
-            self.mesh_cancel.remove(&key);
             self.unmeshed.remove(&key);
             self.cutout_waiting.remove(&key);
         }
@@ -5103,25 +5106,52 @@ impl Lod {
             // A sample goes next unless this mesh is dispatched.
             self.mesh_turn = false;
         }
-        let mut keys: Vec<(TileKey, u64)> = self
-            .dirty
-            .iter()
-            .filter(|(key, _)| self.active.contains(key) && self.ready.contains_key(key))
-            .map(|(&key, &version)| (key, version))
-            .collect();
+        // Bound a batch even while thousands of neighbors change on
+        // a rebase. After the first job starts, at most one newer version
+        // of that key can wait for the next immutable snapshot.
+        let limit = (self.mesh_workers * 8).max(16);
+        let priority = |key: TileKey| i64::from(key.distance(camera)) * 16 / i64::from(key.size());
+        // Rank once per tile, not on each partition comparison. The
+        // single-job first-load path needs only distance until it picks
+        // the one tile it can send.
+        let mut keys = Vec::new();
+        self.dirty.retain(|&key, first| {
+            if !self.active.contains(&key) || !self.ready.contains_key(&key) {
+                return false;
+            }
+            // While a job is queued or running, coalesce changes here.
+            // Let the first result cover the tile rather than canceling it
+            // on every edge update. A tile leaving cancels that exact job.
+            if !self.mesh_cancel.contains_key(&key) {
+                keys.push((key, *first, if limited { 0 } else { priority(key) }));
+            }
+            true
+        });
         if keys.is_empty() {
-            self.dirty.clear();
             return;
         }
+        let partial = limited || keys.len() > limit;
         if limited {
             // The nearest tile alone, whatever its level, so the ring grows
             // outward from the near terrain; the rest stay dirty.
-            let first = keys
+            let (key, first, _) = keys
                 .iter()
                 .copied()
-                .min_by_key(|(key, _)| (key.distance(camera), key.level, *key))
+                .min_by_key(|(key, ..)| (key.distance(camera), key.level, *key))
                 .expect("checked above");
-            keys = vec![first];
+            keys = vec![(key, first, priority(key))];
+        } else if partial {
+            // A single large, already outdated snapshot can keep hundreds
+            // of mesh buffers in flight. Take urgent edges and new tiles
+            // first. Unsent keys coalesce further changes in `dirty`.
+            // Leave a share for older work behind the camera, including
+            // replacements that are holding a parent removal open.
+            let age = limit / 4;
+            keys.select_nth_unstable_by_key(age, |&(_, first, _)| first);
+            keys[age..].select_nth_unstable_by_key(limit - age, |&(key, first, rank)| {
+                (self.shown_version.contains_key(&key), rank, first)
+            });
+            keys.truncate(limit);
         }
         #[cfg(debug_assertions)]
         self.check_mesh_samples();
@@ -5137,15 +5167,14 @@ impl Lod {
         let covered = self.covered.clone();
         let mut batch = Vec::with_capacity(keys.len());
         let mut cancels = Vec::with_capacity(keys.len());
-        for (key, version) in keys {
+        for (key, first, priority) in keys {
+            let version = self.mesh_version[&key];
             let finer = self.finer_of(key);
             let canceled = Arc::new(AtomicBool::new(false));
             cancels.push((key, canceled.clone()));
-            // Screen-space urgency: nearer blocks cost more pixels per work.
-            let priority = i64::from(key.distance(camera)) * 16 / i64::from(key.size());
             batch.push(MeshQueued {
                 priority,
-                order: version,
+                order: first,
                 job: MeshJob {
                     snapshot: snapshot.clone(),
                     key,
@@ -5168,10 +5197,7 @@ impl Lod {
             };
             queued.extend(batch);
         }
-        if limited {
-            let (active, ready) = (&self.active, &self.ready);
-            self.dirty
-                .retain(|key, _| active.contains(key) && ready.contains_key(key));
+        if count < self.dirty.len() {
             for (key, _) in &cancels {
                 self.dirty.remove(key);
             }
@@ -8348,6 +8374,7 @@ mod tests {
 
         // Armed on world entry: near loading activates the one-at-a-time hold.
         lod.shared.mesh_jobs.lock().unwrap().clear();
+        lod.mesh_cancel.clear();
         lod.outstanding_meshes = 0;
         for key in keys {
             lod.mark_mesh(key);
@@ -9692,6 +9719,101 @@ mod tests {
             &snap.shards[&shard_key],
             &live.shards[&shard_key],
         ));
+    }
+
+    #[test]
+    fn edits_during_meshing_share_one_follow_up_without_holding_the_first_result() {
+        let mut lod = Lod::scheduler_for_test();
+        let (tx, rx) = mpsc::channel();
+        lod.results = rx;
+        let key = TileKey {
+            x: 1,
+            z: -1,
+            level: 0,
+        };
+        let other = TileKey { x: 2, ..key };
+        for k in [key, other] {
+            lod.active.insert(k);
+            lod.ready.insert(k, TileColumns::empty());
+            lod.sync_sample(k);
+        }
+        lod.mark_mesh(key);
+        lod.dispatch_meshes([0, 0]);
+        let first = lod.shared.mesh_jobs.lock().unwrap().pop().unwrap().job;
+        lod.mark_mesh(other);
+        for _ in 0..3 {
+            lod.mark_mesh(key);
+            lod.dispatch_meshes([0, 0]);
+        }
+        let newest = lod.mesh_version[&key];
+        {
+            let jobs = lod.shared.mesh_jobs.lock().unwrap();
+            assert_eq!(jobs.len(), 1);
+            assert_eq!(jobs.peek().unwrap().job.key, other);
+        }
+        let complete = |job: MeshJob| {
+            tx.send(Done::Mesh {
+                key: job.key,
+                version: job.version,
+                mesh: SectionMesh::default(),
+                canceled: job.canceled,
+            })
+            .unwrap();
+        };
+        let mut visible = Vec::new();
+        complete(first);
+        lod.receive(&mut visible);
+        assert_eq!(visible.len(), 1);
+        assert!(lod.unmeshed.contains(&key));
+        lod.dispatch_meshes([0, 0]);
+        let jobs: Vec<_> = lod.shared.mesh_jobs.lock().unwrap().drain().collect();
+        assert_eq!(jobs.len(), 2);
+        for item in jobs {
+            complete(item.job);
+        }
+        lod.receive(&mut visible);
+        assert_eq!(visible.len(), 3);
+        assert_eq!(lod.shown_version[&key], newest);
+        assert_eq!(lod.outstanding_meshes, 0);
+        assert!(lod.unmeshed.is_empty() && lod.dirty.is_empty());
+    }
+
+    #[test]
+    fn a_repeatedly_invalidated_tile_keeps_its_turn_and_uses_the_latest_data() {
+        let mut lod = Lod::scheduler_for_test();
+        lod.mesh_workers = 2;
+        let far = TileKey {
+            x: -70,
+            z: 0,
+            level: 0,
+        };
+        for key in std::iter::once(far).chain((1..40).map(|x| TileKey { x, z: 0, level: 0 })) {
+            lod.active.insert(key);
+            lod.ready.insert(key, TileColumns::empty());
+            lod.sync_sample(key);
+            lod.mark_mesh(key);
+        }
+        // The far tile is outside the foreground share of this batch.
+        // A later edge edit should change its job, not send it to the back.
+        let replacement = TileColumns::filled(&Column::from_surface(Some(Surface {
+            height: 70,
+            state: BlockStateId(1),
+            water: None,
+            biome: 0,
+        })));
+        lod.ready.insert(far, Arc::new(replacement));
+        lod.sync_sample(far);
+        lod.mark_mesh(far);
+        let newest = lod.mesh_version[&far];
+        lod.dispatch_meshes([0, 0]);
+        let jobs = lod.shared.mesh_jobs.lock().unwrap();
+        let sent = jobs
+            .iter()
+            .find(|item| item.job.key == far)
+            .expect("the oldest tile");
+        assert_eq!(sent.job.version, newest);
+        let columns = sent.job.snapshot.samples.get(&far).unwrap();
+        assert_eq!(columns.surface(0).unwrap().height, 70);
     }
 
     #[test]
