@@ -44,6 +44,13 @@ impl<M> Retained<M> {
             && !self.expired(now)
     }
 
+    pub(super) fn forget_column(&mut self, key: super::TileKey) {
+        self.confirmed.remove(&key.into());
+        for dy in crate::lod::slices::LEVELS {
+            self.confirmed.remove(&DrawKey { tile: key, dy });
+        }
+    }
+
     fn follow(&mut self, delta: i32, center: (i32, i32), now: Instant) -> bool {
         if !self.valid(center, now) {
             return false;
@@ -589,6 +596,83 @@ mod tests {
             });
         }
         mesh
+    }
+
+    #[test]
+    fn maxless_slices_recover_a_complete_input_only_with_all_original_allocations() {
+        for visible in [true, false] {
+            let now = Instant::now();
+            let root: DrawKey = KEY.into();
+            let mut lods = Tiles::default();
+            lods.history.enable();
+            lods.insert(KEY, tile(1, now));
+            let mut mesh = quad(17);
+            for base in [64, 192] {
+                for y in 1..=18 {
+                    mesh.solid.extend(quad(y + base).solid);
+                }
+            }
+            let sorted = |vertices: &[TerrainVertex], shift: f32| {
+                let mut bytes: Vec<_> = vertices
+                    .iter()
+                    .copied()
+                    .map(|mut v| {
+                        v.pos[1] += shift;
+                        bytemuck::bytes_of(&v).to_vec()
+                    })
+                    .collect();
+                bytes.sort_unstable();
+                bytes
+            };
+            let wanted = sorted(&mesh.solid, -128.);
+            mesh.group_maxless_faces();
+            assert_eq!(mesh.far_slices.len(), 2);
+            for (i, (dy, part)) in mesh.far_slices.iter().enumerate() {
+                let band = DrawKey { dy: *dy, ..root };
+                lods.slices.insert(band, tile(i as u32 + 2, now));
+                lods.history.record(band, part);
+            }
+            lods.record_root(root, &mesh);
+            assert!(lods.history.relocated(root, -16).is_none());
+            assert!(lods.history.relocated(root, 256).is_none());
+            let moved = lods.history.relocated(root, -128).unwrap();
+            let fallback = moved.far_fallback().unwrap();
+            assert_eq!(wanted, sorted(&fallback.solid, 0.));
+            assert_eq!(fallback.translucent[0].pos[1], -110.5);
+            lods.retain_scene(128, (0, 0), now, 38, 4096);
+            let old = lods.retained.as_mut().unwrap();
+            old.visible = visible;
+            let band = DrawKey { dy: 192, ..root };
+            let missing = old.scene.slices.remove(&band).unwrap();
+            assert!(!lods.claim(root, &moved));
+            let old = lods.retained.as_mut().unwrap();
+            assert!(old.confirmed.is_empty());
+            old.scene.slices.insert(band, missing);
+            assert!(lods.claim(root, &moved));
+            let mut old = lods.retained.take().unwrap();
+            if visible {
+                assert_eq!(old.confirmed.len(), 3);
+                let mut entries = old.confirmed.iter().copied().collect::<Vec<_>>();
+                old.forget_column(KEY);
+                assert!(old.confirmed.is_empty());
+                entries.sort_by_key(|key| key.dy == 0);
+                for key in entries {
+                    lods.transfer(&mut old.scene, key, 128);
+                }
+            }
+            assert!(old.scene.slices.is_empty());
+            assert_eq!(lods.slices.len(), 2);
+            assert_eq!(lods.history.reused, 3);
+            assert_eq!(lods.get(&KEY).unwrap().gpu_y, -128);
+            assert!(lods.already_drawn(root, &moved));
+            assert!(
+                !lods.already_drawn(root, &quad(-111)),
+                "a bare parent is not a group"
+            );
+            drop(moved);
+            lods.history.forget(DrawKey { dy: -64, ..root });
+            assert!(lods.history.relocated(root, 0).is_none());
+        }
     }
 
     #[test]

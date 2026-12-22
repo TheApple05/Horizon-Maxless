@@ -4,15 +4,17 @@
 use super::{DrawKey, FxHashMap, Renderer, SectionMesh, Tile, Tiles};
 use crate::lod::reuse::Geometry;
 use crate::mesher::TerrainVertex;
-use std::{sync::Arc, time::Instant};
+use std::{
+    sync::{Arc, Weak},
+    time::Instant,
+};
 
 const MAX_BYTES: usize = 48 * 1024 * 1024;
 const MAX_ENTRIES: usize = 8192;
 
 impl Geometry {
     fn supported(mesh: &SectionMesh) -> bool {
-        mesh.far_slices.is_empty()
-            && (!mesh.solid.is_empty() || !mesh.translucent.is_empty())
+        (!mesh.solid.is_empty() || !mesh.translucent.is_empty())
             && mesh.solid_sources.is_empty()
             && mesh.translucent_sources.is_empty()
             && mesh.solid_looks.is_empty()
@@ -23,6 +25,7 @@ impl Geometry {
     fn bytes(&self) -> usize {
         (self.solid.len() + self.water.len()) * size_of::<TerrainVertex>()
             + Self::input_bytes(&self.inputs)
+            + std::mem::size_of_val(&*self.pieces)
             + size_of::<Self>()
             + 2 * size_of::<usize>()
     }
@@ -43,7 +46,9 @@ impl Geometry {
                         && old.color == new.color
                 })
         }
-        self.packed == mesh.packed_far
+        self.pieces.is_empty()
+            && mesh.far_slices.is_empty()
+            && self.packed == mesh.packed_far
             && Self::supported(mesh)
             && self.solid_quads * 4 == mesh.solid.len()
             && same(&self.water, &mesh.translucent, dy)
@@ -69,6 +74,11 @@ pub(super) struct History {
 
 impl History {
     #[cfg(test)]
+    pub(super) fn relocated(&self, key: DrawKey, dy: i32) -> Option<SectionMesh> {
+        self.records.get(&key)?.relocated(dy)
+    }
+
+    #[cfg(test)]
     pub(super) fn enable(&mut self) {
         self.enabled = true;
     }
@@ -91,17 +101,30 @@ impl History {
     }
 
     pub(super) fn record(&mut self, key: DrawKey, mesh: &SectionMesh) {
+        self.record_parts(key, mesh, Box::default());
+    }
+
+    fn record_parts(
+        &mut self,
+        key: DrawKey,
+        mesh: &SectionMesh,
+        pieces: Box<[(i32, Weak<Geometry>)]>,
+    ) {
         if !self.enabled {
             return;
         }
         self.uploaded += 1;
         self.forget(key);
-        if self.records.len() >= MAX_ENTRIES || !Geometry::supported(mesh) {
+        if self.records.len() >= MAX_ENTRIES
+            || !Geometry::supported(mesh)
+            || pieces.len() != mesh.far_slices.len()
+        {
             return;
         }
         let solid = Geometry::solid_words(mesh);
         let bytes = (solid.len() + mesh.translucent.len()) * size_of::<TerrainVertex>()
             + Geometry::input_bytes(&mesh.far_inputs)
+            + std::mem::size_of_val(&*pieces)
             + size_of::<Geometry>()
             + 2 * size_of::<usize>();
         if self.bytes + bytes <= MAX_BYTES {
@@ -114,6 +137,7 @@ impl History {
                     water: mesh.translucent.clone().into_boxed_slice(),
                     packed: mesh.packed_far,
                     inputs: mesh.far_inputs.clone(),
+                    pieces,
                 }),
             );
         }
@@ -133,6 +157,31 @@ impl History {
 }
 
 impl<M> Tiles<M> {
+    /// Called only after every part of this upload succeeds. Some of
+    /// its bands may still be borrowed from the retained scene.
+    pub(super) fn record_root(&mut self, key: DrawKey, mesh: &SectionMesh) {
+        if !self.history.enabled || mesh.far_slices.is_empty() {
+            self.history.record(key, mesh);
+            return;
+        }
+        let pieces = mesh
+            .far_slices
+            .iter()
+            .filter_map(|(dy, _)| {
+                let band = DrawKey { dy: *dy, ..key };
+                let slot = self.history.records.get(&band).or_else(|| {
+                    let old = self.retained.as_ref()?;
+                    if !old.confirmed.contains(&band) {
+                        return None;
+                    }
+                    old.scene.history.records.get(&band.donor(old.shift)?.0)
+                })?;
+                Some((*dy, Arc::downgrade(slot)))
+            })
+            .collect();
+        self.history.record_parts(key, mesh, pieces);
+    }
+
     fn matching_tile(&self, key: DrawKey, shift: i32, mesh: &SectionMesh) -> bool {
         let Some(record) = self.history.records.get(&key) else {
             return false;
@@ -144,6 +193,24 @@ impl<M> Tiles<M> {
             && tile.previous.is_none()
             && tile.dying.is_none()
             && record.matches(mesh, tile.gpu_y - shift)
+            && mesh.far_match.as_ref().is_none_or(|proof| {
+                proof.pieces.iter().all(|(dy, expected)| {
+                    let band = DrawKey {
+                        dy: *dy + shift,
+                        ..key
+                    };
+                    self.slices.get(&band).is_some_and(|piece| {
+                        piece.shown.is_some()
+                            && piece.previous.is_none()
+                            && piece.dying.is_none()
+                            && piece.gpu_y == 0
+                    }) && self
+                        .history
+                        .records
+                        .get(&band)
+                        .is_some_and(|actual| Arc::ptr_eq(expected, actual))
+                })
+            })
     }
 
     /// Several jobs may refine the new mesh while the old view is still
@@ -207,6 +274,7 @@ impl<M> Tiles<M> {
         if key.dy == 0 {
             debug_assert!(self.get(&key.tile).is_none());
             self.insert(key.tile, tile);
+            self.sync_slices(key.tile);
         } else if key.is_slice() {
             debug_assert!(!self.slices.contains_key(&key));
             self.slices.insert(key, tile);
@@ -236,14 +304,26 @@ impl<M> Tiles<M> {
         if !old.scene.matching_tile(source, translation, mesh) {
             return false;
         }
+        // A full match includes every slab. Either all are still available
+        // and move together, or the caller renders a complete fallback.
+        let bands = mesh.far_match.iter().flat_map(|proof| {
+            proof
+                .pieces
+                .iter()
+                .map(|(dy, _)| DrawKey { dy: *dy, ..key })
+        });
         if old.visible {
             // Until the single scene switch the old view still draws it.
             old.confirmed.insert(key);
+            old.confirmed.extend(bands);
         } else {
             // The old viewer has no display grant. Only an authorized
             // replacement can bring this allocation back into the draw set.
             let mut old = self.retained.take().unwrap();
             self.transfer(&mut old.scene, key, old.shift);
+            for part in bands {
+                self.transfer(&mut old.scene, part, old.shift);
+            }
             self.retained = Some(old);
         }
         true

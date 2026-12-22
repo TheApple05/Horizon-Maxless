@@ -701,7 +701,6 @@ impl Renderer {
         };
         match Bounds::mesh(mesh).zip(self.upload_mesh(mesh, crate::mesher::TILED_UV_STEPS as u16)) {
             Some((bounds, gpu)) => {
-                self.lods.history.record(key.into(), mesh);
                 let cull_slot = old_slot.unwrap_or_else(|| self.allocate_lod_cull_slot());
                 self.lod_tracker
                     .record_uploaded(key, shown.is_some(), previous.is_some());
@@ -721,6 +720,8 @@ impl Renderer {
                 if !stand_in && !self.upload_slices(key, mesh) {
                     self.release_slices(key);
                     self.upload_lod(key, &mesh.joined_maxless_faces(), false);
+                } else {
+                    self.lods.record_root(key.into(), mesh);
                 }
             }
             None => {
@@ -853,7 +854,7 @@ impl Renderer {
                 let pending = self.lod_pending.take().expect("pending tiles");
                 if let Some(old) = &mut self.lods.retained {
                     for &key in &pending.removed {
-                        old.confirmed.remove(&key.into());
+                        old.forget_column(key);
                     }
                 }
                 self.lod_tracker.finish_batch(

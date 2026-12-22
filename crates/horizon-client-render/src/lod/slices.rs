@@ -104,7 +104,6 @@ impl SectionMesh {
         }
         self.solid = rest;
         self.rebuild_far_layers();
-        self.far_inputs = None;
         self.far_slices = LEVELS
             .into_iter()
             .zip(parts)

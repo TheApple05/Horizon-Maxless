@@ -95,7 +95,10 @@ impl Inputs {
             tables: Arc::downgrade(&context.tables),
             biomes: Arc::downgrade(&context.biomes),
             first,
-            cells: buf.into_boxed_slice(),
+            // Keep more proven inputs under the same cap. A lossless
+            // encoding (including its decoded length) is injective. Comparing
+            // the bytes needs neither a hash nor a decoder on the draw thread.
+            cells: lz4_flex::block::compress_prepend_size(&buf).into_boxed_slice(),
         })
     }
 
@@ -115,6 +118,9 @@ pub(crate) struct Geometry {
     pub(crate) water: Box<[TerrainVertex]>,
     pub(crate) packed: bool,
     pub(crate) inputs: Option<Arc<Inputs>>,
+    // A root's inputs describe all its faces. Never let a partial set
+    // of bands stand in for a full tile, or extend any band's lifetime.
+    pub(crate) pieces: Box<[(i32, Weak<Geometry>)]>,
 }
 
 impl Geometry {
@@ -136,11 +142,24 @@ impl Geometry {
         if !self.inputs.as_ref()?.unchanged(proof, dy) {
             return None;
         }
+        self.relocated(dy)
+    }
+
+    pub(crate) fn relocated(self: &Arc<Self>, dy: i32) -> Option<SectionMesh> {
+        let mut pieces = Vec::with_capacity(self.pieces.len());
+        for (original, part) in &self.pieces {
+            let y = original.checked_add(dy)?;
+            if !super::slices::LEVELS.contains(&y) {
+                return None;
+            }
+            pieces.push((y, part.upgrade()?));
+        }
         // Workers pass through a reference. In the common case no vertex
         // data is copied, re-sorted, re-packed, re-compared or re-uploaded.
         Some(SectionMesh {
             far_match: Some(Box::new(Confirmed {
                 prior: self.clone(),
+                pieces: pieces.into_boxed_slice(),
                 dy,
             })),
             ..Default::default()
@@ -150,6 +169,7 @@ impl Geometry {
 
 pub(crate) struct Confirmed {
     pub(crate) prior: Arc<Geometry>,
+    pub(crate) pieces: Box<[(i32, Arc<Geometry>)]>,
     pub(crate) dy: i32,
 }
 
@@ -159,11 +179,14 @@ impl SectionMesh {
     pub(crate) fn far_fallback(&self) -> Option<Self> {
         let found = self.far_match.as_ref()?;
         let record = &found.prior;
-        let solid = if record.packed {
-            super::packed::expand(&record.solid, record.solid_quads)
-        } else {
-            bytemuck::cast_slice(&record.solid).to_vec()
+        let expand = |record: &Geometry| {
+            if record.packed {
+                super::packed::expand(&record.solid, record.solid_quads)
+            } else {
+                bytemuck::cast_slice(&record.solid).to_vec()
+            }
         };
+        let solid = expand(record);
         let mut mesh = Self {
             solid,
             translucent: record.water.to_vec(),
@@ -173,6 +196,12 @@ impl SectionMesh {
         };
         for v in mesh.solid.iter_mut().chain(&mut mesh.translucent) {
             v.pos[1] += found.dy as f32;
+        }
+        for (base, part) in &found.pieces {
+            mesh.solid.extend(expand(part).into_iter().map(|mut v| {
+                v.pos[1] += *base as f32;
+                v
+            }));
         }
         mesh.rebuild_far_layers();
         mesh.sort_solid_for_lod();

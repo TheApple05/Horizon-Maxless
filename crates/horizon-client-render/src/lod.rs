@@ -9158,6 +9158,7 @@ mod tests {
             water: initial.translucent.into_boxed_slice(),
             packed: false,
             inputs: initial.far_inputs,
+            pieces: Box::default(),
         });
         let previous = Previous::default();
         previous.set_test_entry(key, &record, -128);
