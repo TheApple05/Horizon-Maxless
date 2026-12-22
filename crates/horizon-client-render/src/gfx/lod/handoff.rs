@@ -450,6 +450,67 @@ mod tests {
     }
 
     #[test]
+    fn maxless_scene_handoff_cell_walk_matches_all_presentation_owners() {
+        let now = Instant::now();
+        for step in [-128, -16, 16, 128] {
+            let mut lods = Tiles::default();
+            let mut id = 0;
+            let mut grid = |lods: &mut Tiles<u32>, base| {
+                for z in -12..=12 {
+                    for x in -12..=12 {
+                        let key = TileKey { x, z, level: 0 };
+                        id += 1;
+                        let mut t = tile(id, now);
+                        t.bounds.min.y += base as f32;
+                        t.bounds.max.y += base as f32;
+                        t.gpu_y = base;
+                        lods.insert(key, t);
+                        if (x + z) % 3 == 0 {
+                            id += 1;
+                            lods.slices
+                                .insert(DrawKey { tile: key, dy: 72 }, tile(id, now));
+                        }
+                        if (x + z) % 5 == 0 {
+                            id += 1;
+                            lods.vertical.insert(
+                                DrawKey {
+                                    tile: key,
+                                    dy: -640,
+                                },
+                                tile(id, now),
+                            );
+                        }
+                    }
+                }
+            };
+            grid(&mut lods, 0);
+            lods.retain_scene(step, (0, 0), now, 1, 32);
+            grid(&mut lods, -step);
+            let old = lods.retained.as_mut().unwrap();
+            old.regions
+                .publish(&[(TileKey { x: -1, ..KEY }, true), (KEY, true)]);
+            let time = now + FADE;
+            for y in [-644., -f64::from(step), 48.] {
+                let eye = DVec3::new(-12.25, y + 0.125, 32.75);
+                let view = Frustum::boxed(Vec3::splat(-88.), Vec3::splat(92.));
+                let mut actual = Vec::new();
+                lods.visible(eye, &view, time, &mut actual);
+                let list = |v: super::super::Visible| (v.key, v.distance, v.origin, v.fade);
+                let mut expected: Vec<_> = lods
+                    .presented_tiles(eye)
+                    .filter_map(|(k, t, e)| t.visible(k, e, &view, time, Some(now)))
+                    .map(list)
+                    .collect();
+                let mut result: Vec<_> = actual.into_iter().map(list).collect();
+                result.sort_unstable_by_key(|v| v.0);
+                expected.sort_unstable_by_key(|v| v.0);
+                assert!(!expected.is_empty());
+                assert_eq!(result, expected);
+            }
+        }
+    }
+
+    #[test]
     fn maxless_scene_handoff_publishes_only_complete_regions_and_reverses_without_a_copy() {
         let now = Instant::now();
         let mut lods = Tiles::default();

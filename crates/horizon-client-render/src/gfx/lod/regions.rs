@@ -69,7 +69,7 @@ impl Regions {
         ancestor(key, floor)
     }
 
-    fn showing(&self, key: TileKey) -> bool {
+    pub(super) fn showing(&self, key: TileKey) -> bool {
         self.mixed() && self.published.contains(&self.group(key))
     }
 
@@ -198,7 +198,7 @@ impl<M> Retained<M> {
 
     /// Inverse of source, including the height-key change for a confirmed
     /// slab. Filters out replaced faces instead of drawing both windows.
-    fn destination(&self, old: DrawKey) -> Option<(DrawKey, i32)> {
+    pub(super) fn destination(&self, old: DrawKey) -> Option<(DrawKey, i32)> {
         if !self.regions.showing(old.tile) {
             return Some((old, self.shift));
         }

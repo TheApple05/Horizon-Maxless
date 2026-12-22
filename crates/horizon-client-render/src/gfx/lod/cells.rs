@@ -279,18 +279,38 @@ impl<M> Tiles<M> {
         now: Instant,
         out: &mut Vec<Visible>,
     ) -> bool {
-        if self.retained.as_ref().is_some_and(|old| old.visible) {
-            if self.retained.as_ref().is_some_and(|s| s.regions.mixed()) {
-                let whole = now.checked_sub(super::FADE);
-                out.extend(
-                    self.presented_tiles(camera)
-                        .filter_map(|(key, tile, eye)| tile.visible(key, eye, view, now, whole)),
-                );
-                return false;
-            }
+        if let Some(old) = self.retained.as_ref().filter(|old| old.visible) {
             let (scene, eye) = self.presentation(camera);
-            return scene.visible(eye, view, now, out);
+            if !old.regions.mixed() {
+                return scene.visit_visible(eye, view, now, |v| out.push(v));
+            }
+            // Cull whole cells in each scene before resolving publication
+            // and ownership. A confirmed opaque slab changes key, but its
+            // offset from the camera is identical in both coordinate frames.
+            self.visit_visible(camera, view, now, |v| {
+                if old.regions.showing(v.key.tile) {
+                    out.push(v);
+                }
+            });
+            scene.visit_visible(eye, view, now, |mut v| {
+                if let Some((key, shift)) = old.destination(v.key) {
+                    debug_assert_eq!(key.dy - shift, v.key.dy - old.shift);
+                    v.key = key;
+                    out.push(v);
+                }
+            });
+            return false;
         }
+        self.visit_visible(camera, view, now, |v| out.push(v))
+    }
+
+    fn visit_visible(
+        &self,
+        camera: DVec3,
+        view: &Frustum,
+        now: Instant,
+        mut add: impl FnMut(Visible),
+    ) -> bool {
         let mut settled = true;
         let whole = now.checked_sub(super::FADE);
         let fine = self.fine.iter().filter_map(|(&coord, group)| {
@@ -302,7 +322,7 @@ impl<M> Tiles<M> {
             for (&key, tile) in tiles {
                 if let Some(v) = tile.visible(key.into(), camera, view, now, whole) {
                     settled &= v.fade == 0;
-                    out.push(v);
+                    add(v);
                 }
             }
         }
@@ -311,7 +331,7 @@ impl<M> Tiles<M> {
         for (&key, tile) in self.vertical.iter().chain(&self.slices) {
             if let Some(v) = tile.visible(key, camera, view, now, whole) {
                 settled &= v.fade == 0;
-                out.push(v);
+                add(v);
             }
         }
         settled
