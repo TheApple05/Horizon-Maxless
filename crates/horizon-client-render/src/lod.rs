@@ -3207,6 +3207,7 @@ pub struct Lod {
     wanted: std::collections::BinaryHeap<std::cmp::Reverse<Wanted>>,
     wanted_at: Option<[i32; 2]>,
     wanted_stale: bool,
+    covered_window: bool,
     saved: Saved,
     reduced: Reduced,
     saved_order: VecDeque<(i32, i32)>,
@@ -3583,6 +3584,7 @@ impl Lod {
             wanted: std::collections::BinaryHeap::new(),
             wanted_at: None,
             wanted_stale: true,
+            covered_window: false,
             saved: Saved::default(),
             reduced: Reduced::default(),
             saved_order: VecDeque::new(),
@@ -3644,6 +3646,18 @@ impl Lod {
     /// The renderer separately waits for the upload batch and fade.
     pub fn window_meshes_ready(&self) -> bool {
         self.unmeshed.is_empty() && self.cutout_pending.is_none()
+    }
+
+    /// A visible retained view is already the backdrop. Regions switch
+    /// only when their final leaves have arrived: generating intermediate
+    /// parents here would use sample, mesh and upload slots for a surface
+    /// that cannot be shown. Restore ordinary demand if coverage expires.
+    pub fn set_window_covered(&mut self, visible: bool) {
+        let covered = self.window_top.is_some() && visible;
+        if self.covered_window != covered {
+            self.covered_window = covered;
+            self.wanted_stale = true;
+        }
     }
 
     pub fn progress(&self) -> (usize, usize) {
@@ -5400,7 +5414,8 @@ impl Lod {
                 level: wanted.level,
             };
             // Final tiles and the backdrop only (`wanted_tiles`).
-            if self.pending.contains(&key)
+            if (self.covered_window && wanted.class == BACKDROP)
+                || self.pending.contains(&key)
                 || self.sampled(key)
                 || (self.plan.split.contains(&key) && wanted.class != BACKDROP)
                 || !self.plan.nodes.contains(&key)
@@ -10042,6 +10057,36 @@ mod tests {
     }
     const AREA: [i32; 4] = [0, 0, 128, 128];
     const ALL: (i32, i32) = (1, i32::MAX);
+
+    #[test]
+    fn maxless_window_skips_unpresentable_parents_only_until_the_cover_is_lost() {
+        let setup = || {
+            let mut lod = Lod::scheduler_for_test();
+            lod.replan([0, 0], 8, 32, 0, None);
+            lod.sample_jobs = lod.plan.nodes.len() * 2;
+            lod
+        };
+        let mut original = setup();
+        let original_queue = queued(&mut original);
+        let (backdrop, leaves): (Vec<_>, Vec<_>) = original_queue
+            .iter()
+            .copied()
+            .partition(|k| original.plan.split.contains(k));
+        assert!(!backdrop.is_empty());
+        assert_eq!(leaves.len(), original.progress().0);
+        let mut warm = setup();
+        warm.window_top = Some(448);
+        warm.set_window_covered(true);
+        assert_eq!(queued(&mut warm), leaves);
+        // Requests for leaves are still pending. Restore every skipped
+        // parent when the old GPU view disappears, even at a fixed eye.
+        assert!(queued(&mut warm).is_empty());
+        warm.set_window_covered(false);
+        assert_eq!(queued(&mut warm), backdrop);
+        let mut ordinary = setup();
+        ordinary.set_window_covered(true);
+        assert_eq!(queued(&mut ordinary), original_queue);
+    }
 
     #[test]
     fn maxless_section_saved_edits_replace_old_visits_but_not_live_columns() {

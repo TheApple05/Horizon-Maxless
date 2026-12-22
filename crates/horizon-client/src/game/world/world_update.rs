@@ -1020,6 +1020,7 @@ impl Game<'_> {
                     lod.refresh_saved_window(area);
                 }
                 let lod_distance = far_distance.min(horizon_client::lod::MAX_CHUNKS);
+                lod.set_window_covered(renderer.lod_handoff().is_some());
                 lod.set_near_loading(self.streaming.terrain_loading());
                 lod.set_reduced_detail(far_reduced);
                 // The covered columns change only with the complete ones and
