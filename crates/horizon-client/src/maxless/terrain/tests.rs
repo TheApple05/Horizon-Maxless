@@ -683,6 +683,43 @@ fn far_slices_build_only_the_fields_their_visible_spans_use() {
 }
 
 #[test]
+fn maxless_cave_mouth_matches_the_surface_and_the_same_cut_through_a_new_frame() {
+    let seed = 671233;
+    let cfg = crate::maxless::Settings {
+        spacing: 512,
+        structures: false,
+        ..settings()
+    };
+    let a = terrain(seed, &BigInt::ZERO, &cfg);
+    let (x, z, top) = (-256..256)
+        .flat_map(|x| (-256..256).map(move |z| (x, z)))
+        .find_map(|(x, z)| {
+            let g = mainland(a.seed, 0, x, z);
+            (a.entrances(g, x, z)
+                && a.caves().open_at_surface(x, z, g.top)
+                && a.layers.iter().all(|l| l.land(x, z).is_none()))
+            .then_some((x as i32, z as i32, g.top))
+        })
+        .expect("open entrance outside spawn");
+    let native = a.base_column(x >> 4, z >> 4);
+    let far = a.far_column(x, z);
+    assert_eq!(far.surface, a.lod_surface(&mut (), x, z));
+    assert_eq!(native.get(x, top, z), 0);
+    assert_eq!(far_state(&far, top), 0);
+    let moved = Terrain::test_lod(seed, &BigInt::from(128), &cfg);
+    let offset = moved.far_column(x, z);
+    for y in top - 12..=top {
+        let block = far_state(&far, y);
+        assert_eq!(block, far_state(&offset, y - 128), "changed at {y}");
+        assert_eq!(
+            block == 0,
+            native.get(x, y, z) == 0,
+            "wrong cave occupancy at {y}"
+        );
+    }
+}
+
+#[test]
 fn distant_caves_do_not_fill_with_stone_when_the_surface_enters_view() {
     let lower = terrain(671233, &(-384).into(), &settings());
     let upper = terrain(671233, &(-256).into(), &settings());

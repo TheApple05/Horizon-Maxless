@@ -1061,6 +1061,44 @@ impl Terrain {
             .flatten()
             .and_then(|site| landmarks::SpringLane::at(site, x, z, ground.top));
         let (x, z) = (i64::from(x), i64::from(z));
+        // The native generator relaxes the upper thirteen rows only in
+        // entrance regions. Keep these rows exact instead of sealing the
+        // mouth with a full grass cap. The same lattice supplies the rock
+        // below, including when a band cuts through the surface.
+        let entrance = spring.is_none()
+            && ground.top >= rows.start
+            && ground.top - 12 < rows.end
+            && ground.top > self.floor
+            && ground.top - 12 < self.ceiling
+            && self.entrances(ground, x, z);
+        let throat = ground.top - 12;
+        let line = entrance.then(|| self.caves().line(x, z));
+        let mouth = line.as_ref().map(|line| {
+            let caves = self.caves();
+            std::array::from_fn::<_, 13, _>(|i| {
+                let y = throat + i as i32;
+                let sample = caves.sample(line, y, ground.top - y, true);
+                if sample.open() {
+                    Block::Air
+                } else {
+                    ground.block(
+                        y,
+                        if sample.tuff() {
+                            Block::Tuff
+                        } else if sample.andesite() {
+                            Block::Andesite
+                        } else {
+                            Block::Stone
+                        },
+                    )
+                }
+            })
+        });
+        let surface = mouth.as_ref().map_or(ground.top, |m| {
+            m.iter()
+                .rposition(|&s| s != Block::Air)
+                .map_or(throat - 1, |i| throat + i as i32)
+        });
         let mut out = Column {
             spans: Spans::new(),
             surface: None,
@@ -1089,7 +1127,7 @@ impl Terrain {
                     light: shade.limit(self, x, z, full_top, light),
                 });
             };
-            let lit = ground.top - 2;
+            let lit = (surface - 2).max(ground.top - 12);
             if block == Block::Lava {
                 emit(low, high, 0xf000 | self.far_sky.light(low));
             } else {
@@ -1118,12 +1156,13 @@ impl Terrain {
         // contains the surface. A pure surface lookup can skip the caves
         // when the overlying skin already supplies the highest solid.
         let spring_base = spring.map_or(i32::MAX, |s| s.base.min(ground.top));
-        let rock_end = (rows.end - 1).min(ground.top - 3).min(spring_base - 1);
+        let surface_start = if entrance { throat } else { ground.top - 2 };
+        let rock_end = (rows.end - 1).min(surface_start - 1).min(spring_base - 1);
         if rock_end.min(self.ceiling - 1) >= rows.start.max(self.floor + 1)
-            && (VOLUME || ground.top - 2 > MAX)
+            && (VOLUME || ground.top - 2 > MAX || entrance)
         {
             let caves = self.caves();
-            let line = caves.line(x, z);
+            let line = line.unwrap_or_else(|| caves.line(x, z));
             let mut start = rows.start;
             let mut previous = Block::Air;
             for low in (rows.start..=rock_end).step_by(8) {
@@ -1148,12 +1187,23 @@ impl Terrain {
                 span(start, rock_end, previous, ground.biome);
             }
         }
-        span(
-            ground.top - 2,
-            ground.top.min(spring_base - 1),
-            ground.skin,
-            ground.biome,
-        );
+        if let Some(mouth) = mouth {
+            let mut y = throat;
+            for run in mouth.chunk_by(|a, b| a == b) {
+                let end = y + run.len() as i32;
+                if run[0] != Block::Air {
+                    span(y, end - 1, run[0], ground.biome);
+                }
+                y = end;
+            }
+        } else {
+            span(
+                ground.top - 2,
+                ground.top.min(spring_base - 1),
+                ground.skin,
+                ground.biome,
+            );
+        }
         if let Some(s) = spring {
             span(spring_base, s.top - 1, s.rim, ground.biome);
             span(s.top, s.top, s.surface, ground.biome);
