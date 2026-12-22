@@ -198,6 +198,38 @@ mod tests {
     }
 
     #[test]
+    fn maxless_sections_refresh_a_cached_tile_when_the_viewer_returns() {
+        let log = FarChanges::default();
+        let mut watch = Watch::default();
+        let home = [-1023.5, 0., 0.5];
+        let away = [1024., 0., 0.];
+        let request = Request {
+            id: 3,
+            x: -1024,
+            z: 0,
+            stride: 2,
+            approximate: false,
+        };
+        assert!(request.allowed(16, home));
+        assert!(!request.allowed(16, away));
+        watch.sent(request, Some(log.end()));
+        // The client can still hold the tile for a return trip. Changing
+        // it offscreen must neither disclose a location nor lose the edit.
+        log.test_save((-63, 0));
+        log.test_save((-63, 0));
+        log.test_save((-58, 0));
+        assert!(watch.poll(&log, 7, 16, away).is_none());
+        assert!(watch.poll(&log, 7, 16, away).is_none());
+        let notice = watch
+            .poll(&log, 7, 16, home)
+            .expect("missed a saved edit on return");
+        assert_eq!(read(&notice, 7), Some([-1024, 0, -992, 32]));
+        assert!(watch.poll(&log, 7, 16, home).is_none());
+        assert!(watch.poll(&log, 7, 16, away).is_none());
+        assert!(watch.poll(&log, 7, 16, home).is_none());
+    }
+
+    #[test]
     fn maxless_sections_ignore_retired_or_revoked_save_notices() {
         let inbox = super::super::Inbox::default();
         let b = BigInt::from(1) << 207usize;
