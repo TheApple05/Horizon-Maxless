@@ -263,6 +263,54 @@ fn a_bedrock_roof_shades_distant_land_water_and_crowns_until_the_next_sky_opens(
 }
 
 #[test]
+fn maxless_mainland_shade_survives_a_cut_below_the_island_and_leaves_its_top_lit() {
+    let seed = 671233;
+    let settings = crate::maxless::Settings {
+        spacing: 512,
+        ..settings()
+    };
+    let t = Terrain::test_lod(seed, &BigInt::ZERO, &settings);
+    let layer = t.layers[0];
+    assert!(layer.first);
+    // Find real water under an unbroken island, independently of the
+    // estimator. No direct ray can reach it within fourteen lateral steps.
+    let (x, z) = (-640_i64..640)
+        .step_by(8)
+        .flat_map(|x| (-640_i64..640).step_by(8).map(move |z| (x, z)))
+        .find(|&(x, z)| {
+            layer.land(x, z).is_some()
+                && mainland(t.seed, 0, x, z).top < SEA
+                && (-14_i64..=14).all(|dx| {
+                    let n = 14 - dx.abs();
+                    (-n..=n).all(|dz| layer.land(x + dx, z + dz).is_some())
+                })
+        })
+        .expect("island above mainland water");
+    let land = layer.land(x, z).unwrap();
+    let mut shade = daylight::MainlandShade::default();
+    assert_eq!(shade.limit(&t, x, z, SEA, 0xc0f0), 0xc000);
+    assert_eq!(shade.limit(&t, x, z, land.top, 0xd0), 0xd0);
+    assert_eq!(
+        daylight::MainlandShade::default().limit(&t, 0, 0, SEA, 0xf0),
+        0xf0
+    );
+    for origin in [-384, -128, 0, 16, 128] {
+        let terrain = Terrain::test_lod(seed, &BigInt::from(origin), &settings);
+        let water = BlockStateId(terrain.mat.id(Block::Water));
+        let column = terrain.far_column(x as i32, z as i32);
+        let sea = column
+            .spans
+            .iter()
+            .find(|s| s.state == water && i32::from(s.max) + origin == SEA + 1)
+            .expect("same water surface on each projection");
+        assert_eq!(sea.light & 0xff, 0, "origin {origin}");
+        if origin == -384 {
+            assert!(terrain.layers.is_empty(), "roof outside this whole frame");
+        }
+    }
+}
+
+#[test]
 fn an_odd_spaced_ceiling_only_blocks_the_last_sky_even_after_wide_rebases() {
     // The lower sky is 2277 above this anchor, independent of the
     // window. Its stone roof is one whole spacing farther up.

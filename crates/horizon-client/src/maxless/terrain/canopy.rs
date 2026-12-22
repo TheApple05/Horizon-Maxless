@@ -462,6 +462,7 @@ impl Terrain {
         }
         rows.sort_unstable_by_key(|r| r.y);
         let mut visible = SmallVec::<[Span; 8]>::new();
+        let mut shade = super::daylight::MainlandShade::default();
         for row in rows {
             let Some(token) = row.token(width * width) else {
                 continue;
@@ -478,7 +479,13 @@ impl Terrain {
                 max: y + 1,
                 state,
                 biome: row.biome,
-                light: self.far_sky.light(row.y),
+                light: shade.limit(
+                    self,
+                    footprint.x,
+                    footprint.z,
+                    row.y,
+                    self.far_sky.light(row.y),
+                ),
             });
             if column.surface.is_none_or(|s| s.height <= row.y) {
                 let water = column

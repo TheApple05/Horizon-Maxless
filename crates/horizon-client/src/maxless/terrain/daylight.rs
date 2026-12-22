@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 /// Maxless has one illuminated sky per island belt. The continental surface
 /// shares the first belt's sun; its daylight can enter cave mouths and shafts
 /// to this global depth. Below it, ordinary light propagation still applies.
-const LOWEST_SUN: i32 = -256;
+pub(super) const LOWEST_SUN: i32 = -256;
 
 #[derive(Default)]
 pub(super) struct Daylight {
@@ -78,6 +78,65 @@ impl FarSky {
         let dark = low.max(self.top + 16);
         if dark <= high {
             emit(dark, high, 0);
+        }
+    }
+}
+
+/// A far mainland preview has no light engine. Project the natural
+/// footprint of the first island belt onto its sky-lit surface. Nearby
+/// open lanes lend one less level per lateral block. This estimates the
+/// shortest path along the four axes without generating neighboring chunks.
+/// The saved overlay and received lighting still own their actual cells.
+#[derive(Default)]
+pub(super) struct MainlandShade(Option<(i32, u16)>);
+
+impl MainlandShade {
+    pub(super) fn limit(&mut self, terrain: &Terrain, x: i64, z: i64, y: i32, light: u16) -> u16 {
+        if light & 0xff == 0 || y > terrain.zero + MAINLAND_REACH + 32 {
+            return light;
+        }
+        let Some(layer) = terrain.first_sky else {
+            return light;
+        };
+        let &(bottom, sky) = self.0.get_or_insert_with(|| {
+            let Some(land) = layer.land(x, z) else {
+                return (i32::MIN, 0xf0);
+            };
+            let mut nearest = 15;
+            for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                let open = |n| layer.land(x + n * dx, z + n * dz).is_none();
+                let mut lower = 0;
+                // Stop as soon as this direction cannot beat the best
+                // known opening. Probe intermediate gaps across arches.
+                for step in [3, 8, 14] {
+                    let upper = step.min(nearest - 1);
+                    if upper <= lower {
+                        break;
+                    }
+                    if open(upper) {
+                        nearest = upper;
+                        while lower + 1 < nearest {
+                            let mid = (lower + nearest) / 2;
+                            if open(mid) {
+                                nearest = mid;
+                            } else {
+                                lower = mid;
+                            }
+                        }
+                        break;
+                    }
+                    lower = upper;
+                }
+                if nearest == 1 {
+                    break;
+                }
+            }
+            (land.bottom, ((15 - nearest) as u16) << 4)
+        });
+        if y < bottom {
+            (light & 0xff00) | (light & 0xff).min(sky)
+        } else {
+            light
         }
     }
 }

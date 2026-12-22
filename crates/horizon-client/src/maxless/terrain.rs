@@ -138,6 +138,9 @@ pub struct Terrain {
     biomes: BiomeIds,
     daylight: daylight::Daylight,
     pub(super) far_sky: FarSky,
+    // Only used by far surfaces. The first sky also illuminates the
+    // mainland when the islands themselves are above the render window.
+    first_sky: Option<SkyLayer>,
 }
 
 struct Deposits {
@@ -366,6 +369,26 @@ impl Terrain {
             .ceiling
             .as_ref()
             .map_or(2_000_000, |y| local(y, origin));
+        let spacing = settings.spacing as i32;
+        let layers = if floor > MAX || ceiling < MIN {
+            Vec::new()
+        } else {
+            sky_layers(seed, origin, zero, spacing)
+        };
+        let first_sky = if zero + MAINLAND_REACH + 32 < MIN
+            || zero + daylight::LOWEST_SUN > MAX
+            || ceiling <= zero + FIRST_ISLAND + spacing / 2
+        {
+            None
+        } else {
+            layers.first().copied().filter(|l| l.first).or_else(|| {
+                let mut layer = sky_layers(seed, &BigInt::ZERO, 0, spacing)
+                    .into_iter()
+                    .next()?;
+                layer.datum += zero;
+                Some(layer)
+            })
+        };
         Self {
             seed,
             frame_origin: origin.clone(),
@@ -377,11 +400,8 @@ impl Terrain {
             ceiling,
             structures: settings.structures,
             spring: OnceLock::new(),
-            layers: if floor > MAX || ceiling < MIN {
-                Vec::new()
-            } else {
-                sky_layers(seed, origin, zero, settings.spacing as i32)
-            },
+            layers,
+            first_sky,
             caves: OnceLock::new(),
             deposits: OnceLock::new(),
             mat,
@@ -1045,7 +1065,9 @@ impl Terrain {
             spans: Spans::new(),
             surface: None,
         };
+        let mut shade = daylight::MainlandShade::default();
         let mut span = |low: i32, high: i32, block: Block, biome: Biome| {
+            let full_top = high;
             let edge = i32::from(block != Block::Bedrock);
             let low = low.max(rows.start).max(self.floor + edge);
             let high = high.min(rows.end - 1).min(self.ceiling - edge);
@@ -1064,7 +1086,7 @@ impl Terrain {
                     max: (high + 1) as i16,
                     state,
                     biome,
-                    light,
+                    light: shade.limit(self, x, z, full_top, light),
                 });
             };
             let lit = ground.top - 2;
