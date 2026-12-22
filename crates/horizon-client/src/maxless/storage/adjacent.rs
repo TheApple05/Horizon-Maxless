@@ -42,7 +42,7 @@ struct Sampler {
 
 impl save::SaveDir {
     /// An integrated viewer's first or second 640-block band on either
-    /// side. Only aligned 16×16 grids at stride 2, 4, 8 or 16 are supported.
+    /// side. Only aligned 16×16 grids at stride 1, 2, 4, 8 or 16 are supported.
     /// Heights remain local to the adjacent band. An empty vector means no
     /// usable tile, whereas 256 empty columns are a valid view of air.
     pub fn adjacent_lod(
@@ -137,7 +137,7 @@ impl LodSampler for Sampler {
 
     fn grid(&mut self, x: i32, z: i32, stride: i32, side: usize) -> Vec<Column> {
         if side != 16
-            || !matches!(stride, 2 | 4 | 8 | 16)
+            || !matches!(stride, 1 | 2 | 4 | 8 | 16)
             || (x | z) & 15 != 0
             || x.checked_add(15 * stride).is_none()
             || z.checked_add(15 * stride).is_none()

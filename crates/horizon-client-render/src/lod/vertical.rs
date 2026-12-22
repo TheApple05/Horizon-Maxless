@@ -182,6 +182,11 @@ impl View {
 }
 
 const MAX_REFINED: usize = 16;
+// Four children replace a parent. Two steps need fifteen extra tiles.
+// Reallocate the same allowance while scoping instead of growing it.
+const EXTRA_TILES: usize = 3 * MAX_REFINED;
+const MAX_STAGED_QUADS: usize = 4 * MAX_QUADS;
+type Detail = FxHashMap<Piece, u8>;
 
 /// The projection in the owning player's viewport. Use vertical FOV, not
 /// the desktop dimensions, to derive projected error. Angles are binned so
@@ -191,6 +196,7 @@ pub struct Focus {
     dir: [i32; 3],
     tangent: i32,
     focal_px: i32,
+    narrow: bool,
 }
 
 impl Focus {
@@ -216,6 +222,7 @@ impl Focus {
             dir: [-ys * pc, -ps, yc * pc].map(|v| (v * 4096.).round() as i32),
             tangent: ((radius + 0.05) * 4096.).round() as i32,
             focal_px: (0.5 * h / half.tan()).round() as i32,
+            narrow: half.tan() < 0.25,
         })
     }
 
@@ -251,21 +258,22 @@ impl Focus {
 }
 
 impl Piece {
-    /// Stage all four children together. A partial answer cannot punch
+    /// Stage all children of the same footprint together. A partial answer cannot punch
     /// holes in a parent, including the single wet corner of a mostly dry tile.
-    fn parts(self, refine: bool) -> impl Iterator<Item = Self> {
-        let stride = if refine { 2 } else { 1 };
+    fn parts(self, refine: u8) -> impl Iterator<Item = Self> {
+        debug_assert!(refine <= self.key.level && refine <= 2);
+        let stride = 1 << refine;
         (0..stride * stride).map(move |i| Piece {
             key: TileKey {
                 x: self.key.x * stride + i % stride,
                 z: self.key.z * stride + i / stride,
-                level: self.key.level - u8::from(refine),
+                level: self.key.level - refine,
             },
             dy: self.dy,
         })
     }
 
-    fn retire(self, renderer: &mut Renderer, fine: bool) {
+    fn retire(self, renderer: &mut Renderer, fine: u8) {
         for part in self.parts(fine) {
             renderer.remove_vertical_lod(part.key, part.dy);
         }
@@ -277,25 +285,37 @@ fn refinement_set(
     focus: Option<Focus>,
     plan: &[Piece],
     bands: &[Band],
-    held: &FxHashSet<Piece>,
-) -> FxHashSet<Piece> {
+    held: &Detail,
+) -> Detail {
     let Some(focus) = focus.filter(|_| !view.reduced) else {
-        return FxHashSet::default();
+        return Detail::default();
     };
     let mut ranked: Vec<_> = plan
         .iter()
         .filter_map(|&p| {
             let band = bands.iter().find(|b| b.dy == p.dy)?;
-            let score = focus.score(view, p, band, held.contains(&p))?;
+            let score = focus.score(view, p, band, held.contains_key(&p))?;
             Some((score, p))
         })
         .collect();
     ranked.sort_unstable_by_key(|(score, p)| (std::cmp::Reverse(*score), p.dy, p.key.x, p.key.z));
-    ranked
-        .into_iter()
-        .take(MAX_REFINED)
-        .map(|(_, p)| p)
-        .collect()
+    let mut remaining = EXTRA_TILES;
+    let mut result = Detail::default();
+    for (score, piece) in ranked {
+        if remaining < 3 {
+            break;
+        }
+        // Spend up to half of the extra slots first on the center of a
+        // narrow view. Other visible footprints still get a first step.
+        let depth = if focus.narrow && score > 6 * 1024 && result.len() < 2 && remaining >= 15 {
+            2
+        } else {
+            1
+        };
+        remaining -= (1 << (depth * 2)) - 1;
+        result.insert(piece, depth);
+    }
+    result
 }
 
 fn job_limit(loading: bool) -> usize {
@@ -329,7 +349,7 @@ fn take_next(
     queue.remove(i)
 }
 struct Request {
-    refine: bool,
+    refine: u8,
     piece: Piece,
     plan: u64,
     looks: u8,
@@ -339,7 +359,7 @@ struct Request {
 struct ResultTile {
     piece: Piece,
     plan: u64,
-    refine: bool,
+    refine: u8,
     meshes: Option<Vec<(Piece, SectionMesh)>>,
 }
 
@@ -420,7 +440,8 @@ impl Worker {
                     mesher.looks = request.looks;
                     mesher.shader_pack = request.shader_pack;
                     let meshes = sampler.and_then(|sampler| {
-                        let mut result = Vec::with_capacity(if request.refine { 4 } else { 1 });
+                        let mut result = Vec::with_capacity(1 << (request.refine * 2));
+                        let mut quads_left = MAX_STAGED_QUADS;
                         for part in piece.parts(request.refine) {
                             if !source.current() || quit.load(Ordering::Acquire) {
                                 return None;
@@ -447,6 +468,11 @@ impl Worker {
                                 mesh.sort_solid_for_lod();
                                 super::packed::lay_out(&mut mesh);
                             }
+                            let count = mesh.far_match.as_ref().map_or_else(
+                                || (mesh.solid.len() + mesh.translucent.len()) / 4,
+                                |m| m.prior.solid_quads + m.prior.water.len() / 4,
+                            );
+                            quads_left = quads_left.checked_sub(count)?;
                             result.push((part, mesh));
                         }
                         Some(result)
@@ -509,8 +535,8 @@ pub(super) struct Vertical {
     worker: Option<Worker>,
     view: Option<View>,
     focus: Option<Focus>,
-    sharpen: FxHashSet<Piece>,
-    refined: FxHashSet<Piece>,
+    sharpen: Detail,
+    refined: Detail,
     priority: Vec<Piece>,
     dispatched: u64,
     plan: u64,
@@ -541,8 +567,8 @@ impl Vertical {
             worker: None,
             view: None,
             focus: None,
-            sharpen: FxHashSet::default(),
-            refined: FxHashSet::default(),
+            sharpen: Detail::default(),
+            refined: Detail::default(),
             priority: Vec::new(),
             dispatched: 0,
             plan: 0,
@@ -568,7 +594,7 @@ impl Vertical {
             if self.wanted.contains(piece) {
                 return true;
             }
-            piece.retire(renderer, self.refined.remove(piece));
+            piece.retire(renderer, self.refined.remove(piece).unwrap_or_default());
             false
         });
         self.failed.clear();
@@ -580,7 +606,7 @@ impl Vertical {
             if self.wanted.contains(&piece)
                 && !self.pending.contains(&piece)
                 && (!self.loaded.contains(&piece)
-                    || self.sharpen.contains(&piece) != self.refined.contains(&piece))
+                    || self.sharpen.get(&piece) != self.refined.get(&piece))
                 && next.insert(piece)
             {
                 queue.push_back(piece);
@@ -589,7 +615,7 @@ impl Vertical {
         self.queue = queue;
         self.priority = plan.into_iter().filter(|p| next.contains(p)).collect();
         self.priority
-            .sort_by_key(|p| (self.loaded.contains(p), !self.sharpen.contains(p)));
+            .sort_by_key(|p| (self.loaded.contains(p), !self.sharpen.contains_key(p)));
         self.priority.reverse();
     }
     fn advance(
@@ -632,8 +658,9 @@ impl Vertical {
             if !self.wanted.contains(&piece) || !self.source.current() {
                 continue;
             }
-            let prior = self.refined.contains(&piece);
-            if self.loaded.contains(&piece) && prior == self.sharpen.contains(&piece) {
+            let prior = self.refined.get(&piece).copied().unwrap_or_default();
+            let desired = self.sharpen.get(&piece).copied().unwrap_or_default();
+            if self.loaded.contains(&piece) && prior == desired {
                 // The player let go of zoom or turned away before the reply.
                 continue;
             }
@@ -653,16 +680,23 @@ impl Vertical {
                     piece.retire(renderer, prior);
                 }
                 self.loaded.insert(piece);
-                if refine {
-                    self.refined.insert(piece);
+                if refine > 0 {
+                    self.refined.insert(piece, refine);
                 } else {
                     self.refined.remove(&piece);
                 }
-                if self.sharpen.contains(&piece) != refine {
+                if desired != refine {
                     self.queue.push_back(piece);
                 }
             } else if plan != self.plan {
                 self.queue.push_back(piece);
+            } else if refine == 2 && desired == 2 {
+                // The finer group was too dense or unavailable. Keep the
+                // existing image and request an intermediate group at most once.
+                self.sharpen.insert(piece, 1);
+                if prior != 1 {
+                    self.queue.push_back(piece);
+                }
             } else if !self.loaded.contains(&piece) {
                 // A failed upgrade leaves its complete parent visible.
                 self.failed.insert(piece);
@@ -679,8 +713,12 @@ impl Vertical {
             ) else {
                 break;
             };
-            let refine = self.sharpen.contains(&piece) && self.loaded.contains(&piece);
-            if refine && !self.pending.is_empty() {
+            let refine = if self.loaded.contains(&piece) {
+                self.sharpen.get(&piece).copied().unwrap_or_default()
+            } else {
+                0
+            };
+            if refine > 0 && !self.pending.is_empty() {
                 self.queue.push_front(piece);
                 break;
             }
@@ -696,7 +734,7 @@ impl Vertical {
                 return false;
             }
             self.pending.insert(piece);
-            if refine {
+            if refine > 0 {
                 break;
             }
         }
@@ -980,11 +1018,14 @@ mod tests {
         let plan = view.plan(SHAPE, &bands);
         for pitch in [-90., 90.] {
             let aim = Focus::new(20., pitch, 8., [1920, 1080]).unwrap();
-            let targets = refinement_set(view, Some(aim), &plan, &bands, &FxHashSet::default());
+            let targets = refinement_set(view, Some(aim), &plan, &bands, &Detail::default());
             assert!(!targets.is_empty() && targets.len() <= MAX_REFINED);
+            assert!(targets.values().any(|&depth| depth == 2));
+            let extra: usize = targets.values().map(|&d| (1usize << (2 * d)) - 1).sum();
+            assert!(extra <= EXTRA_TILES);
             assert!(
                 targets
-                    .iter()
+                    .keys()
                     .all(|p| if pitch < 0. { p.dy > 0 } else { p.dy < 0 })
             );
             assert!(
@@ -1011,8 +1052,9 @@ mod tests {
         // Looking up normally must also shape the adjacent bands. No
         // spyglass or mod is required to approach an island's underside.
         let normal = Focus::new(0., -90., 70., [1920, 1080]).unwrap();
-        let upward = refinement_set(view, Some(normal), &plan, &bands, &FxHashSet::default());
-        assert!(!upward.is_empty() && upward.iter().all(|p| p.dy > 0));
+        let upward = refinement_set(view, Some(normal), &plan, &bands, &Detail::default());
+        assert!(!upward.is_empty() && upward.keys().all(|p| p.dy > 0));
+        assert!(upward.values().all(|&depth| depth == 1));
         assert!(Focus::new(0., 0., f32::NAN, [600, 800]).is_none());
         assert!(Focus::new(0., 0., 10., [600, 0]).is_none());
     }
@@ -1025,22 +1067,24 @@ mod tests {
                 dy: -640,
             };
             let [x, _, z] = p.key.origin();
-            let children: Vec<_> = p.parts(true).collect();
-            assert_eq!(children.len(), 4);
-            for dx in 0..p.key.size() {
-                for dz in 0..p.key.size() {
-                    assert_eq!(
-                        children
-                            .iter()
-                            .filter(|c| {
-                                let [cx, _, cz] = c.key.origin();
-                                c.dy == p.dy
-                                    && (cx..cx + c.key.size()).contains(&(x + dx))
-                                    && (cz..cz + c.key.size()).contains(&(z + dz))
-                            })
-                            .count(),
-                        1
-                    );
+            for depth in [1, 2] {
+                let children: Vec<_> = p.parts(depth).collect();
+                assert_eq!(children.len(), 1 << (2 * depth));
+                for dx in 0..p.key.size() {
+                    for dz in 0..p.key.size() {
+                        assert_eq!(
+                            children
+                                .iter()
+                                .filter(|c| {
+                                    let [cx, _, cz] = c.key.origin();
+                                    c.dy == p.dy
+                                        && (cx..cx + c.key.size()).contains(&(x + dx))
+                                        && (cz..cz + c.key.size()).contains(&(z + dz))
+                                })
+                                .count(),
+                            1
+                        );
+                    }
                 }
             }
         }
