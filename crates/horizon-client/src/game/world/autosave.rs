@@ -22,6 +22,31 @@ impl Game<'_> {
     }
 
     pub(super) fn save_game(&mut self) -> Result<()> {
+        self.save_on_request(false)
+    }
+
+    pub(super) fn admit_requested_save(&self) -> Result<()> {
+        // The Overworld can be parked while the requester is in another
+        // dimension. Check its writer before taking any dirty snapshots.
+        if self.remote.is_none()
+            && self.level.maxless.is_some()
+            && let Some(save) = self.save_in(Dim::Overworld)
+            && let Some(store) = save.maxless_store()
+        {
+            save.check_storage()?;
+            store.admit_manual_save()?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn save_on_request(&mut self, all: bool) -> Result<()> {
+        self.admit_requested_save()?;
+        if all {
+            let keys: Vec<_> = self.world.chunks.keys().copied().collect();
+            for key in keys {
+                self.world.mark_dirty(key);
+            }
+        }
         self.save_game_with(true)
     }
 

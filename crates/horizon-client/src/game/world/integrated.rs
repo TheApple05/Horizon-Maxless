@@ -104,6 +104,8 @@ struct Flags {
     /// `IntegratedServer.getPort`: the port it is open to the LAN on, 0
     /// while it is not.
     published: AtomicU16,
+    /// Set once at login, independently of the player's current dimension.
+    maxless_world: AtomicBool,
     /// The owner reads local terrain directly and has no network seat
     /// that a protected terrain selection can unsettle.
     maxless_view_blocked: AtomicBool,
@@ -201,6 +203,10 @@ pub(super) struct Integrated {
     pub rule_registry: Arc<horizon_client::gamerules::RuleRegistry>,
 }
 impl Integrated {
+    pub(super) fn maxless_world(&self) -> bool {
+        self.flags.maxless_world.load(Ordering::Acquire)
+    }
+
     pub(super) fn maxless_view_blocked(&self) -> bool {
         self.flags.maxless_view_blocked.load(Ordering::Acquire)
     }
@@ -1193,6 +1199,9 @@ impl Game<'_> {
             .hub
             .lan
             .connect_local()?;
+        flags
+            .maxless_world
+            .store(self.level.maxless.is_some(), Ordering::Release);
         let _ = ready.send(Ok((pipe, self.level.name.clone())));
         // `MinecraftServer.setInitialSpawn` on an uninitialized level (its
         // spawn not yet saved): `PREPARE_GLOBAL_SPAWN` opens the search

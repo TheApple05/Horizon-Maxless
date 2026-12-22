@@ -339,6 +339,7 @@ impl Game<'_> {
         if self.pending_save.is_some() {
             return Err("a world save is already in progress".into());
         }
+        self.admit_requested_save()?;
         if all {
             self.world
                 .modified

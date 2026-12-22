@@ -1266,6 +1266,79 @@ fn adjacent_writers_share_physical_pages_without_sharing_a_single_record() {
 }
 
 #[test]
+fn maxless_write_survives_a_busy_start_without_replaying_a_batch() {
+    let dir = create();
+    let store = open(&dir, 0);
+    let other = connect(&dir.path().join(DIRECTORY).join(FILE)).unwrap();
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+    // End the competing transaction but decline SQLite's own retry. The
+    // original attempt still reports BUSY, independent of scheduler timing.
+    let (released, observed) = std::sync::mpsc::channel();
+    store
+        .writer
+        .lock()
+        .unwrap()
+        .busy_handler(Some(move |_: i32| {
+            let _ = released.send(other.execute_batch("ROLLBACK"));
+            false
+        }))
+        .unwrap();
+    let mut data = column(0, 0);
+    put(&mut data, "block_ticks", Tag::List(vec![edit(19)]));
+    let result = store.write("region", &[((0, 0), BackendRecord::Tag(&data))]);
+    observed.try_recv().unwrap().unwrap();
+    result.unwrap();
+    store.write_status().unwrap();
+    drop(store);
+    let got = read(&open(&dir, 0), "region");
+    assert_eq!(items(&got.tag, "block_ticks"), &[edit(19)]);
+}
+
+#[test]
+fn maxless_busy_manual_save_can_be_retried_before_handing_off_records() {
+    let dir = create();
+    let store = open(&dir, 0);
+    store
+        .writer
+        .lock()
+        .unwrap()
+        .busy_timeout(Duration::ZERO)
+        .unwrap();
+    let other = connect(&dir.path().join(DIRECTORY).join(FILE)).unwrap();
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+    assert!(store.admit_manual_save().is_err());
+    other.execute_batch("ROLLBACK").unwrap();
+    store.admit_manual_save().unwrap();
+    store
+        .write("region", &[((0, 0), BackendRecord::Tag(&column(0, 0)))])
+        .unwrap();
+    drop(store);
+    assert!(open(&dir, 0).read_tag("region", 0, 0).unwrap().is_some());
+}
+
+#[test]
+fn maxless_busy_after_handoff_still_retires_the_backend() {
+    let dir = create();
+    let store = open(&dir, 0);
+    store
+        .writer
+        .lock()
+        .unwrap()
+        .busy_timeout(Duration::ZERO)
+        .unwrap();
+    store.admit_manual_save().unwrap();
+    let other = connect(&dir.path().join(DIRECTORY).join(FILE)).unwrap();
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let write = || store.write("region", &[((0, 0), BackendRecord::Tag(&column(0, 0)))]);
+    assert!(write().is_err());
+    other.execute_batch("ROLLBACK").unwrap();
+    assert!(store.write_status().is_err());
+    assert!(write().is_err());
+    drop(store);
+    assert!(open(&dir, 0).read_tag("region", 0, 0).unwrap().is_none());
+}
+
+#[test]
 fn partial_deletion_rejects_corrupt_neighbor_without_rolling_forward() {
     let dir = create();
     let low = open(&dir, 16);

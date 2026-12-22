@@ -141,6 +141,35 @@ const HELP: &[&str] = &[
     "quit                           save and exit",
 ];
 
+/// A queued task may be discarded when its server closes. The socket
+/// otherwise interprets a disconnected sender as the whole game exiting.
+struct PendingSaveReply(Option<Sender<String>>);
+
+impl PendingSaveReply {
+    fn finish(mut self, result: Result<()>) {
+        let value = match result {
+            Ok(()) => json!({ "ok": true }),
+            Err(e) => json!({ "error": e.to_string() }),
+        };
+        if let Some(reply) = self.0.take() {
+            let _ = reply.send(value.to_string());
+        }
+    }
+}
+
+impl Drop for PendingSaveReply {
+    fn drop(&mut self) {
+        if let Some(reply) = self.0.take() {
+            let _ = reply.send(json!({ "error": "the integrated server stopped" }).to_string());
+        }
+    }
+}
+
+fn maxless_save_task(all: bool, reply: Sender<String>) -> impl FnOnce(&mut Game<'_>) {
+    let pending = PendingSaveReply(Some(reply));
+    move |game| pending.finish(game.save_on_request(all))
+}
+
 /// A running `bench SECONDS [raw]` command.
 pub struct PendingBench {
     deadline: Instant,
@@ -1922,30 +1951,20 @@ impl Game<'_> {
                 let all = words[0] == "save-all";
                 // Single player's world is its server thread's.
                 if let Some(server) = &self.integrated {
-                    if self.remote.as_ref().is_some_and(|r| r.maxless_seen) {
-                        // A frame handoff and its durable save can outlast the
-                        // synchronous RPC deadline on slow disks. Keep drawing
-                        // and let the same server queue report the real result.
-                        let reply = reply.clone();
-                        if !server.post(move |g| {
-                            let result = match g.control_save(all) {
-                                Ok(()) => json!({ "ok": true }),
-                                Err(e) => json!({ "error": e.to_string() }),
-                            };
-                            let _ = reply.send(result.to_string());
-                        }) {
-                            return Err("the integrated server stopped".into());
-                        }
+                    if server.maxless_world() {
+                        // Even a player joining in another dimension can be
+                        // waiting on the Overworld writer past the RPC deadline.
+                        server.post(maxless_save_task(all, reply.clone()));
                         return Ok(None);
                     }
                     server
-                        .call(move |g| g.control_save(all).map_err(|e| e.to_string()))
+                        .call(move |g| g.save_on_request(all).map_err(|e| e.to_string()))
                         .ok_or(super::integrated::NO_ANSWER)??;
                 } else if self.remote.is_none() {
                     self.begin_control_save(all, reply.clone())?;
                     return Ok(None);
                 } else {
-                    self.control_save(all)?;
+                    self.save_on_request(all)?;
                 }
                 ok()
             }
@@ -1979,17 +1998,6 @@ impl Game<'_> {
                 None => Err(format!("unknown command {other}; try help").into()),
             },
         }
-    }
-
-    /// `horizon-ctl save` and `save-all`.
-    fn control_save(&mut self, all: bool) -> Result<()> {
-        if all {
-            let keys: Vec<_> = self.world.chunks.keys().copied().collect();
-            for key in keys {
-                self.world.mark_dirty(key);
-            }
-        }
-        self.save_game()
     }
 
     fn require_world(&self) -> Result<()> {
@@ -2571,6 +2579,21 @@ pub(super) fn title_owns_text(screen: &Screen, title_up: bool) -> bool {
 mod tests {
     use super::*;
 
+    #[test]
+    fn dropped_maxless_save_reports_the_stopped_server_once() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        drop(maxless_save_task(true, tx));
+        let message = rx.try_recv().unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&message).unwrap(),
+            json!({ "error": "the integrated server stopped" })
+        );
+        assert_eq!(
+            rx.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected)
+        );
+    }
+
     /// A queued save must return control to the window immediately, then
     /// send exactly one reply after the integrated server has run it.
     #[test]
@@ -2611,6 +2634,9 @@ mod tests {
                         std::thread::sleep(Duration::from_millis(1));
                     }
                     game.screen = Screen::Playing;
+                    // Joining in another dimension can leave this client
+                    // without its first Overworld origin.
+                    game.remote.as_mut().unwrap().maxless_seen = false;
                     let (entered, started) = channel();
                     let (release, wait) = channel::<()>();
                     assert!(game.integrated.as_ref().unwrap().post(move |_| {

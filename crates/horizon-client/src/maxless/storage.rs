@@ -15,7 +15,7 @@ use crate::{
 use horizon_core::nbt::{self, Limits, NamedTag};
 use horizon_world::registry::BlockRegistry;
 use num_bigint::BigInt;
-use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
+use rusqlite::{Connection, OpenFlags, params};
 use std::{
     fs,
     path::Path,
@@ -212,7 +212,7 @@ fn prepare_writer(db: &mut Connection, seed: i64, window: &Window) -> Result<()>
         FORMAT if !address::missing_legacy_digest(db)? => return Ok(()),
         _ => {}
     }
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let tx = writer::begin(db)?;
     verify_identity(&tx, seed, window)?;
     match version(&tx)? {
         6 => {
@@ -276,7 +276,7 @@ impl Store {
         if mode != "wal" {
             return Err("Maxless requires SQLite WAL support".into());
         }
-        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = writer::begin(&mut db)?;
         // Keep the composite index separate. Multi-kilobyte terrain payloads
         // easily overflow index pages in a WITHOUT ROWID table.
         tx.execute_batch(
@@ -478,6 +478,29 @@ impl Store {
             covered[dx] |= 1 << dz;
         }
         Ok(covered)
+    }
+
+    /// A requested save can still be declined before we hand off any dirty
+    /// records. Drop the empty transaction before the worker needs its turn.
+    /// This cannot reserve a later write against another process. Once the
+    /// save starts, failed writes still retire the backend.
+    pub fn admit_manual_save(&self) -> Result<()> {
+        let _turn = writer::turn(&self.writer.queue);
+        let available = self.guard(|| {
+            let mut db = self.writer.lock().map_err(|_| "Maxless writer poisoned")?;
+            match writer::begin(&mut db) {
+                Ok(tx) => {
+                    tx.rollback()?;
+                    Ok(true)
+                }
+                Err(e) if writer::busy(&e) => Ok(false),
+                Err(e) => Err(e.into()),
+            }
+        })?;
+        if !available {
+            return Err("Maxless terrain database is busy. Save did not start. Try again.".into());
+        }
+        Ok(())
     }
 
     pub fn sky_probe_end(&self) -> i32 {
@@ -758,10 +781,10 @@ impl Backend for Store {
         records: &[(Coord, BackendRecord<'_>)],
         reject: &mut dyn FnMut(Coord, &std::io::Error),
     ) -> Result<()> {
+        let _turn = writer::turn(&self.writer.queue);
         self.guard(|| {
-            let _turn = writer::turn(&self.writer.queue);
             let mut db = self.writer.lock().map_err(|_| "Maxless writer poisoned")?;
-            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let tx = writer::begin(&mut db)?;
             {
                 // Read any unowned portion after acquiring the transaction.
                 // A concurrent adjacent writer cannot overwrite our merge.

@@ -7,7 +7,7 @@ use crate::{
     Result,
     maxless::{ADDRESS_BYTES, BigInt, compact::Prefix, signed_value},
 };
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use std::sync::Arc;
 
 const INLINE: usize = 32;
@@ -299,7 +299,7 @@ fn intern(db: &mut Connection, prefix: &[u8]) -> Result<i64> {
     if let Some(id) = address.find(db)? {
         return Ok(id);
     }
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let tx = super::writer::begin(db)?;
     let id = if let Some(id) = address.find(&tx)? {
         id
     } else {

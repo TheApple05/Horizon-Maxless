@@ -1,12 +1,30 @@
 //! A WAL has a single writer. A neighboring window's durable flush can
 //! outlast SQLite's busy timeout on a slow drive. Queue our own writers
 //! before they enter SQLite, leaving its timeout for outside contention.
-use rusqlite::Connection;
+use rusqlite::{Connection, Transaction, TransactionBehavior};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
     sync::{Arc, LockResult, Mutex, MutexGuard, PoisonError, Weak},
 };
+
+pub(super) fn busy(error: &rusqlite::Error) -> bool {
+    error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy)
+}
+
+/// Only repeat an unsuccessful BEGIN. Each attempt has the connection's
+/// five-second busy handler. No page read, edit or commit is ever replayed.
+pub(super) fn begin(db: &mut Connection) -> rusqlite::Result<Transaction<'_>> {
+    let mut retries = 2;
+    loop {
+        // Keep exclusive access across attempts. A successful transaction
+        // borrows this connection for the rest of the caller's operation.
+        match Transaction::new_unchecked(db, TransactionBehavior::Immediate) {
+            Err(e) if retries > 0 && busy(&e) && db.is_autocommit() => retries -= 1,
+            result => return result,
+        }
+    }
+}
 
 /// Use the same absolute path as the store. The map holds neither a
 /// connection nor a world alive. Never wait for disk or a turn inside it.

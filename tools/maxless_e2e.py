@@ -19,6 +19,7 @@ from pathlib import Path
 
 import maxless_endpoints
 import maxless_interactions
+import maxless_save_cases
 from maxless_lan_e2e import game_env
 
 
@@ -1602,13 +1603,14 @@ def run(args):
         nonlocal interrupted
         # Only the process created by this context, using the brand-new test
         # world above. No process lookup, existing folder or real saves.
-        assert args.mode in ("checkpoint", "revive-keep", "revive-drop") and process.poll() is None
+        assert args.mode in ("checkpoint", "revive-keep", "revive-drop", "save-lock", "parked-save")
+        assert process.poll() is None
         process.kill()
         interrupted = process
         assert process.wait(timeout=30) != 0
 
     @contextmanager
-    def launch(name, *options):
+    def launch(name, *options, other_dimension=None):
         home = Path(tempfile.mkdtemp(prefix=name + "-", dir=out))
         env = game_env(home)
         if args.mode in ("exact-return", "endpoints", "imports"):
@@ -1688,7 +1690,10 @@ def run(args):
                     player=status.get("player"),
                     screen=status.get("screen"),
                 )
-                if ordinary:
+                if other_dimension is not None:
+                    assert other_dimension != "minecraft:overworld"
+                    assert status["dimension"] == other_dimension, status["dimension"]
+                if ordinary or other_dimension is not None:
                     assert "global_y" not in status["player"]
                 else:
                     assert "global_y" in status["player"]
@@ -1846,6 +1851,16 @@ def run(args):
         return check_respawn_checkpoint(
             launch, settle, interrupt, record, args.mode == "revive-keep"
         )
+    if args.mode in ("save-lock", "parked-save"):
+        def observer(stage):
+            endpoints = list(out.glob(stage + "-*/control.json"))
+            assert len(endpoints) == 1
+            endpoint = endpoints[0]
+            return control(ctl, endpoint, game, game_env(endpoint.parent / "observer"))
+
+        check = (maxless_save_cases.check_lock if args.mode == "save-lock"
+                 else maxless_save_cases.check_parked)
+        return check(game, observer, launch, settle, interrupt, record)
     if args.mode == "checkpoint":
         return check_checkpoint(launch, settle, interrupt, record)
     options = [] if ordinary else ["--maxless"]
@@ -2134,6 +2149,8 @@ def main():
             "cruise",
             "expedition",
             "checkpoint",
+            "save-lock",
+            "parked-save",
             "revive-keep",
             "revive-drop",
             "stall",
@@ -2152,7 +2169,7 @@ def main():
             *maxless_interactions.CHECKS,
             "facing",
         ],
-        help="checkpoint and revive modes abruptly stop only their own isolated game processes",
+        help="checkpoint, save-lock, parked-save and revive modes stop their own test games abruptly",
         required=True,
     )
     parser.add_argument("--seed", type=int, default=671233)
