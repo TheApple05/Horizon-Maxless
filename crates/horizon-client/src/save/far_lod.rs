@@ -512,16 +512,24 @@ impl SaveDir {
                     None,
                     chunk.lit,
                 );
-                return decode_lod_sections(
+                let store = self.maxless_store().expect("checked Maxless store");
+                let mut saved = decode_lod_sections(
                     &sections,
                     assets,
                     biomes,
                     self.shape.column(),
                     self.shape.sky_light,
-                    self.maxless_store().and_then(|store| store.far_light()),
+                    store.far_light(),
                 )
-                .map(Some)
-                .ok_or(Unread);
+                .ok_or(Unread)?;
+                // Only reconstructed pages lack a light engine. Preserve
+                // the light arrays of a still-resident, pending snapshot.
+                if !chunk.lit
+                    && let Some(terrain) = store.far_terrain()
+                {
+                    terrain.shade_saved((x, z), Arc::make_mut(&mut saved), None);
+                }
+                return Ok(Some(saved));
             }
             BackendChunk::Chunk(chunk) => encode_with(
                 &chunk,

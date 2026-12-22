@@ -319,7 +319,7 @@ impl Source {
                 if sections.is_empty() {
                     continue;
                 }
-                let saved = save::decode_lod_sections(
+                let mut saved = save::decode_lod_sections(
                     &sections,
                     &self.assets,
                     &self.biomes,
@@ -330,6 +330,13 @@ impl Source {
                         .map(|(_, tables)| (self.terrain.far_sky, tables)),
                 )
                 .ok_or("invalid adjacent Maxless section palette")?;
+                // Saved pages omit all transient lighting. Use this
+                // band's projection, not the live frame's local Y.
+                self.terrain.shade_saved(
+                    (x + dx as i32, z + dz as i32),
+                    Arc::make_mut(&mut saved),
+                    Some(&occupied),
+                );
                 for row in 0..cells {
                     for col in 0..cells {
                         let i = (dz * cells + row) * 16 + dx * cells + col;

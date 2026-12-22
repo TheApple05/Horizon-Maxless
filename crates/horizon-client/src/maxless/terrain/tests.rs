@@ -304,6 +304,39 @@ fn maxless_mainland_shade_survives_a_cut_below_the_island_and_leaves_its_top_lit
             .find(|s| s.state == water && i32::from(s.max) + origin == SEA + 1)
             .expect("same water surface on each projection");
         assert_eq!(sea.light & 0xff, 0, "origin {origin}");
+        let cell = (z.rem_euclid(16) * 16 + x.rem_euclid(16)) as usize;
+        let chunk = ((x >> 4) as i32, (z >> 4) as i32);
+        let mut page: Box<[Column; 256]> = Box::new(std::array::from_fn(|_| Column::default()));
+        page[cell] = column.clone();
+        let paint = |col: &mut Column| {
+            for s in &mut col.spans {
+                if s.state == water {
+                    s.light = 0xb0f0;
+                }
+            }
+        };
+        let water_light = |col: &Column| {
+            col.spans
+                .iter()
+                .find(|s| s.state == water && i32::from(s.max) + origin == SEA + 1)
+                .unwrap()
+                .light
+        };
+        paint(&mut page[cell]);
+        terrain.shade_saved(chunk, &mut page, None);
+        assert_eq!(water_light(&page[cell]), 0xb000, "page at {origin}");
+        if origin == 0 {
+            page[cell].spans.retain(|s| i32::from(s.max) <= land.bottom);
+            paint(&mut page[cell]);
+            terrain.shade_saved(chunk, &mut page, None);
+            assert_eq!(water_light(&page[cell]), 0xb0f0, "excavated roof");
+            terrain.shade_saved(chunk, &mut page, Some(&[false; SLABS]));
+            assert_eq!(
+                water_light(&page[cell]),
+                0xb000,
+                "unsaved roof remains in place"
+            );
+        }
         if origin == -384 {
             assert!(terrain.layers.is_empty(), "roof outside this whole frame");
         }

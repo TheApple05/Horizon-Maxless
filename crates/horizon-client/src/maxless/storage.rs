@@ -88,7 +88,7 @@ pub struct Store {
     sky_end: i32,
     // Maxless pages omit transient light. A coarse view still needs the
     // owning sky and the registry's emission for each saved material.
-    far_light: Option<(super::terrain::FarSky, Arc<LightTables>)>,
+    far_light: Option<(Arc<Terrain>, Arc<LightTables>)>,
     pub(crate) natural: Option<Arc<super::terrain::NaturalGrids>>,
     reader: Mutex<Connection>,
     writer: Mutex<Connection>,
@@ -319,7 +319,7 @@ impl Store {
         tables: Arc<LightTables>,
         properties: crate::assets::Properties,
     ) -> Result<Self> {
-        let far_light = (terrain.far_sky, Arc::clone(&tables));
+        let far_light = (Arc::clone(&terrain), Arc::clone(&tables));
         let natural = terrain.natural.clone();
         let mut store = Self::with_loader(
             world_root,
@@ -347,7 +347,11 @@ impl Store {
     pub(crate) fn far_light(&self) -> Option<(super::terrain::FarSky, &LightTables)> {
         self.far_light
             .as_ref()
-            .map(|(sky, blocks)| (*sky, blocks.as_ref()))
+            .map(|(terrain, blocks)| (terrain.far_sky, blocks.as_ref()))
+    }
+
+    pub(crate) fn far_terrain(&self) -> Option<&Terrain> {
+        self.far_light.as_ref().map(|(terrain, _)| terrain.as_ref())
     }
 
     #[cfg(test)]

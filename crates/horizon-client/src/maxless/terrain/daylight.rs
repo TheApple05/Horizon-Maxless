@@ -264,6 +264,47 @@ impl Daylight {
 }
 
 impl Terrain {
+    /// The page codec deliberately omits transient light. A saved chunk
+    /// under an island must not become a square skylight among otherwise
+    /// identical procedural samples. Only limit the sky, never emission.
+    pub(crate) fn shade_saved(
+        &self,
+        (cx, cz): (i32, i32),
+        columns: &mut [Column; 256],
+        present: Option<&[bool; SLABS]>,
+    ) {
+        let Some(layer) = self.first_sky else { return };
+        for (i, column) in columns.iter_mut().enumerate() {
+            if column.spans.is_empty() {
+                continue;
+            }
+            let x = i64::from(cx) * 16 + (i % 16) as i64;
+            let z = i64::from(cz) * 16 + (i / 16) as i64;
+            let Some(land) = layer.land(x, z) else {
+                continue;
+            };
+            // A real excavation of the entire roof takes priority over
+            // generation. An omitted slab, however, is still procedural.
+            if land.bottom >= MIN
+                && land.top <= MAX
+                && present.is_none_or(|mask| {
+                    let slab = |y| ((y - MIN) / SLAB_HEIGHT) as usize;
+                    mask[slab(land.bottom)..=slab(land.top)].iter().all(|&v| v)
+                })
+                && !column
+                    .spans
+                    .iter()
+                    .any(|s| i32::from(s.max) > land.bottom && i32::from(s.min) <= land.top)
+            {
+                continue;
+            }
+            let mut shade = MainlandShade::default();
+            for span in &mut column.spans {
+                span.light = shade.limit(self, x, z, i32::from(span.max) - 1, span.light);
+            }
+        }
+    }
+
     /// Inclusive local block Y of the sky plane controlling the top of this
     /// window. A value within the window requires no saved overhead sections.
     pub fn sky_probe_end(&self) -> i32 {
