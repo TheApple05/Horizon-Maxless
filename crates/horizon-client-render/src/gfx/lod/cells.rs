@@ -189,7 +189,7 @@ impl<M> Tiles<M> {
 
     // Memory censuses and compaction must include both scenes even
     // though at most one is selected by the view and shadow passes.
-    pub(in crate::gfx) fn draw_tiles(&self) -> impl Iterator<Item = (DrawKey, &Tile<M>)> {
+    pub(in crate::gfx) fn allocated_tiles(&self) -> impl Iterator<Item = (DrawKey, &Tile<M>)> {
         self.active_tiles().chain(
             self.retained
                 .iter()
@@ -198,7 +198,7 @@ impl<M> Tiles<M> {
     }
 
     pub(in crate::gfx) fn values(&self) -> impl Iterator<Item = &Tile<M>> {
-        self.draw_tiles().map(|(_, t)| t)
+        self.allocated_tiles().map(|(_, t)| t)
     }
 
     pub(in crate::gfx) fn values_mut(&mut self) -> impl Iterator<Item = &mut Tile<M>> {

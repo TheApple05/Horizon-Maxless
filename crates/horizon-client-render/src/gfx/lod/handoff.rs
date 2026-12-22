@@ -70,6 +70,18 @@ impl<M> Tiles<M> {
         }
     }
 
+    /// The same view supplies terrain, shadows and capture keys. In
+    /// particular, an invisible reservation has no presentation rights.
+    pub(in crate::gfx) fn presented_tiles(
+        &self,
+        camera: DVec3,
+    ) -> impl Iterator<Item = (DrawKey, &super::Tile<M>, DVec3)> {
+        let (scene, eye) = self.presentation(camera);
+        scene
+            .active_tiles()
+            .map(move |(key, tile)| (key, tile, eye))
+    }
+
     fn retain_scene(
         &mut self,
         shift: i32,
@@ -418,6 +430,35 @@ mod tests {
             assert_eq!(lods.values().count(), 2);
             assert_eq!(*lods[&upper].mesh, 104);
         }
+    }
+
+    #[test]
+    fn maxless_hidden_replacement_shadows_and_captures_follow_only_the_authorized_scene() {
+        let now = Instant::now();
+        let mut lods = Tiles::default();
+        lods.insert(KEY, tile(1, now));
+        let old_only = DrawKey { tile: KEY, dy: 640 };
+        lods.vertical.insert(old_only, tile(2, now));
+        lods.retain_scene(128, (0, 0), now, 2, 48);
+        lods.retained.as_mut().unwrap().visible = false;
+        let camera = DVec3::new(0.5, 93., 0.5);
+        assert_eq!(lods.presented_tiles(camera).count(), 0);
+        lods.insert(KEY, tile(3, now));
+        let draws = |lods: &Tiles<u32>| {
+            let mut chosen = lods
+                .presented_tiles(camera)
+                .map(|(k, t, eye)| {
+                    assert_eq!(lods[&k].cull_slot, t.cull_slot);
+                    (t.cull_slot, eye.y as i32)
+                })
+                .collect::<Vec<_>>();
+            chosen.sort_unstable();
+            chosen
+        };
+        assert_eq!(draws(&lods), [(3, 93)]);
+        assert_eq!(lods.allocated_tiles().count(), 3);
+        lods.retained.as_mut().unwrap().visible = true;
+        assert_eq!(draws(&lods), [(1, 221), (2, 221)]);
     }
 
     #[test]

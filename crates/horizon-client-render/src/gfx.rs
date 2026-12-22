@@ -10962,11 +10962,10 @@ impl Renderer {
                 self.sort_unseen(&mut encoder, v.slot, v.key, camera);
             }
             // Far tiles cast within the shadow camera's box (the pack's map distance).
-            let (scene, eye) = self.lods.presentation(camera);
             shadow_lods.extend(
-                scene
-                    .draw_tiles()
-                    .filter_map(|(key, tile)| tile.shadow_caster(key, eye, &light, now)),
+                self.lods
+                    .presented_tiles(camera)
+                    .filter_map(|(key, tile, eye)| tile.shadow_caster(key, eye, &light, now)),
             );
             shadow_lods.sort_unstable_by_key(|v| v.key);
         }

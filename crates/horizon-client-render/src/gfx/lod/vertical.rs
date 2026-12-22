@@ -201,7 +201,7 @@ mod tests {
                 reach: Some(384.0),
             };
             let cast: Vec<_> = tiles
-                .draw_tiles()
+                .allocated_tiles()
                 .filter_map(|(key, tile)| tile.shadow_caster(key, camera, &light, now))
                 .collect();
             assert_eq!(cast.len(), 1);

@@ -876,9 +876,9 @@ impl Renderer {
     /// The tiles drawn for good, not fading out (`render-capture`).
     pub(super) fn standing_lods(&self) -> FxHashSet<DrawKey> {
         self.lods
-            .draw_tiles()
-            .filter(|(_, tile)| tile.dying.is_none())
-            .map(|(key, _)| key)
+            .presented_tiles(DVec3::ZERO)
+            .filter(|(_, tile, _)| tile.dying.is_none())
+            .map(|(key, _, _)| key)
             .collect()
     }
 
@@ -1078,7 +1078,7 @@ mod tests {
             lods.vertical
                 .insert(DrawKey { tile, dy }, whole_tile(slot, Some(shown)));
         }
-        assert_eq!(lods.draw_tiles().count(), 3);
+        assert_eq!(lods.allocated_tiles().count(), 3);
         assert_eq!(lods.iter().count(), 1);
         let view = Frustum::boxed(Vec3::splat(-1.0), Vec3::splat(17.0));
         for (dy, slot) in [(0, 1), (-640, 2), (640, 3)] {
@@ -1095,7 +1095,7 @@ mod tests {
             assert_eq!(lods[&visible[0].key].cull_slot, slot);
         }
         lods.vertical.clear();
-        assert_eq!(lods.draw_tiles().count(), 1);
+        assert_eq!(lods.allocated_tiles().count(), 1);
         assert_eq!(lods.get(&tile).unwrap().cull_slot, 1);
     }
 
