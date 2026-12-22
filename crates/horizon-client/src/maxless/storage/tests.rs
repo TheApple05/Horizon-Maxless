@@ -1202,9 +1202,23 @@ fn adjacent_writers_share_physical_pages_without_sharing_a_single_record() {
         };
         save(&low, 447);
         untouched(&high);
-        // Concurrent changes to two parts of the same physical page.
+        // Two changes to one physical page. Neither window can rely on
+        // SQLite waiting long enough for the other's disk flush.
+        for store in [&low, &high] {
+            store
+                .writer
+                .lock()
+                .unwrap()
+                .busy_timeout(Duration::ZERO)
+                .unwrap();
+        }
+        let start = std::sync::Barrier::new(2);
         std::thread::scope(|scope| {
-            scope.spawn(|| save(&low, 446));
+            scope.spawn(|| {
+                start.wait();
+                save(&low, 446);
+            });
+            start.wait();
             save(&high, -192);
         });
         check(&low, 446);
