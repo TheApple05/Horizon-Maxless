@@ -27,7 +27,7 @@
 //! match the terrain source that owns the player's current view.
 use super::{
     Bucket, MAX_DISTANCE, Offer, Request, SIDE,
-    cache::TileCache,
+    cache::{Receipt, TileCache},
     encode_tile, refusal, reply, reply_id,
     sections::{self, Base, Frame, History, Query},
     throttle::Throttle,
@@ -163,7 +163,7 @@ struct Player {
     /// Requests admitted (they hold a slot) while there is no view, to be
     /// judged when there is one.
     held: Vec<(Request, Option<Query>)>,
-    sections: History<Weak<Vec<u8>>>,
+    sections: History<Weak<Receipt>>,
     section_blocked: bool,
     departure: Option<super::overlap::Departure>,
     lease: Option<super::overlap::Lease>,
@@ -767,13 +767,13 @@ pub struct Job {
 
 struct SectionRead {
     frame: Arc<Frame>,
-    base: Option<Base<Weak<Vec<u8>>>>,
+    base: Option<Base<Weak<Receipt>>>,
 }
 
 struct Proof {
     frame: Arc<Frame>,
     request: Request,
-    tile: Weak<Vec<u8>>,
+    tile: Weak<Receipt>,
     sampled_at: Option<u64>,
 }
 
@@ -1315,7 +1315,10 @@ impl WorkerShared {
                         frame: read.frame,
                         request: job.request,
                         tile: snapshot
-                            .get_or_insert_with(|| lock(&self.tiles).receipt(tile.bytes))
+                            .get_or_insert_with(|| {
+                                let compact = Receipt::new(tile.bytes);
+                                lock(&self.tiles).receipt(compact)
+                            })
                             .clone(),
                         sampled_at: tile.sampled_at,
                     }

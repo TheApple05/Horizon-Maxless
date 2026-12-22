@@ -137,6 +137,54 @@ fn on_client(mut grid: Vec<Column>) -> Vec<Column> {
 }
 
 #[test]
+fn maxless_receipts_survive_a_second_sequential_pass_that_exceeds_the_raw_budget() {
+    use super::cache::{Receipt, TileCache};
+    let names = vec!["snow".into()];
+    let indices = [(String::from("snow"), 0)].into_iter().collect();
+    let mut tiles = TileCache::new(256 << 10);
+    let mut history = sections::History::default();
+    history.place(73, &BigInt::ZERO, false);
+    let request = |n: i32| Request {
+        id: n as u32 + 1,
+        x: 16 * n,
+        z: 0,
+        stride: 1,
+        approximate: false,
+    };
+    let mut total = 0;
+    for n in 0..48 {
+        let mut grid = shelf();
+        grid[n as usize].spans = vec![span(0, 1, 1)].into();
+        let data = Arc::new(encode_tile(Some(&grid), &names));
+        total += data.len();
+        let compact = Receipt::new(&data);
+        assert!(compact.len() < data.len());
+        assert_eq!(compact.read().unwrap().as_ref(), data.as_slice());
+        let len = compact.len();
+        history.keep(request(n), tiles.receipt(compact), len, 64 << 10);
+    }
+    assert!(total > 256 << 10);
+    history.place(74, &BigInt::from(128), true);
+    let new = encode_tile(Some(&climbed()), &names);
+    for n in 0..48 {
+        let base = history.base(request(n)).expect("prior viewer receipt");
+        let delta = sections::delta(
+            request(n),
+            history.frame.as_ref().unwrap(),
+            &base,
+            &new,
+            &names,
+            &indices,
+        )
+        .expect("the compact old tile still permits exact comparison");
+        assert!(delta.len() < new.len());
+        let next = Receipt::new(&Arc::new(new.clone()));
+        let len = next.len();
+        history.keep(request(n), tiles.receipt(next), len, 64 << 10);
+    }
+}
+
+#[test]
 fn maxless_sections_confirm_overlap_while_a_legacy_peer_gets_the_whole_tile() {
     let service = Service::with_workers(16, vec!["snow".into(), "dunes".into()], 1);
     let (seat, inbox) = attach(&service, 1);
@@ -221,7 +269,8 @@ fn maxless_sections_confine_empty_receipts_to_one_view_and_reject_invalid_masks(
     let empty = vec![Column::default(); SIDE * SIDE];
     let body = Arc::new(encode_tile(Some(&empty), &[]));
     history.place(77, &BigInt::ZERO, false);
-    history.keep(request, Arc::downgrade(&body), body.len(), 2048);
+    let receipt = Arc::new(super::cache::Receipt::new(&body));
+    history.keep(request, Arc::downgrade(&receipt), receipt.len(), 2048);
     history.place(78, &BigInt::from(-16), true);
     assert!(
         history

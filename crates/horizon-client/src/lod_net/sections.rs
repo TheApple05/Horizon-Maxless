@@ -275,12 +275,13 @@ fn valid(columns: &[Column]) -> bool {
 pub(super) fn delta(
     request: Request,
     frame: &Frame,
-    old: &Base<Weak<Vec<u8>>>,
+    old: &Base<Weak<super::cache::Receipt>>,
     tile: &[u8],
     names: &[String],
     indices: &HashMap<String, u16>,
 ) -> Option<Vec<u8>> {
-    let before = decode_tile(&old.tile.upgrade()?, indices, u32::MAX).ok()??;
+    let prior = old.tile.upgrade()?;
+    let before = decode_tile(&prior.read()?, indices, u32::MAX).ok()??;
     let now = decode_tile(tile, indices, u32::MAX).ok()??;
     if !valid(&before) || !valid(&now) {
         return None;

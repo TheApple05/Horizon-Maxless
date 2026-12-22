@@ -58,6 +58,59 @@ struct Level {
     save: Option<(Arc<SaveDir>, u64)>,
 }
 
+/// Server-only copy for comparing a later, independently authorized
+/// sample. Keep the existing wire format. Compact before taking the
+/// shared cache lock and inflate on the far worker, never on a tick.
+pub(super) enum Receipt {
+    Raw(Arc<Vec<u8>>),
+    Packed {
+        original: Weak<Vec<u8>>,
+        len: usize,
+        bytes: Box<[u8]>,
+    },
+}
+
+impl Receipt {
+    pub(super) fn new(body: &Arc<Vec<u8>>) -> Self {
+        if (512..=super::MAX_REPLY).contains(&body.len()) {
+            let packed = lz4_flex::block::compress(body);
+            if packed.len() + size_of::<Self>() < body.len() {
+                return Self::Packed {
+                    original: Arc::downgrade(body),
+                    len: body.len(),
+                    bytes: packed.into_boxed_slice(),
+                };
+            }
+        }
+        Self::Raw(body.clone())
+    }
+
+    fn identity(&self) -> *const Vec<u8> {
+        match self {
+            Self::Raw(body) => Arc::as_ptr(body),
+            Self::Packed { original, .. } => original.as_ptr(),
+        }
+    }
+
+    pub(super) fn len(&self) -> usize {
+        match self {
+            Self::Raw(body) => body.len(),
+            Self::Packed { bytes, .. } => bytes.len(),
+        }
+    }
+
+    pub(super) fn read(&self) -> Option<std::borrow::Cow<'_, [u8]>> {
+        match self {
+            Self::Raw(body) => Some(std::borrow::Cow::Borrowed(body.as_slice())),
+            Self::Packed { len, bytes, .. } if *len <= super::MAX_REPLY => {
+                let data = lz4_flex::block::decompress(bytes, *len).ok()?;
+                (data.len() == *len).then_some(std::borrow::Cow::Owned(data))
+            }
+            Self::Packed { .. } => None,
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct TileCache {
     levels: Vec<Level>,
@@ -69,7 +122,7 @@ pub struct TileCache {
     max_bytes: usize,
     /// Recent Maxless receipts share this entire server's existing byte
     /// limit. The seat holds only a weak reference and its placement.
-    receipts: VecDeque<Arc<Vec<u8>>>,
+    receipts: VecDeque<Arc<Receipt>>,
     receipt_bytes: usize,
     pub hits: u64,
     pub misses: u64,
@@ -237,23 +290,20 @@ impl TileCache {
         self.trim();
     }
 
-    pub(super) fn receipt(&mut self, body: &Arc<Vec<u8>>) -> Weak<Vec<u8>> {
-        // The shared tile and a receipt reference one allocation. Charge
-        // each retention independently so either can be evicted first.
-        // A weak reference only pins the Vec header after the last reader.
-        let entry = Arc::downgrade(body);
-        if self
-            .receipts
-            .back()
-            .is_some_and(|last| Arc::ptr_eq(last, body))
+    pub(super) fn receipt(&mut self, body: Receipt) -> Weak<Receipt> {
+        // Charge retained replies independently of live tile ownership.
+        if let Some(last) = self.receipts.back()
+            && last.identity() == body.identity()
         {
-            return entry;
+            return Arc::downgrade(last);
         }
         if body.len() > self.max_bytes / 4 {
             return Weak::new();
         }
         self.receipt_bytes += body.len();
-        self.receipts.push_back(body.clone());
+        let body = Arc::new(body);
+        let entry = Arc::downgrade(&body);
+        self.receipts.push_back(body);
         // A payload byte limit alone leaves unlimited metadata for air.
         while (self.receipt_bytes > self.max_bytes / 4 || self.receipts.len() > 8192)
             && let Some(old) = self.receipts.pop_front()
@@ -321,10 +371,10 @@ mod tests {
         for x in 0..4 {
             cache.put("o", &source, &request(0, 16 * x), &[0; 256]);
         }
-        let first = cache.receipt(&Arc::new(vec![3; 256]));
+        let first = cache.receipt(Receipt::new(&Arc::new(vec![3; 256])));
         let peer = first.clone();
         assert!(peer.upgrade().is_some());
-        let second = cache.receipt(&Arc::new(vec![4; 256]));
+        let second = cache.receipt(Receipt::new(&Arc::new(vec![4; 256])));
         assert!(first.upgrade().is_none() && peer.upgrade().is_none());
         assert!(second.upgrade().is_some());
         assert!(cache.bytes() <= 1024);
@@ -340,15 +390,15 @@ mod tests {
         let tile = Arc::new(vec![0; 256]);
         cache.put_shared("o", &source, &r, tile.clone());
         let kept = cache.get_tile("o", &source, &r).unwrap();
-        let receipt = cache.receipt(&kept);
+        let receipt = cache.receipt(Receipt::new(&kept));
         for _ in 0..20 {
-            cache.receipt(&kept);
+            cache.receipt(Receipt::new(&kept));
         }
         assert_eq!(cache.receipts.len(), 1);
-        assert!(Arc::ptr_eq(&tile, &receipt.upgrade().unwrap()));
-        let first = cache.receipt(&Arc::new(vec![0]));
+        assert_eq!(Arc::as_ptr(&tile), receipt.upgrade().unwrap().identity());
+        let first = cache.receipt(Receipt::new(&Arc::new(vec![0])));
         for _ in 0..9000 {
-            cache.receipt(&Arc::new(vec![0]));
+            cache.receipt(Receipt::new(&Arc::new(vec![0])));
         }
         assert_eq!(cache.receipts.len(), 8192);
         assert!(first.upgrade().is_none());
