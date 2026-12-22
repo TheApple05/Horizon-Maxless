@@ -9288,9 +9288,39 @@ mod tests {
         Ok(())
     }
 
+    fn remember_layers(
+        old: &SectionMesh,
+    ) -> (
+        Arc<super::reuse::Geometry>,
+        Vec<Arc<super::reuse::Geometry>>,
+    ) {
+        use super::reuse::Geometry;
+        let record = |m: &SectionMesh| Geometry {
+            solid: Geometry::solid_words(m).into(),
+            solid_quads: m.solid.len() / 4,
+            water: m.translucent.clone().into_boxed_slice(),
+            packed: m.packed_far,
+            inputs: m.far_inputs.clone(),
+            pieces: Box::default(),
+        };
+        let donors: Vec<_> = old
+            .far_slices
+            .iter()
+            .map(|(_, m)| Arc::new(record(m)))
+            .collect();
+        let mut root = record(&old);
+        root.pieces = old
+            .far_slices
+            .iter()
+            .zip(&donors)
+            .map(|((base, _), part)| (*base, Arc::downgrade(part)))
+            .collect();
+        (Arc::new(root), donors)
+    }
+
     #[test]
     fn maxless_unchanged_layers_skip_faces_but_keep_every_dependency() -> crate::Result<()> {
-        use super::reuse::{Geometry, Previous};
+        use super::reuse::Previous;
         let (context, _) = test_context()?;
         let key = TileKey {
             x: -3,
@@ -9368,28 +9398,8 @@ mod tests {
                 actual
             };
         let old = build(&Previous::default(), &stacks(0, false), &edges);
-        let record = |m: &SectionMesh| Geometry {
-            solid: Geometry::solid_words(m).into(),
-            solid_quads: m.solid.len() / 4,
-            water: m.translucent.clone().into_boxed_slice(),
-            packed: m.packed_far,
-            inputs: m.far_inputs.clone(),
-            pieces: Box::default(),
-        };
-        let donors: Vec<_> = old
-            .far_slices
-            .iter()
-            .map(|(_, m)| Arc::new(record(m)))
-            .collect();
+        let (root, donors) = remember_layers(&old);
         assert!(donors.len() >= 3);
-        let mut root = record(&old);
-        root.pieces = old
-            .far_slices
-            .iter()
-            .zip(&donors)
-            .map(|((base, _), part)| (*base, Arc::downgrade(part)))
-            .collect();
-        let root = Arc::new(root);
         let hits = |result: SectionMesh| {
             result
                 .far_slices
@@ -9430,6 +9440,109 @@ mod tests {
             0,
             "evicted allocations"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn maxless_unchanged_layers_keep_walls_across_the_cut_without_duplicating_their_caps()
+    -> crate::Result<()> {
+        use super::reuse::Previous;
+        let (context, _) = test_context()?;
+        let key = TileKey {
+            x: -2,
+            z: 1,
+            level: 1,
+        };
+        let state = context
+            .assets
+            .registry
+            .default_state("minecraft:stone")
+            .unwrap();
+        let empty = FxHashSet::default();
+        let edges: [Vec<mesh::EdgeColumn<'_>>; 4] = Default::default();
+        let grid = slices::Grid::default();
+        let stacks = |shift: i16| {
+            (0..CELLS * CELLS)
+                .map(|i| {
+                    // Alternate tall, unbroken walls with real empty lanes.
+                    // Some tiles end precisely on the cut plane.
+                    if (i % CELLS + i / CELLS) % 2 == 0 {
+                        return Vec::new();
+                    }
+                    let y = if i % 5 == 0 { 64 } else { 238 + (i % 9) as i16 };
+                    let mut stack = vec![Span {
+                        min: (-160 - shift).max(-192),
+                        max: y - shift,
+                        state,
+                        biome: 0,
+                        light: 240,
+                    }];
+                    if shift != 0 {
+                        stack.push(Span {
+                            min: 388,
+                            max: 397,
+                            state,
+                            biome: 0,
+                            light: 240,
+                        });
+                    }
+                    stack
+                })
+                .collect::<Vec<_>>()
+        };
+        let build = |cache: &Previous, columns: &[Vec<Span>]| {
+            let refs = columns.iter().map(Vec::as_slice).collect::<Vec<_>>();
+            cache.build(
+                &mut mesh::Mesher::new(true),
+                key,
+                0,
+                &refs,
+                &empty,
+                None,
+                &context,
+                &edges,
+                &[],
+            )
+        };
+        let old = build(&Previous::default(), &stacks(0));
+        let (root, _donors) = remember_layers(&old);
+        let faces = |m: &SectionMesh| {
+            let mesh = m.joined_maxless_faces();
+            let mut values: Vec<[u8; 4 * size_of::<crate::mesher::TerrainVertex>()]> = mesh
+                .solid
+                .chunks_exact(4)
+                .map(|q| bytemuck::cast_slice(q).try_into().unwrap())
+                .collect();
+            values.sort_unstable();
+            values
+        };
+        for shift in [16, 64, 128] {
+            let previous = Previous::default();
+            previous.set_test_entry(key, &root, -i32::from(shift));
+            let fresh = Previous::default();
+            for p in [&previous, &fresh] {
+                p.grid.set(grid.shifted(i32::from(shift))).unwrap();
+            }
+            let mut moved = stacks(shift);
+            let result = build(&previous, &moved);
+            assert!(
+                result.far_slices.iter().any(|(_, m)| m.far_match.is_some()),
+                "no cut layer reused at {shift}"
+            );
+            assert!(
+                faces(&result) == faces(&build(&fresh, &moved)),
+                "shifted faces at {shift}"
+            );
+            // Change a cap on the exact boundary. An interior wall below
+            // it may survive but the newly exposed end must be redrawn.
+            moved[15][0].max += 1;
+            moved[35][0].max -= 1;
+            let edited = build(&previous, &moved);
+            assert!(
+                faces(&edited) == faces(&build(&fresh, &moved)),
+                "edited faces at {shift}"
+            );
+        }
         Ok(())
     }
 

@@ -1,7 +1,7 @@
 //! Skip face emission and merging for a previous opaque layer. Decide
 //! *after* gap filling and liquid preparation. A change well above this
 //! band may still affect its air gaps or the light on a side.
-use super::{CELLS, EdgeColumn, Segment, TileKey, WorkerContext};
+use super::{CELLS, Direction, EdgeColumn, FaceKey, Rect, Segment, TileKey, WorkerContext};
 use crate::{
     lod::{
         reuse::{Inputs, Previous},
@@ -23,10 +23,10 @@ pub(super) struct Parts {
     parts: Vec<Part>,
 }
 
-// A layer needs air on both sides. Greedy merging cannot cross that air,
-// and no face outside the layer can land in its upload. Encode the full
-// neighbor intervals, including unknown portions. The last span controls
-// lighting even when it is outside this layer (see add_side).
+// Describe the intersection after gap filling and material preparation.
+// Horizontal faces belong to the layer beginning on their plane. Walls
+// are cut at exactly the same planes before merging. Spans outside the
+// interval can still affect the sky on an exposed wall (see add_side).
 fn describe<L>(
     band: Range<i32>,
     columns: &[Vec<Segment<'_, L>>],
@@ -50,23 +50,31 @@ fn describe<L>(
         for segment in column {
             let span = segment.span;
             let (lo, hi) = (i32::from(span.min), i32::from(span.max));
-            if hi < band.start || lo > band.end {
+            if hi < band.start || lo >= band.end {
                 continue;
             }
-            // The shared upload must contain every face of the layer.
-            // Material and texture choices are fixed by the same context,
-            // state, biome, light, direction and horizontal location.
-            if lo <= band.start || hi >= band.end || segment.material.fluid != 0 {
+            // Do not separate water or transparent materials from
+            // the tile's original sort domain.
+            if segment.material.fluid != 0
+                || segment
+                    .material
+                    .faces
+                    .iter()
+                    .flatten()
+                    .any(|p| p.translucent)
+            {
                 return None;
             }
             if i < CELLS * CELLS {
                 occupied = true;
             }
-            // The minimum is strictly positive. Zero ends this column.
+            // Zero ends the column. A crossing segment has no cap at
+            // the cut. A real top on the lower edge remains drawable.
             bytes.extend([
-                (lo - band.start) as u8,
-                (hi - band.start) as u8,
-                u8::from(segment.bottom) | (u8::from(segment.top) << 1),
+                (lo.max(band.start) - band.start + 1) as u8,
+                (hi.min(band.end) - band.start) as u8,
+                u8::from(segment.bottom && lo >= band.start)
+                    | (u8::from(segment.top && hi < band.end) << 1),
             ]);
             bytes.extend(span.state.0.to_le_bytes());
             bytes.extend(span.biome.to_le_bytes());
@@ -105,7 +113,7 @@ impl Parts {
         let mut bytes = Vec::new();
         let mut present = 0;
         for segment in columns[..CELLS * CELLS].iter().flatten() {
-            present |= grid.bit(segment.span.min);
+            present |= grid.mask(segment.span.min, segment.span.max);
         }
         for base in grid.levels() {
             let bit = grid.bit(base as i16);
@@ -136,8 +144,50 @@ impl Parts {
         self.hits != 0
     }
 
-    pub(super) fn includes(&self, y: i16) -> bool {
-        self.hits & self.grid.bit(y) != 0
+    pub(super) fn includes(&self, low: i16, high: i16) -> bool {
+        let mask = self.grid.mask(low, high);
+        mask & !self.hits == 0
+    }
+
+    /// Split before the horizontal merge so the geometry on one
+    /// side of a cut cannot change the tessellation on the other.
+    /// An integer cut preserves the texture phase of a tiled face.
+    pub(super) fn partition(&self, key: FaceKey, rects: &mut Vec<Rect>) -> Option<Grid> {
+        if key.translucent {
+            return None;
+        }
+        if matches!(key.direction, Direction::Up | Direction::Down) {
+            let y = f32::from_bits(key.plane).floor() as i16;
+            if self.hits & self.grid.bit(y) != 0 {
+                rects.clear();
+            }
+            return None;
+        }
+        for i in 0..rects.len() {
+            let face = rects[i];
+            let mut v0 = face.v0;
+            let mut first = true;
+            while v0 < face.v1 {
+                let v1 = face.v1.min(self.grid.end(v0));
+                if self.hits & self.grid.bit(v0.floor() as i16) == 0 {
+                    let rect = Rect { v0, v1, ..face };
+                    if first {
+                        rects[i] = rect;
+                        first = false;
+                    } else {
+                        rects.push(rect);
+                    }
+                }
+                v0 = v1;
+            }
+            if first {
+                rects[i].v1 = face.v0;
+            }
+        }
+        if self.any() {
+            rects.retain(|r| r.v0 < r.v1);
+        }
+        Some(self.grid)
     }
 
     pub(super) fn finish(mut self, mesh: &mut SectionMesh) {
@@ -189,5 +239,53 @@ impl Parts {
         }
         pieces.sort_unstable_by_key(|(base, _)| *base);
         mesh.far_slices = pieces.into_boxed_slice();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maxless_unchanged_layers_cut_sides_exactly_and_leave_water_together() {
+        let wall = Rect {
+            u0: 2.,
+            v0: -126.5,
+            u1: 3.,
+            v1: 246.75,
+        };
+        let mut key = FaceKey {
+            direction: Direction::East,
+            plane: 0,
+            overlay: 0,
+            layer: 0,
+            light: 0,
+            color: 0,
+            translucent: false,
+        };
+        let mut parts = Parts {
+            grid: Grid::default(),
+            hits: 0,
+            parts: Vec::new(),
+        };
+        let mut rects = vec![wall];
+        let grid = parts.partition(key, &mut rects);
+        super::super::merge(&mut rects, grid);
+        assert_eq!(rects.len(), 4);
+        assert_eq!(rects[0].v0, wall.v0);
+        assert_eq!(rects.last().unwrap().v1, wall.v1);
+        for pair in rects.windows(2) {
+            assert_eq!(pair[0].v1, pair[1].v0);
+        }
+        parts.hits = parts.grid.bit(0);
+        rects = vec![wall];
+        let grid = parts.partition(key, &mut rects);
+        super::super::merge(&mut rects, grid);
+        assert_eq!(rects.len(), 3);
+        assert_eq!((rects[0].v1, rects[1].v0), (-64., 64.));
+        key.translucent = true;
+        rects = vec![wall];
+        assert!(parts.partition(key, &mut rects).is_none());
+        assert_eq!(rects, [wall]);
     }
 }

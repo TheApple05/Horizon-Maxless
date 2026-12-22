@@ -45,6 +45,23 @@ impl Grid {
         }
     }
 
+    /// All layers a segment can affect. A horizontal top exactly
+    /// on a plane belongs to the layer above it (see slot).
+    pub(super) fn mask(self, low: i16, high: i16) -> u8 {
+        let bit = |y| self.bit(y);
+        let first = bit(low);
+        let last = bit(high);
+        if first == 0 || last < first {
+            return u8::MAX;
+        }
+        last * 2 - first
+    }
+
+    pub(super) fn end(self, y: f32) -> f32 {
+        let row = y.floor() as i32;
+        (row + HEIGHT - (row - BOTTOM + self.0).rem_euclid(HEIGHT)) as f32
+    }
+
     fn base(self, n: usize) -> i32 {
         BOTTOM - self.0 + n as i32 * HEIGHT + OFFSET
     }

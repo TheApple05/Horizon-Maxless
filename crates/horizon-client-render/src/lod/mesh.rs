@@ -713,7 +713,10 @@ fn mesh_tile<L: Look>(
                 .collect()
         })
         .collect();
+    // Only split tiles whose faces use normal tiled UVs. At very
+    // large strides a wall can instead use scaled texture coordinates.
     let parts = reuse
+        .filter(|_| key.size() <= MAX_FACE as i32)
         .map(|(cache, context)| parts::Parts::prepare(key, cache, context, &prepared, neighbors));
     let skip = parts.as_ref().filter(|parts| parts.any());
     let mut faces = Faces::<L>::new();
@@ -749,7 +752,7 @@ fn mesh_tile<L: Look>(
                     );
                     let (x1, z1) = (x0 + step as f32, z0 + step as f32);
                     for segment in column {
-                        if skip.is_some_and(|p| p.includes(segment.span.min)) {
+                        if skip.is_some_and(|p| p.includes(segment.span.min, segment.span.max)) {
                             continue;
                         }
                         if segment.top {
@@ -924,7 +927,8 @@ fn mesh_tile<L: Look>(
     }
     let mut mesh = SectionMesh::default();
     for (key, mut rects) in faces {
-        merge(&mut rects);
+        let grid = parts.as_ref().and_then(|p| p.partition(key.0, &mut rects));
+        merge(&mut rects, grid);
         for rect in rects {
             emit(&mut mesh, key, rect)
         }
@@ -1330,7 +1334,7 @@ fn add_side<L: Look>(
     }
 }
 
-fn merge(rects: &mut Vec<Rect>) {
+fn merge(rects: &mut Vec<Rect>, grid: Option<super::slices::Grid>) {
     rects.sort_unstable_by(|a, b| {
         a.v0.total_cmp(&b.v0)
             .then(a.v1.total_cmp(&b.v1))
@@ -1365,6 +1369,7 @@ fn merge(rects: &mut Vec<Rect>) {
             && rects[end - 1].u0 == rect.u0
             && rects[end - 1].u1 == rect.u1
             && rects[end - 1].v1 == rect.v0
+            && grid.is_none_or(|g| g.end(rects[end - 1].v0) > rect.v0)
         {
             rects[end - 1].v1 = rect.v1;
         } else {
