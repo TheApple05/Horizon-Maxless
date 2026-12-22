@@ -289,24 +289,45 @@ impl Game<'_> {
     }
     /// Each seat reads its own rendered viewport and actual FOV once. This
     /// handles the spyglass, native zoom and mod-supplied changes together.
-    pub(super) fn lod_aim(&self, camera: [f64; 3]) -> Option<horizon_client::lod::ZoomAim> {
-        if !self.settings.extras.lod_zoom_detail || self.lod.is_none() {
-            return None;
-        }
-        let r = self.renderer.as_ref()?;
+    pub(super) fn lod_aims(
+        &self,
+        camera: [f64; 3],
+    ) -> (
+        Option<horizon_client::lod::ZoomAim>,
+        Option<horizon_client::lod::VerticalAim>,
+    ) {
+        use horizon_client::lod::{VerticalAim, ZoomAim};
+        let (Some(r), Some(lod)) = (&self.renderer, &self.lod) else {
+            return (None, None);
+        };
+        let viewport = [r.config.width, r.config.height];
+        let zoom = self.settings.extras.lod_zoom_detail;
+        let fov = if zoom {
+            self.fov_degrees(1.0, camera)
+        } else {
+            self.settings.fov
+        };
+        let outer = lod
+            .vertical_progress()
+            .and_then(|_| VerticalAim::new(self.yaw, self.pitch, fov, viewport));
         let reach = if self.pitch >= 0. {
             camera[1] - f64::from(self.world.shape.min_y)
         } else {
             f64::from(self.world.shape.max_y()) - camera[1]
         };
-        horizon_client::lod::ZoomAim::for_view(
-            self.yaw,
-            self.pitch,
-            self.fov_degrees(1.0, camera),
-            self.settings.fov,
-            [r.config.width, r.config.height],
-            reach,
-        )
+        let inner = if zoom {
+            ZoomAim::for_view(
+                self.yaw,
+                self.pitch,
+                fov,
+                self.settings.fov,
+                viewport,
+                reach,
+            )
+        } else {
+            None
+        };
+        (inner, outer)
     }
     /// `Camera.calculateHudFov`: the first-person hand's field of view.
     pub(super) fn hud_fov_degrees(&self, partial: f32, camera: [f64; 3]) -> f32 {

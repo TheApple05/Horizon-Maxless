@@ -30,7 +30,7 @@ use std::{
     },
     thread,
 };
-pub use vertical::VerticalSource;
+pub use vertical::{Focus as VerticalAim, VerticalSource};
 
 const CELLS: usize = 16;
 const MAX_SAVED: usize = 1024;
@@ -194,7 +194,6 @@ const ZOOM_YAW_STEP: f32 = 5.0;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ZoomAim {
     reach_sq: i64,
-    focus: Option<vertical::Focus>,
     /// The view direction in x/z, in thousandths of a unit vector.
     dir: [i32; 2],
     /// The cosine of the cone's half-angle, in thousandths.
@@ -223,7 +222,6 @@ impl ZoomAim {
         // `view_vector`'s x and z: yaw 0 looks toward +z.
         let thousandths = |v: f32| (v * 1000.0).round() as i32;
         Some(Self {
-            focus: None,
             reach_sq: i64::MAX,
             dir: [thousandths(-radians.sin()), thousandths(radians.cos())],
             cos_half: thousandths(half.to_radians().cos()),
@@ -270,7 +268,6 @@ impl ZoomAim {
             let blocks = (radius as i64).saturating_add(1).saturating_mul(64);
             aim.reach_sq = blocks.saturating_mul(blocks);
         }
-        aim.focus = vertical::Focus::new(yaw, pitch, fov, size);
         Some(aim)
     }
     /// Whether the cone reaches `key`, so the zoom magnifies it.

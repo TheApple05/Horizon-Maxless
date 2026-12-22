@@ -183,18 +183,18 @@ impl View {
 
 const MAX_REFINED: usize = 16;
 
-/// A narrowed view in the owning player's viewport. Use vertical FOV, not
+/// The projection in the owning player's viewport. Use vertical FOV, not
 /// the desktop dimensions, to derive projected error. Angles are binned so
 /// a small mouse movement doesn't churn a stationary view's request queue.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Focus {
+pub struct Focus {
     dir: [i32; 3],
     tangent: i32,
     focal_px: i32,
 }
 
 impl Focus {
-    pub(super) fn new(yaw: f32, pitch: f32, fov: f32, extent: [u32; 2]) -> Option<Self> {
+    pub fn new(yaw: f32, pitch: f32, fov: f32, extent: [u32; 2]) -> Option<Self> {
         if !yaw.is_finite()
             || !pitch.is_finite()
             || !fov.is_finite()
@@ -311,7 +311,11 @@ fn take_next(
     loading: bool,
     turn: u64,
 ) -> Option<Piece> {
-    let eligible = |p: &Piece| !loading || !loaded.contains(p);
+    // Under near pressure cover any remaining holes first. Once covered,
+    // a continuously moving camera can still make refinement progress
+    // with at most one outstanding job.
+    let covering = loading && queue.iter().any(|p| !loaded.contains(p));
+    let eligible = |p: &Piece| !covering || !loaded.contains(p);
     if turn % 4 != 3 {
         while let Some(wanted) = priority.pop() {
             if eligible(&wanted)
@@ -742,7 +746,7 @@ impl Lod {
         camera: [f64; 3],
         distance: u32,
         private: bool,
-        aim: Option<super::ZoomAim>,
+        aim: Option<Focus>,
     ) {
         let Some(outer) = self.vertical.as_mut() else {
             return;
@@ -750,7 +754,7 @@ impl Lod {
         if outer.source.current() {
             outer.replan(
                 View::new(camera, distance, self.reduced_detail),
-                aim.and_then(|a| a.focus),
+                aim,
                 renderer,
             );
             let ok = outer.advance(
@@ -1004,6 +1008,11 @@ mod tests {
             let small = Focus::new(20., pitch, 8., [960, 540]).unwrap();
             assert!(small.focal_px < aim.focal_px);
         }
+        // Looking up normally must also shape the adjacent bands. No
+        // spyglass or mod is required to approach an island's underside.
+        let normal = Focus::new(0., -90., 70., [1920, 1080]).unwrap();
+        let upward = refinement_set(view, Some(normal), &plan, &bands, &FxHashSet::default());
+        assert!(!upward.is_empty() && upward.iter().all(|p| p.dy > 0));
         assert!(Focus::new(0., 0., f32::NAN, [600, 800]).is_none());
         assert!(Focus::new(0., 0., 10., [600, 0]).is_none());
     }
@@ -1063,10 +1072,10 @@ mod tests {
             take_next(&mut queue, &mut priority, &loaded, true, 5),
             Some(p(2))
         );
-        assert_eq!(take_next(&mut queue, &mut priority, &loaded, true, 6), None);
         assert_eq!(
-            take_next(&mut queue, &mut priority, &loaded, false, 7),
+            take_next(&mut queue, &mut priority, &loaded, true, 6),
             Some(p(0))
         );
+        assert!(queue.is_empty());
     }
 }

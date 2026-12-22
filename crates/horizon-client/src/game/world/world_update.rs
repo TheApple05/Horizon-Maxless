@@ -863,15 +863,13 @@ impl Game<'_> {
         };
         self.view_arriving = view_arriving;
         let arriving = view_arriving || self.remote_backlog_delays_frame();
-        // Which far tiles a zoom magnifies (`lod::ZoomAim`), read before
-        // `self.renderer.as_mut()` below borrows self mutably for the rest of
-        // this function. Cheap: trigonometry on one angle, or None when the
-        // view is not zoomed.
-        let lod_aim = self
+        // Read this seat's projection before borrowing its renderer. A
+        // normal view can approach a band even without a horizontal zoom.
+        let (lod_aim, outer_aim) = self
             .player
             .as_ref()
-            .map(|p| [p.position.x, p.position.y, p.position.z])
-            .and_then(|camera| self.lod_aim(camera));
+            .map(|p| self.lod_aims([p.position.x, p.position.y, p.position.z]))
+            .unwrap_or_default();
         let waiting = self.waiting_for_lod();
         let solo = (self.lod.is_some() || waiting)
             && self
@@ -1026,7 +1024,7 @@ impl Game<'_> {
                     now,
                 );
                 renderer.queue_lods(meshes, removed, lod.take_cutout());
-                lod.update_vertical(renderer, camera, lod_distance, solo, lod_aim);
+                lod.update_vertical(renderer, camera, lod_distance, solo, outer_aim);
                 // A finished job can hold hundreds of tiles: spread them
                 // over frames rather than stall one.
                 horizon_client::spans::time("lod_upload", || {
