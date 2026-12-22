@@ -326,7 +326,12 @@ fn maxless_mainland_shade_survives_a_cut_below_the_island_and_leaves_its_top_lit
         terrain.shade_saved(chunk, &mut page, None);
         assert_eq!(water_light(&page[cell]), 0xb000, "page at {origin}");
         if origin == 0 {
-            page[cell].spans.retain(|s| i32::from(s.max) <= land.bottom);
+            page[cell].spans = page[cell]
+                .spans
+                .iter()
+                .copied()
+                .filter(|s| i32::from(s.max) <= land.bottom)
+                .collect();
             paint(&mut page[cell]);
             terrain.shade_saved(chunk, &mut page, None);
             assert_eq!(water_light(&page[cell]), 0xb0f0, "excavated roof");
