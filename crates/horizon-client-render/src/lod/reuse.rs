@@ -119,8 +119,92 @@ impl Inputs {
     }
 }
 
+/// The copy is evidence for reusing a live GPU allocation. Store the
+/// exact final words including fallback vertices and unused padding.
+/// Recovered parts with unchanged inputs take the Arc fast path and
+/// never have to expand this copy.
+pub(crate) enum Solid {
+    Direct(Box<[[u32; 6]]>),
+    Compressed { count: usize, data: Box<[u8]> },
+}
+impl From<&[[u32; 6]]> for Solid {
+    fn from(words: &[[u32; 6]]) -> Self {
+        let bytes: &[u8] = bytemuck::cast_slice(words);
+        // Small entries are more expensive to compress than to retain.
+        // Huge outliers must never allocate unbounded decompression buffers.
+        if Self::COMPRESS.contains(&bytes.len()) {
+            let data = lz4_flex::block::compress(bytes);
+            if data.len() <= bytes.len() * 7 / 8 {
+                return Self::Compressed {
+                    count: words.len(),
+                    data: data.into_boxed_slice(),
+                };
+            }
+        }
+        Self::Direct(words.into())
+    }
+}
+impl Solid {
+    pub(crate) const COMPRESS: std::ops::RangeInclusive<usize> = 1024..=512 * 1024;
+    pub(crate) fn bytes(&self) -> usize {
+        match self {
+            Self::Direct(words) => std::mem::size_of_val(&**words),
+            Self::Compressed { data, .. } => data.len(),
+        }
+    }
+    pub(crate) fn read(&self) -> std::borrow::Cow<'_, [[u32; 6]]> {
+        match self {
+            Self::Direct(words) => std::borrow::Cow::Borrowed(words),
+            Self::Compressed { count, data } => {
+                // Private, immutable, produced in this process. No file or
+                // network input can provide the compressed data or its size.
+                let mut out = vec![[0; 6]; *count];
+                let output: &mut [u8] = bytemuck::cast_slice_mut(&mut out);
+                let n = lz4_flex::block::decompress_into(data, output).expect("internal LOD copy");
+                assert_eq!(n, output.len());
+                std::borrow::Cow::Owned(out)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Solid;
+
+    #[test]
+    fn maxless_slices_keep_exact_mixed_and_incompressible_records() {
+        let mut seed = 322u32;
+        let mut arbitrary = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            seed
+        };
+        let mut mixed = Vec::new();
+        for i in 0..310 {
+            mixed.push(if i % 7 == 0 {
+                std::array::from_fn(|_| arbitrary())
+            } else {
+                [0xff833311, 0xf00180, i % 16, i / 16, 48, 0x02004008]
+            });
+        }
+        let copy = Solid::from(mixed.as_slice());
+        assert!(copy.bytes() < std::mem::size_of_val(mixed.as_slice()));
+        assert_eq!(copy.read().as_ref(), mixed.as_slice());
+        mixed[272][4] ^= 1;
+        assert_ne!(copy.read().as_ref(), mixed.as_slice());
+        for count in [0, 32, 43, 257, 21846] {
+            let raw: Vec<[u32; 6]> = (0..count)
+                .map(|_| std::array::from_fn(|_| arbitrary()))
+                .collect();
+            let copy = Solid::from(raw.as_slice());
+            assert!(copy.bytes() <= std::mem::size_of_val(raw.as_slice()));
+            assert_eq!(copy.read().as_ref(), raw.as_slice());
+        }
+    }
+}
+
 pub(crate) struct Geometry {
-    pub(crate) solid: Box<[[u32; 6]]>,
+    pub(crate) solid: Solid,
     pub(crate) solid_quads: usize,
     pub(crate) water: Box<[TerrainVertex]>,
     pub(crate) packed: bool,
@@ -188,9 +272,9 @@ impl SectionMesh {
         let record = &found.prior;
         let expand = |record: &Geometry| {
             if record.packed {
-                super::packed::expand(&record.solid, record.solid_quads)
+                super::packed::expand(&record.solid.read(), record.solid_quads)
             } else {
-                bytemuck::cast_slice(&record.solid).to_vec()
+                bytemuck::cast_slice(&record.solid.read()).to_vec()
             }
         };
         let solid = expand(record);

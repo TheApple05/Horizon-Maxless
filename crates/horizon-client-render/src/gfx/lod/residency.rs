@@ -2,7 +2,7 @@
 //! vertex streams, including cutouts, lighting, atlas and liquid geometry.
 //! A cache miss costs an ordinary upload. No hash is used to approve a hit.
 use super::{DrawKey, FxHashMap, Renderer, SectionMesh, Tile, Tiles};
-use crate::lod::reuse::Geometry;
+use crate::lod::reuse::{Geometry, Solid};
 use crate::mesher::TerrainVertex;
 use std::{
     sync::{Arc, Weak},
@@ -23,7 +23,8 @@ impl Geometry {
     }
 
     fn bytes(&self) -> usize {
-        (self.solid.len() + self.water.len()) * size_of::<TerrainVertex>()
+        self.solid.bytes()
+            + self.water.len() * size_of::<TerrainVertex>()
             + Self::input_bytes(&self.inputs)
             + std::mem::size_of_val(&*self.pieces)
             + size_of::<Self>()
@@ -55,9 +56,14 @@ impl Geometry {
             && self.solid_quads * 4 == mesh.solid.len()
             && same(&self.water, &mesh.translucent, dy)
             && if self.packed {
-                crate::lod::packed::translated(&self.solid, &mesh.packed, self.solid_quads, dy)
+                crate::lod::packed::translated(
+                    &self.solid.read(),
+                    &mesh.packed,
+                    self.solid_quads,
+                    dy,
+                )
             } else {
-                same(bytemuck::cast_slice(&self.solid), &mesh.solid, dy)
+                same(bytemuck::cast_slice(&self.solid.read()), &mesh.solid, dy)
             }
     }
 }
@@ -123,18 +129,26 @@ impl History {
         {
             return;
         }
-        let solid = Geometry::solid_words(mesh);
-        let bytes = (solid.len() + mesh.translucent.len()) * size_of::<TerrainVertex>()
+        let words = Geometry::solid_words(mesh);
+        let overhead = mesh.translucent.len() * size_of::<TerrainVertex>()
             + Geometry::input_bytes(&mesh.far_inputs)
             + std::mem::size_of_val(&*pieces)
             + size_of::<Geometry>()
             + 2 * size_of::<usize>();
+        let bytes = std::mem::size_of_val(words);
+        if self.bytes + overhead > MAX_BYTES
+            || (!Solid::COMPRESS.contains(&bytes) && self.bytes + overhead + bytes > MAX_BYTES)
+        {
+            return;
+        }
+        let solid = Solid::from(words);
+        let bytes = solid.bytes() + overhead;
         if self.bytes + bytes <= MAX_BYTES {
             self.bytes += bytes;
             self.records.insert(
                 key,
                 Arc::new(Geometry {
-                    solid: solid.into(),
+                    solid,
                     solid_quads: mesh.solid.len() / 4,
                     water: mesh.translucent.clone().into_boxed_slice(),
                     packed: mesh.packed_far,
@@ -180,10 +194,10 @@ impl History {
             Some(())
         };
         if record.packed {
-            let solid = crate::lod::packed::expand(&record.solid, record.solid_quads);
+            let solid = crate::lod::packed::expand(&record.solid.read(), record.solid_quads);
             copy(&solid, &mut mesh.solid)?;
         } else {
-            copy(bytemuck::cast_slice(&record.solid), &mut mesh.solid)?;
+            copy(bytemuck::cast_slice(&record.solid.read()), &mut mesh.solid)?;
         }
         copy(&record.water, &mut mesh.translucent)?;
         if mesh.solid.is_empty() && mesh.translucent.is_empty() {
