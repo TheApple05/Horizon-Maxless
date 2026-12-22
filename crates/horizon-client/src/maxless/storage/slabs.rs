@@ -214,6 +214,73 @@ pub(super) fn split(folder: &str, key: Coord, root: NamedTag) -> Result<Parts<Na
     }))
 }
 
+/// Writing the same entity from different frames should not change its
+/// bytes. For an ordinary section, its own base is a convenient origin:
+/// each root Y is then in [0, 16). The page header already records which
+/// local slot the NBT uses. Its physical key and ownership never change.
+pub(super) fn normalized_entities(source: usize, original: &NamedTag) -> Option<(usize, NamedTag)> {
+    let zero = slot(0).ok()?;
+    if source == zero {
+        return None;
+    }
+    let shift = Shift {
+        blocks: (zero as i32 - source as i32) * HEIGHT,
+        exact: true,
+    };
+    let mut root = original.clone();
+    let Tag::List(entities) = root.tag.get_mut("Entities")? else {
+        return None;
+    };
+    for entity in entities {
+        shift_tree(entity, shift).ok()?;
+        // A projectile beyond the window is clamped to its edge slot.
+        // Leave it in the writer's coordinates until it returns.
+        if record_slot("Entities", entity).ok()? != zero {
+            return None;
+        }
+    }
+    Some((zero, root))
+}
+
+#[derive(Clone, Copy)]
+struct Shift {
+    blocks: i32,
+    exact: bool,
+}
+
+impl Shift {
+    fn view(blocks: i32) -> Self {
+        Self {
+            blocks,
+            exact: false,
+        }
+    }
+
+    fn y(self, local: f64) -> Result<f64> {
+        let moved = translated_y(local, self.blocks);
+        if self.exact {
+            // FastTwoSum: subtract the larger-magnitude addend from the
+            // rounded sum. Recovering the other addend exactly rules out
+            // lost low bits, including at a block face. Keep negative zero
+            // in the original slot too, since the NBT stores its sign bit.
+            let offset = f64::from(self.blocks);
+            let (large, small) = if local.abs() >= offset.abs() {
+                (local, offset)
+            } else {
+                (offset, local)
+            };
+            if !local.is_finite()
+                || local.to_bits() == (-0.0f64).to_bits()
+                || moved != local + offset
+                || moved - large != small
+            {
+                return Err("inexact Maxless storage translation".into());
+            }
+        }
+        Ok(moved)
+    }
+}
+
 fn shift_array(pos: &mut [i32], delta: i32) -> Result<()> {
     if let [_, y, _] = pos {
         *y = y.checked_add(delta).ok_or("block position overflow")?;
@@ -233,36 +300,45 @@ fn shift_global_pos(value: &mut Tag, delta: i32) -> Result<()> {
 
 // A spawner's optional explicit spawn spot is a world-space Vec3. A
 // missing spot uses the spawner block itself and must stay absent.
-fn shift_spawn_spot(data: Option<&mut Tag>, delta: i32) {
+fn shift_spawn_spot(data: Option<&mut Tag>, shift: Shift) -> Result<()> {
     if let Some(pos) = data
         .and_then(|data| data.get_mut("entity"))
         .and_then(|entity| entity.get_mut("Pos"))
         && let Some([x, y, z]) = crate::mobs::spawner::read_pos(Some(pos))
     {
-        *pos = save::doubles(&[x, translated_y(y, delta), z]);
+        if shift.exact
+            && !matches!(pos, Tag::List(v) if v.iter().all(|p| matches!(p, Tag::Double(_))))
+        {
+            return Err("spawn position needs its original numeric type".into());
+        }
+        *pos = save::doubles(&[x, shift.y(y)?, z]);
     }
+    Ok(())
 }
 
-fn shift_spawn_options(options: Option<&mut Tag>, delta: i32) {
+fn shift_spawn_options(options: Option<&mut Tag>, shift: Shift) -> Result<()> {
     if let Some(Tag::List(options)) = options {
         for option in options {
-            shift_spawn_spot(option.get_mut("data"), delta);
+            shift_spawn_spot(option.get_mut("data"), shift)?;
         }
     }
+    Ok(())
 }
 
 // A vibration in flight stores the emission point, including its
 // sub-block position. The event currently under selection uses the same
 // layout. Distance, delay, source and projectile owner stay unchanged.
-fn shift_vibration(event: Option<&mut Tag>, delta: i32) {
+fn shift_vibration(event: Option<&mut Tag>, shift: Shift) -> Result<()> {
     if let Some(Tag::List(pos)) = event.and_then(|event| event.get_mut("pos"))
         && let [_, Tag::Double(y), _] = &mut pos[..]
     {
-        *y = translated_y(f64::from_bits(*y), delta).to_bits();
+        *y = shift.y(f64::from_bits(*y))?.to_bits();
     }
+    Ok(())
 }
 
-fn shift_anchors(fields: &mut Compound, delta: i32) -> Result<()> {
+fn shift_anchors(fields: &mut Compound, shift: Shift) -> Result<()> {
+    let delta = shift.blocks;
     for key in [
         "block_pos",
         "anchor_pos",
@@ -309,9 +385,9 @@ fn shift_anchors(fields: &mut Compound, delta: i32) -> Result<()> {
             | "minecraft:allay",
         ) => {
             if let Some(listener) = fields.get_mut(&"listener".into()) {
-                shift_vibration(listener.get_mut("event"), delta);
+                shift_vibration(listener.get_mut("event"), shift)?;
                 if let Some(selector) = listener.get_mut("selector") {
-                    shift_vibration(selector.get_mut("event"), delta);
+                    shift_vibration(selector.get_mut("event"), shift)?;
                 }
             }
         }
@@ -330,14 +406,14 @@ fn shift_anchors(fields: &mut Compound, delta: i32) -> Result<()> {
             }
         }
         Some("minecraft:mob_spawner" | "minecraft:spawner" | "minecraft:spawner_minecart") => {
-            shift_spawn_spot(fields.get_mut(&"SpawnData".into()), delta);
-            shift_spawn_options(fields.get_mut(&"SpawnPotentials".into()), delta);
+            shift_spawn_spot(fields.get_mut(&"SpawnData".into()), shift)?;
+            shift_spawn_options(fields.get_mut(&"SpawnPotentials".into()), shift)?;
         }
         Some("minecraft:trial_spawner") => {
-            shift_spawn_spot(fields.get_mut(&"spawn_data".into()), delta);
+            shift_spawn_spot(fields.get_mut(&"spawn_data".into()), shift)?;
             for key in ["normal_config", "ominous_config"] {
                 if let Some(config) = fields.get_mut(&key.into()) {
-                    shift_spawn_options(config.get_mut("spawn_potentials"), delta);
+                    shift_spawn_options(config.get_mut("spawn_potentials"), shift)?;
                 }
             }
         }
@@ -367,6 +443,10 @@ fn shift_anchors(fields: &mut Compound, delta: i32) -> Result<()> {
 /// Translate a captured entity tree into the receiving simulation frame.
 /// This updates position and block anchors, never velocity or identity.
 pub fn shift_entity(entity: &mut Tag, delta: i32) -> Result<()> {
+    shift_tree(entity, Shift::view(delta))
+}
+
+fn shift_tree(entity: &mut Tag, shift: Shift) -> Result<()> {
     let mut pending = vec![entity];
     while let Some(node) = pending.pop() {
         // A nested passenger can omit Pos. Its root determines its
@@ -378,14 +458,14 @@ pub fn shift_entity(entity: &mut Tag, delta: i32) -> Result<()> {
         if let Some(y) = y
             && let Some(Tag::List(pos)) = fields.get_mut(&"Pos".into())
         {
-            pos[1] = Tag::Double(translated_y(y, delta).to_bits());
+            pos[1] = Tag::Double(shift.y(y)?.to_bits());
         }
         if let Some(Tag::List(impact)) = fields.get_mut(&"current_explosion_impact_pos".into())
             && let [_, Tag::Double(y), _] = &mut impact[..]
         {
-            *y = translated_y(f64::from_bits(*y), delta).to_bits();
+            *y = shift.y(f64::from_bits(*y))?.to_bits();
         }
-        shift_anchors(fields, delta)?;
+        shift_anchors(fields, shift)?;
         if let Some(Tag::List(children)) = fields.get_mut(&"Passengers".into()) {
             pending.extend(children);
         }
@@ -445,7 +525,7 @@ fn gather(
                 if let Tag::Compound(fields) = &mut item {
                     fields.insert("y".into(), Tag::Int(y + delta));
                     if name == "block_entities" {
-                        shift_anchors(fields, delta)?;
+                        shift_anchors(fields, Shift::view(delta))?;
                     }
                 }
             }

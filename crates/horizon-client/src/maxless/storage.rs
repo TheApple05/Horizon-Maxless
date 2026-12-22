@@ -58,6 +58,7 @@ const _: () = {
     assert!(COUNT <= 256 && SHAPE.height == HEIGHT * COUNT as i32);
 };
 type Parts<T> = [Option<T>; COUNT];
+type Encoded = Parts<(usize, Vec<u8>)>;
 type Coord = (i32, i32);
 type Overrides = Vec<(i32, Arc<Section>)>;
 type Restore = dyn Fn(&mut Chunk, [bool; COUNT], Overrides) -> Result<()> + Send + Sync;
@@ -611,12 +612,7 @@ impl Store {
         Ok((parts, above))
     }
 
-    fn encode(
-        &self,
-        folder: &str,
-        key: Coord,
-        record: &BackendRecord<'_>,
-    ) -> Result<Parts<Vec<u8>>> {
+    fn encode(&self, folder: &str, key: Coord, record: &BackendRecord<'_>) -> Result<Encoded> {
         let root = match record {
             BackendRecord::Delete => return Ok(std::array::from_fn(|_| None)),
             BackendRecord::Tag(tag) => (*tag).clone(),
@@ -636,10 +632,15 @@ impl Store {
         } else {
             slabs::split(folder, key, root)?
         };
-        let mut out: Parts<Vec<u8>> = std::array::from_fn(|_| None);
+        let mut out: Encoded = std::array::from_fn(|_| None);
         for (slot, fragment) in fragments.into_iter().enumerate() {
             if let Some(fragment) = fragment {
-                out[slot] = Some(nbt::write_named(&fragment, Limits::saved())?);
+                let (source, fragment) = if folder == "entities" {
+                    slabs::normalized_entities(slot, &fragment).unwrap_or((slot, fragment))
+                } else {
+                    (slot, fragment)
+                };
+                out[slot] = Some((source, nbt::write_named(&fragment, Limits::saved())?));
             }
         }
         Ok(out)

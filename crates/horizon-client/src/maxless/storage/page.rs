@@ -1,7 +1,7 @@
 //! A page contains eight native sections. Aligned solo movement always owns
 //! whole pages. An offset writer replaces exactly its bits, reading both
 //! partial edges inside the same IMMEDIATE transaction as the write.
-use super::{COUNT, Coord, Fragment, HEIGHT, PAGE_FORMAT, Parts};
+use super::{COUNT, Coord, Fragment, HEIGHT, PAGE_FORMAT};
 use crate::Result;
 use horizon_core::nbt::{self, Limits};
 use lz4_flex::block;
@@ -114,7 +114,7 @@ pub(super) fn merge(
     key: Coord,
     bottom: &super::address::Key,
     first: i32,
-    parts: &Parts<Vec<u8>>,
+    parts: &super::Encoded,
 ) -> Result<Option<Vec<u8>>> {
     // Preserve records owned by neighbors byte-for-byte. Even clearing this
     // writer's entire interval must leave their data alone.
@@ -141,10 +141,10 @@ pub(super) fn merge(
     for (n, other) in kept.iter().enumerate() {
         let local = first + n as i32;
         let (source, raw) = if (0..COUNT as i32).contains(&local) {
-            let Some(raw) = &parts[local as usize] else {
+            let Some((source, raw)) = &parts[local as usize] else {
                 continue;
             };
-            (local as usize, raw)
+            (*source, raw)
         } else {
             let Some((source, raw)) = other else { continue };
             (*source, raw)

@@ -3,6 +3,8 @@ use horizon_core::nbt::{Compound, Tag};
 use horizon_world::DATA_VERSION;
 use tempfile::TempDir;
 
+mod normalized_entities;
+
 fn create() -> TempDir {
     let dir = tempfile::tempdir().unwrap();
     create_test_store(dir.path()).unwrap();
