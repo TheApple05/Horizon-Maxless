@@ -472,6 +472,63 @@ fn placements(rx: &mpsc::Receiver<Out>) -> Vec<Placement> {
         .collect()
 }
 
+/// A slow save can leave the destination simulating for several turns
+/// before the rider confirms the new frame. An empty passenger list on
+/// the wire does not turn the controlled mount into a roaming mob.
+#[test]
+#[ignore = "daily"]
+fn a_maxless_mount_waits_for_its_returning_rider() {
+    crate::game::region_teleport_tests::on_server_stack(|| {
+        let mut resources = None;
+        let dir = tempfile::tempdir().unwrap();
+        let (mut game, _rx) = server(&mut resources);
+        let _guard = crate::game::world_loading::dimension_facts_test_lock();
+        super::maxless_boost_tests::open_maxless(&mut game, dir.path());
+        let kind = game.res.mob_types().get("minecraft:happy_ghast").unwrap();
+        let (seat, other) = (101, 102);
+        for (id, x) in [(seat, 4.5), (other, 12.5)] {
+            let mut m =
+                horizon_client::mobs::Mob::new(id, kind.clone(), Vec3::new(x, 92.75, 4.5), 0.0);
+            m.extra.set_body(Some("minecraft:white_harness".into()));
+            m.velocity.y = -0.25;
+            game.mobs.push(m);
+        }
+        let uuid = game.mob_uuid(seat);
+        let start = game.mobs[0].position;
+        let hub = &mut game.lan.as_mut().unwrap().hub;
+        hub.update_guest(CONN, |g| {
+            g.maxless_origin = Some(0.into());
+            g.position = [4.5, 96.15, 6.2];
+            g.vehicle = Some(seat);
+        })
+        .unwrap();
+        hub.leave_maxless_vehicle(CONN, Some((uuid, uuid)));
+        game.update_chunk_tickets();
+        assert!(game.entity_ticking_area()(4, 4));
+        let pos = |game: &Game<'_>, id| game.mobs.iter().find(|m| m.id == id).unwrap().position;
+        for _ in 0..8 {
+            game.tick_mobs().unwrap();
+        }
+        assert_ne!(pos(&game, other).y, start.y);
+        assert_eq!(pos(&game, seat), start);
+        // A seat that now belongs to another root must not keep either
+        // vehicle frozen while the server waits for the original tree.
+        let other_uuid = game.mob_uuid(other);
+        let before = pos(&game, other);
+        game.lan
+            .as_mut()
+            .unwrap()
+            .hub
+            .update_guest(CONN, |g| {
+                g.saved_vehicle = Some(other_uuid);
+            })
+            .unwrap();
+        game.tick_mobs().unwrap();
+        assert!(pos(&game, seat).y < start.y);
+        assert_ne!(pos(&game, other), before);
+    });
+}
+
 /// A failed player write terminates the tick. Shutdown kicks the guests,
 /// which ordinarily flushes packets queued before the disconnect reason.
 #[test]

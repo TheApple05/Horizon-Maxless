@@ -632,7 +632,7 @@ pub(super) struct Remote {
     /// One optional private recovery marker may follow a spawn's first Join.
     maxless_recovery: maxless::Recovery,
     /// Briefly suspend walking during an acknowledged replacement of a mount.
-    maxless_seat_wait: u8,
+    maxless_remount: maxless::Remount,
     /// First client tick of the current server hold. No local timeout.
     maxless_hold_since: Option<u64>,
     /// A predicted held use may outlive a window swap until its reply arrives.

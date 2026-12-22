@@ -1513,10 +1513,22 @@ impl Game<'_> {
         // vehicle's tick. A passenger a piston pushed into a ticking chunk
         // while its vehicle stayed lazy does not tick on its own (it would
         // fall under gravity away from the vehicle it still rides).
-        let lazy_passengers = {
+        let mut lazy_passengers = {
             let none_ticked: horizon_client::fast_hash::FxHashSet<u32> = Default::default();
             self.lazy_vehicle_passengers(&none_ticked)
         };
+        // A temporarily empty mount must not acquire an AI turn in the
+        // destination while its rider is waiting for the passenger packet.
+        if self.level.maxless.is_some()
+            && let Some(host) = &self.lan
+        {
+            lazy_passengers.extend(
+                host.hub
+                    .guests
+                    .iter()
+                    .filter_map(|g| self.pending_maxless_vehicle(g)),
+            );
+        }
         let level_id = self.dim.id();
         if let Some(pending) = self.creatures.pending.get_mut(level_id)
             && (pending.refusal_logged || pending.retained_passes >= MAX_PENDING_MOB_PASSES)

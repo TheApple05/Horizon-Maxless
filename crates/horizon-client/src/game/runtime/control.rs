@@ -1922,6 +1922,22 @@ impl Game<'_> {
                 let all = words[0] == "save-all";
                 // Single player's world is its server thread's.
                 if let Some(server) = &self.integrated {
+                    if self.remote.as_ref().is_some_and(|r| r.maxless_seen) {
+                        // A frame handoff and its durable save can outlast the
+                        // synchronous RPC deadline on slow disks. Keep drawing
+                        // and let the same server queue report the real result.
+                        let reply = reply.clone();
+                        if !server.post(move |g| {
+                            let result = match g.control_save(all) {
+                                Ok(()) => json!({ "ok": true }),
+                                Err(e) => json!({ "error": e.to_string() }),
+                            };
+                            let _ = reply.send(result.to_string());
+                        }) {
+                            return Err("the integrated server stopped".into());
+                        }
+                        return Ok(None);
+                    }
                     server
                         .call(move |g| g.control_save(all).map_err(|e| e.to_string()))
                         .ok_or(super::integrated::NO_ANSWER)??;
@@ -2554,6 +2570,75 @@ pub(super) fn title_owns_text(screen: &Screen, title_up: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A queued save must return control to the window immediately, then
+    /// send exactly one reply after the integrated server has run it.
+    #[test]
+    #[ignore = "daily"]
+    fn maxless_save_replies_after_the_server_writes() {
+        use std::sync::mpsc::{RecvTimeoutError, TryRecvError, channel};
+        use std::time::{Duration, Instant};
+
+        struct NoLoop;
+        impl EventLoopCtl for NoLoop {
+            fn exit(&self) {}
+            fn set_control_flow(&self, _: winit::event_loop::ControlFlow) {}
+        }
+
+        crate::game::in_own_process(
+            "game::control::tests::maxless_save_replies_after_the_server_writes",
+            || {
+                let original = std::env::current_dir().unwrap();
+                let dir = tempfile::tempdir().unwrap();
+                std::env::set_current_dir(dir.path()).unwrap();
+                crate::game::native_entity_refs::tests::with_client_game(|game| {
+                    game.options.offscreen = true;
+                    game.options.headless = true;
+                    game.settings.render_distance = 2;
+                    game.settings.simulation_distance = 2;
+                    game.options.maxless = Some(Default::default());
+                    game.open_integrated("save", Some("Save"), Some(1), true, None)
+                        .unwrap();
+                    let start = Instant::now();
+                    while !game
+                        .remote
+                        .as_ref()
+                        .is_some_and(|r| r.joined && r.maxless_seen)
+                        || game.player.is_none()
+                    {
+                        assert!(start.elapsed() < Duration::from_secs(90), "join timed out");
+                        game.update_world();
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    game.screen = Screen::Playing;
+                    let (entered, started) = channel();
+                    let (release, wait) = channel::<()>();
+                    assert!(game.integrated.as_ref().unwrap().post(move |_| {
+                        entered.send(()).unwrap();
+                        let _ = wait.recv_timeout(Duration::from_secs(15));
+                    }));
+                    started.recv_timeout(Duration::from_secs(15)).unwrap();
+                    let (reply, result) = channel();
+                    let response = game.control_command("save", &reply, &NoLoop);
+                    drop(reply);
+                    assert!(response.unwrap().is_none());
+                    assert_eq!(result.try_recv(), Err(TryRecvError::Empty));
+                    release.send(()).unwrap();
+                    let answer = result.recv_timeout(Duration::from_secs(60)).unwrap();
+                    assert_eq!(
+                        serde_json::from_str::<Value>(&answer).unwrap(),
+                        json!({"ok": true})
+                    );
+                    assert_eq!(
+                        result.recv_timeout(Duration::from_secs(1)),
+                        Err(RecvTimeoutError::Disconnected)
+                    );
+                    game.close_world().unwrap();
+                });
+                std::env::set_current_dir(original).unwrap();
+            },
+        );
+    }
 
     #[test]
     #[ignore = "daily"]

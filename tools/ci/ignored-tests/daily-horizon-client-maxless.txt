@@ -1,4 +1,5 @@
 horizon-client game::boats::below_world::tests::maxless_vehicle_motion_resumes_after_the_window_moves lib daily resources
+horizon-client game::control::tests::maxless_save_replies_after_the_server_writes lib daily resources
 horizon-client game::first_tick_registration_tests::maxless_bubble_currents_rejoin_without_polling_or_replacing_a_pending_tick lib daily resources
 horizon-client game::first_tick_registration_tests::maxless_only_dependent_ticks_wait_for_a_hidden_support_or_destination lib daily resources
 horizon-client game::first_tick_registration_tests::maxless_water_and_lava_resume_at_both_edges_after_a_window_save lib daily resources
@@ -19,11 +20,13 @@ horizon-client game::remote::movement_input_tests::player_world_edge_tests::maxl
 horizon-client game::remote::movement_input_tests::player_world_edge_tests::maxless_hold_ignores_a_shulker_lid_until_placement lib daily resources
 horizon-client game::remote::movement_input_tests::player_world_edge_tests::maxless_hold_keeps_the_player_still_while_a_piston_pushes_a_boat lib daily resources
 horizon-client game::remote::movement_input_tests::player_world_edge_tests::maxless_hold_preserves_a_gliders_velocity_under_an_attached_rocket lib daily resources
+horizon-client game::remote::movement_input_tests::player_world_edge_tests::maxless_remount_preserves_motion_only_for_the_same_driven_ghast lib daily resources
 horizon-client game::remote::tests::maxless_recovery_compass_finds_an_unreachable_login_marker_after_travel lib daily resources
 horizon-client game::remote::tests::maxless_recovery_compass_follows_rebases_and_loses_distant_targets lib daily resources
 horizon-client game::server_travel::hold_tests::a_failed_maxless_checkpoint_does_not_send_a_placement_on_disconnect lib daily resources
 horizon-client game::server_travel::hold_tests::a_falling_maxless_player_keeps_the_first_move_after_acknowledgment lib daily resources
 horizon-client game::server_travel::hold_tests::a_falling_maxless_player_resumes_only_after_the_player_checkpoint lib daily resources
+horizon-client game::server_travel::hold_tests::a_maxless_mount_waits_for_its_returning_rider lib daily resources
 horizon-client game::server_travel::hold_tests::a_watched_maxless_hold_reaches_the_wire_before_the_checkpoint lib daily resources
 horizon-client game::server_travel::hold_tests::maxless_credits_return_from_a_missing_bed_waits_for_the_world_spawn_window lib daily resources
 horizon-client game::server_travel::hold_tests::maxless_rebase_delays_the_credits_position_even_when_a_command_replaces_it lib daily resources

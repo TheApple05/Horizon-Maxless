@@ -885,6 +885,7 @@ impl Game<'_> {
         if !self.root_vehicle_authoritative(&chain) {
             return;
         }
+        self.correct_maxless_mount(root);
         let reply = if self.mobs.iter().any(|m| m.id == root) {
             let id = root;
             let i = self.mobs.iter().position(|m| m.id == id).unwrap();
@@ -923,6 +924,7 @@ impl Game<'_> {
     /// a correction here. Observers take the normal entity packet path.
     pub(super) fn remote_teleport_vehicle(&mut self, p: &play::TeleportEntity) -> bool {
         let id = p.id as u32;
+        self.correct_maxless_mount(id);
         if self.riding != Some(id) {
             return false;
         }

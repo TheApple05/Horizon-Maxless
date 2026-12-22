@@ -1020,6 +1020,37 @@ impl Game<'_> {
         Ok(true)
     }
 
+    /// Resolve both identities against the current tree. A seat that was
+    /// removed or reparented must not pause its former root.
+    pub(super) fn maxless_vehicle_pair(
+        &self,
+        seat: [i32; 4],
+        root: [i32; 4],
+    ) -> Option<(u32, u32)> {
+        let id = self.vehicle_by_uuid(seat)?;
+        let found = self.entity_root_vehicle(self.entity(id)?)?;
+        (lan::playerdata::uuid_ints(self.entity_known_uuid(found)?) == root)
+            .then_some((id, found.id()))
+    }
+
+    /// A frame handoff detaches riders until their new columns and teleport
+    /// are acknowledged. Keep the original vehicle from wandering away
+    /// during that gap. A rider already back in control takes precedence.
+    pub(super) fn pending_maxless_vehicle(&self, guest: &lan::guest::Guest) -> Option<u32> {
+        let root = guest.maxless_vehicle_root?;
+        if !guest.placed
+            || guest.vehicle.is_some()
+            || guest.dead
+            || guest.health <= 0.0
+            || guest.dimension != self.dim.id()
+            || guest.maxless_origin.as_ref()? != &self.maxless_frame(self.dim)?.origin
+        {
+            return None;
+        }
+        let (_, id) = self.maxless_vehicle_pair(guest.saved_vehicle?, root)?;
+        (self.riding != Some(id) && !self.ridden_by_guest(id)).then_some(id)
+    }
+
     /// Capture a direct seat, not a runtime network ID. A vehicle that has
     /// already left the destination's simulation cannot safely be reattached.
     fn maxless_ride(

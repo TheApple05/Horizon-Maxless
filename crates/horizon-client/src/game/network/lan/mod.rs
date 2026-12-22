@@ -2084,10 +2084,7 @@ impl Game<'_> {
                 // player file. Wait for the exact chunk entity and its root.
                 if guest.dead || guest.health <= 0.0 || guest.maxless_origin.is_none() {
                     SavedVehicle::Discarded
-                } else if let Some(id) = self.vehicle_by_uuid(uuid)
-                    && let Some(found) = self.entity(id).and_then(|e| self.entity_root_vehicle(e))
-                    && self.uuid_for(found.id()) == root
-                {
+                } else if let Some((id, _)) = self.maxless_vehicle_pair(uuid, root) {
                     SavedVehicle::Restored(id)
                 } else {
                     SavedVehicle::Retry

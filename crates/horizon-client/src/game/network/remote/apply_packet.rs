@@ -376,7 +376,7 @@ impl Game<'_> {
                     self.enter_maxless_window(change, &p)?;
                 } else {
                     if let Some(remote) = self.remote.as_mut() {
-                        remote.maxless_seat_wait = 0;
+                        remote.maxless_remount = Default::default();
                         remote.maxless_hold_since = None;
                         remote.maxless_steps.clear();
                     }
@@ -1279,7 +1279,10 @@ impl Game<'_> {
                 }
             }
             // The same packet for another entity: Entity.lerpMotion.
-            C::SetEntityMotion(p) => self.remote_motion(p.id, p.velocity),
+            C::SetEntityMotion(p) => {
+                self.correct_maxless_mount(p.id as u32);
+                self.remote_motion(p.id, p.velocity);
+            }
             // ClientPacketListener.handleProjectilePowerPacket: the power a
             // hurting projectile accelerates by, sent bundled with its motion.
             C::ProjectilePower(p) => {

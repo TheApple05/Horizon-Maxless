@@ -181,22 +181,7 @@ impl Game<'_> {
         if let Some(r) = self.remote.as_mut() {
             r.own_tick_count = r.own_tick_count.wrapping_add(1);
         }
-        // The old vehicle was unpaired for the save. Wait for the server's
-        // passenger list instead of predicting a fall through its seat. Never
-        // wait on a vanished vehicle indefinitely, or delay a death screen.
-        let waiting_for_window = self.remote.as_mut().is_some_and(|remote| {
-            // The server has stopped accepting motion in the old frame. A
-            // slow open can outlast any number of local ticks. Only the seat
-            // lookup after placement is allowed to time out.
-            if self.screen == Screen::Dead {
-                remote.maxless_hold_since = None;
-            }
-            remote.maxless_hold_since.is_some()
-                || super::maxless::wait_for_window(
-                    &mut remote.maxless_seat_wait,
-                    self.riding.is_some() || self.screen == Screen::Dead,
-                )
-        });
+        let waiting_for_window = self.wait_for_maxless_window();
         // Settle the camera once. Otherwise each render tick interpolates
         // through the last step again while the body is stationary.
         if waiting_for_window
@@ -346,6 +331,7 @@ impl Game<'_> {
         self.sync_player_body();
         // Entity.rideTick runs the player's travel before seating it.
         let had_vehicle = self.riding.is_some();
+        self.resume_maxless_mount(keys);
         let riding = self.screen != Screen::Dead && self.remote_ride(keys, sprint_window)?;
         // An unavailable seat makes remote_ride detach and walk this tick.
         // We skipped collecting walking obstacles while still mounted.

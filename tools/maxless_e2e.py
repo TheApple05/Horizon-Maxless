@@ -446,14 +446,16 @@ def check_release(launch, settle, record, game):
                     call("key", "space", "up")
             finally:
                 db.close()
-            call("wait", 42)
-            after = settle(call)
+            # The held frame can stay fully meshed while its inventory is
+            # still speculative. Check the correction in the new frame.
+            after = settle(call, at_origin=base + 128)
             guest = server()
             record(
                 action,
                 edge_y=at_edge["global_y"],
                 old_origin=at_edge["origin_y"],
                 new_origin=guest["origin_y"],
+                client_origin=after["player"]["origin_y"],
                 predicted=pending["held"],
                 predicted_use=pending["using"],
                 held=after["held"],
@@ -961,24 +963,47 @@ def check_motion(call, sample, capture, record):
     capture(call, "mounted-before")
     call("key", "space", "down")
     try:
-        ride = sample("mounted", 95)
+        # Keep the full flight sample even when a slow save holds the rider.
+        ride = sample("mounted", 95, seated=True)
     finally:
         call("key", "space", "up")
     call("wait", 8)
     capture(call, "mounted-after")
     final = call("status")
     remaining = mounts()
+    # A roaming mount can pull the rider upward just as easily as down.
+    # Normalize by ticks because status samples can miss a frame during I/O.
+    resumed = [
+        (b["y"] - a["y"]) / (b["tick"] - a["tick"])
+        for a, b in itertools.pairwise(ride)
+        if a["origin"] == b["origin"] == 128
+        and a["riding"] is not None
+        and a["riding"] == b["riding"]
+        and b["tick"] > a["tick"]
+    ]
+    remounts = [
+        (b["y"] - a["y"]) / max(1, b["tick"] - a["tick"])
+        for a, b in itertools.pairwise(ride)
+        if b["origin"] == 128 and b["riding"] is not None
+        and (a["origin"] != b["origin"] or a["riding"] != b["riding"])
+    ]
     record(
         "mounted-flight",
+        remount_speed=remounts,
         initial=ride[0],
         final=ride[-1],
         instances=len(remaining),
+        resumed_speed=resumed[:3],
         unmounted_samples=sum(p["riding"] is None for p in ride),
         largest_drop=max(0, max(a["y"] - b["y"] for a, b in itertools.pairwise(ride))),
     )
-    # A temporary gap between passenger lists must not start a fall.
+    # A temporary gap must neither drop the rider nor teleport it upward.
+    assert len(remounts) == 1 and remounts[0] <= 0.105, remounts
     assert all(b["y"] >= a["y"] - 0.10 for a, b in itertools.pairwise(ride))
     assert ride[0]["origin"] == 0 and ride[-1]["origin"] == 128
+    # Space has been held for more than 70 ticks. The uninterrupted
+    # harnessed ghast climbs at about 0.09 blocks per tick by this point.
+    assert len(resumed) >= 3 and all(0.075 <= v <= 0.105 for v in resumed[:3]), resumed[:3]
     assert max(p["y"] for p in ride) > 226 and len(remaining) == 1, ride[-1]
     assert final.get("riding") == remaining[0]["id"], "Player lost their seat"
     assert final["player"]["health"] == 20
@@ -1619,11 +1644,12 @@ def run(args):
         with (home / "runtime.log").open("wb") as log, control(ctl, endpoint, game, env) as call:
             process = subprocess.Popen(cmd, cwd=game, env=env, stdout=log, stderr=log)
 
-            def sample(label, count, base=0):
+            def sample(label, count, base=0, *, seated=False):
                 trace = []
                 deadline = time.monotonic() + 180
-                for i in range(count + 1):
-                    if i:
+                remaining = count + 1
+                while remaining:
+                    if trace:
                         call("wait", 1, timeout=max(0, deadline - time.monotonic()))
                     state = call("status", timeout=max(0, deadline - time.monotonic()))
                     if player := state.get("player"):
@@ -1639,8 +1665,11 @@ def run(args):
                                 "chunks": state["chunks"],
                             }
                         )
+                    else:
+                        raise AssertionError(f"Lost player while sampling {label}")
+                    if not seated or trace[-1]["riding"] is not None:
+                        remaining -= 1
                 (out / (label + ".json")).write_text(json.dumps(trace, indent=1), encoding="utf8")
-                assert len(trace) == count + 1, len(trace)
                 return trace
 
             try:
@@ -1681,7 +1710,7 @@ def run(args):
                     raise RuntimeError(f"Game exited with {process.returncode}, see {home}")
                 record(name + "-shutdown", exit_code=process.returncode)
 
-    def settle(call, timeout=60, *, at_y=None):
+    def settle(call, timeout=60, *, at_y=None, at_origin=None):
         limit = time.monotonic() + timeout
         previous, stable = -1, 0
         while True:
@@ -1692,7 +1721,10 @@ def run(args):
             # A busy save can leave the previous frame fully meshed for
             # several seconds after the client has sent a teleport.
             ready = chunks and not status.get("pending_chunks", 0) and not status.get("terrain_loading")
-            y = (status.get("player") or {}).get("global_y")
+            player = status.get("player") or {}
+            y = player.get("global_y")
+            if at_origin is not None:
+                ready = ready and str(at_origin) == player.get("origin_y")
             if ready and (at_y is None or (y is not None and Decimal(y) == at_y)):
                 stable = stable + 1 if chunks == previous else 0
                 if stable >= 2:
@@ -1701,6 +1733,8 @@ def run(args):
                 stable = 0
             previous = chunks
             if time.monotonic() > limit:
+                if at_origin is not None:
+                    raise RuntimeError(f"Expected origin {at_origin}, last origin {player.get('origin_y')}")
                 if at_y is not None:
                     raise RuntimeError(f"Travel did not settle at Y {at_y}, last Y {y}")
                 raise RuntimeError(f"Streaming did not settle, {status.get('streaming')}")
@@ -1870,15 +1904,16 @@ def run(args):
         def teleport(y, name):
             start = time.perf_counter()
             call("command", "tp @s 0.5 " + str(y) + " 0.5")
-            for _ in range(60):
+            deadline = time.monotonic() + 60
+            while True:
                 call("wait", 3)
                 player = call("status")["player"]
-                if abs(Decimal(player["global_y"]) - Decimal(y)) < Decimal("0.001"):
+                if Decimal(player["global_y"]) == Decimal(y):
                     break
-            else:
-                raise AssertionError((name, y, player, call("chat-log")))
+                if time.monotonic() >= deadline:
+                    raise AssertionError((name, y, player, call("chat-log")))
             took = time.perf_counter() - start
-            state = settle(call)
+            state = settle(call, at_y=Decimal(y))
             record(
                 name,
                 to=str(y),

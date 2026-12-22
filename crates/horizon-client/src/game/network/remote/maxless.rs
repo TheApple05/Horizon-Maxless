@@ -9,6 +9,21 @@ use horizon_client::{
 };
 use std::sync::Arc;
 
+/// The server keeps a client-driven mount's position but deliberately
+/// zeroes its movement. Keep the client's last step across that one gap.
+struct DrivenStep {
+    uuid: [i32; 4],
+    species: horizon_client::mobs::Species,
+    position: Vec3,
+    velocity: Vec3,
+}
+
+#[derive(Default)]
+pub(super) struct Remount {
+    wait: u8,
+    step: Option<DrivenStep>,
+}
+
 /// At most one held item can be predicted. Its sequence survives an origin
 /// change, unlike local block positions, and ends at the normal block ack.
 #[derive(Default)]
@@ -222,6 +237,90 @@ impl Game<'_> {
         }
     }
 
+    fn driven_step(&self) -> Option<DrivenStep> {
+        let m = self.driven_mount()?;
+        m.rider?;
+        Some(DrivenStep {
+            uuid: *self.persist.uuids.get(&m.id)?,
+            species: m.species(),
+            position: m.position,
+            velocity: m.velocity,
+        })
+    }
+
+    /// The old frame no longer accepts motion. Only the seat lookup after
+    /// placement has a timeout, so a slow save cannot start a fall.
+    pub(super) fn wait_for_maxless_window(&mut self) -> bool {
+        let Some(remote) = &mut self.remote else {
+            return false;
+        };
+        if self.screen == super::Screen::Dead {
+            remote.maxless_hold_since = None;
+            remote.maxless_remount = Remount::default();
+            return false;
+        }
+        if remote.maxless_hold_since.is_some() {
+            return true;
+        }
+        let remount = &mut remote.maxless_remount;
+        let waiting = wait_for_window(&mut remount.wait, self.riding.is_some());
+        if remount.wait == 0 && self.riding.is_none() {
+            remount.step = None;
+        }
+        waiting
+    }
+
+    /// A correction can be queued for interpolation even when the displayed
+    /// pose and velocity have not changed yet.
+    pub(in crate::game) fn correct_maxless_mount(&mut self, id: u32) {
+        if let Some(remote) = &mut self.remote
+            && let Some(step) = &remote.maxless_remount.step
+            && self.persist.uuids.get(&id) == Some(&step.uuid)
+        {
+            remote.maxless_remount.step = None;
+        }
+    }
+
+    pub(super) fn resume_maxless_mount(&mut self, keys: super::Keys) {
+        let Some(remote) = &mut self.remote else {
+            return;
+        };
+        if remote.maxless_hold_since.is_some() || remote.maxless_remount.wait != 0 {
+            return;
+        }
+        let Some(step) = remote.maxless_remount.step.take() else {
+            return;
+        };
+        let Some(id) = self.riding else { return };
+        if remote.stepped.get(&(id as i32)).is_some_and(|h| h.active()) {
+            return;
+        }
+        // The network id can change. Require the same controller, UUID and
+        // exact translated pose. Only the old velocity survives the pause.
+        if let Some(m) = self.driven_mount()
+            && self.persist.uuids.get(&id) == Some(&step.uuid)
+            && m.species() == step.species
+            && m.position == step.position
+            && m.velocity == Vec3::ZERO
+            && let Some(m) = self.mob_index.get_mut(&mut self.mobs, id)
+        {
+            // The vehicle normally reads last tick's movement. A rider may
+            // have released a key during the wait. Sample the active controls
+            // after controller and mod input, before the first resumed step.
+            let [strafe, forward] =
+                horizon_client::input::modify_input(keys.direction(), None, None);
+            m.velocity = step.velocity;
+            m.rider = Some(horizon_client::mobs::equine::Rider {
+                strafe,
+                forward,
+                jumping: keys.jump,
+                sneak: keys.shift,
+                sprint: self.player.as_ref().is_some_and(|player| player.sprinting),
+                ..Default::default()
+            });
+        }
+    }
+
     pub(super) fn receive_maxless_origin(&mut self, data: &[u8]) -> Result<()> {
         let Some(remote) = self.remote.as_mut() else {
             return Ok(());
@@ -239,7 +338,13 @@ impl Game<'_> {
             decode(&data, remote.maxless_origin.as_ref()).ok_or("invalid Maxless origin")?;
         remote.maxless_recovery.origin(change, id);
         if change == Change::Hold {
-            remote.maxless_hold_since.get_or_insert(self.ticks);
+            if remote.maxless_hold_since.is_none() {
+                remote.maxless_hold_since = Some(self.ticks);
+                let step = self.driven_step();
+                if let Some(remote) = &mut self.remote {
+                    remote.maxless_remount = Remount { wait: 0, step };
+                }
+            }
             return Ok(());
         }
         if let Change::Join(spacing) = change {
@@ -310,7 +415,7 @@ impl Game<'_> {
             .spacing;
         let [x, y, z] = teleport.position;
         let center = (x.floor() as i32 >> 4, z.floor() as i32 >> 4);
-        let stride = remote
+        let translation = remote
             .maxless_origin
             .as_ref()
             .filter(|_| matches!(change, Change::Rebase | Change::Remount))
@@ -318,10 +423,10 @@ impl Game<'_> {
             // A multiplayer split or merge can shift a stationary player by
             // several slabs. Keep the confirmed overlap for every such move.
             .filter(|dy| {
-                *dy != 0
-                    && dy % SLAB_HEIGHT == 0
-                    && dy.unsigned_abs() < self.world.shape.height as u32
+                dy % SLAB_HEIGHT == 0 && dy.unsigned_abs() < self.world.shape.height as u32
             });
+        // Promoting a secondary slot can replace a seat without moving local zero.
+        let stride = translation.filter(|dy| *dy != 0);
         let overlap = stride.map_or_else(Vec::new, |dy| self.maxless_overlap(center, dy));
         let continuity = if change == Change::Rebase
             && !self.replay.playing()
@@ -402,8 +507,18 @@ impl Game<'_> {
                 .with_quart_origin_y(horizon_client::maxless::biome_quart_y(&origin));
             remote.set_maxless_origin(Some(origin));
             self.world.vertical_window = true;
-            remote.maxless_hold_since = None;
-            remote.maxless_seat_wait = if change == Change::Remount { 20 } else { 0 };
+            let held = remote.maxless_hold_since.take().is_some();
+            remote.maxless_remount = if change == Change::Remount {
+                self.mount = Default::default();
+                let step = translation.filter(|_| held).and_then(|dy| {
+                    let mut step = remote.maxless_remount.step.take()?;
+                    step.position.y = horizon_client::maxless::translated_y(step.position.y, -dy);
+                    Some(step)
+                });
+                Remount { wait: 20, step }
+            } else {
+                Remount::default()
+            };
             remote.maxless_steps.clear();
             remote.predictions.clear();
             remote.placing = None;

@@ -210,11 +210,15 @@ impl Game<'_> {
         Some((lo, hi, centre(p.pos)))
     }
 
-    /// The vehicles the server's players ride: they move with their riders,
-    /// not in `tick_boats` and `tick_carts`.
+    /// Move and sweep these vehicles with their riders, including across
+    /// the temporary break in the passenger list at a Maxless crossing.
     pub(super) fn guest_vehicles(&self) -> Vec<u32> {
         self.lan.as_ref().map_or_else(Vec::new, |h| {
-            h.hub.guests.iter().filter_map(|g| g.vehicle).collect()
+            h.hub
+                .guests
+                .iter()
+                .filter_map(|g| g.vehicle.or_else(|| self.pending_maxless_vehicle(g)))
+                .collect()
         })
     }
 

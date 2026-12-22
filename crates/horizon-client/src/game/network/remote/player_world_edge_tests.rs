@@ -9,8 +9,11 @@ const HOLD: &[u8] = &[4, 210, 2, 239, 141];
 const DESCEND: &[u8] = &[1, 0, 0, 0, 1, 0, 0, 0, 128, 63, 186, 108, 173];
 
 fn commit_descent(game: &mut Game<'_>, at: Vec3) -> Vec3 {
+    commit_position(game, Vec3::new(at.x, at.y + 128.0, at.z))
+}
+
+fn commit_position(game: &mut Game<'_>, destination: Vec3) -> Vec3 {
     use play::relative::{DELTA_X, DELTA_Y, DELTA_Z};
-    let destination = Vec3::new(at.x, at.y + 128.0, at.z);
     game.apply_packet(C::PlayerPosition(play::PlayerPosition {
         teleport: 1,
         position: destination.components(),
@@ -204,6 +207,164 @@ fn maxless_hold_preserves_a_gliders_velocity_under_an_attached_rocket() {
                 assert_eq!(resumed, control, "disk delay changed the first glide step");
             } else {
                 immediate = Some(resumed);
+            }
+            server.shutdown();
+        });
+    }
+}
+
+/// A short reference flight supplies the expected step after a crossing.
+/// Inputs can change during a long save and the server can correct a mount
+/// before the first local tick, even with the right UUID and pose.
+#[test]
+#[ignore = "daily"]
+fn maxless_remount_preserves_motion_only_for_the_same_driven_ghast() {
+    fn board(game: &mut Game<'_>, id: i32, uuid: u128, at: Vec3) {
+        let remote = game.remote.as_ref().unwrap();
+        let me = remote.entity_id;
+        let kind = remote
+            .builtin
+            .get("minecraft:entity_type")
+            .unwrap()
+            .id("minecraft:happy_ghast")
+            .unwrap();
+        game.handle_packet(C::AddEntity(play::AddEntity {
+            id,
+            uuid,
+            kind,
+            position: at.components(),
+            velocity: [0.0; 3],
+            pitch: 0,
+            yaw: 0,
+            head_yaw: 0,
+            data: 0,
+        }))
+        .unwrap();
+        let mob = game.mobs.iter_mut().find(|m| m.id == id as u32).unwrap();
+        mob.extra.set_body(Some("minecraft:white_harness".into()));
+        game.handle_packet(C::SetPassengers(play::SetPassengers {
+            vehicle: id,
+            passengers: vec![me],
+        }))
+        .unwrap();
+        assert_eq!(game.driven_mount().unwrap().id, id as u32);
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Flight {
+        Continuous,
+        Held,
+        Released,
+        Promoted,
+        Replaced,
+        Repositioned,
+        Teleported,
+        Stopped,
+    }
+    use Flight::*;
+    let mut uninterrupted = None;
+    for flight in [
+        Continuous,
+        Held,
+        Released,
+        Promoted,
+        Replaced,
+        Repositioned,
+        Teleported,
+        Stopped,
+    ] {
+        with_client_game(|game| {
+            let server = connect(game);
+            game.receive_maxless_origin(JOIN).unwrap();
+            let start = Vec3::new(8.0, 28.0, 8.0);
+            game.player = Some(PlayerMotion::new(game.motion, start).unwrap());
+            board(game, 314, 990, start);
+            game.keys.insert(KeyCode::Space);
+            for _ in 0..6 {
+                game.tick_remote_player(true, false).unwrap();
+            }
+            let mob = game.driven_mount().unwrap();
+            let mut root = mob.position;
+            let inertia = mob.velocity.y;
+            assert!(inertia > 0.02);
+            if flight != Continuous {
+                let at = game.player.as_ref().unwrap().position;
+                game.receive_maxless_origin(HOLD).unwrap();
+                game.handle_packet(C::SetPassengers(play::SetPassengers {
+                    vehicle: 314,
+                    passengers: Vec::new(),
+                }))
+                .unwrap();
+                game.handle_packet(C::RemoveEntities(play::RemoveEntities { ids: vec![314] }))
+                    .unwrap();
+                if flight == Released {
+                    game.keys.remove(&KeyCode::Space);
+                }
+                for _ in 0..30 {
+                    game.tick_remote_player(true, false).unwrap();
+                }
+                let mut remount = DESCEND.to_vec();
+                remount[0] = 3;
+                if flight == Promoted {
+                    // The secondary slot becomes primary at the same origin.
+                    remount[5..9].fill(0);
+                    remount[9..].copy_from_slice(&HOLD[1..]);
+                }
+                game.receive_maxless_origin(&remount).unwrap();
+                let dy = if flight == Promoted { 0.0 } else { 128.0 };
+                let placed = commit_position(game, Vec3::new(at.x, at.y + dy, at.z));
+                light_column(game, placed);
+                for _ in 0..4 {
+                    game.tick_remote_player(true, false).unwrap();
+                    assert_eq!(game.player.as_ref().unwrap().position, placed);
+                }
+                root.y += dy;
+                if flight == Repositioned {
+                    root.y -= 0.25;
+                }
+                board(game, 315, if flight == Replaced { 991 } else { 990 }, root);
+                if flight == Teleported {
+                    game.handle_packet(C::TeleportEntity(play::TeleportEntity {
+                        id: 315,
+                        position: [root.x, root.y - 0.25, root.z],
+                        delta: [0.0; 3],
+                        yaw: 0.0,
+                        pitch: 0.0,
+                        relatives: 0,
+                        on_ground: false,
+                    }))
+                    .unwrap();
+                    assert_eq!(game.driven_mount().unwrap().position, root);
+                }
+                if flight == Stopped {
+                    game.handle_packet(C::SetEntityMotion(play::SetEntityMotion {
+                        id: 315,
+                        velocity: [0.0; 3],
+                    }))
+                    .unwrap();
+                }
+            }
+            game.tick_remote_player(true, false).unwrap();
+            let mob = game.driven_mount().unwrap();
+            let step = mob.position.y - root.y;
+            let check = |expected: f64| {
+                assert!(
+                    (step - expected).abs() < 1e-10,
+                    "{flight:?} {step} vs {expected}"
+                );
+            };
+            match flight {
+                Continuous => {
+                    assert!(step > inertia);
+                    uninterrupted = Some(step);
+                }
+                Held | Promoted => check(uninterrupted.unwrap()),
+                Released => check(inertia),
+                Teleported => {
+                    assert!(step < 0.0);
+                    assert_eq!(mob.velocity.y, 0.0);
+                }
+                Replaced | Repositioned | Stopped => check(0.0),
             }
             server.shutdown();
         });
