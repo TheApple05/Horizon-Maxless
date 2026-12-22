@@ -725,6 +725,68 @@ fn maxless_cave_mouth_matches_the_surface_and_the_same_cut_through_a_new_frame()
 }
 
 #[test]
+fn maxless_cave_open_floor_stays_sunlit_across_a_cut_above_it() {
+    let seed = 671233;
+    let cfg = crate::maxless::Settings {
+        spacing: 512,
+        structures: false,
+        ..settings()
+    };
+    let a = terrain(seed, &BigInt::ZERO, &cfg);
+    // Choose an actual open shaft without an island above it. Find the
+    // exposed rock in the full generator independently of the LOD path.
+    let (x, z, top, y) = (-256..256)
+        .flat_map(|x| (-256..256).map(move |z| (x, z)))
+        .find_map(|(x, z)| {
+            let g = mainland(a.seed, 0, x, z);
+            if !a.entrances(g, x, z)
+                || !a.caves().open_at_surface(x, z, g.top)
+                || a.layers.iter().any(|l| l.land(x, z).is_some())
+            {
+                return None;
+            }
+            let line = a.caves().line(x, z);
+            let depth = (1..=63).find(|&d| !a.caves().sample(&line, g.top - d, d, true).open())?;
+            if depth < 36 {
+                return None;
+            }
+            let (x, z) = (x as i32, z as i32);
+            let native = a.base_column(x >> 4, z >> 4);
+            let top = (g.top - depth..=g.top)
+                .rev()
+                .find(|&y| native.get(x, y, z) != 0)?;
+            (top == g.top - depth).then_some((x, z, g.top, top))
+        })
+        .expect("deep open shaft");
+    let shifted = (y - MAX + 15).div_euclid(16) * 16;
+    assert!(top - shifted > caves::LAST && y - shifted <= MAX);
+    let mut expected = None;
+    for origin in [0, 128, shifted, -128] {
+        let b = Terrain::test_lod(seed, &BigInt::from(origin), &cfg);
+        let floor = y - origin;
+        let all = b.geology::<true>(x, z, Rows::ALL);
+        assert_eq!(
+            all.surface.unwrap().height,
+            floor + 1,
+            "{x} {z} floor {y}, origin {origin}"
+        );
+        assert_eq!(b.geology::<false>(x, z, Rows::ALL).surface, all.surface);
+        let part = Rows {
+            start: floor.div_euclid(16) * 16,
+            end: floor.div_euclid(16) * 16 + 16,
+        };
+        let section = b.geology::<true>(x, z, part);
+        for c in [&all, &section] {
+            let exposed = c.spans.last().unwrap();
+            assert_eq!(i32::from(exposed.max), floor + 1);
+            assert_eq!(exposed.light & 255, 0xf0, "open rock with direct sunlight");
+            let material = (exposed.state, exposed.biome);
+            assert_eq!(*expected.get_or_insert(material), material);
+        }
+    }
+}
+
+#[test]
 fn distant_caves_do_not_fill_with_stone_when_the_surface_enters_view() {
     let lower = terrain(671233, &(-384).into(), &settings());
     let upper = terrain(671233, &(-256).into(), &settings());
