@@ -492,7 +492,11 @@ pub(super) mod tests {
         let Out::Packet(bytes) = rx.try_recv().unwrap() else {
             panic!("expected a packet");
         };
-        let mut reader = Reader::new(&bytes);
+        packet(&bytes)
+    }
+
+    fn packet(bytes: &[u8]) -> C {
+        let mut reader = Reader::new(bytes);
         C::decode(reader.varint().unwrap(), reader.rest()).unwrap()
     }
 
@@ -667,8 +671,25 @@ pub(super) mod tests {
         // same place. Its ordinary position packet goes behind the marker.
         hub.teleport_command(0, at, [false; 3]);
         sender.release_ruled(staged.into_iter().map(|b| (b, Ruling::Keep)));
-        assert!(matches!(next(&rx), C::CustomPayload(p) if p.channel == MAXLESS_ORIGIN_CHANNEL));
-        assert!(matches!(next(&rx), C::PlayerPosition(p) if p.position == at));
+        // The ruling releases all staged packets together on the test channel.
+        let Out::Packets(batch) = rx.try_recv().unwrap() else {
+            panic!("expected the ruled batch")
+        };
+        let [hold, position] = batch.as_slice() else {
+            panic!("expected the hold and the listener's teleport")
+        };
+        let C::CustomPayload(p) = packet(hold) else {
+            panic!("missing hold before the teleport")
+        };
+        assert_eq!(p.channel, MAXLESS_ORIGIN_CHANNEL);
+        assert_eq!(
+            decode(&p.data, Some(&0.into())).unwrap().change,
+            Change::Hold
+        );
+        let id = hub.guests[0].teleport_counter;
+        assert!(
+            matches!(packet(position), C::PlayerPosition(p) if p.teleport == id && p.position == at)
+        );
         assert!(!pending.current(&hub));
         pending.release(&mut hub);
         assert!(rx.try_recv().is_err());
@@ -678,7 +699,11 @@ pub(super) mod tests {
         assert!(fresh.current(&hub));
         fresh.release(&mut hub);
         assert!(matches!(next(&rx), C::CustomPayload(p) if p.channel == MAXLESS_ORIGIN_CHANNEL));
-        assert!(matches!(next(&rx), C::PlayerPosition(p) if p.position == at));
+        let release = hub.guests[0].teleport_counter;
+        assert_ne!(release, id);
+        assert!(
+            matches!(next(&rx), C::PlayerPosition(p) if p.teleport == release && p.position == at)
+        );
         assert!(!fresh.current(&hub));
         assert!(rx.try_recv().is_err());
     }
