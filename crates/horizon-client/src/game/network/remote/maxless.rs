@@ -593,6 +593,61 @@ mod tests {
     use super::*;
 
     #[test]
+    fn maxless_lod_refreshes_a_completed_edge_without_a_near_upload() {
+        use crate::game::native_entity_refs::tests::with_client_game;
+        use horizon_protocol::chunk::{ChunkData, LightData};
+
+        with_client_game(|game| {
+            let (pipe, _server) = horizon_protocol::connection::Pipe::pair();
+            game.connect_local(pipe, "Terrain").unwrap();
+            let remote = game.remote.as_mut().unwrap();
+            remote.logged_in = true;
+            remote.set_maxless_origin(Some(128.into()));
+            remote.chunk_center = (0, 0);
+            remote.view_distance = 8;
+            let format = remote.chunk_format.clone();
+            game.streaming.center = (0, 0);
+            game.streaming.radius = 8;
+            game.lod = Some(horizon_client::lod::Lod::new(
+                game.streaming.lod_source(),
+                game.worker_context(),
+            ));
+            game.lod_observe.clear();
+
+            for x in [8, 9] {
+                let mut column = Chunk::empty(x, 0);
+                column.partial_window = true;
+                game.streaming.insert_remote(&mut game.world, column);
+                let packet = play::LevelChunkWithLight {
+                    x,
+                    z: 0,
+                    chunk: ChunkData {
+                        heightmaps: vec![],
+                        buffer: vec![],
+                        block_entities: vec![],
+                    },
+                    light: LightData {
+                        sky_mask: vec![],
+                        block_mask: vec![],
+                        empty_sky_mask: vec![],
+                        empty_block_mask: vec![],
+                        sky: vec![],
+                        block: vec![],
+                    },
+                };
+                for _ in 0..2 {
+                    game.remote_chunk(&packet, Some((&format, Ok(Chunk::empty(x, 0)))));
+                }
+                assert!(!game.world.chunks.get(&(x, 0)).unwrap().partial_window);
+            }
+            // The two full packets for the ring coalesce. The column the
+            // near view still owns does not need a summary.
+            assert_eq!(game.lod_observe.len(), 1);
+            assert!(game.lod_observe.contains(&(9, 0)));
+        });
+    }
+
+    #[test]
     fn denied_start_stops_only_the_matching_predicted_hand() {
         let mut pending = UsePrediction::default();
         // The block click passed, then the offhand shield started.

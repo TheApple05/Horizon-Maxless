@@ -1211,7 +1211,8 @@ impl Game<'_> {
                 return;
             }
         };
-        if self.remote_y_origin().is_some() {
+        let maxless = self.remote_y_origin().is_some();
+        if maxless {
             chunk.sky_frame = Some(Arc::new(remote_sky_frame(&p.light, format.sections)));
         }
         let (x, z) = (p.x, p.z);
@@ -1223,6 +1224,13 @@ impl Game<'_> {
             });
         } else {
             self.streaming.insert_remote(&mut self.world, chunk);
+        }
+        if maxless {
+            // Overlap columns are partial until the authoritative packet
+            // arrives. The outer ring is received for neighbor sampling,
+            // but it never uploads near sections. Refresh its far summary
+            // on adoption even if all the overlap blocks stayed identical.
+            self.lod_observe_later([(x, z)]);
         }
         // LevelChunk.replaceWithPacketData: `clearAllBlockEntities` first, so a resident column's
         // jukeboxes stop their songs, and the ones the packet sends again stay silent.
@@ -1298,6 +1306,8 @@ impl Game<'_> {
             };
             if let Err(e) = result {
                 log::warn!("Horizon: biomes of chunk {x} {z}: {e}");
+            } else if self.remote_y_origin().is_some() {
+                self.lod_observe_later([(x, z)]);
             }
         }
         let mask = horizon_client::section_mask::SectionMask::below(self.world.layout().sections());
@@ -1335,6 +1345,9 @@ impl Game<'_> {
             return;
         };
         Streaming::light_updated(&mut self.world, p.x, p.z, &changed);
+        if !changed.is_empty() && self.remote_y_origin().is_some() {
+            self.lod_observe_later([(p.x, p.z)]);
+        }
         self.ask_updated_light_emission((p.x, p.z), &changed);
     }
 }
