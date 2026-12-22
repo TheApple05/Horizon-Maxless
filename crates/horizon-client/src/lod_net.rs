@@ -42,6 +42,8 @@ use std::{collections::HashMap, time::Instant};
 
 mod cache;
 mod client;
+mod overlap;
+pub use overlap::WindowOverlap;
 mod sections;
 pub(crate) use sections::is_delta;
 #[cfg(test)]

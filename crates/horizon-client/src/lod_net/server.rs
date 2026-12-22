@@ -134,6 +134,8 @@ struct View {
     source: Option<Arc<dyn LodSource>>,
     /// The level's save, whose changes drop the tiles made from it.
     save: Option<Arc<crate::save::SaveDir>>,
+    /// Changes since this Maxless placement began serving tiles.
+    began: Option<u64>,
 }
 
 /// Where a player is, for the sampling threads to order and cull their queued tiles by:
@@ -163,6 +165,8 @@ struct Player {
     held: Vec<(Request, Option<Query>)>,
     sections: History<Weak<Vec<u8>>>,
     section_blocked: bool,
+    departure: Option<super::overlap::Departure>,
+    lease: Option<super::overlap::Lease>,
     /// Replies sampled, not sent: no view, or the connection has a backlog.
     ready: VecDeque<Completed>,
     /// Listed in the queue's blocked players to be tried again.
@@ -208,6 +212,8 @@ impl Player {
             held: Vec::new(),
             sections: History::default(),
             section_blocked: false,
+            departure: None,
+            lease: None,
             ready: VecDeque::new(),
             retrying: false,
         }
@@ -499,6 +505,10 @@ impl Seat {
         // judge a request until this exact placement has been resolved.
         player.view = None;
         *lock(&self.at) = None;
+        if !continuous {
+            player.departure = None;
+        }
+        player.lease = None;
         player.sections.place(id, origin, continuous);
         player.section_blocked = false;
     }
@@ -532,6 +542,9 @@ impl Seat {
                 })
             {
                 player.sections.discard();
+                if let Some(view) = &mut player.view {
+                    view.began = None;
+                }
             }
         }
         if let Some(frame) = &player.sections.frame
@@ -544,8 +557,36 @@ impl Seat {
                 player.sections.discard();
             }
         }
+        let current = player.view.as_ref().is_some_and(|view| {
+            view.level == level
+                && matches!((&view.source, &source), (Some(a), Some(b)) if Arc::ptr_eq(a, b))
+                && matches!((&view.save, &save), (Some(a), Some(b)) if Arc::ptr_eq(a, b))
+        });
+        if let Some(lease) = &mut player.lease
+            && let Some(packet) = lease.withdraw(save.as_deref().filter(|_| current))
+        {
+            self.wire.send_sections(packet);
+            player.lease = None;
+        }
+        // Send only after this seat has accepted both the complete
+        // teleport and the new source. No read is performed on the tick.
+        if let Some(previous) = player.departure.take()
+            && source.is_some()
+            && let (Some(frame), Some(save)) = (&player.sections.frame, &save)
+            && let Some((overlap, lease)) =
+                previous.confirm(frame, position, save, player.offer.distance)
+        {
+            player.lease = Some(lease);
+            self.wire.send_sections(overlap);
+        }
+        let starting = player.sections.frame.is_some() && source.is_some() && player.view.is_none();
         match &mut player.view {
             Some(view) if view.level == level => {
+                if source.is_none()
+                    || !matches!((&view.save, &save), (Some(a), Some(b)) if Arc::ptr_eq(a, b))
+                {
+                    view.began = None;
+                }
                 view.position = position;
                 view.source = source;
                 view.save = save;
@@ -555,6 +596,10 @@ impl Seat {
                     position,
                     level: level.to_owned(),
                     source,
+                    began: save
+                        .as_ref()
+                        .filter(|_| starting)
+                        .map(|s| s.far_changes().end()),
                     save,
                 });
             }
@@ -608,8 +653,29 @@ impl Seat {
     /// until the tick settles it there, nothing is judged or sent.
     pub fn unsettle(&self) {
         let mut player = lock(&self.player);
+        player.departure = None;
+        player.lease = None;
         player.view = None;
         *lock(&self.at) = None;
+    }
+
+    /// Same barrier as unsettle, with one chance to prove the overlap
+    /// when the new writer has settled. A missing proof never delays play.
+    pub(crate) fn leave_maxless(&self, origin: &crate::maxless::BigInt, position: [f64; 3]) {
+        let mut player = lock(&self.player);
+        let view = player.view.take();
+        player.lease = None;
+        *lock(&self.at) = None;
+        player.departure = view.and_then(|view| {
+            view.source.as_ref()?;
+            super::overlap::Departure::leave(
+                player.sections.frame.as_deref()?,
+                origin,
+                position,
+                view.save.as_deref()?,
+                view.began?,
+            )
+        });
     }
 
     /// The connection ended: forget what waits, sample no more for it.
@@ -618,6 +684,8 @@ impl Seat {
         let mut player = lock(&self.player);
         player.held.clear();
         player.ready.clear();
+        player.departure = None;
+        player.lease = None;
         player.sections = History::default();
     }
 
@@ -1402,6 +1470,7 @@ mod tests {
             level: OVERWORLD.into(),
             source: Some(source.clone()),
             save: None,
+            began: None,
         });
         player
     }

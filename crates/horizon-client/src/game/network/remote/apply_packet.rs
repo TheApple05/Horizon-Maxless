@@ -20,9 +20,29 @@ impl Game<'_> {
                 if let Some(remote) = &self.remote
                     && remote.maxless_origin.is_some()
                     && remote.far_terrain.is_some()
-                    && remote.session.maxless_lod_access(&p.data) == Some(false)
                 {
-                    self.clear_lod();
+                    if remote.session.maxless_lod_access(&p.data) == Some(false) {
+                        self.clear_lod();
+                    } else if remote.session.maxless_lod_withdrawn(&p.data) {
+                        if let Some(renderer) = &mut self.renderer
+                            && renderer.shared_lod_handoff()
+                        {
+                            renderer.release_lod_handoff();
+                        }
+                    } else if self.integrated.is_none()
+                        && let Some(grant) = remote.session.maxless_lod_overlap(&p.data)
+                    {
+                        let distance = self.lod_distance();
+                        if let Some(renderer) = &mut self.renderer {
+                            renderer.confirm_far_overlap(
+                                grant.shift,
+                                grant.center,
+                                |key, bounds| {
+                                    grant.covers([key.x, key.z], key.level, bounds, distance)
+                                },
+                            );
+                        }
+                    }
                 }
             }
             C::CustomPayload(p)

@@ -1,0 +1,289 @@
+//! During a confirmed rebase the server may let one viewer continue
+//! displaying an unchanged subset of its previous frame. The message
+//! never authorizes reading a tile or extending the server's offer.
+use super::{MAX_DISTANCE, Reader, Request, Writer, sections::Frame};
+use crate::{
+    maxless::{BigInt, SHAPE, SLAB_HEIGHT, terrain::NaturalGrids},
+    save::{SaveDir, far_changes::Changed},
+};
+use std::sync::{Arc, Weak};
+
+const OVERLAP: u8 = 4;
+const WITHDRAW: u8 = 5;
+// Bound tick work on a long-lived view. Lost history, a busy writer or
+// an uncertain handoff falls back to the authorized tile path.
+const MAX_CHANGES: u64 = 2048;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WindowOverlap {
+    from: i32,
+    to: i32,
+    pub shift: i32,
+    pub center: (i32, i32),
+    // Largest changed radius in chunk coordinates. -1 means no changes.
+    exclude: i32,
+}
+
+pub(super) fn step(old: &Frame, origin: &BigInt) -> Option<(i32, i32)> {
+    let dy = i32::try_from(origin - &old.origin).ok()?;
+    (dy != 0 && dy.unsigned_abs() <= 128 && dy % SLAB_HEIGHT == 0).then_some((old.id, dy))
+}
+
+fn chunk_center([x, _, z]: [f64; 3]) -> (i32, i32) {
+    (x.floor() as i32 >> 4, z.floor() as i32 >> 4)
+}
+
+impl WindowOverlap {
+    fn exclude_writes(&mut self, save: &SaveDir, mut since: u64) -> Option<u64> {
+        let log = save.far_changes();
+        if log.end().checked_sub(since)? > MAX_CHANGES {
+            return None;
+        }
+        let Changed::Chunks(changes) = log.since(&mut since) else {
+            return None;
+        };
+        for (x, z) in changes {
+            let radius = self.center.0.abs_diff(x).max(self.center.1.abs_diff(z));
+            if radius >= MAX_DISTANCE {
+                return None;
+            }
+            self.exclude = self.exclude.max(radius as i32);
+        }
+        Some(since)
+    }
+
+    fn encode(self) -> Vec<u8> {
+        let mut w = Writer::new();
+        w.u8(0);
+        w.u8(OVERLAP);
+        for n in [
+            self.from,
+            self.to,
+            self.shift,
+            self.center.0,
+            self.center.1,
+            self.exclude,
+        ] {
+            w.i32(n);
+        }
+        w.data
+    }
+
+    pub(super) fn decode(data: &[u8], to: i32, link: (i32, i32)) -> Option<Self> {
+        let [0, OVERLAP, rest @ ..] = data else {
+            return None;
+        };
+        let mut r = Reader::new(rest);
+        let grant = Self {
+            from: r.i32().ok()?,
+            to: r.i32().ok()?,
+            shift: r.i32().ok()?,
+            center: (r.i32().ok()?, r.i32().ok()?),
+            exclude: r.i32().ok()?,
+        };
+        (r.remaining() == 0
+            && (grant.from, grant.shift) == link
+            && grant.to == to
+            && (-1..MAX_DISTANCE as i32).contains(&grant.exclude))
+        .then_some(grant)
+    }
+
+    /// The old mesh must lie strictly inside the common height range.
+    /// Boundary faces, neighboring columns and touched chunks are rebuilt.
+    pub fn covers(&self, tile: [i32; 2], level: u8, heights: [f32; 2], distance: u32) -> bool {
+        let lo = SHAPE.min_y + self.shift.max(0);
+        let hi = SHAPE.min_y + SHAPE.height + self.shift.min(0);
+        if !(heights[0] > lo as f32 && heights[1] < hi as f32 && heights[0] <= heights[1])
+            || level > MAX_DISTANCE.ilog2() as u8
+        {
+            return false;
+        }
+        let stride = 1_i32 << level;
+        let [Some(x), Some(z)] = tile.map(|v| v.checked_mul(stride * 16)) else {
+            return false;
+        };
+        let (cx, cz) = self.center;
+        // An adjacent tile supplies the border samples used by side faces.
+        let outside = |lo: i32, c: i32| {
+            let d = i64::from(lo >> 4) - i64::from(c);
+            let stride = i64::from(stride);
+            d - stride > i64::from(self.exclude) || d + stride * 2 - 1 < -i64::from(self.exclude)
+        };
+        if self.exclude >= 0 && !outside(x, cx) && !outside(z, cz) {
+            return false;
+        }
+        let center = [f64::from(cx) * 16. + 8., 0., f64::from(cz) * 16. + 8.];
+        let request = Request {
+            id: 0,
+            x,
+            z,
+            stride,
+            approximate: false,
+        };
+        // Stay inside the actual offer even at the opposite corner of the
+        // player's chunk. Do not spend the ordinary request's travel slack.
+        request.allowed(distance.min(MAX_DISTANCE), center)
+            && request.gap_squared(center)
+                <= (f64::from(distance.min(MAX_DISTANCE).saturating_sub(1)) * 16.).powi(2)
+    }
+}
+
+/// A weak generator identity ties the two saves to one world, recipe,
+/// palette and anchor. It never keeps a writer or a simulation alive.
+pub(super) struct Departure {
+    owner: Weak<NaturalGrids>,
+    grant: WindowOverlap,
+}
+
+impl Departure {
+    pub fn leave(
+        from: &Frame,
+        target: &BigInt,
+        position: [f64; 3],
+        save: &SaveDir,
+        since: u64,
+    ) -> Option<Self> {
+        let (from, shift) = step(from, target)?;
+        let owner = Arc::downgrade(save.maxless_store()?.natural.as_ref()?);
+        let mut grant = WindowOverlap {
+            from,
+            to: 0,
+            shift,
+            center: chunk_center(position),
+            exclude: -1,
+        };
+        grant.exclude_writes(save, since)?;
+        Some(Self { owner, grant })
+    }
+
+    pub fn confirm(
+        mut self,
+        to: &Frame,
+        position: [f64; 3],
+        save: &SaveDir,
+        distance: u32,
+    ) -> Option<(Vec<u8>, Lease)> {
+        if self.grant.center != chunk_center(position)
+            || !Weak::ptr_eq(
+                &self.owner,
+                &Arc::downgrade(save.maxless_store()?.natural.as_ref()?),
+            )
+        {
+            return None;
+        }
+        let since = self.grant.exclude_writes(save, 0)?;
+        if self.grant.exclude >= distance.min(MAX_DISTANCE) as i32 {
+            return None;
+        }
+        self.grant.to = to.id;
+        let lease = Lease {
+            grant: self.grant,
+            since,
+            until: std::time::Instant::now() + std::time::Duration::from_secs(6),
+        };
+        Some((self.grant.encode(), lease))
+    }
+}
+
+/// A newly saved footprint outside the exclusion must retire the temporary
+/// image, even while the client's replacement requests are still in flight.
+pub(super) struct Lease {
+    grant: WindowOverlap,
+    since: u64,
+    until: std::time::Instant,
+}
+
+impl Lease {
+    pub fn withdraw(&mut self, save: Option<&SaveDir>) -> Option<Vec<u8>> {
+        if let Some(save) = save
+            && std::time::Instant::now() < self.until
+        {
+            if self.since == save.far_changes().end() {
+                return None;
+            }
+            let excluded = self.grant.exclude;
+            if let Some(now) = self.grant.exclude_writes(save, self.since)
+                && excluded == self.grant.exclude
+            {
+                self.since = now;
+                return None;
+            }
+        }
+        let mut w = Writer::new();
+        w.u8(0);
+        w.u8(WITHDRAW);
+        w.i32(self.grant.to);
+        Some(w.data)
+    }
+}
+
+pub(super) fn withdrawn(data: &[u8], marker: i32) -> bool {
+    matches!(data, [0, WITHDRAW, rest @ ..] if rest == marker.to_be_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maxless_overlap_needs_a_current_continuous_placement_once() {
+        let inbox = super::super::Inbox::default();
+        let base = BigInt::from(1) << 207usize;
+        let up = &base + 128_i32;
+        let grant = WindowOverlap {
+            from: 22,
+            to: 23,
+            shift: 128,
+            center: (0, 0),
+            exclude: -1,
+        };
+        let bytes = grant.encode();
+        inbox.placement(22, &base, false);
+        assert!(inbox.overlap(&bytes).is_none());
+        inbox.placement(23, &up, true);
+        assert_eq!(inbox.overlap(&bytes), Some(grant));
+        assert!(inbox.overlap(&bytes).is_none());
+        inbox.placement(22, &base, false);
+        inbox.placement(23, &up, false);
+        assert!(inbox.overlap(&bytes).is_none());
+        inbox.placement(22, &base, false);
+        inbox.placement(23, &up, true);
+        inbox.cancel();
+        assert!(inbox.overlap(&bytes).is_none());
+        assert!(withdrawn(&[0, WITHDRAW, 0, 0, 0, 23], 23));
+        assert!(!withdrawn(&[0, WITHDRAW, 0, 0, 0, 22], 23));
+        assert!(!withdrawn(&[0, WITHDRAW, 0, 0, 0, 23, 1], 23));
+    }
+
+    #[test]
+    fn maxless_overlap_excludes_edits_boundary_faces_and_points_beyond_the_offer() {
+        let mut grant = WindowOverlap {
+            from: 10,
+            to: 11,
+            shift: 128,
+            center: (0, 0),
+            exclude: 2,
+        };
+        let test = |g: &WindowOverlap, x, y| g.covers([x, 0], 0, y, 16);
+        for x in [-15, -4, 4, 15] {
+            assert!(test(&grant, x, [-63., 447.]));
+        }
+        for x in [-17, -3, 0, 3, 16] {
+            assert!(!test(&grant, x, [0., 120.]));
+        }
+        assert!(!test(&grant, 5, [-64., 120.]));
+        assert!(!test(&grant, 5, [-63., 448.]));
+        assert!(!test(&grant, 5, [0., f32::NAN]));
+        grant.shift = -128;
+        assert!(test(&grant, 5, [-191., 319.]));
+        assert!(!test(&grant, 5, [-191., 320.]));
+        assert!(!grant.covers([i32::MAX, 0], 10, [1., 2.], MAX_DISTANCE));
+        let mut wire = grant.encode();
+        assert_eq!(WindowOverlap::decode(&wire, 11, (10, -128)), Some(grant));
+        assert!(WindowOverlap::decode(&wire, 12, (10, -128)).is_none());
+        assert!(WindowOverlap::decode(&wire, 11, (8, -128)).is_none());
+        assert!(WindowOverlap::decode(&wire, 11, (10, 128)).is_none());
+        wire.push(0);
+        assert!(WindowOverlap::decode(&wire, 11, (10, -128)).is_none());
+    }
+}

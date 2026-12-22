@@ -2327,6 +2327,8 @@ impl Game<'_> {
             status["lod"]["network"] = json!({
                 "section_requests": s.requests,
                 "delta_replies": s.deltas,
+                "overlap_confirmations": s.overlaps,
+                "overlap_withdrawals": s.withdrawals,
                 "confirmed_sections": s.confirmed,
                 "changed_sections": s.changed,
                 "request_payload_bytes": s.request_bytes,
@@ -2338,6 +2340,11 @@ impl Game<'_> {
             .as_ref()
             .and_then(|renderer| renderer.lod_handoff())
         {
+            status["lod"]["shared_overlap"] = self
+                .renderer
+                .as_ref()
+                .is_some_and(|r| r.shared_lod_handoff())
+                .into();
             status["lod"]["carried_quads"] = quads.into();
             status["lod"]["carried_vertex_bytes"] = bytes.into();
         }

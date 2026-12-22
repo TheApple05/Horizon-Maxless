@@ -1038,14 +1038,14 @@ impl Game<'_> {
                     renderer.upload_lods(std::time::Duration::from_millis(2))
                 });
                 if renderer.lod_handoff().is_some() {
-                    if solo && lod.vertical_progress().is_some() {
+                    let shared = renderer.shared_lod_handoff() && self.integrated.is_none();
+                    let vertical = lod.vertical_progress();
+                    if shared || (solo && vertical.is_some()) {
                         let (total, sampled) = lod.progress();
                         let complete = total > 0
                             && total == sampled
                             && lod.window_meshes_ready()
-                            && lod
-                                .vertical_progress()
-                                .is_some_and(|(wanted, done, _, _)| wanted == done);
+                            && vertical.is_none_or(|(wanted, done, _, _)| wanted == done);
                         renderer.present_lods(camera, complete);
                     } else {
                         renderer.release_lod_handoff();

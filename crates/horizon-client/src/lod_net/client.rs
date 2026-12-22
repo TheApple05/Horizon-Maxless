@@ -54,6 +54,8 @@ type Payload = (&'static str, Vec<u8>);
 pub struct SectionStats {
     pub requests: u64,
     pub deltas: u64,
+    pub overlaps: u64,
+    pub withdrawals: u64,
     pub confirmed: u64,
     pub changed: u64,
     pub request_bytes: u64,
@@ -92,6 +94,7 @@ struct InboxState {
     /// Requests for the game thread to send, by id.
     outbox: Vec<(u32, Payload)>,
     sections: History<Arc<TileColumns>>,
+    previous: Option<(i32, i32)>,
     section_blocked: bool,
     stats: SectionStats,
     /// Requests handed to the sink by [`Inbox::flush`] and not yet settled
@@ -247,8 +250,42 @@ impl Inbox {
     }
     pub(crate) fn placement(&self, id: i32, origin: &crate::maxless::BigInt, continuous: bool) {
         let mut state = self.state.lock().unwrap();
+        state.previous = state
+            .sections
+            .frame
+            .as_deref()
+            .filter(|_| continuous && !state.section_blocked)
+            .and_then(|old| super::overlap::step(old, origin));
         state.sections.place(id, origin, continuous);
         state.section_blocked = false;
+    }
+    /// An ordered, single-use display confirmation for this exact step.
+    pub(crate) fn overlap(&self, data: &[u8]) -> Option<super::WindowOverlap> {
+        let mut state = self.state.lock().unwrap();
+        if state.section_blocked {
+            return None;
+        }
+        let frame = state.sections.frame.as_ref()?;
+        let grant = super::WindowOverlap::decode(data, frame.id, state.previous?)?;
+        state.previous = None;
+        state.stats.reply_bytes += data.len() as u64;
+        state.stats.overlaps += 1;
+        Some(grant)
+    }
+    pub(crate) fn withdraw_overlap(&self, data: &[u8]) -> bool {
+        let mut state = self.state.lock().unwrap();
+        if !state
+            .sections
+            .frame
+            .as_ref()
+            .is_some_and(|f| super::overlap::withdrawn(data, f.id))
+        {
+            return false;
+        }
+        state.previous = None;
+        state.stats.reply_bytes += data.len() as u64;
+        state.stats.withdrawals += 1;
+        true
     }
     pub(crate) fn section_access(&self, data: &[u8]) -> Option<bool> {
         let (id, allowed) = sections::read_access(data)?;
@@ -257,6 +294,8 @@ impl Inbox {
             return None;
         }
         state.section_blocked = !allowed;
+        state.stats.reply_bytes += data.len() as u64;
+        state.previous = None;
         if !allowed {
             state.sections.discard();
         }
@@ -272,6 +311,7 @@ impl Inbox {
         let _accept = self.accept.lock().unwrap();
         let mut state = self.state.lock().unwrap();
         state.epoch += 1;
+        state.previous = None;
         if !continuous {
             state.sections.discard();
         }

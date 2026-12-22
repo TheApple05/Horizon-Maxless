@@ -16,6 +16,7 @@ pub(super) struct Retained<M> {
     center: (i32, i32),
     pub(super) shift: i32,
     pub(super) visible: bool,
+    shared: bool,
     pub(super) confirmed: FxHashSet<DrawKey>,
     since: Instant,
     quads: u64,
@@ -76,6 +77,7 @@ impl<M> Tiles<M> {
         self.retained = Some(Box::new(Retained {
             scene,
             visible: true,
+            shared: false,
             confirmed: Default::default(),
             center,
             shift,
@@ -155,8 +157,74 @@ impl Renderer {
         };
         self.lods
             .retain_scene(delta, center, Instant::now(), quads, bytes);
-        self.lods.retained.as_mut().unwrap().visible = false;
+        let old = self.lods.retained.as_mut().unwrap();
+        old.visible = false;
+        old.shared = true;
         self.reset_lod_batches();
+    }
+
+    /// A settled server has identified an unchanged subset of this exact
+    /// move. Discard ineligible geometry from every pass before drawing.
+    /// No hidden reservation may displace a newer view already on screen.
+    pub fn confirm_far_overlap(
+        &mut self,
+        dy: i32,
+        center: (i32, i32),
+        allowed: impl Fn(super::TileKey, [f32; 2]) -> bool,
+    ) {
+        if self.capture_copies.is_some()
+            || self.lods.active_tiles().next().is_some()
+            || self.lod_pending.is_some()
+        {
+            return;
+        }
+        let Some(old) = &mut self.lods.retained else {
+            return;
+        };
+        if !old.shared
+            || old.visible
+            || old.shift != dy
+            || old.center != center
+            || old.expired(Instant::now())
+            || !old.scene.vertical.is_empty()
+        {
+            return;
+        }
+        let mut quads = 0u64;
+        let mut rejected = Vec::new();
+        for (&key, tile) in old.scene.iter() {
+            if tile.shown.is_none()
+                || tile.previous.is_some()
+                || tile.dying.is_some()
+                || !allowed(key, [tile.bounds.min.y, tile.bounds.max.y])
+            {
+                rejected.push(key);
+            } else {
+                let gpu = &tile.mesh;
+                quads += u64::from(gpu.solid) + u64::from(gpu.translucent);
+            }
+        }
+        if quads == 0 {
+            return;
+        }
+        let mut old = self.lods.retained.take().unwrap();
+        old.scene.invalidate_visible();
+        for key in rejected {
+            if let Some(tile) = old.scene.remove(&key) {
+                self.lod_cull_free.push(tile.cull_slot);
+                self.release_tile(tile);
+            }
+        }
+        old.quads = quads;
+        old.visible = true;
+        self.lods.retained = Some(old);
+    }
+
+    pub fn shared_lod_handoff(&self) -> bool {
+        self.lods
+            .retained
+            .as_ref()
+            .is_some_and(|old| old.shared && old.visible)
     }
 
     pub fn has_far_reserve(&self) -> bool {
@@ -176,7 +244,7 @@ impl Renderer {
             return;
         }
         if let Some(mut previous) = self.lods.retained.take() {
-            if previous.visible && previous.follow(delta, center, now) {
+            if previous.visible && !previous.shared && previous.follow(delta, center, now) {
                 let partial = std::mem::take(&mut self.lods);
                 self.free_far_scene(partial);
                 self.lods.history = previous.scene.history.next();

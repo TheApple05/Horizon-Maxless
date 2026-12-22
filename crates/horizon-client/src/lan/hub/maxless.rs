@@ -362,7 +362,11 @@ impl Hub {
             .terrain
             .retain_reveals(self.guests[i].conn, &self.config.dimension, |_| false);
         self.guests.update(i, |g| {
-            g.sender.level_changing();
+            if keep_motion && let Some(seat) = g.sender.far_seat() {
+                seat.leave_maxless(origin, position);
+            } else {
+                g.sender.level_changing();
+            }
             if (g.watching && !(keep_motion && keep_camera)) || g.camera_target.is_some() {
                 g.watching = false;
                 g.camera_target = None;
