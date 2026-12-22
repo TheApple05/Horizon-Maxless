@@ -1172,6 +1172,36 @@ fn malformed_replacements_leave_the_previous_dynamic_records_readable() {
 }
 
 #[test]
+fn only_writers_for_the_same_world_wait_during_a_batch() {
+    let dir = create();
+    let other = create();
+    let low = open(&dir, 16);
+    let high = open(&dir, 656);
+    let independent = open(&other, 16);
+    let mut invalid = column(0, 0);
+    put(&mut invalid, "fluid_ticks", Tag::List(vec![edit(448)]));
+    let mut rejected = Vec::new();
+    low.write_batch(
+        "region",
+        &[((0, 0), BackendRecord::Tag(&invalid))],
+        &mut |key, _| {
+            // Rejection runs inside the immediate transaction. Check the
+            // other window's turn here, without racing a wall clock.
+            rejected.push(key);
+            assert!(matches!(
+                high.writer.queue.try_lock(),
+                Err(std::sync::TryLockError::WouldBlock)
+            ));
+            assert!(independent.writer.queue.try_lock().is_ok());
+            assert!(high.read_tag("region", 0, 0).unwrap().is_none());
+        },
+    )
+    .unwrap();
+    assert_eq!(rejected, [(0, 0)]);
+    assert!(high.writer.queue.try_lock().is_ok());
+}
+
+#[test]
 fn adjacent_writers_share_physical_pages_without_sharing_a_single_record() {
     // Two live views of the same database and X/Z. A page can have
     // 1..7 sections in one writer and the rest in the next.

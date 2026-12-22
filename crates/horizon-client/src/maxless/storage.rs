@@ -34,6 +34,7 @@ mod page;
 mod raids;
 mod slabs;
 mod sparse;
+mod writer;
 pub use slabs::{rebase_vehicle, shift_entity};
 #[cfg(test)]
 mod tests;
@@ -90,8 +91,9 @@ pub struct Store {
     // Maxless pages omit transient light. A coarse view still needs the
     // owning sky and the registry's emission for each saved material.
     far_light: Option<(super::terrain::FarSky, Arc<LightTables>)>,
+    // Drop the reader first so the writer protects the last close.
     reader: Mutex<Connection>,
-    writer: Mutex<Connection>,
+    writer: writer::Writer,
     observer: observer::Observer,
     failure: OnceLock<String>,
     restore: Box<Restore>,
@@ -265,7 +267,9 @@ impl Store {
         let identity = identity(seed, window)?;
         let dir = world_root.join(DIRECTORY);
         fs::create_dir_all(&dir)?;
-        let path = dir.join(FILE);
+        let path = std::path::absolute(dir.join(FILE))?;
+        let queue = writer::queue(&path);
+        let _turn = writer::turn(&queue);
         fs::File::create_new(&path)?;
         let mut db = connect(&path)?;
         let mode: String = db.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
@@ -304,11 +308,11 @@ impl Store {
 
     /// Validate on world entry even when the Overworld hasn't opened yet.
     pub fn verify_world(world_root: &Path, seed: i64, window: &Window) -> Result<()> {
-        verified_connection(
-            &world_root.join(DIRECTORY).join(FILE),
-            &identity(seed, window)?,
-        )
-        .map(drop)
+        let path = std::path::absolute(world_root.join(DIRECTORY).join(FILE))?;
+        let expected = identity(seed, window)?;
+        let queue = writer::queue(&path);
+        let _turn = writer::turn(&queue);
+        verified_connection(&path, &expected).map(drop)
     }
 
     pub fn open(
@@ -374,6 +378,8 @@ impl Store {
         super::check_frame(origin)?;
         let path = std::path::absolute(world_root.join(DIRECTORY).join(FILE))?;
         let expected = identity(seed, window)?;
+        let queue = writer::queue(&path);
+        let turn = writer::turn(&queue);
         let mut writer = verified_connection(&path, &expected)?;
         prepare_writer(&mut writer, seed, window)?;
         // Bind these BigInts once per window. The reader needs only the
@@ -409,6 +415,7 @@ impl Store {
             }
         }
         reader.execute_batch("PRAGMA query_only = ON")?;
+        drop(turn);
         Ok(Self {
             keys,
             owner: origin.clone(),
@@ -417,7 +424,7 @@ impl Store {
             sky_end,
             far_light: None,
             reader: Mutex::new(reader),
-            writer: Mutex::new(writer),
+            writer: writer::Writer::new(queue, writer),
             observer: observer::Observer::new(path, expected),
             failure: OnceLock::new(),
             restore: Box::new(restore),
@@ -752,6 +759,7 @@ impl Backend for Store {
         reject: &mut dyn FnMut(Coord, &std::io::Error),
     ) -> Result<()> {
         self.guard(|| {
+            let _turn = writer::turn(&self.writer.queue);
             let mut db = self.writer.lock().map_err(|_| "Maxless writer poisoned")?;
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             {
