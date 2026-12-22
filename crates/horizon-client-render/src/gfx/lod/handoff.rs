@@ -729,6 +729,95 @@ mod tests {
         mesh
     }
 
+    /// Different sampling inputs can yield exactly the same final faces.
+    /// Match a fresh submission with both old opaque bands and its water.
+    #[test]
+    fn maxless_slices_revalidate_regenerated_groups_at_their_actual_placement() {
+        let make = |dy: i32| {
+            let mut root = quad(17 + dy);
+            root.far_slices = [72, 200]
+                .map(|base| {
+                    let mut piece = quad(12 + base / 128);
+                    piece.translucent.clear();
+                    (base + dy, piece)
+                })
+                .into();
+            root
+        };
+        let now = Instant::now();
+        let key: DrawKey = KEY.into();
+        for shift in [16, 128, -128] {
+            let mut lods = Tiles::default();
+            lods.history.enable();
+            let source = make(0);
+            lods.insert(KEY, tile(1, now));
+            for (i, (dy, part)) in source.far_slices.iter().enumerate() {
+                let band = DrawKey { dy: *dy, ..key };
+                lods.slices.insert(band, tile(2 + i as u32, now));
+                lods.history.record(band, part);
+            }
+            lods.record_root(key, &source);
+            assert!(
+                lods.already_drawn(key, &make(0)),
+                "identical complete group uploaded twice"
+            );
+            assert!(!lods.already_drawn(key, &quad(17)));
+            lods.retain_scene(shift, (0, 0), now, 3, 4096);
+            lods.retained.as_mut().unwrap().visible = false;
+            let mut changed = make(-shift);
+            changed.far_slices[0].1.solid[2].light ^= 1;
+            assert!(!lods.claim(key, &changed), "a changed face was hidden");
+            changed = make(-shift);
+            changed.translucent[3].uv[0] ^= 1;
+            assert!(!lods.claim(key, &changed), "water phase changed");
+            changed = make(-shift);
+            changed.far_slices[0].0 += 128;
+            assert!(!lods.claim(key, &changed), "two bands in the same slot");
+            assert!(!lods.claim(key, &make(0)), "wrong absolute position");
+            let prior = lods.retained.as_mut().unwrap();
+            let at = DrawKey { dy: 200, ..key };
+            let absent = prior.scene.slices.remove(&at).unwrap();
+            assert!(
+                !lods.claim(key, &make(-shift)),
+                "part of the old allocation is gone"
+            );
+            lods.retained
+                .as_mut()
+                .unwrap()
+                .scene
+                .slices
+                .insert(at, absent);
+            assert!(lods.claim(key, &make(-shift)));
+            assert_eq!(lods.history.reused, 3);
+            assert_eq!(lods.slices.len(), 2);
+            assert_eq!(lods.get(&KEY).unwrap().gpu_y, -shift);
+            assert!(lods.already_drawn(key, &make(-shift)));
+            assert!(!lods.already_drawn(key, &source));
+        }
+    }
+
+    #[test]
+    fn maxless_slices_verify_the_staged_gpu_copy_during_handoff() {
+        let now = Instant::now();
+        let key: DrawKey = KEY.into();
+        let mut lods = Tiles::default();
+        lods.history.enable();
+        lods.insert(KEY, tile(1, now));
+        lods.history.record(key, &quad(15));
+        lods.retain_scene(128, (0, 0), now, 2, 4096);
+        lods.retained.as_mut().unwrap().visible = true;
+        assert!(!lods.already_drawn(key, &quad(-113)));
+        lods.insert(KEY, tile(2, now));
+        lods.history.record(key, &quad(-115));
+        assert!(
+            lods.already_drawn(key, &quad(-115)),
+            "the working view already has these faces"
+        );
+        assert!(!lods.already_drawn(key, &quad(-113)));
+        lods.get_mut(&KEY).unwrap().dying = Some(now);
+        assert!(!lods.already_drawn(key, &quad(-115)));
+    }
+
     #[test]
     fn maxless_slices_recover_a_complete_input_only_with_all_original_allocations() {
         for visible in [true, false] {
