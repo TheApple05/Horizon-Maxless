@@ -186,7 +186,6 @@ impl Renderer {
             || old.shift != dy
             || old.center != center
             || old.expired(Instant::now())
-            || !old.scene.vertical.is_empty()
         {
             return;
         }
@@ -209,6 +208,12 @@ impl Renderer {
         }
         let mut old = self.lods.retained.take().unwrap();
         old.scene.invalidate_visible();
+        // The host's read-only bands have their own revocable scope. A
+        // shared confirmation only covers its primary horizontal meshes.
+        for tile in std::mem::take(&mut old.scene.vertical).into_values() {
+            self.lod_cull_free.push(tile.cull_slot);
+            self.release_tile(tile);
+        }
         for key in rejected {
             if let Some(tile) = old.scene.remove(&key) {
                 self.lod_cull_free.push(tile.cull_slot);

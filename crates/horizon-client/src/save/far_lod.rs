@@ -349,6 +349,11 @@ impl SaveDir {
     pub fn far_changes(&self) -> &far_changes::FarChanges {
         &self.outstanding.far
     }
+    /// A rebase can outlive its old writer. Keep only its bounded change
+    /// log while the integrated viewer validates the next placement.
+    pub(crate) fn far_change_log(&self) -> Arc<far_changes::FarChanges> {
+        self.outstanding.far.clone()
+    }
     /// `chunks` were queued to be saved, readable from the pending writes:
     /// logged and their decoded columns dropped under the decoded columns'
     /// lock (taken before the log's, as `lod_saved_shared` takes them), so
@@ -717,6 +722,22 @@ mod tests {
         drop(sampler);
         drop(save);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn maxless_overlap_keeps_changes_after_the_previous_writer_closes() {
+        let dir = std::env::temp_dir().join(format!("horizon-far-handoff-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let save = Arc::new(SaveDir::new(dir.clone(), LevelShape::OVERWORLD));
+        let writer = Arc::downgrade(&save);
+        let log = save.far_change_log();
+        let before = log.end();
+        save.far_saved([(12, -9)].into_iter());
+        drop(save);
+        assert!(writer.upgrade().is_none());
+        assert!(log.changed_since(before, (12, -9)));
+        assert!(!log.changed_since(before, (-12, 9)));
+        let _ = fs::remove_dir(&dir);
     }
 
     #[test]

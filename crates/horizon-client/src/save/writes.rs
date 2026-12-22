@@ -47,7 +47,7 @@ pub(super) struct Outstanding {
     /// What the folder's writes make stale: the portal blocks a search read from saved chunks.
     portals: saved_portals::SavedPortals,
     /// And far terrain made from saved chunks (`far_lod`).
-    pub(super) far: super::far_changes::FarChanges,
+    pub(super) far: Arc<super::far_changes::FarChanges>,
     /// Far summaries of the chunks far terrain read (`far_summaries`).
     pub(super) summaries: OnceLock<Arc<super::far_summaries::FarSummaries>>,
     /// Whether the drain of the writes queued so far already had its final

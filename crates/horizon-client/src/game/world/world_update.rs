@@ -146,6 +146,14 @@ impl Game<'_> {
             }
         }
         self.lod_view = None;
+        if had_lod
+            && keep.is_none()
+            && let (Some(host), Some(step)) = (&mut self.lod_host, shift)
+        {
+            host.step = Some(step);
+        } else {
+            self.lod_host = None;
+        }
         horizon_client::spans::time("lod_drop", || {
             // Shared views must release their GPU tiles immediately, but
             // the old sampler can finish reading away from the frame path.
@@ -256,7 +264,7 @@ impl Game<'_> {
             .lod
             .as_ref()
             .is_some_and(|lod| lod.needs_vertical_source())
-            && let Some((_, Some(source))) = self.poll_maxless_view()
+            && let Some((_, Some(source), _)) = self.poll_maxless_view()
             && let (Some(lod), Some(renderer)) = (&mut self.lod, &mut self.renderer)
         {
             lod.replace_vertical_source(renderer, source);
@@ -274,13 +282,15 @@ impl Game<'_> {
         self.lod_level = None;
         let dim = self.dim;
         let mut adjacent = None;
+        let mut host_view = None;
         let source = match (&self.integrated, self.server_far_terrain(), &self.remote) {
             (Some(_), ..) if !arm_first_load && self.remote_y_origin().is_some() => {
-                let Some((source, more)) = self.poll_maxless_view() else {
+                let Some((source, more, view)) = self.poll_maxless_view() else {
                     self.lod_source_attempted = false;
                     return;
                 };
                 adjacent = more;
+                host_view = view;
                 Some(source)
             }
             (Some(server), ..) => {
@@ -289,8 +299,9 @@ impl Game<'_> {
                 let found = server
                     .call(move |game| game.viewer_lod_source(dim, frame.as_ref()))
                     .flatten()
-                    .map(|(source, more)| {
+                    .map(|(source, more, view)| {
                         adjacent = more;
+                        host_view = view;
                         source
                     });
                 if found.is_none() && waiting_for_frame {
@@ -365,6 +376,19 @@ impl Game<'_> {
         };
         if let Some(source) = source {
             use horizon_client::lod::Lod;
+            let distance = self.lod_distance();
+            if let Some(old) = self.lod_host.take()
+                && let Some((shift, center)) = old.step
+                && let Some(new) = &host_view
+                && let Some(grant) = new.overlap(&old.view, shift, center)
+                && let Some(renderer) = &mut self.renderer
+            {
+                renderer.confirm_far_overlap(shift, center, |key, bounds| {
+                    grant.covers([key.x, key.z], key.level, bounds, distance)
+                });
+            }
+            self.lod_host =
+                host_view.map(|view| super::maxless_game::HostView { view, step: None });
             let mut lod = if self.remote_y_origin().is_some() {
                 Lod::for_vertical_window(source, self.worker_context(), self.world.shape, adjacent)
             } else {
@@ -1038,9 +1062,11 @@ impl Game<'_> {
                     renderer.upload_lods(std::time::Duration::from_millis(2))
                 });
                 if renderer.lod_handoff().is_some() {
-                    let shared = renderer.shared_lod_handoff() && self.integrated.is_none();
+                    let shared = renderer.shared_lod_handoff()
+                        && (self.integrated.is_none()
+                            || self.lod_host.as_ref().is_some_and(|h| h.view.current()));
                     let vertical = lod.vertical_progress();
-                    if shared || (solo && vertical.is_some()) {
+                    if shared || (solo && !renderer.shared_lod_handoff() && vertical.is_some()) {
                         let (total, sampled) = lod.progress();
                         let complete = total > 0
                             && total == sampled
@@ -1053,6 +1079,7 @@ impl Game<'_> {
                 }
             } else if renderer.lod_handoff().is_some() {
                 if solo
+                    && !renderer.shared_lod_handoff()
                     && waiting
                     && let Some(p) = &self.player
                 {

@@ -12,7 +12,13 @@ use std::{path::Path, sync::Arc};
 pub(super) type ViewerLod = (
     Arc<dyn horizon_client::streaming::LodSource>,
     Option<horizon_client::lod::VerticalSource>,
+    Option<horizon_client::lod_net::IntegratedView>,
 );
+
+pub(super) struct HostView {
+    pub view: horizon_client::lod_net::IntegratedView,
+    pub step: Option<(i32, (i32, i32))>,
+}
 
 /// At most one request belongs to the renderer. A new frame, disconnect,
 /// LOD off or a world change drops the strong reference. A stale task on the
@@ -381,7 +387,13 @@ impl Game<'_> {
             }
             adjacent = self.adjacent_lod_source(owner);
         }
-        Some((self.lod_source_in(owner)?, adjacent))
+        let host = origin.and_then(|_| {
+            horizon_client::lod_net::IntegratedView::new(
+                self.save_in(owner)?.as_ref(),
+                &self.levels.maxless_view_scope,
+            )
+        });
+        Some((self.lod_source_in(owner)?, adjacent, host))
     }
 
     fn adjacent_lod_source(&self, owner: Dim) -> Option<horizon_client::lod::VerticalSource> {

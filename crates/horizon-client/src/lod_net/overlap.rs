@@ -4,7 +4,10 @@
 use super::{MAX_DISTANCE, Reader, Request, Writer, sections::Frame};
 use crate::{
     maxless::{BigInt, SHAPE, SLAB_HEIGHT, terrain::NaturalGrids},
-    save::{SaveDir, far_changes::Changed},
+    save::{
+        SaveDir,
+        far_changes::{Changed, FarChanges},
+    },
 };
 use std::sync::{Arc, Weak};
 
@@ -34,8 +37,7 @@ fn chunk_center([x, _, z]: [f64; 3]) -> (i32, i32) {
 }
 
 impl WindowOverlap {
-    fn exclude_writes(&mut self, save: &SaveDir, mut since: u64) -> Option<u64> {
-        let log = save.far_changes();
+    fn exclude_writes(&mut self, log: &FarChanges, mut since: u64) -> Option<u64> {
         if log.end().checked_sub(since)? > MAX_CHANGES {
             return None;
         }
@@ -128,6 +130,58 @@ impl WindowOverlap {
     }
 }
 
+/// The host already obtains each source directly from its server. Retain
+/// only the change log and weak identities. No packets or writer handles
+/// are needed to validate a continuous hop on a published world.
+#[derive(Clone)]
+pub struct IntegratedView {
+    owner: Weak<NaturalGrids>,
+    scope: Weak<()>,
+    log: Arc<FarChanges>,
+    began: u64,
+}
+
+impl IntegratedView {
+    pub fn new(save: &SaveDir, scope: &Arc<()>) -> Option<Self> {
+        let owner = Arc::downgrade(save.maxless_store()?.natural.as_ref()?);
+        let log = save.far_change_log();
+        Some(Self {
+            owner,
+            scope: Arc::downgrade(scope),
+            began: log.end(),
+            log,
+        })
+    }
+
+    pub fn current(&self) -> bool {
+        self.scope.strong_count() != 0 && self.log.end() == self.began
+    }
+
+    /// Caller has already paired the exact old and new origins with their
+    /// player placements. Only unchanged rows of the central frame qualify.
+    pub fn overlap(&self, old: &Self, shift: i32, center: (i32, i32)) -> Option<WindowOverlap> {
+        if !self.current()
+            || !Weak::ptr_eq(&self.owner, &old.owner)
+            || self.owner.strong_count() == 0
+            || shift == 0
+            || shift.unsigned_abs() > 128
+            || shift % SLAB_HEIGHT != 0
+        {
+            return None;
+        }
+        let mut grant = WindowOverlap {
+            from: 0,
+            to: 0,
+            shift,
+            center,
+            exclude: -1,
+        };
+        grant.exclude_writes(&old.log, old.began)?;
+        grant.exclude_writes(&self.log, 0)?;
+        Some(grant)
+    }
+}
+
 /// A weak generator identity ties the two saves to one world, recipe,
 /// palette and anchor. It never keeps a writer or a simulation alive.
 pub(super) struct Departure {
@@ -152,7 +206,7 @@ impl Departure {
             center: chunk_center(position),
             exclude: -1,
         };
-        grant.exclude_writes(save, since)?;
+        grant.exclude_writes(save.far_changes(), since)?;
         Some(Self { owner, grant })
     }
 
@@ -171,7 +225,7 @@ impl Departure {
         {
             return None;
         }
-        let since = self.grant.exclude_writes(save, 0)?;
+        let since = self.grant.exclude_writes(save.far_changes(), 0)?;
         if self.grant.exclude >= distance.min(MAX_DISTANCE) as i32 {
             return None;
         }
@@ -202,7 +256,7 @@ impl Lease {
                 return None;
             }
             let excluded = self.grant.exclude;
-            if let Some(now) = self.grant.exclude_writes(save, self.since)
+            if let Some(now) = self.grant.exclude_writes(save.far_changes(), self.since)
                 && excluded == self.grant.exclude
             {
                 self.since = now;

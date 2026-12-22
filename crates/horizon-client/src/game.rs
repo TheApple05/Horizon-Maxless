@@ -1170,6 +1170,7 @@ struct Game<'a> {
     lod: Option<horizon_client::lod::Lod>,
     lod_source_attempted: bool,
     lod_view: Option<std::sync::Arc<maxless_game::ViewRequest>>,
+    lod_host: Option<maxless_game::HostView>,
     /// Whether the next far terrain created should arm its world-entry
     /// first-load hold (`Lod::arm_first_load`).
     lod_first_load: bool,
@@ -11768,6 +11769,7 @@ impl<'a> Game<'a> {
             lod: None,
             lod_source_attempted: false,
             lod_view: None,
+            lod_host: None,
             lod_first_load: false,
             far_beacons: HashMap::new(),
             lod_observe: Default::default(),
