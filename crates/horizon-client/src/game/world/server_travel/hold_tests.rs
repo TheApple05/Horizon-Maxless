@@ -435,6 +435,88 @@ fn a_hold_places_the_player_once_the_chunks_are_lit() {
     );
 }
 
+/// A slow save must not give the client time to land in the next window
+/// while the server is still writing its airborne checkpoint.
+#[test]
+#[ignore = "daily"]
+fn a_falling_maxless_player_resumes_only_after_the_player_checkpoint() {
+    use horizon_client::{lan::playerdata, save};
+    use horizon_protocol::{buf::Reader, packets::play::Clientbound as C};
+    use mod_api::{Hooks, PlayerSaveToFileEvent, ServerHost};
+    use std::sync::Mutex;
+
+    fn positions(rx: &mpsc::Receiver<Out>) -> Vec<[f64; 3]> {
+        rx.try_iter()
+            .flat_map(|out| match out {
+                Out::Packet(body) => vec![body],
+                Out::Packets(bodies) => bodies,
+                Out::Disconnect(_) => panic!("disconnected during rebase"),
+            })
+            .filter_map(|body| {
+                let mut r = Reader::new(&body);
+                match C::decode(r.varint().unwrap(), r.rest()).unwrap() {
+                    C::PlayerPosition(p) => Some(p.position),
+                    _ => None,
+                }
+            })
+            .collect()
+    }
+
+    struct Probe {
+        wire: Arc<Mutex<mpsc::Receiver<Out>>>,
+        at_save: Arc<Mutex<Vec<Vec<[f64; 3]>>>>,
+    }
+
+    #[mod_api::__subscriptions]
+    impl Hooks for Probe {
+        fn player_save_to_file(
+            &self,
+            _host: &mut dyn ServerHost,
+            event: &mut PlayerSaveToFileEvent<'_>,
+        ) {
+            if event.player == 77 {
+                let sent = positions(&self.wire.lock().unwrap());
+                self.at_save.lock().unwrap().push(sent);
+            }
+        }
+    }
+
+    crate::game::region_teleport_tests::on_server_stack(|| {
+        let mut resources = None;
+        let dir = tempfile::tempdir().unwrap();
+        let (mut game, rx) = server(&mut resources);
+        let _guard = crate::game::world_loading::dimension_facts_test_lock();
+        super::maxless_boost_tests::open_maxless(&mut game, dir.path());
+        let hub = &mut game.lan.as_mut().unwrap().hub;
+        hub.update_guest(CONN, |g| g.maxless_origin = Some(0.into()))
+            .unwrap();
+        // Its completion is delivered before writing the new snapshot,
+        // giving us an observation inside the real save without a timer.
+        game.player_autosaves
+            .enqueue(hub.guest(CONN).unwrap(), &game.world_root);
+        hub.update_guest(CONN, |g| g.position[1] = 31.5).unwrap();
+        let wire = Arc::new(Mutex::new(rx));
+        let at_save = Arc::new(Mutex::new(Vec::new()));
+        let probe = Probe {
+            wire: wire.clone(),
+            at_save: at_save.clone(),
+        };
+        let mods: mod_api::Mods =
+            vec![mod_api::ModEntry::new("maxless_save", Box::new(probe))].into();
+        mod_platform::testing::with_mods(mods, || game.tick_maxless().unwrap());
+
+        let observations = at_save.lock().unwrap();
+        assert_eq!(observations.len(), 2);
+        assert!(observations.iter().all(Vec::is_empty), "{observations:?}");
+        let at = [0.5, 159.5, 0.5];
+        assert_eq!(positions(&wire.lock().unwrap()), [at]);
+        let mut saved = save::Level::default();
+        saved.read_player(&save::read_player_dat(&playerdata::path(dir.path(), 77)).unwrap());
+        assert_eq!(saved.maxless_player_origin, Some((-128).into()));
+        assert_eq!(saved.position, Some(at));
+    });
+}
+
 #[test]
 #[ignore = "daily"]
 fn a_falling_maxless_player_keeps_the_first_move_after_acknowledgment() {

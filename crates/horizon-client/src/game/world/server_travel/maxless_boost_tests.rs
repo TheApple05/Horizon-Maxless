@@ -13,6 +13,16 @@ use horizon_core::geometry::Vec3;
 use horizon_gameplay::fireworks::Rocket;
 use std::sync::Arc;
 
+pub(super) fn open_maxless(game: &mut Game<'_>, root: &std::path::Path) {
+    game.world_root = root.to_path_buf();
+    game.level_shapes.overworld = SHAPE;
+    let window = Window::new(Default::default()).unwrap();
+    Store::create(root, game.level.seed, &window).unwrap();
+    game.level.maxless = Some(window);
+    reopen(game);
+    load_column(game);
+}
+
 fn reopen(game: &mut Game<'_>) {
     let mut fresh = game.open_level(game.dim).unwrap();
     game.swap_level(&mut fresh);
@@ -33,13 +43,7 @@ fn maxless_elytra_boost_moves_once_between_retained_writers() {
         let dir = tempfile::tempdir().unwrap();
         let (mut game, _rx) = server(&mut resources);
         let _guard = dimension_facts_test_lock();
-        game.world_root = dir.path().to_path_buf();
-        game.level_shapes.overworld = SHAPE;
-        let window = Window::new(Default::default()).unwrap();
-        Store::create(dir.path(), game.level.seed, &window).unwrap();
-        game.level.maxless = Some(window);
-        reopen(&mut game);
-        load_column(&mut game);
+        open_maxless(&mut game, dir.path());
         game.next_entity = 100;
 
         // Two players, one in each of two adjacent, nonoverlapping windows.

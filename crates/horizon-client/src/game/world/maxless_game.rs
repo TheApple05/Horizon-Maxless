@@ -2,6 +2,7 @@
 //! a different frame. Every streaming worker and writer has an immutable one.
 use super::{Dim, Game, Level, Options, Result};
 use horizon_client::{
+    lan,
     maxless::{self, BigInt, Window},
     save,
 };
@@ -189,6 +190,14 @@ pub(super) struct Trip {
     pub(super) origin: BigInt,
     pub(super) position: [f64; 3],
     pub(super) rotation: Option<[f32; 2]>,
+}
+
+/// Keep the already announced travel hold in effect until the retiring
+/// writer's players have reached disk. The normal LAN batch preserves the
+/// ordering of the origin marker, teleport and any subsequent packets.
+struct Departure {
+    players: std::collections::BTreeSet<u32>,
+    packets: lan::Holding,
 }
 
 struct Occupant {
@@ -534,8 +543,8 @@ impl Game<'_> {
                 !host.hub.guests.iter().any(|g| g.dimension == dim.id())
                     && !self.vehicle_waits_in(*dim)
             });
-        let mut checkpoints = std::collections::BTreeSet::new();
-        if needs && !self.place_maxless(&trips, &mut checkpoints)? {
+        let mut departure = None;
+        if needs && !self.place_maxless(&trips, &mut departure)? {
             // A gap between two reserved writers may be narrower than
             // one frame. Nothing was retired or moved. Retry the original
             // requests next tick, deriving fresh destinations from the routes.
@@ -568,8 +577,12 @@ impl Game<'_> {
         // A departing body that was still dead during placement has now
         // been replaced. Persist the live inventory and its final origin
         // together after the old writer's container and item writes.
-        if !checkpoints.is_empty() {
-            self.checkpoint_maxless_players(&checkpoints)?;
+        if let Some(Departure { players, packets }) = departure {
+            self.checkpoint_maxless_players(&players)?;
+            drop(packets);
+            if let Some(host) = &self.lan {
+                lan::flush_all(host.hub.guests.iter().map(|g| &g.sender));
+            }
         }
         Ok(())
     }
@@ -612,7 +625,7 @@ impl Game<'_> {
     fn place_maxless(
         &mut self,
         requested: &std::collections::BTreeMap<u32, Trip>,
-        checkpoints: &mut std::collections::BTreeSet<u32>,
+        departure: &mut Option<Departure>,
     ) -> Result<bool> {
         let Some(host) = &self.lan else {
             return Ok(true);
@@ -763,6 +776,7 @@ impl Game<'_> {
             .and_then(|_| targets.iter().find(|o| !reserved.contains(o)));
         let mut vehicles = std::collections::BTreeMap::new();
         let mut gliding = Vec::new();
+        let mut checkpoints = std::collections::BTreeSet::new();
         let mut staying: std::collections::BTreeSet<_> = origins.iter().collect();
         let retained;
         if promote.is_none()
@@ -847,6 +861,15 @@ impl Game<'_> {
         // source. Exactly one writer must own each in-flight boost.
         let mut boosts = self.take_maxless_boosts(gliding, &staying)?;
         let targets = self.assign_maxless_windows(&origins, &occupants, promote)?;
+        // The client resumes physics on receipt of the teleport. Sending it
+        // while the server still waits on the player file lets a falling
+        // player land and exit before the server can process the impact.
+        if !checkpoints.is_empty() {
+            *departure = Some(Departure {
+                players: checkpoints,
+                packets: lan::Holding::start(),
+            });
+        }
         let mut moved_beds = std::collections::HashMap::new();
         for ((guest, local), (origin, target)) in occupants
             .into_iter()
