@@ -110,7 +110,8 @@ impl Inputs {
 }
 
 pub(crate) struct Geometry {
-    pub(crate) solid: Box<[TerrainVertex]>,
+    pub(crate) solid: Box<[[u32; 6]]>,
+    pub(crate) solid_quads: usize,
     pub(crate) water: Box<[TerrainVertex]>,
     pub(crate) packed: bool,
     pub(crate) inputs: Option<Arc<Inputs>>,
@@ -123,20 +124,58 @@ impl Geometry {
         })
     }
 
-    fn recover(&self, proof: &Inputs, dy: i32) -> Option<SectionMesh> {
+    pub(crate) fn solid_words(mesh: &SectionMesh) -> &[[u32; 6]] {
+        if mesh.packed_far {
+            &mesh.packed
+        } else {
+            bytemuck::cast_slice(&mesh.solid)
+        }
+    }
+
+    fn recover(self: &Arc<Self>, proof: &Inputs, dy: i32) -> Option<SectionMesh> {
         if !self.inputs.as_ref()?.unchanged(proof, dy) {
             return None;
         }
-        // Keep an ordinary, uploadable fallback in case the old allocation
-        // expires or is replaced between this worker and the render thread.
-        let mut mesh = SectionMesh {
-            solid: self.solid.to_vec(),
-            translucent: self.water.to_vec(),
+        // Workers pass through a reference. In the common case no vertex
+        // data is copied, re-sorted, re-packed, re-compared or re-uploaded.
+        Some(SectionMesh {
+            far_match: Some(Box::new(Confirmed {
+                prior: self.clone(),
+                dy,
+            })),
+            ..Default::default()
+        })
+    }
+}
+
+pub(crate) struct Confirmed {
+    pub(crate) prior: Arc<Geometry>,
+    pub(crate) dy: i32,
+}
+
+impl SectionMesh {
+    /// Materialize only if the GPU allocation disappeared in transit,
+    /// or a capture started while this result waited for publication.
+    pub(crate) fn far_fallback(&self) -> Option<Self> {
+        let found = self.far_match.as_ref()?;
+        let record = &found.prior;
+        let solid = if record.packed {
+            super::packed::expand(&record.solid, record.solid_quads)
+        } else {
+            bytemuck::cast_slice(&record.solid).to_vec()
+        };
+        let mut mesh = Self {
+            solid,
+            translucent: record.water.to_vec(),
+            keep: self.keep,
+            far_inputs: self.far_inputs.clone(),
             ..Default::default()
         };
         for v in mesh.solid.iter_mut().chain(&mut mesh.translucent) {
-            v.pos[1] += dy as f32;
+            v.pos[1] += found.dy as f32;
         }
+        mesh.sort_solid_for_lod();
+        super::packed::lay_out(&mut mesh);
         Some(mesh)
     }
 }

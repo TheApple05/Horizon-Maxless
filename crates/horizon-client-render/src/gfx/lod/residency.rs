@@ -26,7 +26,10 @@ impl Geometry {
             + 2 * size_of::<usize>()
     }
 
-    fn matches(&self, mesh: &SectionMesh, dy: i32) -> bool {
+    fn matches(self: &Arc<Self>, mesh: &SectionMesh, dy: i32) -> bool {
+        if let Some(found) = &mesh.far_match {
+            return found.dy == dy && Arc::ptr_eq(self, &found.prior);
+        }
         fn same(a: &[TerrainVertex], b: &[TerrainVertex], dy: i32) -> bool {
             a.len() == b.len()
                 && a.iter().zip(b).all(|(old, new)| {
@@ -41,8 +44,13 @@ impl Geometry {
         }
         self.packed == mesh.packed_far
             && Self::supported(mesh)
-            && same(&self.solid, &mesh.solid, dy)
+            && self.solid_quads * 4 == mesh.solid.len()
             && same(&self.water, &mesh.translucent, dy)
+            && if self.packed {
+                crate::lod::packed::translated(&self.solid, &mesh.packed, self.solid_quads, dy)
+            } else {
+                same(bytemuck::cast_slice(&self.solid), &mesh.solid, dy)
+            }
     }
 }
 
@@ -88,7 +96,8 @@ impl History {
         if self.records.len() >= MAX_ENTRIES || !Geometry::supported(mesh) {
             return;
         }
-        let bytes = (mesh.solid.len() + mesh.translucent.len()) * size_of::<TerrainVertex>()
+        let solid = Geometry::solid_words(mesh);
+        let bytes = (solid.len() + mesh.translucent.len()) * size_of::<TerrainVertex>()
             + Geometry::input_bytes(&mesh.far_inputs)
             + size_of::<Geometry>()
             + 2 * size_of::<usize>();
@@ -97,7 +106,8 @@ impl History {
             self.records.insert(
                 key,
                 Arc::new(Geometry {
-                    solid: mesh.solid.clone().into_boxed_slice(),
+                    solid: solid.into(),
+                    solid_quads: mesh.solid.len() / 4,
                     water: mesh.translucent.clone().into_boxed_slice(),
                     packed: mesh.packed_far,
                     inputs: mesh.far_inputs.clone(),
@@ -147,7 +157,7 @@ impl<M> Tiles<M> {
             let bytes = record.bytes();
             from.history.bytes -= bytes;
             self.history.reused += 1;
-            self.history.quads += ((record.solid.len() + record.water.len()) / 4) as u64;
+            self.history.quads += (record.solid_quads + record.water.len() / 4) as u64;
             if self.history.enabled
                 && self.history.bytes + bytes <= MAX_BYTES
                 && self.history.records.len() < MAX_ENTRIES

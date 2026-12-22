@@ -3332,8 +3332,10 @@ impl Lod {
                                 // never consumes `mesh.meshlets`, and far-tile
                                 // compact records (`lod::packed`) are laid out
                                 // immediately below.
-                                mesh.sort_solid_for_lod();
-                                crate::lod::packed::lay_out(&mut mesh);
+                                if mesh.far_match.is_none() {
+                                    mesh.sort_solid_for_lod();
+                                    crate::lod::packed::lay_out(&mut mesh);
+                                }
                                 mesh.keep = keep_finer
                                     || tile_overlaps_covered(job.key, &job.covered, job.bounds);
                                 if job.canceled.load(Ordering::Acquire) {
@@ -8986,7 +8988,8 @@ mod tests {
         let initial = build(&Previous::default(), &mut mesher, span, None, &edges);
         assert!(!initial.solid.is_empty());
         let record = Arc::new(Geometry {
-            solid: initial.solid.into_boxed_slice(),
+            solid: Geometry::solid_words(&initial).into(),
+            solid_quads: initial.solid.len() / 4,
             water: initial.translucent.into_boxed_slice(),
             packed: false,
             inputs: initial.far_inputs,
@@ -9006,7 +9009,12 @@ mod tests {
             sorted.sort_unstable();
             sorted
         };
-        assert_eq!(vertices(&expected), vertices(&actual));
+        assert!(actual.solid.is_empty());
+        assert_eq!(
+            vertices(&expected),
+            vertices(&actual.far_fallback().unwrap())
+        );
+        drop(actual);
         assert_eq!(previous.work(), (0, 1));
         for variant in [
             Span { light: 16, ..moved },

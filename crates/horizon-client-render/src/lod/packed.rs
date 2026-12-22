@@ -75,7 +75,6 @@ impl Axis {
         }
     }
 
-    #[cfg(test)]
     fn from_bits(bits: u32) -> Option<Self> {
         Self::ALL.into_iter().find(|a| a.bits() == bits)
     }
@@ -152,7 +151,6 @@ impl Face {
 
     /// The face a record names, or `None` for a record that spills its quad's
     /// vertices (`FULL`) or that does not name an axis.
-    #[cfg(test)]
     fn from_words(w: [u32; 6]) -> Option<Self> {
         if w[5] & FULL != 0 {
             return None;
@@ -251,6 +249,63 @@ pub fn corners(words: [u32; 6]) -> Option<[TerrainVertex; 4]> {
     Face::from_words(words).map(Face::vertices)
 }
 
+/// Reuse the exact arena representation CPU-side, including the full
+/// vertices of spilled records. Only the local vertical coordinate can
+/// change. Offsets, material, lighting, winding and UVs must all agree.
+pub(crate) fn translated(a: &[[u32; 6]], b: &[[u32; 6]], count: usize, dy: i32) -> bool {
+    if a.len() != b.len() || count > a.len() {
+        return false;
+    }
+    if dy == 0 {
+        return a == b;
+    }
+    for i in 0..count {
+        let mut old = a[i];
+        if old[5] & FULL != 0 {
+            if old != b[i] {
+                return false;
+            }
+            let start = i + old[0] as usize;
+            let Some(spill) = a.get(start..start + 4) else {
+                return false;
+            };
+            for (mut v, new) in spill.iter().copied().zip(&b[start..start + 4]) {
+                v[1] = (f32::from_bits(v[1]) + dy as f32).to_bits();
+                if &v != new {
+                    return false;
+                }
+            }
+        } else {
+            // Top/bottom faces store Y as the plane. Side faces store
+            // it as the rectangle's second origin.
+            let y = if old[5] & 3 == Axis::Y.bits() { 2 } else { 4 };
+            let Some(value) = (old[y] as i32).checked_add(dy) else {
+                return false;
+            };
+            old[y] = value as u32;
+            if old != b[i] {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Only needed when the live allocation retired while its confirmation
+/// was queued. Records originate from layout, never from saved bytes.
+pub(crate) fn expand(words: &[[u32; 6]], count: usize) -> Vec<TerrainVertex> {
+    let mut result = Vec::with_capacity(4 * count);
+    for (i, &record) in words[..count].iter().enumerate() {
+        if let Some(face) = Face::from_words(record) {
+            result.extend(face.vertices());
+        } else {
+            let first = i + record[0] as usize;
+            result.extend_from_slice(bytemuck::cast_slice(&words[first..first + 4]));
+        }
+    }
+    result
+}
+
 /// Lays a far tile's solid quads out compactly in `mesh.packed`, where the
 /// renderer reads that layout. Call it after `SectionMesh::sort_solid`, which
 /// reorders the quads and clears whatever layout was there.
@@ -293,6 +348,49 @@ mod tests {
             layer: 3,
             light: 0xF0F0,
             color: 0xFF_80_40_20,
+        }
+    }
+
+    #[test]
+    fn maxless_compact_confirmation_handles_every_axis_and_spilled_vertices() {
+        let mut vertices = Vec::new();
+        for axis in Axis::ALL {
+            for reversed in [false, true] {
+                vertices.extend(
+                    Face {
+                        axis,
+                        reversed,
+                        ..face()
+                    }
+                    .vertices(),
+                );
+            }
+        }
+        // A nonintegral edge cannot be represented by a compact face.
+        let mut spilled = face().vertices();
+        spilled[0].pos[1] -= 0.125;
+        vertices.extend(spilled);
+        let count = vertices.len() / 4;
+        let compact = layout(&vertices);
+        assert!(compact.len() < vertices.len());
+        assert!(compact[count - 1][5] & FULL != 0);
+        assert_eq!(
+            bytemuck::cast_slice::<_, u8>(&expand(&compact, count)),
+            bytemuck::cast_slice::<_, u8>(&vertices)
+        );
+        for delta in [-256, -128, 0, 16, 128, 256] {
+            let mut copy = vertices.clone();
+            for v in &mut copy {
+                v.pos[1] += delta as f32;
+            }
+            let current = layout(&copy);
+            assert!(translated(&compact, &current, count, delta));
+            assert!(!translated(&compact, &current, count, delta + 16));
+            for slot in [0, 2, 4, current.len() - 1] {
+                let mut changed = current.clone();
+                changed[slot][0] ^= 1;
+                assert!(!translated(&compact, &changed, count, delta));
+            }
         }
     }
 

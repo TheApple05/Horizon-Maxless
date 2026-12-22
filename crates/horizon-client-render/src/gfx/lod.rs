@@ -580,15 +580,17 @@ impl Renderer {
     /// its old mesh stands in while they fade in. A new one waits for the rest of its job
     /// (`upload_lods`), then fades in.
     pub fn upload_lod(&mut self, key: TileKey, mesh: &SectionMesh, keep: bool) {
-        if let Some(copies) = &mut self.capture_copies {
-            copies.tile(key.into(), mesh);
-        }
         self.lods.forget_reuse(key.into());
         if self.capture_copies.is_none()
             && self.lods.get(&key).is_none()
             && self.lods.claim(key.into(), mesh)
         {
             return;
+        }
+        let fallback = mesh.far_fallback();
+        let mesh = fallback.as_ref().unwrap_or(mesh);
+        if let Some(copies) = &mut self.capture_copies {
+            copies.tile(key.into(), mesh);
         }
         let old_slot = self.lods.get(&key).map(|tile| tile.cull_slot);
         let (shown, previous) = match self.lods.remove(&key) {

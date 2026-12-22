@@ -50,6 +50,8 @@ impl Renderer {
         if self.capture_copies.is_none() && self.lods.claim(draw, mesh) {
             return true;
         }
+        let fallback = mesh.far_fallback();
+        let mesh = fallback.as_ref().unwrap_or(mesh);
         let Some(bounds) = Bounds::mesh(mesh) else {
             return mesh.solid.is_empty() && mesh.translucent.is_empty();
         };

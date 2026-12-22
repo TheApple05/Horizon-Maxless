@@ -592,6 +592,7 @@ impl QuadLook {
 pub struct SectionMesh {
     /// Exact Maxless mesh dependencies. Unused by ordinary and near meshes.
     pub(crate) far_inputs: Option<std::sync::Arc<crate::lod::reuse::Inputs>>,
+    pub(crate) far_match: Option<Box<crate::lod::reuse::Confirmed>>,
     pub solid: Vec<TerrainVertex>,
     /// One source per quad when a shader pack meshes terrain; independent of its sprite
     /// and geometry. Empty on native/default meshes and on distant terrain.
@@ -642,6 +643,7 @@ impl Default for SectionMesh {
     fn default() -> Self {
         Self {
             far_inputs: None,
+            far_match: None,
             solid: Vec::new(),
             solid_sources: Vec::new(),
             sides: Sides::default(),

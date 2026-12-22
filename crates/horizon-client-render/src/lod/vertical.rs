@@ -439,8 +439,10 @@ impl Worker {
                                     ((mesh.solid.len() + mesh.translucent.len()) / 4 <= MAX_QUADS)
                                         .then_some(mesh)
                                 })?;
-                            mesh.sort_solid_for_lod();
-                            super::packed::lay_out(&mut mesh);
+                            if mesh.far_match.is_none() {
+                                mesh.sort_solid_for_lod();
+                                super::packed::lay_out(&mut mesh);
+                            }
                             result.push((part, mesh));
                         }
                         Some(result)
