@@ -663,9 +663,15 @@ fn far_packed_sources_reach_shader_gpu() {
         [6.5, 32.25, 4.0],
     ]
     .map(|pos| crate::mesher::TerrainVertex::new(pos, [0.0; 2], 0, u32::MAX, 0));
-    let fq2 = tiled_quad(8, 0);
+    // Reverse V on the top face as a cutout leaf would. Check that
+    // the shader and the CPU unpack exactly the same texture phases.
+    let mut fq2 = tiled_quad(8, 0);
+    for v in &mut fq2 {
+        v.uv[1] = 4 * 32 - v.uv[1];
+    }
     let r0 = crate::lod::packed::pack(&fq0).expect("far quad 0 packs");
     let r2 = crate::lod::packed::pack(&fq2).expect("far quad 2 packs");
+    assert_ne!(r2[5] & (1 << 25), 0);
     let packed = crate::mesher::packed::place(&[Some(r0), None, Some(r2)], &[fq0, fq1, fq2]);
     assert_eq!(packed.len(), 8);
     assert_eq!(packed[0][5] & crate::mesher::packed::FULL, 0);
@@ -693,7 +699,7 @@ fn far_packed_sources_reach_shader_gpu() {
          uint hz_index=0x20000000u + out_idx;\n\
          vec3 hz_v_pos=vec3(0.0); uvec2 hz_v_uv=uvec2(0); uint hz_v_layer=0u; vec4 hz_v_color=vec4(1); uvec2 hz_v_light=uvec2(0);\n\
          vec4 hz_Vertex, hz_MultiTexCoord0, hz_MultiTexCoord1, hz_MultiTexCoord2, hz_Color; vec3 hz_Normal;\n\
-         {}\nresult[2u*out_idx]={}; result[2u*out_idx+1u]=vec4(hz_v_pos, ({}).a);\n}}",
+         {}\nresult[2u*out_idx]={}; if (out_idx>=8u) result[2u*out_idx].zw=vec2(hz_v_uv); result[2u*out_idx+1u]=vec4(hz_v_pos, ({}).a);\n}}",
         inputs.body.replace("gl_VertexIndex", "hz_index"),
         attribute("mc_Entity"),
         attribute("at_midBlock")
@@ -811,8 +817,13 @@ fn far_packed_sources_reach_shader_gpu() {
     for i in 8..12 {
         assert_eq!(
             actual[i * 2],
-            [31.0, 0.0, 0.0, 0.0],
-            "far compact2 corner {i}"
+            [
+                31.0,
+                0.0,
+                f32::from(fq2[i - 8].uv[0]),
+                f32::from(fq2[i - 8].uv[1])
+            ],
+            "far compact2 corner and UV {i}"
         );
         assert_eq!(
             actual[i * 2 + 1][..3],

@@ -85,7 +85,8 @@ fn describe<L>(
                 (hi.min(band.end) - band.start) as u8,
                 u8::from(segment.bottom && lo >= band.start)
                     | (u8::from(segment.top && hi < band.end) << 1)
-                    | (u8::from(segment.material.fluid == 1 && segment.top && hi == band.end) << 2),
+                    | (u8::from(segment.material.fluid == 1 && segment.top && hi == band.end) << 2)
+                    | (u8::from(segment.material.cutout) << 3),
             ]);
             bytes.extend(span.state.0.to_le_bytes());
             bytes.extend(span.biome.to_le_bytes());

@@ -65,6 +65,7 @@ impl Inputs {
         }
         let first = columns.iter().find_map(|c| c.first())?.min;
         let mut buf = Vec::with_capacity(4096);
+        buf.push(u8::from(mesher.cutout_leaves && key.level == 0));
         for cut in [cuts.bottom, cuts.top] {
             buf.extend(
                 cut.map_or(i32::MIN, |y| i32::from(y) - i32::from(first))

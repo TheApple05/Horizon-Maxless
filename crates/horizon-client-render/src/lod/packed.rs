@@ -16,7 +16,7 @@
 //! - word 3: the rectangle's low edge along the face's first axis, as an `i32`;
 //! - word 4: its low edge along the second, as an `i32`;
 //! - word 5: the plane's axis, whether the corners are reversed, the
-//!   rectangle's width and height, and `FULL` clear.
+//!   rectangle's width and height, a texture reflection in bit 25 and `FULL` clear.
 //!
 //! Nothing here reasons about which record is right for a quad: `pack` builds
 //! one, rebuilds the four vertices from it with the same code the shader
@@ -87,6 +87,7 @@ struct Face {
     /// Whether the corners go round the other way, as they do for Down, South
     /// and East (that function's `points.reverse()`).
     reversed: bool,
+    mirror: bool,
     plane: i32,
     u0: i32,
     v0: i32,
@@ -115,6 +116,9 @@ impl Face {
             points.reverse();
         }
         let uvs = points.map(|pos| match self.axis {
+            Axis::Y if self.mirror => [pos[0], pos[2]],
+            Axis::Z if self.mirror => [-pos[0], -pos[1]],
+            Axis::X if self.mirror => [-pos[2], -pos[1]],
             Axis::Y => [pos[0], -pos[2]],
             Axis::Z => [pos[0], -pos[1]],
             Axis::X => [pos[2], -pos[1]],
@@ -145,7 +149,11 @@ impl Face {
             self.plane as u32,
             self.u0 as u32,
             self.v0 as u32,
-            self.axis.bits() | u32::from(self.reversed) << 2 | self.du << 3 | self.dv << 14,
+            self.axis.bits()
+                | u32::from(self.reversed) << 2
+                | self.du << 3
+                | self.dv << 14
+                | u32::from(self.mirror) << 25,
         ]
     }
 
@@ -158,6 +166,7 @@ impl Face {
         Some(Self {
             axis: Axis::from_bits(w[5] & 3)?,
             reversed: (w[5] >> 2) & 1 != 0,
+            mirror: w[5] & (1 << 25) != 0,
             plane: w[2] as i32,
             u0: w[3] as i32,
             v0: w[4] as i32,
@@ -216,9 +225,14 @@ pub fn pack(quad: &[TerrainVertex; 4]) -> Option<[u32; 6]> {
             continue;
         }
         for reversed in [false, true] {
+            let mirror = match axis {
+                Axis::Y => (quad[0].uv[1] > quad[2].uv[1]) != reversed,
+                _ => (quad[0].uv[0] > quad[1].uv[0]) != (axis == Axis::X),
+            };
             let face = Face {
                 axis,
                 reversed,
+                mirror,
                 plane,
                 u0,
                 v0,
@@ -340,6 +354,7 @@ mod tests {
         Face {
             axis: Axis::Y,
             reversed: false,
+            mirror: false,
             plane: 71,
             u0: -48,
             v0: 112,

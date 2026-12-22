@@ -634,7 +634,10 @@ void hz_far_corner(uvec3 hz_lo, uvec3 hz_hi, uint hz_k, out uvec3 hz_p, out uint
     } else if (hz_axis == 2u) {\n        \
         hz_pos = vec3(hz_plane, hz_fv, hz_fu);\n    \
     }\n    \
-    uvec2 hz_fuv = uvec2(vec2(hz_fu - hz_u0, hz_v1 - hz_fv) * 32.0);\n    \
+    bool hz_mirror = (hz_hi.z & 0x02000000u) != 0u;\n    \
+    float hz_tex_u = hz_mirror && hz_axis != 0u ? hz_u1 - hz_fu : hz_fu - hz_u0;\n    \
+    float hz_tex_v = hz_mirror && hz_axis == 0u ? hz_fv - hz_v0 : hz_v1 - hz_fv;\n    \
+    uvec2 hz_fuv = uvec2(vec2(hz_tex_u, hz_tex_v) * 32.0);\n    \
     hz_p = floatBitsToUint(hz_pos);\n    \
     hz_uv = hz_fuv.x | (hz_fuv.y << 16u);\n\
 }\n";

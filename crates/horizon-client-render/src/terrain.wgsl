@@ -597,9 +597,12 @@ fn far_corner(lo: vec3<u32>, hi: vec3<u32>, corner: u32) -> ArenaCorner {
     } else if axis == 2u {
         pos = vec3(plane, far_v, far_u);
     }
-    // The UV is `[u, -v]` of the face counted from its corner, which is `[u0, -v1]`: every
-    // coordinate is whole, so the mesher's `floor` of the least corner is the corner itself.
-    let uv = vec2<u32>(vec2(far_u - u0, v1 - far_v) * TILED_UV_STEPS);
+    // Most faces use [u,-v]. Cutout leaves can reflect the local
+    // texture along V on the top, or U on a vertical face.
+    let mirror = (hi.z & 0x02000000u) != 0u;
+    let tex_u = select(far_u - u0, u1 - far_u, mirror && axis != 0u);
+    let tex_v = select(v1 - far_v, far_v - v0, mirror && axis == 0u);
+    let uv = vec2<u32>(vec2(tex_u, tex_v) * TILED_UV_STEPS);
     // Word 1 is the layer with the light, word 0 the colour, as a vertex holds them.
     return ArenaCorner(bitcast<vec3<u32>>(pos), vec3(uv.x | (uv.y << 16u), lo.y, lo.x));
 }

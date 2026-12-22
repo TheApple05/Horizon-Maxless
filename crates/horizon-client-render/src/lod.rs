@@ -2952,6 +2952,7 @@ struct Shared {
     looks: std::sync::atomic::AtomicU8,
     /// A `shaders/` pack draws the terrain: `mesh::Mesher::shader_pack`.
     shader_pack: AtomicBool,
+    cutout_leaves: AtomicBool,
     /// The reduction levels `Lod::apply_detail` reads, one bit each (level
     /// `i` is a cell `2 << i` blocks wide), so the far terrain thread builds
     /// them before it sends a chunk's columns on.
@@ -3230,6 +3231,11 @@ impl Lod {
     pub fn set_shader_pack(&self, on: bool) {
         self.shared.shader_pack.store(on, Ordering::Relaxed);
     }
+    /// Block-sized leaves match the section renderer. A graphics change
+    /// replaces both meshes through all_sections_changed.
+    pub fn set_cutout_leaves(&self, on: bool) {
+        self.shared.cutout_leaves.store(on, Ordering::Relaxed);
+    }
     pub fn new(source: Arc<dyn LodSource>, context: Arc<WorkerContext>) -> Self {
         Self::assemble(Some(source), Some(context), true, None)
     }
@@ -3280,6 +3286,7 @@ impl Lod {
             approximate: AtomicBool::new(false),
             looks: Default::default(),
             shader_pack: AtomicBool::new(false),
+            cutout_leaves: AtomicBool::new(false),
             detail_widths: std::sync::atomic::AtomicU8::new(0),
             mesh_held: AtomicBool::new(false),
             near_loading: AtomicBool::new(false),
@@ -3330,6 +3337,7 @@ impl Lod {
                                 let input = job.snapshot.mesh_input(job.key, job.finer);
                                 mesher.looks = shared.looks.load(Ordering::Relaxed);
                                 mesher.shader_pack = shared.shader_pack.load(Ordering::Relaxed);
+                                mesher.cutout_leaves = shared.cutout_leaves.load(Ordering::Relaxed);
                                 let mut mesh = shared.previous.build(
                                     &mut mesher,
                                     job.key,
@@ -9217,6 +9225,78 @@ mod tests {
         let _ = lod.removed();
     }
     /// The prepared resources' far-terrain worker context and block facts.
+    #[test]
+    #[ignore = "daily"]
+    fn maxless_leaf_cutouts_follow_settings_even_when_the_old_mesh_survives() -> crate::Result<()> {
+        use super::reuse::{Geometry, Previous};
+        use crate::mesher::OPAQUE_LAYER;
+        let (context, _) = test_context()?;
+        let key = TileKey {
+            x: -16,
+            z: 2,
+            level: 0,
+        };
+        let state = |name| context.assets.registry.default_state(name).unwrap();
+        let stone = Span {
+            min: 12,
+            max: 13,
+            state: state("minecraft:stone"),
+            biome: 0,
+            light: 240,
+        };
+        let leaves = Span {
+            min: 13,
+            max: 14,
+            state: state("minecraft:oak_leaves"),
+            ..stone
+        };
+        let spans = [stone, leaves];
+        let mut columns = [&[][..]; CELLS * CELLS];
+        columns[CELLS * 4 + 5] = spans.as_slice();
+        let build = |cache: &Previous, mesher: &mut mesh::Mesher, level| {
+            cache.build(
+                mesher,
+                TileKey { level, ..key },
+                0,
+                &columns,
+                &FxHashSet::default(),
+                None,
+                &context,
+                &Default::default(),
+                &[],
+            )
+        };
+        let mut mesher = mesh::Mesher::new(true);
+        let opaque = build(&Previous::default(), &mut mesher, 0);
+        assert!(!opaque.solid.is_empty());
+        let roof = |m: &SectionMesh, y| {
+            m.solid
+                .chunks_exact(4)
+                .find(|face| face.iter().all(|v| v.pos[1] == y))
+                .map(|face| face[0].layer & OPAQUE_LAYER != 0)
+        };
+        assert_eq!(roof(&opaque, 14.), Some(true));
+        assert_eq!(roof(&opaque, 13.), None);
+        assert!(opaque.far_inputs.is_some());
+        let record = Arc::new(Geometry {
+            solid: Geometry::solid_words(&opaque).into(),
+            solid_quads: opaque.solid.len() / 4,
+            water: Box::default(),
+            packed: false,
+            inputs: opaque.far_inputs,
+            pieces: Box::default(),
+        });
+        let previous = Previous::default();
+        previous.set_test_entry(key, &record, 0);
+        mesher.cutout_leaves = true;
+        let cutout = build(&previous, &mut mesher, 0);
+        assert_eq!(roof(&cutout, 14.), Some(false));
+        // The face below a leaf must still be visible through the cutout.
+        assert_eq!(roof(&cutout, 13.), Some(true));
+        assert_eq!(roof(&build(&previous, &mut mesher, 1), 14.), Some(true));
+        Ok(())
+    }
+
     #[test]
     #[ignore = "daily"]
     fn maxless_unchanged_mesh_skips_only_the_confirmed_interior() -> crate::Result<()> {

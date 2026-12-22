@@ -41,6 +41,7 @@ struct Style {
 }
 #[derive(Clone, Copy)]
 struct Styles {
+    leaves: bool,
     faces: [Option<Style>; 2],
     fluid: u8,
     opaque: bool,
@@ -57,6 +58,7 @@ struct Paint<L> {
 }
 #[derive(Clone, Copy)]
 struct Material<L> {
+    cutout: bool,
     faces: [Option<Paint<L>>; 2],
     fluid: u8,
     opaque: bool,
@@ -100,6 +102,7 @@ pub(super) struct Mesher {
     /// A `shaders/` pack draws the terrain: the vertex alpha as the section mesher's
     /// `shader_pack` gives it (`crate::mesher::for_shaders_format`).
     pub(super) shader_pack: bool,
+    pub(super) cutout_leaves: bool,
 }
 pub(super) fn fluid_kind(name: &str) -> u8 {
     match name {
@@ -154,7 +157,7 @@ impl Mesher {
         let vertical = self.window;
         match self.looks != 0 {
             false => {
-                let material = |s: &Span, d, at| self.material(s, d, at, context);
+                let material = |s: &Span, d, at| self.material(s, d, at, context, key.level == 0);
                 mesh_tile::<()>(
                     key,
                     columns,
@@ -168,7 +171,7 @@ impl Mesher {
                 )
             }
             true => {
-                let material = |s: &Span, d, at| self.material(s, d, at, context);
+                let material = |s: &Span, d, at| self.material(s, d, at, context, key.level == 0);
                 mesh_tile::<[u32; 2]>(
                     key, columns, c, b, neighbors, finer, vertical, None, material,
                 )
@@ -183,6 +186,7 @@ impl Mesher {
         direction: Direction,
         at: [i32; 2],
         context: &WorkerContext,
+        block_size: bool,
     ) -> Material<L> {
         let styles = *self
             .styles
@@ -208,6 +212,7 @@ impl Mesher {
                         .copied()
                         .unwrap_or(0) as u16;
                     return Styles {
+                        leaves: false,
                         faces: [
                             Some(Style {
                                 layer,
@@ -254,14 +259,9 @@ impl Mesher {
                 for slot in &mut faces {
                     let Some(face) = matching.next() else { break };
                     *slot = Some(Style {
-                        // As the mesher marks them: opaque leaves and faces over opaque
-                        // texels skip the cutout and draw in the opaque pass.
-                        layer: face.layer as u16
-                            | if leaves || face.opaque {
-                                OPAQUE_LAYER
-                            } else {
-                                0
-                            },
+                        // Cache the sprite separately from the choice of leaf
+                        // detail, which can change between tiles on a worker.
+                        layer: face.layer as u16 | if face.opaque { OPAQUE_LAYER } else { 0 },
                         tint: if face.quad.tint_index >= 0 {
                             tint
                         } else {
@@ -277,6 +277,7 @@ impl Mesher {
                     }
                 }
                 Styles {
+                    leaves,
                     opaque,
                     faces,
                     fluid,
@@ -291,7 +292,9 @@ impl Mesher {
             Direction::North | Direction::South => 0.8,
             Direction::West | Direction::East => 0.6,
         };
+        let cutout = styles.leaves && self.cutout_leaves && block_size;
         Material {
+            cutout,
             faces: styles.faces.map(|face| {
                 face.map(|face| {
                     let rgb = match face.tint {
@@ -316,7 +319,12 @@ impl Mesher {
                     );
                     Paint {
                         look: L::make(|| far_look(looks, rgb, direction, fluid)),
-                        layer: face.layer,
+                        layer: face.layer
+                            | if styles.leaves && !cutout {
+                                OPAQUE_LAYER
+                            } else {
+                                0
+                            },
                         light: span.light,
                         color,
                         translucent: face.translucent,
@@ -391,6 +399,7 @@ pub(crate) fn far_top_vertex(light: (u8, u8), layer: u16) -> TerrainVertex {
         ],
         fluid: 0,
         opaque: true,
+        cutout: false,
     };
     let (no_edges, covered) = (Default::default(), FxHashSet::default());
     let mesh = mesh_columns_with_edges(key, &refs, &covered, None, &no_edges, &[], paint);
@@ -431,7 +440,9 @@ fn hides<L>(
     current: &Span,
     current_material: Material<L>,
 ) -> bool {
-    material.opaque
+    // Through a transparent texel the surface behind a leaf is visible.
+    // Keep adjoining leaves closed to bound the interior canopy cost.
+    (material.opaque && (!material.cutout || current_material.cutout))
         || neighbor.state == current.state
         || (material.fluid != 0 && material.fluid == current_material.fluid)
 }
@@ -447,6 +458,7 @@ struct FaceKey {
     light: u16,
     color: u32,
     translucent: bool,
+    mirror: bool,
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Rect {
@@ -474,6 +486,12 @@ fn add_face<L: Look>(
             light: paint.light,
             color: paint.color,
             translucent: paint.translucent,
+            // Match the native leaf cube or each cutout shows the wrong blocks.
+            mirror: material.cutout
+                && matches!(
+                    direction,
+                    Direction::Up | Direction::North | Direction::East
+                ),
         };
         faces.entry((key, paint.look)).or_default().push(rect);
     }
@@ -991,6 +1009,7 @@ mod refinement_tests {
                 ],
                 fluid: 0,
                 opaque: true,
+                cutout: false,
             },
         );
         let [ox, _, oz] = parent.origin();
@@ -1079,6 +1098,7 @@ mod refinement_tests {
                     ],
                     fluid: 0,
                     opaque: true,
+                    cutout: false,
                 },
             );
             mesh.solid
@@ -1444,6 +1464,9 @@ fn emit_quad(mesh: &mut SectionMesh, grouped: (FaceKey, impl Look), rect: Rect, 
     // a whole number of blocks off each UV keeps it (terrain.wgsl's `tile_uv`
     // repeats the sprite per block) and counts it from the face's corner.
     let uvs = points.map(|pos| match key.direction {
+        Direction::Up if key.mirror => [pos[0], pos[2]],
+        Direction::North if key.mirror => [-pos[0], -pos[1]],
+        Direction::East if key.mirror => [-pos[2], -pos[1]],
         Direction::Up | Direction::Down => [pos[0], -pos[2]],
         Direction::North | Direction::South => [pos[0], -pos[1]],
         Direction::West | Direction::East => [pos[2], -pos[1]],
@@ -1523,6 +1546,7 @@ mod tests {
             ],
             fluid: u8::from(water),
             opaque: !water,
+            cutout: false,
         }
     }
     fn mesh(columns: &[Column]) -> SectionMesh {
@@ -1548,6 +1572,7 @@ mod tests {
             direction: Direction::Up,
             plane: 64.0f32.to_bits(),
             overlay: 0,
+            mirror: false,
             layer: 1,
             light: 0,
             color: 0,
@@ -1698,6 +1723,7 @@ mod tests {
             direction: Direction::Up,
             plane: 64.0f32.to_bits(),
             overlay: 0,
+            mirror: false,
             layer: 1,
             light: 0,
             color: 0,
@@ -1753,6 +1779,7 @@ mod tests {
                 faces: [Some(paint), None],
                 fluid: 0,
                 opaque: true,
+                cutout: false,
             }
         }
         let mut columns = columns();
@@ -1858,6 +1885,7 @@ mod tests {
                 faces: [Some(paint), None],
                 fluid: u8::from(water),
                 opaque: !water,
+                cutout: false,
             }
         };
         let mut columns = columns();
@@ -1936,6 +1964,52 @@ mod tests {
     /// before looks (6904ad3cd5: 12, 28, 48 and 16 bytes), and mesh as they did: the same quads
     /// as grouped with a look that is none, and no looks.
     #[test]
+    fn far_cutout_cube_uses_the_leaf_models_texture_axes() {
+        let rect = Rect {
+            u0: 2.,
+            u1: 3.,
+            v0: -7.,
+            v1: -6.,
+        };
+        for direction in Direction::ALL {
+            let paint = Paint {
+                layer: 7,
+                light: 0xf0,
+                color: 0xff00aa11,
+                translucent: false,
+                look: (),
+            };
+            let mat = Material {
+                faces: [Some(paint), None],
+                opaque: true,
+                fluid: 0,
+                cutout: true,
+            };
+            let mut faces = Faces::new();
+            add_face(&mut faces, direction, 1., rect, mat);
+            let (key, rects) = faces.pop_first().unwrap();
+            let mut mesh = SectionMesh::default();
+            emit_quad(&mut mesh, key, rects[0], 1.);
+            let quad: &[TerrainVertex; 4] = mesh.solid.as_slice().try_into().unwrap();
+            for v in quad {
+                let [x, y, z] = v.pos;
+                let uv = match direction {
+                    Direction::Up => [x - 2., z + 7.],
+                    Direction::Down => [x - 2., -6. - z],
+                    Direction::North => [3. - x, -6. - y],
+                    Direction::South => [x - 2., -6. - y],
+                    Direction::East => [3. - z, -6. - y],
+                    Direction::West => [z - 2., -6. - y],
+                };
+                assert_eq!(v.uv, uv.map(|n| (n * 32.) as u16), "{direction:?}");
+            }
+            let words = crate::lod::packed::pack(quad).unwrap();
+            let decoded = crate::lod::packed::corners(words).unwrap();
+            assert_eq!(bytemuck::bytes_of(quad), bytemuck::bytes_of(&decoded));
+        }
+    }
+
+    #[test]
     fn tiles_without_looks_keep_their_sizes_and_their_mesh() {
         use std::mem::size_of;
         let sizes = [
@@ -1958,6 +2032,7 @@ mod tests {
                 faces: [Some(paint), None],
                 fluid: u8::from(water),
                 opaque: !water,
+                cutout: false,
             }
         }
         let mut columns = columns();
