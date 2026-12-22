@@ -11,6 +11,13 @@ const ARENA_BYTES: u64 = 128 * 1024 * 1024;
 const TILES: usize = 8192;
 const TIMEOUT: Duration = Duration::from_secs(6);
 
+fn vertex_bytes(gpu: &super::SectionGpu) -> u64 {
+    let slots = gpu
+        .solid_slots
+        .saturating_add(u64::from(gpu.translucent) * 4);
+    slots.saturating_mul(size_of::<TerrainVertex>() as u64)
+}
+
 pub(super) struct Retained<M> {
     pub(super) scene: Tiles<M>,
     center: (i32, i32),
@@ -125,9 +132,7 @@ impl Renderer {
                 quads += u64::from(mesh.solid) + u64::from(mesh.translucent);
             }
             for gpu in std::iter::once(&*tile.mesh).chain(tile.previous.iter().map(|t| &t.mesh)) {
-                let slots = gpu.solid_slots + u64::from(gpu.translucent) * 4;
-                bytes =
-                    bytes.saturating_add(slots.saturating_mul(size_of::<TerrainVertex>() as u64));
+                bytes = bytes.saturating_add(vertex_bytes(gpu));
                 if bytes > ARENA_BYTES {
                     return None;
                 }
@@ -190,6 +195,7 @@ impl Renderer {
             return;
         }
         let mut quads = 0u64;
+        let mut bytes = 0u64;
         let mut rejected = Vec::new();
         for (&key, tile) in old.scene.iter() {
             if tile.shown.is_none()
@@ -200,6 +206,7 @@ impl Renderer {
                 rejected.push(key);
             } else {
                 let gpu = &tile.mesh;
+                bytes = bytes.saturating_add(vertex_bytes(gpu));
                 quads += u64::from(gpu.solid) + u64::from(gpu.translucent);
             }
         }
@@ -210,17 +217,20 @@ impl Renderer {
         old.scene.invalidate_visible();
         // The host's read-only bands have their own revocable scope. A
         // shared confirmation only covers its primary horizontal meshes.
+        old.scene.history.forget_vertical();
         for tile in std::mem::take(&mut old.scene.vertical).into_values() {
             self.lod_cull_free.push(tile.cull_slot);
             self.release_tile(tile);
         }
         for key in rejected {
+            old.scene.history.forget(key.into());
             if let Some(tile) = old.scene.remove(&key) {
                 self.lod_cull_free.push(tile.cull_slot);
                 self.release_tile(tile);
             }
         }
         old.quads = quads;
+        old.bytes = bytes;
         old.visible = true;
         self.lods.retained = Some(old);
     }

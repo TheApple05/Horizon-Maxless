@@ -557,11 +557,12 @@ impl Seat {
                 player.sections.discard();
             }
         }
-        let current = player.view.as_ref().is_some_and(|view| {
-            view.level == level
-                && matches!((&view.source, &source), (Some(a), Some(b)) if Arc::ptr_eq(a, b))
-                && matches!((&view.save, &save), (Some(a), Some(b)) if Arc::ptr_eq(a, b))
-        });
+        let current = player.lease.is_some()
+            && player.view.as_ref().is_some_and(|view| {
+                view.level == level
+                    && matches!((&view.source, &source), (Some(a), Some(b)) if Arc::ptr_eq(a, b))
+                    && matches!((&view.save, &save), (Some(a), Some(b)) if Arc::ptr_eq(a, b))
+            });
         if let Some(lease) = &mut player.lease
             && let Some(packet) = lease.withdraw(save.as_deref().filter(|_| current))
         {
