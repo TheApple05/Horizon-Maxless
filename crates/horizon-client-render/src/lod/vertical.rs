@@ -11,7 +11,8 @@ use super::{
 };
 use crate::{chunk::LevelShape, gfx::Renderer};
 use std::{
-    collections::VecDeque,
+    cmp::Reverse,
+    collections::{BinaryHeap, VecDeque},
     ops::Range,
     sync::{
         Arc, Weak,
@@ -184,12 +185,26 @@ impl View {
     }
 }
 
-const MAX_REFINED: usize = 16;
-// Four children replace a parent. Two steps need fifteen extra tiles.
-// Reallocate the same allowance while scoping instead of growing it.
-const EXTRA_TILES: usize = 3 * MAX_REFINED;
+// A split replaces a single leaf with four. Narrow views can spend the
+// same sixteen splits along the aim ray, down to a one-block stride.
+const MAX_SPLITS: usize = 16;
 const MAX_STAGED_QUADS: usize = 4 * MAX_QUADS;
-type Detail = FxHashMap<Piece, u8>;
+type Detail = FxHashMap<Piece, Splits>;
+
+/// The coarsest footprint has level four. Its internal quadtree nodes
+/// fit in 85 bits, numbered from zero in breadth-first order. No heap
+/// allocation or world height is needed to describe a view's leaves.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct Splits(u128);
+
+impl Splits {
+    const BASE: Self = Self(0);
+    const FIRST: Self = Self(1);
+
+    fn has(self, node: usize) -> bool {
+        node < 85 && self.0 & (1u128 << node) != 0
+    }
+}
 
 /// The projection in the owning player's viewport. Use vertical FOV, not
 /// the desktop dimensions, to derive projected error. Angles are binned so
@@ -245,7 +260,7 @@ impl Focus {
     /// Nearest point on the aim ray to this vertical column, limited to
     /// the rows that this viewer can actually read. A band can be much
     /// taller than a tile, so a single sphere around it over-refines.
-    fn score(self, view: View, p: Piece, band: &Band, held: bool) -> Option<i64> {
+    fn score(self, view: View, p: Piece, band: &Band, held: bool) -> Option<(bool, i64)> {
         let [x, _, z] = p.key.origin();
         let width = p.key.size() as f64;
         let eye = self.eye.map_or_else(
@@ -271,28 +286,45 @@ impl Focus {
         if error < if held { 1. } else { 1.5 } {
             return None;
         }
-        Some((error * if held { 1.2 } else { 1. } * 1024. / (1. + miss / width)) as i64)
+        // Bias the central ray only while zoomed. At a four-tile
+        // junction all four touching corners need the same opportunity.
+        Some((
+            self.narrow && miss <= width * 0.71,
+            (error * if held { 1.2 } else { 1. } * 1024. / (1. + miss / width)) as i64,
+        ))
     }
 }
 
 impl Piece {
-    /// Stage all children of the same footprint together. A partial answer cannot punch
-    /// holes in a parent, including the single wet corner of a mostly dry tile.
-    fn parts(self, refine: u8) -> impl Iterator<Item = Self> {
-        debug_assert!(refine <= self.key.level && refine <= 2);
-        let stride = 1 << refine;
-        (0..stride * stride).map(move |i| Piece {
-            key: TileKey {
-                x: self.key.x * stride + i % stride,
-                z: self.key.z * stride + i / stride,
-                level: self.key.level - refine,
-            },
-            dy: self.dy,
-        })
+    /// Emit just the new leaves of a footprint. On a small aim change,
+    /// unchanged children keep both their GPU allocation and their mesh.
+    /// Supplying the arguments in reverse lists just the leaves to retire.
+    fn parts(self, next: Splits, prior: Option<Splits>) -> Vec<Self> {
+        fn visit(
+            piece: Piece,
+            node: usize,
+            next: Splits,
+            prior: Option<Splits>,
+            out: &mut Vec<Piece>,
+        ) {
+            let was_split = prior.is_some_and(|p| p.has(node));
+            if next.has(node) {
+                debug_assert!(piece.key.level > 0);
+                let prior = prior.filter(|_| was_split);
+                for (i, key) in piece.key.children().into_iter().enumerate() {
+                    visit(Piece { key, ..piece }, 4 * node + i + 1, next, prior, out);
+                }
+            } else if prior.is_none() || was_split {
+                out.push(piece);
+            }
+        }
+        let mut out = Vec::with_capacity(1 + 3 * next.0.count_ones() as usize);
+        visit(self, 0, next, prior, &mut out);
+        out
     }
 
-    fn retire(self, renderer: &mut Renderer, fine: u8) {
-        for part in self.parts(fine) {
+    fn retire(self, renderer: &mut Renderer, prior: Splits, keep: Option<Splits>) {
+        for part in self.parts(prior, keep) {
             renderer.remove_vertical_lod(part.key, part.dy);
         }
     }
@@ -308,30 +340,35 @@ fn refinement_set(
     let Some(focus) = focus.filter(|_| !view.reduced) else {
         return Detail::default();
     };
-    let mut ranked: Vec<_> = plan
-        .iter()
-        .filter_map(|&p| {
-            let band = bands.iter().find(|b| b.dy == p.dy)?;
-            let score = focus.score(view, p, band, held.contains_key(&p))?;
-            Some((score, p))
-        })
-        .collect();
-    ranked.sort_unstable_by_key(|(score, p)| (std::cmp::Reverse(*score), p.dy, p.key.x, p.key.z));
-    let mut remaining = EXTRA_TILES;
-    let mut result = Detail::default();
-    for (score, piece) in ranked {
-        if remaining < 3 {
-            break;
+    // Score roots once. A split introduces at most four more candidates.
+    // For ordinary flight, keep the broad first step across the view.
+    let mut ranked = BinaryHeap::new();
+    let score = |index: usize, node: usize, key: TileKey| {
+        let piece = plan[index];
+        let band = bands.iter().find(|b| b.dy == piece.dy)?;
+        let keep = held.get(&piece).is_some_and(|s| s.has(node));
+        let priority = focus.score(view, Piece { key, ..piece }, band, keep)?;
+        Some((priority, Reverse(index), Reverse(node), key))
+    };
+    for (index, piece) in plan.iter().enumerate() {
+        if let Some(item) = score(index, 0, piece.key) {
+            ranked.push(item);
         }
-        // Spend up to half of the extra slots first on the center of a
-        // narrow view. Other visible footprints still get a first step.
-        let depth = if focus.narrow && score > 6 * 1024 && result.len() < 2 && remaining >= 15 {
-            2
-        } else {
-            1
+    }
+    let mut result = Detail::default();
+    for _ in 0..MAX_SPLITS {
+        let Some((_, Reverse(index), Reverse(node), key)) = ranked.pop() else {
+            break;
         };
-        remaining -= (1 << (depth * 2)) - 1;
-        result.insert(piece, depth);
+        debug_assert!(node < 85 && key.level > 0 && key.level <= 4);
+        result.entry(plan[index]).or_default().0 |= 1u128 << node;
+        if focus.narrow && key.level > 1 {
+            for (i, child) in key.children().into_iter().enumerate() {
+                if let Some(item) = score(index, 4 * node + i + 1, child) {
+                    ranked.push(item);
+                }
+            }
+        }
     }
     result
 }
@@ -367,7 +404,8 @@ fn take_next(
     queue.remove(i)
 }
 struct Request {
-    refine: u8,
+    refine: Splits,
+    from: Option<Splits>,
     piece: Piece,
     plan: u64,
     looks: u8,
@@ -378,7 +416,8 @@ struct ResultTile {
     quads: usize,
     piece: Piece,
     plan: u64,
-    refine: u8,
+    refine: Splits,
+    from: Option<Splits>,
     meshes: Option<Vec<(Piece, SectionMesh)>>,
 }
 
@@ -425,8 +464,8 @@ impl Staging {
         )
     }
 
-    fn wait_for_space(&mut self, refine: u8) -> Option<usize> {
-        let capacity = if refine == 0 {
+    fn wait_for_space(&mut self, refine: Splits) -> Option<usize> {
+        let capacity = if refine == Splits::BASE {
             MAX_QUADS
         } else {
             MAX_STAGED_QUADS
@@ -513,8 +552,9 @@ impl Worker {
                     mesher.shader_pack = request.shader_pack;
                     let mut quads_left = capacity;
                     let meshes = sampler.and_then(|sampler| {
-                        let mut result = Vec::with_capacity(1 << (request.refine * 2));
-                        for part in piece.parts(request.refine) {
+                        let parts = piece.parts(request.refine, request.from);
+                        let mut result = Vec::with_capacity(parts.len());
+                        for part in parts {
                             if !source.current() || quit.load(Ordering::Acquire) {
                                 return None;
                             }
@@ -560,6 +600,7 @@ impl Worker {
                         piece,
                         plan: request.plan,
                         refine: request.refine,
+                        from: request.from,
                         meshes,
                     };
                     if !source.current() || done.send(result).is_err() {
@@ -682,7 +723,11 @@ impl Vertical {
                 if self.wanted.contains(piece) {
                     return true;
                 }
-                piece.retire(renderer, self.refined.remove(piece).unwrap_or_default());
+                piece.retire(
+                    renderer,
+                    self.refined.remove(piece).unwrap_or_default(),
+                    None,
+                );
                 false
             });
             self.failed.clear();
@@ -747,6 +792,7 @@ impl Vertical {
                 piece,
                 plan,
                 refine,
+                from,
                 meshes,
             } = match worker.finished.try_recv() {
                 Ok(item) => item,
@@ -760,7 +806,14 @@ impl Vertical {
             }
             let prior = self.refined.get(&piece).copied().unwrap_or_default();
             let desired = self.sharpen.get(&piece).copied().unwrap_or_default();
-            if self.loaded.contains(&piece) && prior == desired {
+            let live = self.loaded.contains(&piece).then_some(prior);
+            if from != live {
+                // The footprint left and returned while this difference
+                // was in flight. The omitted children no longer exist.
+                self.queue.push_back(piece);
+                continue;
+            }
+            if live == Some(desired) {
                 // The player let go of zoom or turned away before the reply.
                 continue;
             }
@@ -769,18 +822,20 @@ impl Vertical {
                     if !self.source.current()
                         || !renderer.upload_vertical_lod(part.key, part.dy, mesh)
                     {
-                        piece.retire(renderer, refine);
+                        // Only attempted leaves go away. Common siblings
+                        // and the old parent are still valid.
+                        piece.retire(renderer, refine, from);
                         return false;
                     }
                 }
                 true
             });
             if published {
-                if self.loaded.contains(&piece) && prior != refine {
-                    piece.retire(renderer, prior);
+                if live.is_some() && prior != refine {
+                    piece.retire(renderer, prior, Some(refine));
                 }
                 self.loaded.insert(piece);
-                if refine > 0 {
+                if refine != Splits::BASE {
                     self.refined.insert(piece, refine);
                 } else {
                     self.refined.remove(&piece);
@@ -790,11 +845,13 @@ impl Vertical {
                 }
             } else if plan != self.plan {
                 self.queue.push_back(piece);
-            } else if refine == 2 && desired == 2 {
+            } else if live.is_some() && refine != desired {
+                self.queue.push_back(piece);
+            } else if refine.0.count_ones() > 1 {
                 // The finer group was too dense or unavailable. Keep the
                 // existing image and request an intermediate group at most once.
-                self.sharpen.insert(piece, 1);
-                if prior != 1 {
+                self.sharpen.insert(piece, Splits::FIRST);
+                if prior != Splits::FIRST {
                     self.queue.push_back(piece);
                 }
             } else if !self.loaded.contains(&piece) {
@@ -813,14 +870,18 @@ impl Vertical {
             ) else {
                 break;
             };
-            let refine = if self.loaded.contains(&piece) {
+            let from = self
+                .loaded
+                .contains(&piece)
+                .then(|| self.refined.get(&piece).copied().unwrap_or_default());
+            let refine = if from.is_some() {
                 self.sharpen.get(&piece).copied().unwrap_or_default()
             } else {
-                0
+                Splits::BASE
             };
             // Bound speculative zoom work too. Turning away should not
             // strand the new view behind a long run of refinements.
-            if refine > 0 && self.pending.len() >= NEAR_AHEAD {
+            if refine != Splits::BASE && self.pending.len() >= NEAR_AHEAD {
                 self.queue.push_front(piece);
                 break;
             }
@@ -828,6 +889,7 @@ impl Vertical {
             let request = Request {
                 piece,
                 refine,
+                from,
                 plan: self.plan,
                 looks,
                 shader_pack,
@@ -921,9 +983,14 @@ impl Lod {
 
     /// Fully resident refined footprints and the number currently desired.
     pub fn vertical_focus(&self) -> (usize, usize) {
-        self.vertical
-            .as_ref()
-            .map_or((0, 0), |v| (v.refined.len(), v.sharpen.len()))
+        self.vertical.as_ref().map_or((0, 0), |v| {
+            let ready = v
+                .sharpen
+                .iter()
+                .filter(|(piece, splits)| v.refined.get(*piece) == Some(*splits))
+                .count();
+            (ready, v.sharpen.len())
+        })
     }
 
     /// Target tiles, finished (including empty), pending and failed.
@@ -1119,10 +1186,13 @@ mod tests {
         for pitch in [-90., 90.] {
             let aim = Focus::new(20., pitch, 8., [1920, 1080]).unwrap();
             let targets = refinement_set(view, Some(aim), &plan, &bands, &Detail::default());
-            assert!(!targets.is_empty() && targets.len() <= MAX_REFINED);
-            assert!(targets.values().any(|&depth| depth == 2));
-            let extra: usize = targets.values().map(|&d| (1usize << (2 * d)) - 1).sum();
-            assert!(extra <= EXTRA_TILES);
+            assert!(!targets.is_empty() && targets.len() <= MAX_SPLITS);
+            assert!(targets.values().any(|s| s.0.count_ones() > 1));
+            let extra: usize = targets
+                .iter()
+                .map(|(p, &s)| p.parts(s, None).len() - 1)
+                .sum();
+            assert!(extra <= 3 * MAX_SPLITS);
             assert!(
                 targets
                     .keys()
@@ -1154,7 +1224,7 @@ mod tests {
         let normal = Focus::new(0., -90., 70., [1920, 1080]).unwrap();
         let upward = refinement_set(view, Some(normal), &plan, &bands, &Detail::default());
         assert!(!upward.is_empty() && upward.keys().all(|p| p.dy > 0));
-        assert!(upward.values().all(|&depth| depth == 1));
+        assert!(upward.values().all(|&s| s == Splits::FIRST));
         assert!(Focus::new(0., 0., f32::NAN, [600, 800]).is_none());
         assert!(Focus::new(0., 0., 10., [600, 0]).is_none());
     }
@@ -1186,6 +1256,64 @@ mod tests {
     }
 
     #[test]
+    fn vertical_children_zoom_can_resolve_all_four_corners_below_a_deck() {
+        let eye = [0.5, 128., 0.5];
+        let view = View::new(eye, 40, false);
+        let bands = bands(SHAPE, |_| -192..448);
+        let plan = view.plan(SHAPE, &bands);
+        let aim = Focus::new(0., -90., 7., [1920, 1080])
+            .unwrap()
+            .from_eye(eye);
+        let detail = refinement_set(view, Some(aim), &plan, &bands, &Detail::default());
+        let leaves: Vec<_> = detail.iter().flat_map(|(p, &s)| p.parts(s, None)).collect();
+        assert!(leaves.len() <= detail.len() + 3 * MAX_SPLITS);
+        for x in [-1, 0] {
+            for z in [-1, 0] {
+                assert!(leaves.contains(&Piece {
+                    key: TileKey { x, z, level: 0 },
+                    dy: 640
+                }));
+            }
+        }
+    }
+
+    #[test]
+    fn vertical_children_keep_common_leaves_on_a_turn_or_zoom_release() {
+        let root = Piece {
+            key: TileKey {
+                x: -1,
+                z: 0,
+                level: 4,
+            },
+            dy: 1280,
+        };
+        // Two siblings in focus, then one changes. Include a path
+        // through the last internal node of a level-four tree.
+        let deep = Splits(1 | 1 << 4 | 1 << 20 | 1 << 84);
+        let views = [
+            Splits::BASE,
+            Splits::FIRST,
+            Splits(0b1011),
+            Splits(0b0111),
+            deep,
+        ];
+        for from in views {
+            for to in views {
+                let mut live: FxHashSet<_> = root.parts(from, None).into_iter().collect();
+                let expected: FxHashSet<_> = root.parts(to, None).into_iter().collect();
+                for new in root.parts(to, Some(from)) {
+                    assert!(live.insert(new), "rebuilding an unchanged sibling");
+                }
+                for old in root.parts(from, Some(to)) {
+                    assert!(!expected.contains(&old));
+                    assert!(live.remove(&old));
+                }
+                assert_eq!(live, expected);
+            }
+        }
+    }
+
+    #[test]
     fn vertical_children_cover_the_original_footprint_once_even_for_negative_tiles() {
         for level in 2..=4 {
             let p = Piece {
@@ -1193,9 +1321,9 @@ mod tests {
                 dy: -640,
             };
             let [x, _, z] = p.key.origin();
-            for depth in [1, 2] {
-                let children: Vec<_> = p.parts(depth).collect();
-                assert_eq!(children.len(), 1 << (2 * depth));
+            for splits in [Splits::FIRST, Splits(0b11111), Splits(0b10101)] {
+                let children = p.parts(splits, None);
+                assert_eq!(children.len(), 1 + 3 * splits.0.count_ones() as usize);
                 for dx in 0..p.key.size() {
                     for dz in 0..p.key.size() {
                         assert_eq!(
@@ -1221,7 +1349,7 @@ mod tests {
         let (mut stage, tx) = Staging::new();
         // An entire burst of small meshes fits before the first frame.
         for _ in 0..AHEAD {
-            assert_eq!(stage.wait_for_space(0), Some(MAX_QUADS));
+            assert_eq!(stage.wait_for_space(Splits::BASE), Some(MAX_QUADS));
             stage.free -= 128;
         }
         let charged = AHEAD * 128;
@@ -1231,10 +1359,10 @@ mod tests {
         }
         drop(tx);
         // A dense refinement needs the entire budget back.
-        assert_eq!(stage.wait_for_space(2), Some(MAX_STAGED_QUADS));
+        assert_eq!(stage.wait_for_space(Splits::FIRST), Some(MAX_STAGED_QUADS));
         stage.free -= MAX_STAGED_QUADS;
         // Stop wakes a blocked producer, even if nothing else was uploaded.
-        assert_eq!(stage.wait_for_space(0), None);
+        assert_eq!(stage.wait_for_space(Splits::BASE), None);
     }
 
     #[test]

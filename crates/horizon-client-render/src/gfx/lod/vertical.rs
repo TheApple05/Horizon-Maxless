@@ -111,6 +111,16 @@ impl Renderer {
         }
     }
 
+    /// Resident meshes requested at one-block spacing. Empty footprints
+    /// do not allocate tiles. The mesher can still simplify dense surfaces.
+    pub fn vertical_level_zero_tiles(&self) -> usize {
+        self.lods
+            .vertical
+            .keys()
+            .filter(|key| key.tile.level == 0)
+            .count()
+    }
+
     /// Resident translated tiles and quads, including those outside the frustum.
     pub fn vertical_lod_stats(&self) -> (usize, usize) {
         let tiles = &self.lods.vertical;

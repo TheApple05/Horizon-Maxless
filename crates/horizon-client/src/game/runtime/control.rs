@@ -2363,6 +2363,7 @@ impl Game<'_> {
                 "resident_quads": quads,
                 "refined": refined,
                 "focus": focus,
+                "level_zero_tiles": renderer.vertical_level_zero_tiles(),
             });
         }
         let (kept, kept_bytes) = self.lod.as_ref().map_or((0, 0), |lod| lod.kept());
