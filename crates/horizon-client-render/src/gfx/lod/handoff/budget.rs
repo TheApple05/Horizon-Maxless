@@ -5,7 +5,7 @@
 use super::{ARENA_BYTES, DrawKey, FxHashSet, Renderer, TILES, vertex_bytes};
 use std::collections::BinaryHeap;
 
-fn distance(key: DrawKey, (x, z): (i32, i32)) -> u64 {
+pub(super) fn distance(key: DrawKey, (x, z): (i32, i32)) -> u64 {
     let stride = 1_i64 << key.tile.level;
     let gap = |n: i32, c: i32| {
         let d = i64::from(n) * stride - i64::from(c);

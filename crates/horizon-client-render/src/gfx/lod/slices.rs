@@ -23,6 +23,12 @@ impl DrawKey {
     }
 }
 
+pub(super) enum Coverage {
+    Drop,
+    Complete,
+    Boundary,
+}
+
 impl<M> Tiles<M> {
     /// Evaluate the displayed geometry in the *old* window's coordinates.
     /// A slab may be safely inside a grant even when its parent crosses the
@@ -30,17 +36,28 @@ impl<M> Tiles<M> {
     pub(super) fn shared_pieces(
         &self,
         allowed: impl Fn(TileKey, [f32; 2]) -> bool,
-    ) -> impl Iterator<Item = (DrawKey, &Tile<M>, bool)> {
+    ) -> impl Iterator<Item = (DrawKey, &Tile<M>, Coverage)> {
         let stable = |t: &Tile<M>| t.shown.is_some() && t.dying.is_none() && t.previous.is_none();
         self.iter()
             .map(|(&key, tile)| (key.into(), tile))
             .chain(self.slices.iter().map(|(&key, tile)| (key, tile)))
             .map(move |(key, tile)| {
                 let y = key.dy as f32;
-                let eligible = stable(tile)
-                    && (!key.is_slice() || self.get(&key.tile).is_some_and(stable))
-                    && allowed(key.tile, [tile.bounds.min.y + y, tile.bounds.max.y + y]);
-                (key, tile, eligible)
+                let use_piece = if !stable(tile)
+                    || (key.is_slice() && !self.get(&key.tile).is_some_and(stable))
+                {
+                    Coverage::Drop
+                } else if allowed(key.tile, [tile.bounds.min.y + y, tile.bounds.max.y + y]) {
+                    Coverage::Complete
+                } else if allowed(key.tile, [128., 128.]) {
+                    // The center row lies in every supported overlap.
+                    // This only saves scanning a rejected footprint. No
+                    // face is drawn on the strength of this check.
+                    Coverage::Boundary
+                } else {
+                    Coverage::Drop
+                };
+                (key, tile, use_piece)
             })
     }
 

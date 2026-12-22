@@ -1,7 +1,8 @@
 //! Continue displaying exactly one confirmed far scene through a short
 //! vertical handoff. The new quadtree and the new donor map upload in
-//! the background, with their own cull slots. No CPU resampling or GPU
-//! vertex copies are needed to keep the previous scene on screen.
+//! the background, with their own cull slots. Intact pieces keep their
+//! allocations. On shared moves only a cut through a piece needs a copy.
+use super::slices::Coverage;
 use super::{DVec3, DrawKey, Duration, FxHashSet, Instant, Renderer, Tiles};
 use crate::gfx::TerrainVertex;
 
@@ -225,16 +226,18 @@ impl Renderer {
         let mut quads = 0u64;
         let mut bytes = 0u64;
         let mut rejected = Vec::new();
-        for (key, tile, eligible) in old.scene.shared_pieces(allowed) {
-            if !eligible {
-                rejected.push(key);
-            } else {
-                let gpu = &tile.mesh;
-                bytes = bytes.saturating_add(vertex_bytes(gpu));
-                quads += u64::from(gpu.solid) + u64::from(gpu.translucent);
+        for (key, tile, eligibility) in old.scene.shared_pieces(&allowed) {
+            match eligibility {
+                Coverage::Complete => {
+                    let gpu = &tile.mesh;
+                    bytes = bytes.saturating_add(vertex_bytes(gpu));
+                    quads += u64::from(gpu.solid) + u64::from(gpu.translucent);
+                }
+                Coverage::Boundary => rejected.push((key, Some(tile.gpu_y))),
+                Coverage::Drop => rejected.push((key, None)),
             }
         }
-        if quads == 0 {
+        if quads == 0 && !rejected.iter().any(|(_, y)| y.is_some()) {
             return;
         }
         let mut old = self.lods.retained.take().unwrap();
@@ -246,8 +249,44 @@ impl Renderer {
             self.lod_cull_free.push(tile.cull_slot);
             self.release_tile(tile);
         }
-        for key in rejected {
+        // A low cave face must not remove the water and beach stored
+        // beside it. Spend a bounded amount of work on the closest cut
+        // meshes. Every pass sees the same physically restricted buffers.
+        rejected.sort_unstable_by_key(|&(key, _)| (budget::distance(key, center), key));
+        let mut work = 256 * 1024;
+        let mut copies = 0;
+        let mut copied = 0;
+        let mut extra = (ARENA_BYTES - bytes).min(8 << 20);
+        for (key, offset) in rejected {
+            let clipped = offset
+                .filter(|_| extra > 0 && copies < 1024)
+                .and_then(|offset| {
+                    old.scene
+                        .history
+                        .clipped(key, offset, &mut work, |y| allowed(key.tile, y))
+                });
             old.scene.history.forget(key);
+            if let Some(mesh) = clipped
+                && let Some(tile) = old.scene.get_drawn_mut(&key)
+                && let Some(mut bounds) = super::Bounds::mesh(&mesh)
+                && let Some(gpu) = self.upload_mesh(&mesh, crate::mesher::TILED_UV_STEPS as u16)
+            {
+                let cost = vertex_bytes(&gpu);
+                copies += 1;
+                if cost <= extra {
+                    extra -= cost;
+                    bytes += cost;
+                    let faces = u64::from(gpu.solid) + u64::from(gpu.translucent);
+                    copied += faces;
+                    quads += faces;
+                    bounds.min.y += tile.gpu_y as f32;
+                    bounds.max.y += tile.gpu_y as f32;
+                    tile.bounds = bounds;
+                    self.release_mesh(std::mem::replace(&mut *tile.mesh, gpu));
+                    continue;
+                }
+                self.release_mesh(gpu);
+            }
             let rejected = if key.is_slice() {
                 old.scene.slices.remove(&key)
             } else {
@@ -257,6 +296,14 @@ impl Renderer {
                 self.lod_cull_free.push(tile.cull_slot);
                 self.release_tile(tile);
             }
+        }
+        self.lods.history.count_temporary_uploads(copies);
+        log::debug!(
+            "Maxless: retained {quads} shared quads including {copied} on cut surfaces in {copies} uploads"
+        );
+        if quads == 0 {
+            self.free_far_scene(old.scene);
+            return;
         }
         old.quads = quads;
         old.bytes = bytes;
@@ -826,7 +873,9 @@ mod tests {
         lods.slices.insert(outside, tile(3, now));
         let shown = |lods: &Tiles<u32>| {
             lods.shared_pieces(|key, [lo, hi]| key == KEY && lo > 71. && hi < 89.)
-                .filter_map(|(key, _, allowed)| allowed.then_some(key))
+                .filter_map(|(key, _, coverage)| {
+                    matches!(coverage, Coverage::Complete).then_some(key)
+                })
                 .collect::<Vec<_>>()
         };
         assert_eq!(shown(&lods), [inside]);
@@ -837,6 +886,55 @@ mod tests {
         lods.remove(&KEY);
         lods.slices.get_mut(&inside).unwrap().dying = None;
         assert!(shown(&lods).is_empty(), "orphan was never eligible");
+    }
+
+    #[test]
+    fn maxless_slices_keep_the_shore_but_never_show_a_face_across_a_shared_cut() {
+        for (key, offset) in [
+            (DrawKey::from(KEY), -128),
+            (DrawKey { tile: KEY, dy: -56 }, 0),
+        ] {
+            let mut lods = Tiles::<u32>::default();
+            lods.history.enable();
+            let before = -64 - offset - key.dy;
+            let mut mesh = quad(before);
+            let mut crossing = quad(before + 3).solid;
+            crossing[0].pos[1] = (before - 4) as f32;
+            mesh.solid.extend(crossing);
+            let shore = quad(before + 5);
+            mesh.solid.extend_from_slice(&shore.solid);
+            mesh.translucent.extend_from_slice(&shore.translucent);
+            let valid = |[lo, hi]: [f32; 2]| lo > -64. && hi < 448.;
+            lods.history.record(key, &mesh);
+            let clip = |budget: &mut usize| lods.history.clipped(key, offset, budget, valid);
+            let mut budget = 5;
+            assert!(clip(&mut 4).is_none());
+            let actual = clip(&mut budget).expect("shore in the shared interval");
+            assert_eq!(budget, 0);
+            assert_eq!(actual.solid.len(), 4);
+            assert!(actual.solid.iter().all(|v| v.pos[1] == (before + 5) as f32));
+            assert_eq!(actual.translucent.len(), 4);
+            assert!(
+                actual
+                    .translucent
+                    .iter()
+                    .all(|v| v.pos[1] == (before + 5) as f32 + 0.5)
+            );
+            assert!(actual.far_inputs.is_none() && actual.far_match.is_none());
+            assert!(
+                lods.history
+                    .clipped(key, offset, &mut 5, |_| false)
+                    .is_none()
+            );
+            // Individual faces can pass while their combined bounds fail.
+            assert!(
+                lods.history
+                    .clipped(key, offset, &mut 5, |[a, b]| b - a <= 1.)
+                    .is_none()
+            );
+            lods.history.forget(key);
+            assert!(lods.history.clipped(key, offset, &mut 5, valid).is_none());
+        }
     }
 
     #[test]

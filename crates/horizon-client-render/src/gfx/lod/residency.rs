@@ -143,6 +143,64 @@ impl History {
         }
     }
 
+    /// Build a temporary subset only for a shared cut through the middle
+    /// of one upload. Its source may already have moved on an earlier hop.
+    /// Never transfer its old proof to a mesh that lost even one face.
+    pub(super) fn clipped(
+        &self,
+        key: DrawKey,
+        offset: i32,
+        remaining: &mut usize,
+        allowed: impl Fn([f32; 2]) -> bool,
+    ) -> Option<SectionMesh> {
+        let record = self.records.get(&key)?;
+        let count = record.solid_quads + record.water.len() / 4;
+        *remaining = remaining.checked_sub(count)?;
+        let mut mesh = SectionMesh::default();
+        let y = (key.dy + offset) as f32;
+        let copy = |vertices: &[TerrainVertex], out: &mut Vec<TerrainVertex>| {
+            for quad in vertices.chunks_exact(4) {
+                let mut low = f32::INFINITY;
+                let mut high = f32::NEG_INFINITY;
+                for vertex in quad {
+                    let at = vertex.pos[1] + y;
+                    if !at.is_finite() {
+                        return None;
+                    }
+                    low = low.min(at);
+                    high = high.max(at);
+                }
+                let pad = SectionMesh::BOUNDS_PAD;
+                if allowed([low - pad, high + pad]) {
+                    out.extend_from_slice(quad);
+                }
+            }
+            Some(())
+        };
+        if record.packed {
+            let solid = crate::lod::packed::expand(&record.solid, record.solid_quads);
+            copy(&solid, &mut mesh.solid)?;
+        } else {
+            copy(bytemuck::cast_slice(&record.solid), &mut mesh.solid)?;
+        }
+        copy(&record.water, &mut mesh.translucent)?;
+        if mesh.solid.is_empty() && mesh.translucent.is_empty() {
+            return None;
+        }
+        mesh.rebuild_far_layers();
+        mesh.sort_solid_for_lod();
+        let [low, high] = mesh.bounds?;
+        if !allowed([low.y + y, high.y + y]) {
+            return None;
+        }
+        crate::lod::packed::lay_out(&mut mesh);
+        Some(mesh)
+    }
+
+    pub(super) fn count_temporary_uploads(&mut self, count: u64) {
+        self.uploaded += count;
+    }
+
     pub(super) fn next(&self) -> Self {
         Self {
             enabled: self.enabled,
