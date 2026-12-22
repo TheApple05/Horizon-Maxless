@@ -212,7 +212,7 @@ def server(report, run):
     # All engine flags precede --dedicated. No --maxless flag: the only
     # generator selection being exercised is server.properties.
     cmd = [
-        host.args.client,
+        host.args.server,
         "--resources",
         host.args.resources,
         "--game-dir",
@@ -381,6 +381,30 @@ def extreme_trip(host, peer, digits):
     host.report.record("extreme-positions", digits=digits, signs=["+", "-"], marker_recovered=True)
 
 
+def crossing(host, peer):
+    """Exercise a real motion-driven rebase on either version of the wire."""
+    peer.call("lod-distance", 16)
+    host.console(f"tp {peer.name} {peer.x} 217.5 0.5 -24 23")
+    positions((peer,), "crossing-position", ("217.5",))
+    far_frame(peer, "server", True, "before")
+    before = peer.call("status")
+    origin = int(before["player"]["origin_y"])
+    peer.call("key", "space", "down")
+    try:
+        for _ in range(60):
+            peer.call("wait", 2)
+            after = peer.call("status")
+            if int(after["player"]["origin_y"]) != origin:
+                break
+    finally:
+        peer.call("key", "space", "up")
+    check(int(after["player"]["origin_y"]) == origin + 128, "Expected a one-step climb")
+    host.report.record("crossing", origin=origin + 128, lod=after["lod"])
+    far_frame(peer, "server", True, "after")
+    peer.call("lod-distance", 0)
+    far_frame(peer, "none", False, "disabled")
+
+
 def offered_terrain(host, peer):
     peer.call("lod-distance", 16)
     for label, y, solid in [
@@ -408,7 +432,10 @@ def visit(report, run):
                     timeout,
                 )
                 if run == "first":
-                    check_permissions(peer)
+                    if report.args.crossing_only:
+                        wait_for("initial frame", peer.snapshot, ready, timeout)
+                    else:
+                        check_permissions(peer)
                     if report.args.protected_spawn:
                         protected_builds(host, peer)
                     host.console(f"gamemode spectator {peer.name}")
@@ -418,6 +445,9 @@ def visit(report, run):
                         lambda mode: mode == "spectator",
                         timeout,
                     )
+                    if report.args.crossing_only:
+                        crossing(host, peer)
+                        return
                     if report.args.far_terrain:
                         offered_terrain(host, peer)
                     host.console(f"tp {peer.name} {peer.x} {TARGET} 0.5")
@@ -486,12 +516,12 @@ def run(args):
         with tempfile.TemporaryDirectory(prefix="instance-", dir=args.out) as temporary:
             report.args = copy.copy(args)
             report.args.out = Path(temporary)
-            for phase in ("first", "restart"):
+            for phase in (("first",) if args.crossing_only else ("first", "restart")):
                 visit(report, phase)
                 report.data["stages"][phase] = "passed"
                 if not args.no_screenshots:
-                    names = ["marker"]
-                    if phase == "first" and args.far_terrain:
+                    names = ["before", "after", "disabled"] if args.crossing_only else ["marker"]
+                    if phase == "first" and args.far_terrain and not args.crossing_only:
                         names.extend(
                             (
                                 "server-mainland",
@@ -543,6 +573,9 @@ def main():
     )
     for flag in ("bins", "resources", "out"):
         parser.add_argument("--" + flag, type=Path, required=True)
+    parser.add_argument("--server-bins", type=Path, help="use a second build for the server")
+    parser.add_argument("--crossing-only", action="store_true",
+                        help="test just the 128-block far terrain crossing on loopback")
     parser.add_argument("--seed", type=int, default=671233)
     parser.add_argument("--distance", type=int, choices=range(2, 33), metavar="2..32", default=3)
     parser.add_argument("--startup-timeout", type=int, default=480)
@@ -565,6 +598,10 @@ def main():
         help="also exercise exact signed positions with 20 to 4096 digits on the server console",
     )
     args = parser.parse_args()
+    if args.crossing_only:
+        if args.address_digits or args.protected_spawn:
+            parser.error("--crossing-only does not run other test scenarios")
+        args.far_terrain = True
     if args.address_digits != 0 and not 20 <= args.address_digits <= 4096:
         parser.error("address digits must be 20 through 4096")
     if min(args.startup_timeout, args.timeout) < 1:
@@ -576,7 +613,8 @@ def main():
     suffix = ".exe" if os.name == "nt" else ""
     args.client = args.bins.resolve() / ("horizon-client" + suffix)
     args.ctl = args.bins.resolve() / ("horizon-ctl" + suffix)
-    for path in (args.client, args.ctl, args.resources / "horizon-resources.json"):
+    args.server = (args.server_bins or args.bins).resolve() / ("horizon-client" + suffix)
+    for path in (args.client, args.server, args.ctl, args.resources / "horizon-resources.json"):
         if not path.is_file():
             parser.error(f"missing {path}")
     args.scenario = "dedicated"
