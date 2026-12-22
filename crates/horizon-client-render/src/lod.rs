@@ -9289,6 +9289,151 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn maxless_unchanged_layers_skip_faces_but_keep_every_dependency() -> crate::Result<()> {
+        use super::reuse::{Geometry, Previous};
+        let (context, _) = test_context()?;
+        let key = TileKey {
+            x: -3,
+            z: 1,
+            level: 1,
+        };
+        let state = context
+            .assets
+            .registry
+            .default_state("minecraft:stone")
+            .unwrap();
+        let empty = FxHashSet::default();
+        let mut edges: [Vec<mesh::EdgeColumn<'_>>; 4] = Default::default();
+        let stacks = |shift: i16, extra: bool| -> Vec<Vec<Span>> {
+            (0..CELLS * CELLS)
+                .map(|i| {
+                    let mut column = Vec::new();
+                    for y in [-160_i16, -32, 96, 224, 352] {
+                        let min = y - shift;
+                        if min >= -192 {
+                            column.push(Span {
+                                min,
+                                max: min + 8 + (i % 7) as i16,
+                                state,
+                                biome: 0,
+                                light: 240,
+                            });
+                        }
+                    }
+                    if extra {
+                        column.push(Span {
+                            min: 384,
+                            max: 396,
+                            state,
+                            biome: 0,
+                            light: 240,
+                        });
+                    }
+                    column
+                })
+                .collect()
+        };
+        let build =
+            |previous: &Previous, cols: &[Vec<Span>], sides: &[Vec<mesh::EdgeColumn<'_>>; 4]| {
+                let refs = cols.iter().map(Vec::as_slice).collect::<Vec<_>>();
+                let mut mesher = mesh::Mesher::new(true);
+                let full = mesher.mesh(key, &refs, &empty, None, &context, sides, &[]);
+                let actual = previous.build(
+                    &mut mesher,
+                    key,
+                    0,
+                    &refs,
+                    &empty,
+                    None,
+                    &context,
+                    sides,
+                    &[],
+                );
+                // Compare each oriented quad, including texture, winding and
+                // light, independently of draw order and the buffer layout.
+                let faces = |m: &SectionMesh| {
+                    let mut out = Vec::<[u8; 4 * size_of::<crate::mesher::TerrainVertex>()]>::new();
+                    for q in m.solid.chunks_exact(4) {
+                        out.push(bytemuck::cast_slice(q).try_into().unwrap());
+                    }
+                    out.sort_unstable();
+                    out
+                };
+                let joined = actual.joined_maxless_faces();
+                assert_eq!(faces(&full), faces(&joined));
+                assert_eq!(
+                    bytemuck::cast_slice::<_, u8>(&full.translucent),
+                    bytemuck::cast_slice::<_, u8>(&joined.translucent)
+                );
+                actual
+            };
+        let old = build(&Previous::default(), &stacks(0, false), &edges);
+        let record = |m: &SectionMesh| Geometry {
+            solid: Geometry::solid_words(m).into(),
+            solid_quads: m.solid.len() / 4,
+            water: m.translucent.clone().into_boxed_slice(),
+            packed: m.packed_far,
+            inputs: m.far_inputs.clone(),
+            pieces: Box::default(),
+        };
+        let donors: Vec<_> = old
+            .far_slices
+            .iter()
+            .map(|(_, m)| Arc::new(record(m)))
+            .collect();
+        assert!(donors.len() >= 3);
+        let mut root = record(&old);
+        root.pieces = old
+            .far_slices
+            .iter()
+            .zip(&donors)
+            .map(|((base, _), part)| (*base, Arc::downgrade(part)))
+            .collect();
+        let root = Arc::new(root);
+        let hits = |result: SectionMesh| {
+            result
+                .far_slices
+                .iter()
+                .filter(|(_, m)| m.far_match.is_some())
+                .count()
+        };
+        for shift in [16, 64, 128] {
+            let previous = Previous::default();
+            previous.set_test_entry(key, &root, -i32::from(shift));
+            previous
+                .grid
+                .set(slices::Grid::default().shifted(i32::from(shift)))
+                .unwrap();
+            let moved = stacks(shift, true);
+            let reused = hits(build(&previous, &moved, &edges));
+            assert!(reused >= 2, "shift {shift} reused {reused}");
+            let mut edited = moved;
+            for span in &mut edited[52] {
+                span.light = 16;
+            }
+            assert_eq!(hits(build(&previous, &edited, &edges)), 0);
+        }
+        let previous = Previous::default();
+        previous.set_test_entry(key, &root, -128);
+        let moved = stacks(128, true);
+        edges[2].push(mesh::EdgeColumn {
+            start: 0,
+            end: key.size(),
+            spans: &[],
+            unknown: true,
+        });
+        assert_eq!(hits(build(&previous, &moved, &edges)), 0);
+        edges[2].clear();
+        drop(donors);
+        assert_eq!(
+            hits(build(&previous, &moved, &edges)),
+            0,
+            "evicted allocations"
+        );
+        Ok(())
+    }
+
     fn test_context() -> crate::Result<(Arc<WorkerContext>, BlockFacts)> {
         use crate::{assets::Assets, biome::Biomes, light::LightTables, mesher::MeshTables};
         let root = std::path::PathBuf::from(

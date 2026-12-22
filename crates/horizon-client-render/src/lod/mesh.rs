@@ -1,7 +1,8 @@
 //! Exposed voxel-column faces, merged without changing their block-scale UVs.
 #[cfg(test)]
 use super::Column;
-use super::{Span, Spans, TileKey};
+use super::{Span, Spans, TileKey, reuse::Previous};
+mod parts;
 use crate::{
     fast_hash::{FxHashMap, FxHashSet},
     mesher::{OPAQUE_LAYER, SectionMesh, TerrainVertex, as_fluid},
@@ -125,16 +126,52 @@ impl Mesher {
         neighbors: &[Vec<EdgeColumn<'_>>; 4],
         finer: &[TileKey],
     ) -> SectionMesh {
+        self.mesh_with_parts(
+            key,
+            columns,
+            covered,
+            covered_bounds,
+            context,
+            neighbors,
+            finer,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn mesh_with_parts(
+        &mut self,
+        key: TileKey,
+        columns: &[&[Span]],
+        covered: &FxHashSet<(i32, i32)>,
+        covered_bounds: Option<[i32; 4]>,
+        context: &WorkerContext,
+        neighbors: &[Vec<EdgeColumn<'_>>; 4],
+        finer: &[TileKey],
+        previous: Option<&Previous>,
+    ) -> SectionMesh {
         let (c, b) = (covered, covered_bounds);
         let vertical = self.window;
         match self.looks != 0 {
             false => {
                 let material = |s: &Span, d, at| self.material(s, d, at, context);
-                mesh_tile::<()>(key, columns, c, b, neighbors, finer, vertical, material)
+                mesh_tile::<()>(
+                    key,
+                    columns,
+                    c,
+                    b,
+                    neighbors,
+                    finer,
+                    vertical,
+                    previous.map(|p| (p, context)),
+                    material,
+                )
             }
             true => {
                 let material = |s: &Span, d, at| self.material(s, d, at, context);
-                mesh_tile::<[u32; 2]>(key, columns, c, b, neighbors, finer, vertical, material)
+                mesh_tile::<[u32; 2]>(
+                    key, columns, c, b, neighbors, finer, vertical, None, material,
+                )
             }
         }
     }
@@ -537,9 +574,11 @@ fn mesh_columns_with_edges<L: Look>(
         neighbors,
         finer,
         None,
+        None,
         material,
     )
 }
+#[allow(clippy::too_many_arguments)]
 fn mesh_tile<L: Look>(
     key: TileKey,
     columns: &[&[Span]],
@@ -548,6 +587,7 @@ fn mesh_tile<L: Look>(
     neighbors: &[Vec<EdgeColumn<'_>>; 4],
     finer: &[TileKey],
     window: Option<CutPlanes>,
+    reuse: Option<(&Previous, &WorkerContext)>,
     mut material: impl FnMut(&Span, Direction, [i32; 2]) -> Material<L>,
 ) -> SectionMesh {
     assert_eq!(columns.len(), CELLS * CELLS);
@@ -673,6 +713,9 @@ fn mesh_tile<L: Look>(
                 .collect()
         })
         .collect();
+    let parts = reuse
+        .map(|(cache, context)| parts::Parts::prepare(key, cache, context, &prepared, neighbors));
+    let skip = parts.as_ref().filter(|parts| parts.any());
     let mut faces = Faces::<L>::new();
     let finer_keys: FxHashSet<_> = finer.iter().copied().collect();
     let mut finer_levels: Vec<_> = finer.iter().map(|key| key.level).collect();
@@ -706,6 +749,9 @@ fn mesh_tile<L: Look>(
                     );
                     let (x1, z1) = (x0 + step as f32, z0 + step as f32);
                     for segment in column {
+                        if skip.is_some_and(|p| p.includes(segment.span.min)) {
+                            continue;
+                        }
                         if segment.top {
                             add_face(
                                 &mut faces,
@@ -884,6 +930,9 @@ fn mesh_tile<L: Look>(
         }
     }
     mesh.finish_sprite_layers();
+    if let Some(parts) = parts {
+        parts.finish(&mut mesh);
+    }
     mesh
 }
 
@@ -1429,6 +1478,7 @@ pub(super) fn vertical_water_fixture(
         neighbors,
         &[],
         Some(CutPlanes::default()),
+        None,
         tests::material,
     )
 }
@@ -1542,6 +1592,7 @@ mod tests {
             &Default::default(),
             &[],
             Some(CutPlanes::default()),
+            None,
             material,
         );
         let heights: std::collections::BTreeSet<_> =
@@ -1573,6 +1624,7 @@ mod tests {
                     &Default::default(),
                     &[],
                     Some(cuts),
+                    None,
                     material,
                 )
             };

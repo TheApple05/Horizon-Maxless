@@ -89,17 +89,20 @@ impl Inputs {
             buf.extend(sub.z.to_le_bytes());
             buf.push(sub.level);
         }
-        Some(Self {
+        Some(Self::encoded(context, first, &buf))
+    }
+
+    // Lossless compression keeps more eligible parts under the same cap.
+    // Comparing the full encoding including its length is exact.
+    pub(super) fn encoded(context: &WorkerContext, first: i16, bytes: &[u8]) -> Self {
+        Self {
             assets: Arc::downgrade(&context.assets),
             render: Arc::downgrade(&context.render),
             tables: Arc::downgrade(&context.tables),
             biomes: Arc::downgrade(&context.biomes),
             first,
-            // Keep more proven inputs under the same cap. A lossless
-            // encoding (including its decoded length) is injective. Comparing
-            // the bytes needs neither a hash nor a decoder on the draw thread.
-            cells: lz4_flex::block::compress_prepend_size(&buf).into_boxed_slice(),
-        })
+            cells: lz4_flex::block::compress_prepend_size(bytes).into_boxed_slice(),
+        }
     }
 
     fn unchanged(&self, other: &Self, dy: i32) -> bool {
@@ -218,6 +221,7 @@ pub(super) struct Previous {
     pub(super) grid: OnceLock<super::slices::Grid>,
     meshes: AtomicU64,
     reused: AtomicU64,
+    parts: AtomicU64,
 }
 
 impl Previous {
@@ -239,6 +243,28 @@ impl Previous {
             self.meshes.load(Ordering::Relaxed),
             self.reused.load(Ordering::Relaxed),
         )
+    }
+
+    pub(super) fn recover_part(
+        &self,
+        key: TileKey,
+        base: i32,
+        inputs: &Inputs,
+    ) -> Option<SectionMesh> {
+        let (old, dy) = self.tiles.get()?.get(&(key, 0))?;
+        let root = old.upgrade()?;
+        let (_, part) = root
+            .pieces
+            .iter()
+            .find(|(y, _)| y.checked_add(*dy) == Some(base))?;
+        let part = part.upgrade()?;
+        if !part.water.is_empty() || !part.pieces.is_empty() {
+            return None;
+        }
+        // Opaque parts are expressed in their slab's local coordinates.
+        let mesh = part.recover(inputs, 0)?;
+        self.parts.fetch_add(1, Ordering::Relaxed);
+        Some(mesh)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -271,7 +297,10 @@ impl Previous {
             mesh
         } else {
             self.meshes.fetch_add(1, Ordering::Relaxed);
-            mesher.mesh(key, columns, covered, bounds, context, edges, finer)
+            // Only unclipped main-window tiles with complete fixed assets
+            // can be split. Adjacent bands have their own placement.
+            let parts = (band == 0 && finer.is_empty() && proof.is_some()).then_some(self);
+            mesher.mesh_with_parts(key, columns, covered, bounds, context, edges, finer, parts)
         };
         result.far_inputs = proof;
         result
@@ -285,6 +314,10 @@ impl Lod {
     }
 
     /// Worker results per active view, including intermediate refinements.
+    pub fn window_parts_reused(&self) -> u64 {
+        self.shared.previous.parts.load(Ordering::Relaxed)
+    }
+
     pub fn window_mesh_work(&self) -> (u64, u64) {
         self.shared.previous.work()
     }

@@ -348,6 +348,10 @@ impl Renderer {
             .records
             .iter()
             .filter_map(|(&key, geometry)| {
+                // A slab is addressed through the root that owns it.
+                if key.is_slice() {
+                    return None;
+                }
                 geometry.inputs.as_ref()?;
                 let tile = old.scene.get_drawn(&key)?;
                 (tile.shown.is_some() && tile.dying.is_none() && tile.previous.is_none()).then(

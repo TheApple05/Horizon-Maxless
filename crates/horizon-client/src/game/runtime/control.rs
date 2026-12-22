@@ -2312,6 +2312,7 @@ impl Game<'_> {
                 let (built, reused) = lod.window_mesh_work();
                 status["lod"]["window_meshes_built"] = built.into();
                 status["lod"]["window_meshes_reused"] = reused.into();
+                status["lod"]["window_parts_reused"] = lod.window_parts_reused().into();
             }
             status["lod"]["natural_sections_generated"] = generated.into();
             if let Some(renderer) = &self.renderer {

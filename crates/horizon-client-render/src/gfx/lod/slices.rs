@@ -107,6 +107,10 @@ impl Renderer {
             if self.lods.claim(key, part) {
                 continue;
             }
+            // The worker may have skipped this exact slab, but a new
+            // upload, a capture or eviction can beat the result here.
+            let materialized = part.far_fallback();
+            let part = materialized.as_ref().unwrap_or(part);
             let Some(bounds) = Bounds::mesh(part) else {
                 return false;
             };

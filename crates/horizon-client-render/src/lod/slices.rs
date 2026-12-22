@@ -30,6 +30,21 @@ impl Grid {
         ((BOTTOM - HEIGHT + 16 + OFFSET)..TOP).contains(&dy) && dy.rem_euclid(16) == OFFSET
     }
 
+    pub(super) fn interior(base: i32) -> Option<std::ops::Range<i32>> {
+        let lo = base - OFFSET;
+        let hi = lo + HEIGHT;
+        (lo >= BOTTOM && hi <= TOP).then_some(lo..hi)
+    }
+
+    pub(super) fn bit(self, y: i16) -> u8 {
+        let index = (i32::from(y) - BOTTOM + self.0).div_euclid(HEIGHT);
+        if (0..MAX_PARTS as i32).contains(&index) {
+            1 << index
+        } else {
+            0
+        }
+    }
+
     fn base(self, n: usize) -> i32 {
         BOTTOM - self.0 + n as i32 * HEIGHT + OFFSET
     }
@@ -177,6 +192,8 @@ impl SectionMesh {
                 .sum(),
         );
         for (base, mesh) in &self.far_slices {
+            let materialized = mesh.far_fallback();
+            let mesh = materialized.as_ref().unwrap_or(mesh);
             whole.solid.extend(mesh.solid.iter().copied().map(|mut v| {
                 v.pos[1] += *base as f32;
                 v
