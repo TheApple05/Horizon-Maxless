@@ -9512,6 +9512,63 @@ mod tests {
             0,
             "evicted allocations"
         );
+
+        // A sloping riverbed and its water share the slab beginning at
+        // global Y = 64. The root must change at the roof. Verify the
+        // bed keeps its buffer and every water vertex remains in order.
+        let water = context
+            .assets
+            .registry
+            .default_state("minecraft:water")
+            .unwrap();
+        let bank = |shift: i16, extra: bool| {
+            let mut terrain = stacks(shift, extra);
+            for (i, col) in terrain.iter_mut().enumerate() {
+                if i % 4 == 1 {
+                    let at = col.iter().position(|s| s.min == 96 - shift).unwrap();
+                    let min = col[at].max;
+                    col.insert(
+                        at + 1,
+                        Span {
+                            min,
+                            max: 118 - shift,
+                            state: water,
+                            biome: 0,
+                            light: 224,
+                        },
+                    );
+                }
+            }
+            terrain
+        };
+        let wet = build(&Previous::default(), &bank(0, false), &edges);
+        assert!(!wet.translucent.is_empty());
+        let (wet_root, wet_parts) = remember_layers(&wet);
+        assert!(!wet_parts.is_empty());
+        for shift in [16_i16, 64, 128] {
+            let previous = Previous::default();
+            previous.set_test_entry(key, &wet_root, -i32::from(shift));
+            previous
+                .grid
+                .set(slices::Grid::default().shifted(i32::from(shift)))
+                .unwrap();
+            let mut cols = bank(shift, true);
+            let recovered = |cols: &[Vec<Span>]| {
+                let tile = build(&previous, cols, &edges);
+                assert!(!tile.translucent.is_empty());
+                tile.far_slices
+                    .iter()
+                    .any(|(y, part)| *y == 72 - i32::from(shift) && part.far_match.is_some())
+            };
+            assert!(recovered(&cols), "riverbed rebuilt on {shift}-block shift");
+            let flow = cols[5].iter_mut().find(|s| s.state == water).unwrap();
+            flow.max -= 1;
+            assert!(!recovered(&cols), "water level changed");
+            cols[5].iter_mut().find(|s| s.state == water).unwrap().max += 1;
+            let floor = cols[5].iter_mut().find(|s| s.min == 96 - shift).unwrap();
+            floor.light = 64;
+            assert!(!recovered(&cols), "old riverbed lighting survived");
+        }
         Ok(())
     }
 
