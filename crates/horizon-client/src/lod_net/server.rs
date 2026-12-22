@@ -748,7 +748,7 @@ struct Completed {
 }
 
 struct Sample<'a> {
-    bytes: &'a [u8],
+    bytes: &'a Arc<Vec<u8>>,
     sampled_at: Option<u64>,
     names: &'a [String],
     indices: &'a HashMap<String, u16>,
@@ -974,10 +974,11 @@ impl WorkerShared {
             });
             // The tile, not this request's reply: a refusal kept is
             // one every request gets (`encode_tile`).
+            let tile = Arc::new(tile.into_boxed_slice().into_vec());
             if sampled {
                 let mut tiles = lock(&self.tiles);
                 if job.save.as_ref().map(|s| s.far_changes().end()) == sampled_at {
-                    tiles.put(&job.level, &job.source, &r, &tile);
+                    tiles.put_shared(&job.level, &job.source, &r, tile.clone());
                 }
             }
             lock(&self.worked)
@@ -1204,7 +1205,7 @@ impl WorkerShared {
         self.finish_tile(
             key,
             Sample {
-                bytes: tile,
+                bytes: &Arc::new(tile.to_vec()),
                 sampled_at: None,
                 names: &[],
                 indices: &HashMap::new(),
@@ -1221,10 +1222,12 @@ impl WorkerShared {
         lock(&self.worked).hits += waiting.len() as u64;
         let mut snapshot = None;
         for (job, queued) in std::iter::once((job, queued)).chain(waiting) {
-            let mut data = reply(job.request.id, tile.bytes);
+            let full_len =
+                horizon_protocol::buf::varint_size(job.request.id as i32) + tile.bytes.len();
+            let mut patch = None;
             let proof = job
                 .read
-                .filter(|_| tile.bytes.first() == Some(&0) && data.len() > tile.bytes.len())
+                .filter(|_| tile.bytes.first() == Some(&0) && full_len <= super::MAX_REPLY)
                 .map(|read| {
                     if let Some(base) = read.base
                         && let Some(packet) = sections::delta(
@@ -1235,8 +1238,9 @@ impl WorkerShared {
                             tile.names,
                             tile.indices,
                         )
+                        && packet.len() < full_len
                     {
-                        data = packet;
+                        patch = Some(packet);
                     }
                     Proof {
                         frame: read.frame,
@@ -1252,7 +1256,7 @@ impl WorkerShared {
                 Completed {
                     level: job.level,
                     source: Arc::downgrade(&job.source),
-                    data,
+                    data: patch.unwrap_or_else(|| reply(job.request.id, tile.bytes)),
                     proof,
                     queued,
                     finished,

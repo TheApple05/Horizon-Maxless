@@ -44,7 +44,7 @@ struct Key {
 }
 
 struct Kept {
-    body: Arc<[u8]>,
+    body: Arc<Vec<u8>>,
     used: u64,
 }
 
@@ -192,7 +192,7 @@ impl TileCache {
         level: &str,
         source: &Arc<dyn LodSource>,
         request: &Request,
-    ) -> Option<Arc<[u8]>> {
+    ) -> Option<Arc<Vec<u8>>> {
         let key = self.key(level, source, request);
         let Some(kept) = self.tiles.get_mut(&key) else {
             self.misses += 1;
@@ -207,12 +207,17 @@ impl TileCache {
     }
 
     /// Keep `tile` ([`super::encode_tile`]), sampled for `request`.
-    pub fn put(
+    #[cfg(test)]
+    fn put(&mut self, level: &str, source: &Arc<dyn LodSource>, request: &Request, tile: &[u8]) {
+        self.put_shared(level, source, request, Arc::new(tile.to_vec()));
+    }
+
+    pub(super) fn put_shared(
         &mut self,
         level: &str,
         source: &Arc<dyn LodSource>,
         request: &Request,
-        tile: &[u8],
+        tile: Arc<Vec<u8>>,
     ) {
         if tile.len() > self.max_bytes / 4 {
             return;
@@ -224,7 +229,7 @@ impl TileCache {
         self.tiles.insert(
             key,
             Kept {
-                body: tile.into(),
+                body: tile,
                 used: self.clock,
             },
         );
@@ -232,12 +237,25 @@ impl TileCache {
         self.trim();
     }
 
-    pub(super) fn receipt(&mut self, bytes: &[u8]) -> Weak<Vec<u8>> {
-        let body = Arc::new(bytes.to_vec());
-        let entry = Arc::downgrade(&body);
+    pub(super) fn receipt(&mut self, body: &Arc<Vec<u8>>) -> Weak<Vec<u8>> {
+        // The shared tile and a receipt reference one allocation. Charge
+        // each retention independently so either can be evicted first.
+        // A weak reference only pins the Vec header after the last reader.
+        let entry = Arc::downgrade(body);
+        if self
+            .receipts
+            .back()
+            .is_some_and(|last| Arc::ptr_eq(last, body))
+        {
+            return entry;
+        }
+        if body.len() > self.max_bytes / 4 {
+            return Weak::new();
+        }
         self.receipt_bytes += body.len();
-        self.receipts.push_back(body);
-        while self.receipt_bytes > self.max_bytes / 4
+        self.receipts.push_back(body.clone());
+        // A payload byte limit alone leaves unlimited metadata for air.
+        while (self.receipt_bytes > self.max_bytes / 4 || self.receipts.len() > 8192)
             && let Some(old) = self.receipts.pop_front()
         {
             self.receipt_bytes -= old.len();
@@ -303,15 +321,37 @@ mod tests {
         for x in 0..4 {
             cache.put("o", &source, &request(0, 16 * x), &[0; 256]);
         }
-        let first = cache.receipt(&[3; 256]);
+        let first = cache.receipt(&Arc::new(vec![3; 256]));
         let peer = first.clone();
         assert!(peer.upgrade().is_some());
-        let second = cache.receipt(&[4; 256]);
+        let second = cache.receipt(&Arc::new(vec![4; 256]));
         assert!(first.upgrade().is_none() && peer.upgrade().is_none());
         assert!(second.upgrade().is_some());
         assert!(cache.bytes() <= 1024);
         assert!(cache.get_tile("o", &source, &request(0, 0)).is_none());
         assert!(cache.get_tile("o", &source, &request(0, 48)).is_some());
+    }
+
+    #[test]
+    fn maxless_receipts_share_encoded_storage_and_bound_small_entries() {
+        let source: Arc<dyn LodSource> = Arc::new(Flat);
+        let mut cache = TileCache::new(1 << 20);
+        let r = request(0, 0);
+        let tile = Arc::new(vec![0; 256]);
+        cache.put_shared("o", &source, &r, tile.clone());
+        let kept = cache.get_tile("o", &source, &r).unwrap();
+        let receipt = cache.receipt(&kept);
+        for _ in 0..20 {
+            cache.receipt(&kept);
+        }
+        assert_eq!(cache.receipts.len(), 1);
+        assert!(Arc::ptr_eq(&tile, &receipt.upgrade().unwrap()));
+        let first = cache.receipt(&Arc::new(vec![0]));
+        for _ in 0..9000 {
+            cache.receipt(&Arc::new(vec![0]));
+        }
+        assert_eq!(cache.receipts.len(), 8192);
+        assert!(first.upgrade().is_none());
     }
 
     #[test]
