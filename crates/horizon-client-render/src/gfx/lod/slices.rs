@@ -2,11 +2,11 @@
 //! seam decisions. Its opaque parts have separate bounds, buffer ranges
 //! and cull slots. They follow that tile's publication and retirement.
 use super::{Bounds, DrawKey, Renderer, SectionMesh, Tile, TileKey, Tiles};
-use crate::lod::slices::LEVELS;
+use crate::lod::slices::Grid;
 
 impl DrawKey {
     pub(super) fn is_slice(self) -> bool {
-        LEVELS.contains(&self.dy)
+        Grid::is_anchor(self.dy)
     }
 
     /// A slab-local vertex needs no translation when the matching old slab
@@ -50,7 +50,7 @@ impl<M> Tiles<M> {
         }
         let Some(parent) = self.get(&key) else { return };
         let state = (parent.shown, parent.dying, parent.alone);
-        for dy in LEVELS {
+        for dy in self.grid.levels() {
             if let Some(piece) = self.slices.get_mut(&DrawKey { tile: key, dy }) {
                 (piece.shown, piece.dying, piece.alone) = state;
             }
@@ -72,7 +72,7 @@ impl Renderer {
         if self.lods.slices.is_empty() && self.lods.retained.is_none() {
             return;
         }
-        for dy in LEVELS {
+        for dy in self.lods.grid.levels() {
             self.release_slice(DrawKey { tile, dy });
         }
     }
@@ -84,7 +84,17 @@ impl Renderer {
             self.release_slices(tile);
             return true;
         }
-        for dy in LEVELS {
+        // A renderer reset can outlive the worker snapshot. Fall back to
+        // the joined upload rather than leave out any unrecognized slice.
+        let grid = self.lods.grid;
+        if mesh
+            .far_slices
+            .iter()
+            .any(|(dy, _)| !grid.levels().any(|base| base == *dy))
+        {
+            return false;
+        }
+        for dy in grid.levels() {
             let key = DrawKey { tile, dy };
             let Some((_, part)) = mesh.far_slices.iter().find(|(base, _)| *base == dy) else {
                 self.release_slice(key);

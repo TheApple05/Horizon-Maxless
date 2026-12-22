@@ -3,7 +3,6 @@
 //! Water, crossing faces, stand-ins and all solid slabs of a horizontal
 //! tile are admitted as one unit.
 use super::{ARENA_BYTES, DrawKey, FxHashSet, Renderer, TILES, vertex_bytes};
-use crate::lod::slices::LEVELS;
 use std::collections::BinaryHeap;
 
 fn distance(key: DrawKey, (x, z): (i32, i32)) -> u64 {
@@ -62,8 +61,9 @@ impl Renderer {
             .chain(before.vertical.iter().map(|(&key, tile)| (key, tile)))
             .filter(|(_, t)| t.shown.is_some())
             .map(|(key, root)| {
-                let pieces = LEVELS
-                    .into_iter()
+                let pieces = before
+                    .grid
+                    .levels()
                     .filter(|_| key.dy == 0)
                     .filter_map(|dy| before.slices.get(&DrawKey { dy, ..key }));
                 let mut size = 0u64;
@@ -83,6 +83,7 @@ impl Renderer {
         }
         let mut original = std::mem::take(&mut self.lods);
         self.lods.history = std::mem::take(&mut original.history);
+        self.lods.grid = original.grid;
         for (key, tile) in original.into_active() {
             let group = if key.is_slice() { key.tile.into() } else { key };
             if !keep.contains(&group) {

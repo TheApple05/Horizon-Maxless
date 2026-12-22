@@ -46,7 +46,7 @@ impl<M> Retained<M> {
 
     pub(super) fn forget_column(&mut self, key: super::TileKey) {
         self.confirmed.remove(&key.into());
-        for dy in crate::lod::slices::LEVELS {
+        for dy in self.scene.grid.shifted(self.shift).levels() {
             self.confirmed.remove(&DrawKey { tile: key, dy });
         }
     }
@@ -99,6 +99,7 @@ impl<M> Tiles<M> {
         debug_assert!(self.retained.is_none());
         let scene = std::mem::take(self);
         self.history = scene.history.next();
+        self.grid = scene.grid.shifted(shift);
         let mut regions = super::regions::Regions::default();
         regions.accommodate(
             scene
@@ -291,6 +292,7 @@ impl Renderer {
                 let partial = std::mem::take(&mut self.lods);
                 self.free_far_scene(partial);
                 self.lods.history = previous.scene.history.next();
+                self.lods.grid = previous.scene.grid.shifted(previous.shift);
                 self.lods.retained = Some(previous);
                 self.reset_lod_batches();
                 return;
@@ -454,8 +456,8 @@ mod tests {
         lods.history.enable();
         let left = super::super::TileKey { x: -1, ..KEY };
         let band = DrawKey { tile: KEY, dy: 640 };
-        let island = DrawKey { tile: KEY, dy: 64 };
-        let relocated = DrawKey { tile: KEY, dy: -64 };
+        let island = DrawKey { tile: KEY, dy: 72 };
+        let relocated = DrawKey { tile: KEY, dy: -56 };
         lods.insert(left, tile(1, now));
         lods.insert(KEY, tile(2, now));
         lods.vertical.insert(band, tile(3, now));
@@ -491,17 +493,17 @@ mod tests {
             draws
         };
         let before = layers(&mut lods);
-        assert_eq!(before, [(1, -148), (2, -148), (3, 492), (4, -84)]);
+        assert_eq!(before, [(1, -148), (2, -148), (3, 492), (4, -76)]);
         let regions = &mut lods.retained.as_mut().unwrap().regions;
         regions.accommodate(2);
         regions.publish(&[(left, true), (KEY, true), (KEY.parent(), false)]);
-        assert_eq!(layers(&mut lods), [(2, -148), (3, 492), (4, -84), (5, -20)]);
+        assert_eq!(layers(&mut lods), [(2, -148), (3, 492), (4, -76), (5, -20)]);
         let regions = &mut lods.retained.as_mut().unwrap().regions;
         regions.publish(&[(left, false), (KEY, true), (KEY.parent(), true)]);
-        assert_eq!(layers(&mut lods), [(4, -84), (5, -20), (6, -20), (7, 620)]);
+        assert_eq!(layers(&mut lods), [(4, -76), (5, -20), (6, -20), (7, 620)]);
         assert_eq!(lods[&relocated].cull_slot, 4);
         assert!(lods.retained.as_mut().unwrap().follow(-128, (0, 0), now));
-        assert_eq!(layers(&mut lods), [(1, -20), (2, -20), (3, 620), (4, 44)]);
+        assert_eq!(layers(&mut lods), [(1, -20), (2, -20), (3, 620), (4, 52)]);
     }
 
     #[test]
@@ -625,7 +627,7 @@ mod tests {
                 bytes
             };
             let wanted = sorted(&mesh.solid, -128.);
-            mesh.group_maxless_faces();
+            mesh.group_maxless_faces(Default::default());
             assert_eq!(mesh.far_slices.len(), 2);
             for (i, (dy, part)) in mesh.far_slices.iter().enumerate() {
                 let band = DrawKey { dy: *dy, ..root };
@@ -633,7 +635,8 @@ mod tests {
                 lods.history.record(band, part);
             }
             lods.record_root(root, &mesh);
-            assert!(lods.history.relocated(root, -16).is_none());
+            assert!(lods.history.relocated(root, -16).is_some());
+            assert!(lods.history.relocated(root, -15).is_none());
             assert!(lods.history.relocated(root, 256).is_none());
             let moved = lods.history.relocated(root, -128).unwrap();
             let fallback = moved.far_fallback().unwrap();
@@ -642,7 +645,7 @@ mod tests {
             lods.retain_scene(128, (0, 0), now, 38, 4096);
             let old = lods.retained.as_mut().unwrap();
             old.visible = visible;
-            let band = DrawKey { dy: 192, ..root };
+            let band = DrawKey { dy: 200, ..root };
             let missing = old.scene.slices.remove(&band).unwrap();
             assert!(!lods.claim(root, &moved));
             let old = lods.retained.as_mut().unwrap();
@@ -670,7 +673,7 @@ mod tests {
                 "a bare parent is not a group"
             );
             drop(moved);
-            lods.history.forget(DrawKey { dy: -64, ..root });
+            lods.history.forget(DrawKey { dy: -56, ..root });
             assert!(lods.history.relocated(root, 0).is_none());
         }
     }
@@ -692,7 +695,7 @@ mod tests {
         for v in &mut mesh.translucent {
             v.layer = 5;
         }
-        for base in crate::lod::slices::LEVELS {
+        for base in crate::lod::slices::Grid::default().levels() {
             for y in 1..=18 {
                 let mut q = quad(base + y);
                 q.solid[0].light = y as u16;
@@ -701,7 +704,7 @@ mod tests {
         }
         let expected = faces(&mesh.solid);
         let water = bytemuck::cast_slice::<_, u8>(&mesh.translucent).to_vec();
-        mesh.group_maxless_faces();
+        mesh.group_maxless_faces(Default::default());
         assert_eq!(mesh.solid.len(), 4, "unbroken crossing face");
         assert_eq!(mesh.far_slices.len(), 5);
         assert_eq!(mesh.sprite_layers, [3, 5]);
@@ -722,7 +725,7 @@ mod tests {
         for y in -22..=2 {
             mesh.solid.extend(quad(y).solid);
         }
-        mesh.group_maxless_faces();
+        mesh.group_maxless_faces(Default::default());
         assert_eq!(mesh.solid.len(), 25 * 4);
         assert!(mesh.far_slices.is_empty(), "preserve a real primary upload");
     }
@@ -731,16 +734,16 @@ mod tests {
     fn maxless_slices_are_culled_by_the_shared_grant_in_original_world_space() {
         let now = Instant::now();
         let mut lods = Tiles::default();
-        let inside = DrawKey { tile: KEY, dy: 64 };
+        let inside = DrawKey { tile: KEY, dy: 72 };
         let outside = DrawKey {
             tile: KEY,
-            dy: -192,
+            dy: -184,
         };
         lods.insert(KEY, tile(1, now));
         lods.slices.insert(inside, tile(2, now));
         lods.slices.insert(outside, tile(3, now));
         let shown = |lods: &Tiles<u32>| {
-            lods.shared_pieces(|key, [lo, hi]| key == KEY && lo > 63. && hi < 81.)
+            lods.shared_pieces(|key, [lo, hi]| key == KEY && lo > 71. && hi < 89.)
                 .filter_map(|(key, _, allowed)| allowed.then_some(key))
                 .collect::<Vec<_>>()
         };
@@ -755,9 +758,62 @@ mod tests {
     }
 
     #[test]
+    fn maxless_slices_hold_world_cuts_even_when_players_share_a_window() {
+        use crate::lod::slices::Grid;
+        let mut grid = Grid::default();
+        let mut offset = 0;
+        for delta in [0, 128, 64, -16, -128, -48] {
+            grid = grid.shifted(delta);
+            offset += delta;
+            let local = grid.levels().collect::<Vec<_>>();
+            assert_eq!(local.len(), if offset % 128 == 0 { 5 } else { 6 });
+            assert!(local.iter().all(|&dy| Grid::is_anchor(dy) && dy != 0));
+            for y in -192..448 {
+                let anchor = local
+                    .iter()
+                    .filter(|&&base| (base - 8..base + 120).contains(&y))
+                    .copied()
+                    .collect::<Vec<_>>();
+                assert_eq!(anchor.len(), 1);
+                let global = y + offset;
+                assert_eq!(anchor[0] + offset, (global - 64).div_euclid(128) * 128 + 72);
+            }
+        }
+        assert_eq!(grid, Grid::default());
+        for shift in (-128..=128).step_by(16) {
+            let mut mesh = quad(63 - shift);
+            // This vertical wall crosses a world cut, so it must stay whole.
+            mesh.solid[2].pos[1] += 2.;
+            mesh.solid[3].pos[1] += 2.;
+            for y in 64..96 {
+                mesh.solid.extend(quad(y - shift).solid);
+            }
+            let faces = |vertices: &[TerrainVertex]| {
+                let mut records = vertices
+                    .chunks_exact(4)
+                    .map(|face| bytemuck::cast_slice::<_, u8>(face).to_vec())
+                    .collect::<Vec<_>>();
+                records.sort_unstable();
+                records
+            };
+            let expected = faces(&mesh.solid);
+            mesh.group_maxless_faces(Grid::default().shifted(shift));
+            assert_eq!(mesh.solid.len(), 4);
+            assert_eq!(mesh.far_slices.len(), 1);
+            let (dy, piece) = &mesh.far_slices[0];
+            assert_eq!(*dy, 72 - shift);
+            assert!(piece.solid.iter().all(|v| (-8.0..24.0).contains(&v.pos[1])));
+            let joined = mesh.joined_maxless_faces();
+            assert_eq!(faces(&joined.solid), expected);
+        }
+    }
+
+    #[test]
     fn maxless_slices_relocate_only_the_same_opaque_faces_in_both_directions() {
         let now = Instant::now();
-        for (shift, before, after) in [(128, 64, -64), (-128, -64, 64)] {
+        for shift in (-128..=128).step_by(16).filter(|&shift| shift != 0) {
+            let before = 72;
+            let after = before - shift;
             for hidden in [false, true] {
                 let source = DrawKey {
                     tile: KEY,

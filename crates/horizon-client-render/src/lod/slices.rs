@@ -5,19 +5,56 @@
 //! one sort domain. Both kinds remain in the ordinary tile upload.
 use crate::mesher::{SectionMesh, TerrainVertex};
 
-pub(crate) const LEVELS: [i32; 5] = [-192, -64, 64, 192, 320];
 const HEIGHT: i32 = 128;
+const BOTTOM: i32 = -192;
+const TOP: i32 = 448;
+// The key also carries the render origin. An offset halfway through
+// a storage slab keeps every origin distinct from the primary (zero)
+// and the adjacent preview bands, even at a shared 16-block shift.
+const OFFSET: i32 = 8;
+const MAX_PARTS: usize = 6;
+
+/// Keep the original horizontal cut planes fixed in the world. Multi-player
+/// window placement can move in units of 16, not just the solo 128. At most
+/// two partial end bands and four full bands fit. No global height is needed.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct Grid(i32);
+
+impl Grid {
+    pub(crate) fn shifted(self, delta: i32) -> Self {
+        debug_assert_eq!(delta % 16, 0);
+        Self((self.0 + delta.rem_euclid(HEIGHT)).rem_euclid(HEIGHT))
+    }
+
+    pub(crate) fn is_anchor(dy: i32) -> bool {
+        ((BOTTOM - HEIGHT + 16 + OFFSET)..TOP).contains(&dy) && dy.rem_euclid(16) == OFFSET
+    }
+
+    fn base(self, n: usize) -> i32 {
+        BOTTOM - self.0 + n as i32 * HEIGHT + OFFSET
+    }
+
+    pub(crate) fn levels(self) -> impl Iterator<Item = i32> {
+        (0..5 + usize::from(self.0 != 0)).map(move |n| self.base(n))
+    }
+}
+
 // Tiny fragments cost more in draw setup than in vertex storage.
 const MIN_VERTICES: usize = 16 * 4;
 
-fn slot(face: &[TerrainVertex]) -> Option<usize> {
+fn slot(grid: Grid, face: &[TerrainVertex]) -> Option<usize> {
     let min = face.iter().map(|v| v.pos[1]).fold(f32::INFINITY, f32::min);
-    let index = ((min.floor() as i32).checked_sub(LEVELS[0])?).div_euclid(HEIGHT) as usize;
-    let base = *LEVELS.get(index)? as f32;
+    if !(BOTTOM as f32..TOP as f32).contains(&min) {
+        return None;
+    }
+    let index = (min.floor() as i32 - BOTTOM + grid.0).div_euclid(HEIGHT) as usize;
+    let base = grid.base(index) as f32;
     face.iter()
         .all(|v| {
             let y = v.pos[1] - base;
-            (0.0..=HEIGHT as f32).contains(&y) && y + base == v.pos[1]
+            (-(OFFSET as f32)..=(HEIGHT - OFFSET) as f32).contains(&y)
+                && v.pos[1] <= TOP as f32
+                && y + base == v.pos[1]
         })
         .then_some(index)
 }
@@ -39,7 +76,7 @@ impl SectionMesh {
     /// The base upload anchors the existing replacement, fade and water
     /// lifecycle. Leave at least one solid group there when it has no
     /// crossing faces or water. This never manufactures a placeholder.
-    pub(crate) fn group_maxless_faces(&mut self) {
+    pub(crate) fn group_maxless_faces(&mut self, grid: Grid) {
         if self.solid.len() < MIN_VERTICES
             || !self.solid.len().is_multiple_of(4)
             || !self.solid_sources.is_empty()
@@ -52,13 +89,13 @@ impl SectionMesh {
         {
             return;
         }
-        let mut sizes = [0usize; LEVELS.len()];
+        let mut sizes = [0usize; MAX_PARTS];
         let mut main = 0;
         let groups: Vec<u8> = self
             .solid
             .chunks_exact(4)
             .map(|quad| {
-                if let Some(n) = slot(quad) {
+                if let Some(n) = slot(grid, quad) {
                     sizes[n] += 4;
                     n as u8
                 } else {
@@ -95,7 +132,7 @@ impl SectionMesh {
             if sizes.get(n).is_none_or(|&len| len == 0) {
                 rest.extend_from_slice(face);
             } else {
-                let base = LEVELS[n] as f32;
+                let base = grid.base(n) as f32;
                 parts[n].extend(face.iter().copied().map(|mut vertex| {
                     vertex.pos[1] -= base;
                     vertex
@@ -104,8 +141,8 @@ impl SectionMesh {
         }
         self.solid = rest;
         self.rebuild_far_layers();
-        self.far_slices = LEVELS
-            .into_iter()
+        self.far_slices = grid
+            .levels()
             .zip(parts)
             .filter_map(|(base, solid)| {
                 if solid.is_empty() {

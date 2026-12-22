@@ -149,7 +149,7 @@ impl Geometry {
         let mut pieces = Vec::with_capacity(self.pieces.len());
         for (original, part) in &self.pieces {
             let y = original.checked_add(dy)?;
-            if !super::slices::LEVELS.contains(&y) {
+            if !super::slices::Grid::is_anchor(y) {
                 return None;
             }
             pieces.push((y, part.upgrade()?));
@@ -215,6 +215,7 @@ pub(crate) type Index = FxHashMap<(TileKey, i32), (Weak<Geometry>, i32)>;
 #[derive(Default)]
 pub(super) struct Previous {
     tiles: OnceLock<Index>,
+    pub(super) grid: OnceLock<super::slices::Grid>,
     meshes: AtomicU64,
     reused: AtomicU64,
 }
@@ -278,7 +279,8 @@ impl Previous {
 }
 
 impl Lod {
-    pub(crate) fn seed_previous_tiles(&self, tiles: Index) {
+    pub(crate) fn seed_previous_tiles(&self, grid: super::slices::Grid, tiles: Index) {
+        let _ = self.shared.previous.grid.set(grid);
         let _ = self.shared.previous.tiles.set(tiles);
     }
 

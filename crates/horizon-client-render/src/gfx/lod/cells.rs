@@ -50,6 +50,7 @@ pub(in crate::gfx) struct Tiles<M = SectionGpu> {
     /// Disjoint solid pieces of horizontal tiles. Their lifetime and
     /// publication are tied to the horizontal parent, not the donor bands.
     pub(super) slices: FxHashMap<DrawKey, Tile<M>>,
+    pub(super) grid: crate::lod::slices::Grid,
     /// One immutable preceding scene can stand in while this frame is
     /// populating. Its own map never has another retained scene.
     pub(super) retained: Option<Box<super::handoff::Retained<M>>>,
@@ -66,6 +67,7 @@ impl<M> Default for Tiles<M> {
             fine: Default::default(),
             vertical: Default::default(),
             slices: Default::default(),
+            grid: Default::default(),
             retained: None,
             len: 0,
         }

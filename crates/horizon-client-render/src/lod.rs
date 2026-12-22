@@ -3349,7 +3349,9 @@ impl Lod {
                                         && !keep_finer
                                         && !tile_overlaps_covered(job.key, &job.covered, job.bounds)
                                     {
-                                        mesh.group_maxless_faces();
+                                        mesh.group_maxless_faces(
+                                            shared.previous.grid.get().copied().unwrap_or_default(),
+                                        );
                                     }
                                     mesh.sort_solid_for_lod();
                                     crate::lod::packed::lay_out(&mut mesh);

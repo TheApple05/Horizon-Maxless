@@ -339,6 +339,7 @@ impl<M> Tile<M> {
 impl Renderer {
     pub fn seed_window_meshes(&self, lod: &crate::lod::Lod) {
         let Some(old) = &self.lods.retained else {
+            lod.seed_previous_tiles(self.lods.grid, Default::default());
             return;
         };
         let eligible = old
@@ -358,7 +359,7 @@ impl Renderer {
                     },
                 )
             });
-        lod.seed_previous_tiles(eligible.collect());
+        lod.seed_previous_tiles(self.lods.grid, eligible.collect());
     }
 
     pub fn track_vertical_lods(&mut self, enabled: bool) {
