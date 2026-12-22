@@ -281,7 +281,8 @@ impl Hub {
 
     /// Sent before waiting on storage. This marker names the current
     /// origin, has no destination and cannot commit a position change.
-    pub fn maxless_hold(&self, conn: u32) {
+    /// Return whether this peer was eligible for a marker.
+    pub fn maxless_hold(&self, conn: u32) -> bool {
         if let Some(g) = self.guest(conn)
             && !g.credits_pending
             && negotiated(g)
@@ -291,7 +292,9 @@ impl Hub {
                 channel: MAXLESS_ORIGIN_CHANNEL.into(),
                 data: encode(Change::Hold, 0, origin, None),
             }));
+            return true;
         }
+        false
     }
 
     /// Stop riding before saving, so a privately ridden tree is written with

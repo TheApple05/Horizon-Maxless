@@ -545,15 +545,17 @@ impl Game<'_> {
             });
         let mut departure = None;
         if needs && !self.place_maxless(&trips, &mut departure)? {
-            // A gap between two reserved writers may be narrower than
-            // one frame. Nothing was retired or moved. Retry the original
-            // requests next tick, deriving fresh destinations from the routes.
+            // No writer retired. Recompute the routes on the next tick,
+            // keeping any newer requests from an outgoing packet hook.
             trips.retain(|conn, _| {
                 !portals.contains_key(conn)
                     && !revive.contains(conn)
                     && !fallbacks.contains_key(conn)
             });
-            self.levels.maxless_respawns = revive;
+            self.levels.maxless_respawns.extend(revive);
+            fallbacks.append(&mut self.levels.maxless_fallbacks);
+            portals.append(&mut self.levels.maxless_portals);
+            trips.append(&mut self.levels.maxless_trips);
             self.levels.maxless_fallbacks = fallbacks;
             self.levels.maxless_portals = portals;
             self.levels.maxless_trips = trips;
@@ -614,11 +616,52 @@ impl Game<'_> {
         maxless::placement::balanced_live(&mut live, self.levels.maxless_windows.len() + 1)
     }
 
+    /// The LAN tick already ruled on outgoing packets. A watched Hold must
+    /// get its turn before a slow save, while the level is still intact.
+    /// A listener can move or remove a player, invalidating our assignment.
+    fn rule_maxless_holds(&mut self, occupants: &[Occupant], holds: &[u32]) -> bool {
+        let Some(host) = &self.lan else { return false };
+        if !holds
+            .iter()
+            .any(|&conn| host.hub.guest(conn).is_some_and(|g| g.sender.staging()))
+        {
+            return true;
+        }
+        let count = host.hub.guests.len();
+        self.rule_outgoing_packets();
+        let Some(host) = &mut self.lan else {
+            return false;
+        };
+        if host.hub.guests.len() == count
+            && occupants.iter().all(|p| {
+                host.hub.guest(p.conn).is_some_and(|g| {
+                    g.placed == p.placed
+                        && g.dimension == p.dim.id()
+                        && g.maxless_origin.as_ref() == Some(&p.old)
+                        && (!p.keep || g.position == p.position)
+                })
+            })
+        {
+            return true;
+        }
+        // No writer has changed hands. Release the other clients in the
+        // current frame unless a listener already sent a new position.
+        for &conn in holds {
+            if let Some(i) = host.hub.guests.find_index_by_conn(conn, |g| {
+                g.placed && !g.dead && !g.disconnect_pending && g.awaiting_teleport.is_none()
+            }) {
+                let at = host.hub.guests[i].position;
+                host.hub.teleport_keeping_motion(i, at);
+            }
+        }
+        false
+    }
+
     /// Select all destinations before transferring a writer. Pending logins
     /// participate in the same plan, preventing a stale player.dat from being
     /// decoded against another guest's altitude.
-    /// Returns false only when active vehicle transfers prevent a legal
-    /// assignment, before changing player state or writing to storage.
+    /// A pending vehicle transfer or a change during a packet hook can
+    /// require a new plan before any writer changes hands.
     fn place_maxless(
         &mut self,
         requested: &std::collections::BTreeMap<u32, Trip>,
@@ -771,6 +814,21 @@ impl Game<'_> {
             .as_ref()
             .filter(|main| !origins.contains(&main.origin))
             .and_then(|_| targets.iter().find(|o| !reserved.contains(o)));
+        let leaving = |guest: &Occupant, origin: &BigInt| {
+            guest.placed
+                && (!guest.keep
+                    || guest.old != *origin
+                    || (guest.dim != Dim::Overworld && promote == Some(origin)))
+        };
+        let mut holds = Vec::new();
+        for (guest, origin) in occupants.iter().zip(&origins) {
+            if guest.keep && leaving(guest, origin) && host.hub.maxless_hold(guest.conn) {
+                holds.push(guest.conn);
+            }
+        }
+        if !holds.is_empty() && !self.rule_maxless_holds(&occupants, &holds) {
+            return Ok(false);
+        }
         let mut vehicles = std::collections::BTreeMap::new();
         let mut gliding = Vec::new();
         let mut checkpoints = std::collections::BTreeSet::new();
@@ -800,11 +858,7 @@ impl Game<'_> {
                     vehicles.insert(guest.conn, tree);
                 }
             }
-            if !guest.placed
-                || (guest.keep
-                    && guest.old == *origin
-                    && (guest.dim == Dim::Overworld || promote != Some(origin)))
-            {
+            if !leaving(guest, origin) {
                 continue;
             }
             // A departing player needs a checkpoint precisely when the old
@@ -812,11 +866,6 @@ impl Game<'_> {
             // transfers in the normal world save, with its live containers.
             if !staying.contains(&guest.old) {
                 checkpoints.insert(guest.conn);
-            }
-            if guest.keep
-                && let Some(host) = &self.lan
-            {
-                host.hub.maxless_hold(guest.conn);
             }
             self.enter_level(guest.dim)?;
             if guest.keep && self.rockets.iter().any(|r| boosts::follows(r, guest.conn)) {
