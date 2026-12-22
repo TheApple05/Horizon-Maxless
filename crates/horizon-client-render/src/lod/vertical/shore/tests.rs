@@ -71,8 +71,8 @@ fn ocean() -> Column {
 fn water_side(mesh: &SectionMesh, side: usize, row: usize, height: f32) -> bool {
     let half = (row as f32 + 0.5) * 4.0;
     let (axis, across) = if side < 2 { (0, 2) } else { (2, 0) };
-    let plane = if side % 2 == 0 { 0. } else { 64. };
-    mesh.translucent.chunks_exact(4).any(|q| {
+    let plane = if side.is_multiple_of(2) { 0. } else { 64. };
+    mesh.translucent.as_chunks::<4>().0.iter().any(|q| {
         let lo = |axis| q.iter().map(|v| v.pos[axis]).fold(f32::INFINITY, f32::min);
         let hi = |axis| {
             q.iter()
@@ -137,7 +137,9 @@ fn vertical_sea_joins_all_four_tiles_but_keeps_drops_and_edited_walls() {
     }
     assert!(
         mesh.translucent
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .any(|q| q.iter().all(|v| v.pos[1] > 7.0))
     );
 }

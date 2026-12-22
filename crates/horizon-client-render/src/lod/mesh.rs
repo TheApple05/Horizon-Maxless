@@ -1547,7 +1547,7 @@ mod tests {
         let heights: std::collections::BTreeSet<_> =
             mesh.solid.iter().map(|v| v.pos[1] as i16).collect();
         assert_eq!(heights, [-135, -120, 390, 422].into_iter().collect());
-        for quad in mesh.solid.chunks_exact(4) {
+        for quad in mesh.solid.as_chunks::<4>().0 {
             assert!(
                 quad.iter().all(|v| v.pos[1] <= -120.) || quad.iter().all(|v| v.pos[1] >= 390.)
             );
@@ -1586,8 +1586,10 @@ mod tests {
             assert!(faces(&clipped) >= 16);
             for quad in clipped
                 .solid
-                .chunks_exact(4)
-                .chain(clipped.translucent.chunks_exact(4))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .chain(clipped.translucent.as_chunks::<4>().0)
             {
                 assert!(quad.iter().any(|v| v.pos[1] == -16.0));
                 assert!(quad.iter().any(|v| v.pos[1] == 32.0));
