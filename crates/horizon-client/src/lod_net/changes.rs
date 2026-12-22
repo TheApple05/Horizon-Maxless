@@ -3,7 +3,7 @@
 //! it. Speak only to a negotiated seat, in the order of its placements.
 use super::{MAX_DISTANCE, Reader, Request, SIDE, Writer};
 use crate::save::far_changes::{Changed, FarChanges};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 const DIRTY: u8 = 6;
 const MAX_TRACKED: usize = 8192;
@@ -59,6 +59,11 @@ pub(super) struct Watch {
     served: HashSet<(i32, i32, i32)>,
     cursor: Option<u64>,
     overflow: bool,
+    // The viewer may return to previously delivered terrain before
+    // its local cache expires. Hold only affected footprints until the
+    // corresponding chunk is in range again. Dropped with the placement.
+    away: HashMap<(i32, i32), [i32; 4]>,
+    position: (f64, f64, u32),
 }
 
 impl Watch {
@@ -75,6 +80,22 @@ impl Watch {
         }
     }
 
+    fn delivered(&self, x: i32, z: i32) -> Option<[i32; 4]> {
+        if self.overflow {
+            return Some(ALL);
+        }
+        let mut stride = 1;
+        while stride <= MAX_DISTANCE as i32 {
+            let size = stride * SIDE as i32;
+            let (x, z) = (x.div_euclid(size) * size, z.div_euclid(size) * size);
+            if self.served.contains(&(x, z, stride)) {
+                return Some(bounds(x, z, size));
+            }
+            stride *= 2;
+        }
+        None
+    }
+
     /// One bounded notice for the tick. Only mention previously served
     /// tiles still in reach, at the finest resolution the player obtained.
     /// A missing history can request a general recheck without coordinates.
@@ -85,37 +106,62 @@ impl Watch {
         distance: u32,
         position: [f64; 3],
     ) -> Option<Vec<u8>> {
-        let delta = changes(log, self.cursor.as_mut()?)?;
-        let Changed::Chunks(chunks) = delta else {
-            return Some(packet(marker, ALL));
-        };
-        let mut out = None;
-        for (cx, cz) in chunks {
-            let (Some(x), Some(z)) = (cx.checked_mul(16), cz.checked_mul(16)) else {
-                continue;
-            };
-            let chunk = Request {
+        let delta = changes(log, self.cursor.as_mut()?);
+        let in_range = |x, z| {
+            Request {
                 id: 0,
                 x,
                 z,
                 stride: 1,
                 approximate: false,
-            };
-            if !chunk.allowed(distance, position) {
+            }
+            .allowed(distance, position)
+        };
+        let mut out = None;
+        let next = (position[0], position[2], distance);
+        if self.position != next {
+            self.position = next;
+            if !self.away.is_empty() {
+                self.away.retain(|&(x, z), area| {
+                    if !in_range(x, z) {
+                        return true;
+                    }
+                    include(&mut out, *area);
+                    false
+                });
+            }
+        }
+        if out == Some(ALL) {
+            self.away.clear();
+            return Some(packet(marker, ALL));
+        }
+        let Some(delta) = delta else {
+            return out.map(|area| packet(marker, area));
+        };
+        let Changed::Chunks(chunks) = delta else {
+            self.away.clear();
+            return Some(packet(marker, ALL));
+        };
+        for (cx, cz) in chunks {
+            let (Some(x), Some(z)) = (cx.checked_mul(16), cz.checked_mul(16)) else {
                 continue;
-            }
-            if self.overflow {
-                return Some(packet(marker, ALL));
-            }
-            let mut stride = 1;
-            while stride <= MAX_DISTANCE as i32 {
-                let size = stride * SIDE as i32;
-                let (x, z) = (x.div_euclid(size) * size, z.div_euclid(size) * size);
-                if self.served.contains(&(x, z, stride)) {
-                    include(&mut out, bounds(x, z, size));
-                    break;
+            };
+            let Some(area) = self.delivered(x, z) else {
+                continue;
+            };
+            if in_range(x, z) {
+                if area == ALL {
+                    self.away.clear();
+                    return Some(packet(marker, ALL));
                 }
-                stride *= 2;
+                include(&mut out, area);
+            } else if self.away.len() < MAX_EDITS as usize {
+                self.away.insert((x, z), area);
+            } else if !self.away.contains_key(&(x, z)) {
+                // Same conservative fallback as a missing change log.
+                // Do not send any out-of-range coordinates.
+                self.away.clear();
+                return Some(packet(marker, ALL));
             }
         }
         out.map(|r| packet(marker, r))
@@ -227,6 +273,35 @@ mod tests {
         assert!(watch.poll(&log, 7, 16, home).is_none());
         assert!(watch.poll(&log, 7, 16, away).is_none());
         assert!(watch.poll(&log, 7, 16, home).is_none());
+    }
+
+    #[test]
+    fn maxless_sections_bound_saved_edits_that_wait_for_a_return() {
+        let log = FarChanges::default();
+        let mut watch = Watch::default();
+        let write = |watch: &mut Watch, i: i32| {
+            let x = 2048 + i;
+            watch.sent(
+                Request {
+                    id: 3,
+                    x: x * 16,
+                    z: 0,
+                    stride: 1,
+                    approximate: false,
+                },
+                Some(log.end()),
+            );
+            log.test_save((x, 0));
+            watch.poll(&log, 7, 16, [0.; 3])
+        };
+        for i in 0..MAX_EDITS as i32 {
+            assert!(write(&mut watch, i).is_none());
+        }
+        assert!(write(&mut watch, 0).is_none(), "duplicate at capacity");
+        let notice = write(&mut watch, MAX_EDITS as i32).unwrap();
+        assert_eq!(read(&notice, 7), Some(ALL));
+        assert!(watch.away.is_empty());
+        assert!(watch.poll(&log, 7, 16, [32768., 0., 0.]).is_none());
     }
 
     #[test]
