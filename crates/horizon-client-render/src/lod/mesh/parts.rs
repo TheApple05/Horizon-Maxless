@@ -276,6 +276,7 @@ mod tests {
             v1: 246.75,
         };
         let mut key = FaceKey {
+            mirror: false,
             direction: Direction::East,
             plane: 0,
             overlay: 0,
