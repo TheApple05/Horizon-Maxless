@@ -18,7 +18,6 @@ pub(super) struct Retained<M> {
     pub(super) visible: bool,
     pub(super) confirmed: FxHashSet<DrawKey>,
     since: Instant,
-    ready_since: Option<Instant>,
     quads: u64,
     bytes: u64,
 }
@@ -34,16 +33,6 @@ impl<M> Retained<M> {
             && !self.expired(now)
     }
 
-    // Replacement tiles fade in for FADE even after the last job lands.
-    // Wait for that fade out of sight, always subject to the total deadline.
-    fn replaceable(&mut self, ready: bool, now: Instant) -> bool {
-        if !ready {
-            self.ready_since = None;
-            return false;
-        }
-        now.saturating_duration_since(*self.ready_since.get_or_insert(now)) >= super::FADE
-    }
-
     fn follow(&mut self, delta: i32, center: (i32, i32), now: Instant) -> bool {
         if !self.valid(center, now) {
             return false;
@@ -53,7 +42,6 @@ impl<M> Retained<M> {
             return false;
         }
         // Never renew the lifetime or attach a second old scene.
-        self.ready_since = None;
         self.confirmed.clear();
         self.shift = shift;
         true
@@ -92,7 +80,6 @@ impl<M> Tiles<M> {
             center,
             shift,
             since: now,
-            ready_since: None,
             quads,
             bytes,
         }));
@@ -210,7 +197,7 @@ impl Renderer {
     /// Switch both terrain groups together. Expiry is independent of
     /// successful sampling, so a permanently missing tile cannot pin memory.
     pub fn present_lods(&mut self, camera: [f64; 3], ready: bool) {
-        let Some(old) = &mut self.lods.retained else {
+        let Some(old) = &self.lods.retained else {
             return;
         };
         let now = Instant::now();
@@ -219,7 +206,7 @@ impl Renderer {
             (camera[2].floor() as i32) >> 4,
         );
         if !old.valid(center, now)
-            || old.replaceable(ready && self.lod_pending.is_none(), now)
+            || (ready && self.lod_pending.is_none() && !self.lod_tracker.has_fading())
             || self.capture_copies.is_some()
         {
             self.release_lod_handoff();
@@ -350,18 +337,45 @@ mod tests {
     }
 
     #[test]
+    fn maxless_hidden_replacement_finishes_its_fade_before_switching() {
+        let now = Instant::now();
+        for displaying_old in [false, true] {
+            let mut lods = Tiles::default();
+            let mut tracker = super::super::LodTracker::default();
+            lods.insert(KEY, tile(1, now));
+            lods.retain_scene(128, (0, 0), now, 1, 24);
+            lods.retained.as_mut().unwrap().visible = displaying_old;
+            let parent = KEY.parent();
+            lods.insert(parent, tile(2, now));
+            let mut child = tile(3, now);
+            child.shown = None;
+            lods.insert(KEY, child);
+            tracker.record_uploaded(KEY, false, false);
+            tracker.finish_batch(
+                &mut lods,
+                [parent].into_iter().collect(),
+                None,
+                &Default::default(),
+                now,
+            );
+            // A hidden reserve cannot stand in for a live transition.
+            let start = lods.get(&KEY).unwrap().shown.unwrap();
+            assert_eq!(now.duration_since(start) >= FADE, displaying_old);
+            assert_eq!(
+                tracker.collect_faded(&lods, now).contains(&parent),
+                displaying_old
+            );
+        }
+    }
+
+    #[test]
     fn maxless_rapid_shifts_never_nest_or_renew_the_retained_scene() {
         let now = Instant::now();
         let mut lods = Tiles::default();
         lods.insert(KEY, tile(1, now));
         lods.retain_scene(128, (2, 3), now, 1, 24);
         let old = lods.retained.as_mut().unwrap();
-        assert!(!old.replaceable(true, now));
-        assert!(!old.replaceable(false, now + FADE));
-        assert!(!old.replaceable(true, now + FADE));
-        assert!(old.replaceable(true, now + 2 * FADE));
         assert!(old.follow(128, (3, 3), now + Duration::from_secs(2)));
-        assert!(!old.replaceable(true, now + Duration::from_secs(2)));
         assert!(!old.follow(128, (3, 3), now + Duration::from_secs(2)));
         assert!(!old.follow(-128, (4, 3), now + Duration::from_secs(2)));
         assert_eq!(old.shift, 256);

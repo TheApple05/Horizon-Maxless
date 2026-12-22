@@ -243,6 +243,15 @@ impl LodTracker {
     ) {
         let unshown = std::mem::take(&mut self.unshown);
         let whole = start.checked_sub(FADE).unwrap_or(start);
+        // A complete prior scene is on screen. Finish the replacement's
+        // internal fades out of sight, so the next cleanup can release
+        // its stand-ins before the two views switch. An unconfirmed
+        // multiplayer reserve is hidden and needs the ordinary fades.
+        let start = if lods.retained.as_ref().is_some_and(|old| old.visible) {
+            whole
+        } else {
+            start
+        };
 
         if !unshown.is_empty() {
             // A tile fades in over the ones it replaces. One over nothing
