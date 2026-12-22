@@ -1,8 +1,9 @@
 //! A Maxless shift exposes a strip of caves or sky. Keep unrelated quads
 //! in independent, slab-local uploads. Classify only finished faces, after
 //! material selection, neighbor visibility, lighting and near cutouts.
-//! A face straddling a cut is never split. All translucent quads stay in
-//! one sort domain. Both kinds remain in the ordinary tile upload.
+//! The mesher can cut opaque walls on world-aligned planes. Any face
+//! that still straddles a plane stays in the ordinary tile upload,
+//! alongside all translucent quads in their original sort domain.
 use crate::mesher::{SectionMesh, TerrainVertex};
 
 const HEIGHT: i32 = 128;

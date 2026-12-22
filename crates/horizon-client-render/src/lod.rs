@@ -9516,10 +9516,25 @@ mod tests {
                         biome: 0,
                         light: 240,
                     }];
-                    if shift != 0 {
+                    // A small upper island owns the primary upload so
+                    // the interior bands are independent in the donor.
+                    if i == 1 {
                         stack.push(Span {
-                            min: 388,
-                            max: 397,
+                            min: 348 - shift,
+                            max: 357 - shift,
+                            state,
+                            biome: 0,
+                            light: 240,
+                        });
+                    }
+                    // Reveal new stone in the strip entering at the top.
+                    // Keep sky above the short columns unchanged. A roof
+                    // on them would move the sky break off the cut plane
+                    // and legitimately invalidate the whole next band.
+                    if shift != 0 && i % 5 != 0 {
+                        stack.push(Span {
+                            min: 451 - shift,
+                            max: 460 - shift,
                             state,
                             biome: 0,
                             light: 240,
@@ -9574,6 +9589,22 @@ mod tests {
             );
             // Change a cap on the exact boundary. An interior wall below
             // it may survive but the newly exposed end must be redrawn.
+            let mut roof = moved.clone();
+            for (i, stack) in roof.iter_mut().enumerate() {
+                if i % 5 == 0 && !stack.is_empty() {
+                    stack.push(Span {
+                        min: 451 - shift,
+                        max: 460 - shift,
+                        state,
+                        biome: 0,
+                        light: 240,
+                    });
+                }
+            }
+            assert!(
+                faces(&build(&previous, &roof)) == faces(&build(&fresh, &roof)),
+                "sky over the cap at {shift}"
+            );
             moved[15][0].max += 1;
             moved[35][0].max -= 1;
             let edited = build(&previous, &moved);
