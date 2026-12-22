@@ -48,7 +48,8 @@ fn resting_entities_do_not_rewrite_their_page_when_the_frame_moves() {
     let world = open(&dir, origin.clone());
     let original = boat(79.875, 1);
     assert_eq!(changes(&world, &original), 1);
-    for offset in [128, 0, 256, 16, -128, 0] {
+    // At +64 the writer is already using the canonical source slot.
+    for offset in [128, 64, 0, 256, 16, -128, 0] {
         let view = open(&dir, &origin + offset);
         let saved = read(&view, "entities");
         assert_eq!(saved, boat(79.875 - f64::from(offset), 1));
@@ -166,7 +167,7 @@ fn normalized_positions_match_a_single_translation_to_each_possible_view() {
             let Some((stored, rebased)) = slabs::normalized_entities(source, &raw) else {
                 // The zero slot already has its final representation. The
                 // smallest negative fractions need their original exponent.
-                assert!(low == 0.0 || low == -16.0);
+                assert!(low == 0.0 || y == 0.0_f64.next_down(), "missed {y}");
                 continue;
             };
             for dest in 0..COUNT {
