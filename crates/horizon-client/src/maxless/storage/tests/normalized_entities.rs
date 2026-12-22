@@ -56,7 +56,7 @@ fn resting_entities_do_not_rewrite_their_page_when_the_frame_moves() {
 #[test]
 fn an_offset_writers_entity_update_and_delete_preserve_its_neighbor() {
     let dir = create();
-    // Two owners meet inside one page at Y 80 inside [64, 192).
+    // Two owners meet at Y 80 inside the page [64, 192).
     let below = open(&dir, -368);
     let above = open(&dir, 272);
     let edge = column(vec![Tag::compound([("Pos", vector(447.5))])]);
@@ -178,4 +178,49 @@ fn normalized_positions_match_a_single_translation_to_each_possible_view() {
             }
         }
     }
+}
+
+#[test]
+fn older_reader_specific_anchors_keep_the_writer_slot() {
+    let y = 64;
+    let source = ((y - BOTTOM) / HEIGHT) as usize;
+    let lead = crate::mobs::leash::Pending::Framed([7, 8, 9, 10], 65).to_nbt();
+    let event = Tag::compound([("pos", vector(69.25))]);
+    for anchor in [
+        ("leash", lead),
+        ("listener", Tag::compound([("event", event)])),
+    ] {
+        let rider = Tag::compound([
+            ("id", Tag::String("minecraft:allay".into())),
+            ("Pos", vector(64.5)),
+            anchor,
+        ]);
+        let body = Tag::compound([
+            ("Pos", vector(64.0)),
+            ("Passengers", Tag::List(vec![rider])),
+        ]);
+        assert!(slabs::normalized_entities(source, &column(vec![body])).is_none());
+    }
+}
+
+#[test]
+fn entity_order_across_sections_survives_a_rewrite() {
+    let dir = create();
+    let entity = |y: f64| Tag::compound([("Pos", vector(y))]);
+    let first = open(&dir, 0);
+    let second = open(&dir, 128);
+    let authored = column(vec![entity(99.5), entity(67.75), entity(98.25)]);
+    assert_eq!(changes(&first, &authored), 1);
+    let moved = read(&second, "entities");
+    assert_eq!(
+        moved,
+        column(vec![entity(-28.5), entity(-60.25), entity(-29.75)])
+    );
+    assert_eq!(changes(&second, &moved), 0);
+    let reordered = column(vec![entity(-60.25), entity(-28.5), entity(-29.75)]);
+    assert_eq!(changes(&second, &reordered), 1);
+    assert_eq!(
+        read(&first, "entities"),
+        column(vec![entity(67.75), entity(99.5), entity(98.25)])
+    );
 }

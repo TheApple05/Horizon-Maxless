@@ -257,25 +257,22 @@ impl Shift {
     }
 
     fn y(self, local: f64) -> Result<f64> {
-        let moved = translated_y(local, self.blocks);
-        if self.exact {
-            // FastTwoSum: subtract the larger-magnitude addend from the
-            // rounded sum. Recovering the other addend exactly rules out
-            // lost low bits, including at a block face. Keep negative zero
-            // in the original slot too, since the NBT stores its sign bit.
-            let offset = f64::from(self.blocks);
-            let (large, small) = if local.abs() >= offset.abs() {
-                (local, offset)
-            } else {
-                (offset, local)
-            };
-            if !local.is_finite()
-                || local.to_bits() == (-0.0f64).to_bits()
-                || moved != local + offset
-                || moved - large != small
-            {
-                return Err("inexact Maxless storage translation".into());
-            }
+        if !self.exact {
+            return Ok(translated_y(local, self.blocks));
+        }
+        // FastTwoSum: subtract the larger-magnitude addend from the
+        // rounded sum. Recovering the other addend exactly rules out
+        // lost low bits, including at a block face. Keep negative zero
+        // in the original slot too, since the NBT stores its sign bit.
+        let offset = f64::from(self.blocks);
+        let moved = local + offset;
+        let (large, small) = if local.abs() >= offset.abs() {
+            (local, offset)
+        } else {
+            (offset, local)
+        };
+        if !local.is_finite() || local.to_bits() == (-0.0f64).to_bits() || moved - large != small {
+            return Err("inexact Maxless storage translation".into());
         }
         Ok(moved)
     }
@@ -449,6 +446,18 @@ pub fn shift_entity(entity: &mut Tag, delta: i32) -> Result<()> {
 fn shift_tree(entity: &mut Tag, shift: Shift) -> Result<()> {
     let mut pending = vec![entity];
     while let Some(node) = pending.pop() {
+        // Some early readers of this page format left listener and
+        // leash coordinates in the writer's frame. Do not force those
+        // readers to project a previously same-frame save.
+        if shift.exact
+            && (node.get("listener").is_some()
+                || node
+                    .get("leash")
+                    .and_then(|lead| lead.get(crate::mobs::leash::HOLDER_Y))
+                    .is_some())
+        {
+            return Err("anchor needs the writer's frame".into());
+        }
         // A nested passenger can omit Pos. Its root determines its
         // destination, and the entity loader mounts it there.
         let y = node.get("Pos").map(|_| entity_y(node)).transpose()?;
