@@ -56,9 +56,24 @@ struct Paint<L> {
     /// (`Mesher::looks`), else nothing.
     look: L,
 }
+/// Render the outer shell at two blocks per cell. Finer cells also
+/// retain the layers visible through holes when culling is off.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub(super) enum Leaf {
+    None,
+    Opaque,
+    Shell,
+    Layers,
+}
+impl Leaf {
+    fn cutout(self) -> bool {
+        matches!(self, Self::Shell | Self::Layers)
+    }
+}
 #[derive(Clone, Copy)]
 struct Material<L> {
-    cutout: bool,
+    leaf: Leaf,
     faces: [Option<Paint<L>>; 2],
     fluid: u8,
     water_inset: u8,
@@ -103,7 +118,7 @@ pub(super) struct Mesher {
     /// A `shaders/` pack draws the terrain: the vertex alpha as the section mesher's
     /// `shader_pack` gives it (`crate::mesher::for_shaders_format`).
     pub(super) shader_pack: bool,
-    pub(super) cutout_leaves: bool,
+    pub(super) leaf_faces: u8,
 }
 pub(super) fn fluid_kind(name: &str) -> u8 {
     match name {
@@ -114,6 +129,13 @@ pub(super) fn fluid_kind(name: &str) -> u8 {
 }
 
 impl Mesher {
+    pub(super) fn leaf_mode(&self, level: u8) -> Leaf {
+        match (self.leaf_faces, level) {
+            (2, 0) => Leaf::Layers,
+            (1 | 2, 0 | 1) => Leaf::Shell,
+            _ => Leaf::Opaque,
+        }
+    }
     pub(super) fn new(vertical_window: bool) -> Self {
         Self {
             window: vertical_window.then(CutPlanes::default),
@@ -156,9 +178,10 @@ impl Mesher {
     ) -> SectionMesh {
         let (c, b) = (covered, covered_bounds);
         let vertical = self.window;
+        let leaves = self.leaf_mode(key.level);
         match self.looks != 0 {
             false => {
-                let material = |s: &Span, d, at| self.material(s, d, at, context, key.level == 0);
+                let material = |s: &Span, d, at| self.material(s, d, at, context, leaves);
                 mesh_tile::<()>(
                     key,
                     columns,
@@ -172,7 +195,7 @@ impl Mesher {
                 )
             }
             true => {
-                let material = |s: &Span, d, at| self.material(s, d, at, context, key.level == 0);
+                let material = |s: &Span, d, at| self.material(s, d, at, context, leaves);
                 mesh_tile::<[u32; 2]>(
                     key, columns, c, b, neighbors, finer, vertical, None, material,
                 )
@@ -187,7 +210,7 @@ impl Mesher {
         direction: Direction,
         at: [i32; 2],
         context: &WorkerContext,
-        block_size: bool,
+        leaves: Leaf,
     ) -> Material<L> {
         let styles = *self
             .styles
@@ -303,9 +326,9 @@ impl Mesher {
             Direction::North | Direction::South => 0.8,
             Direction::West | Direction::East => 0.6,
         };
-        let cutout = styles.leaves && self.cutout_leaves && block_size;
+        let leaf = if styles.leaves { leaves } else { Leaf::None };
         Material {
-            cutout,
+            leaf,
             faces: styles.faces.map(|face| {
                 face.map(|face| {
                     let rgb = match face.tint {
@@ -331,7 +354,7 @@ impl Mesher {
                     Paint {
                         look: L::make(|| far_look(looks, rgb, direction, fluid)),
                         layer: face.layer
-                            | if styles.leaves && !cutout {
+                            | if leaf == Leaf::Opaque {
                                 OPAQUE_LAYER
                             } else {
                                 0
@@ -412,7 +435,7 @@ pub(crate) fn far_top_vertex(light: (u8, u8), layer: u16) -> TerrainVertex {
         fluid: 0,
         water_inset: 0,
         opaque: true,
-        cutout: false,
+        leaf: Leaf::None,
     };
     let (no_edges, covered) = (Default::default(), FxHashSet::default());
     let mesh = mesh_columns_with_edges(key, &refs, &covered, None, &no_edges, &[], paint);
@@ -447,15 +470,22 @@ struct Segment<'a, L> {
     top: bool,
     bottom: bool,
 }
+impl<L> Segment<'_, L> {
+    /// Never expand an arbitrarily tall custom column into individual quads.
+    fn interior_caps(&self) -> bool {
+        self.material.leaf == Leaf::Layers && (2.0..=32.0).contains(&(self.max - self.min))
+    }
+}
 fn hides<L>(
     neighbor: &Span,
     material: Material<L>,
     current: &Span,
     current_material: Material<L>,
 ) -> bool {
-    // Through a transparent texel the surface behind a leaf is visible.
-    // Keep adjoining leaves closed to bound the interior canopy cost.
-    (material.opaque && (!material.cutout || current_material.cutout))
+    if current_material.leaf == Leaf::Layers && material.leaf.cutout() {
+        return false;
+    }
+    (material.opaque && (!material.leaf.cutout() || current_material.leaf.cutout()))
         || neighbor.state == current.state
         || (material.fluid != 0 && material.fluid == current_material.fluid)
 }
@@ -545,7 +575,7 @@ fn add_face<L: Look>(
             translucent: paint.translucent,
             uv: if material.fluid == 1 {
                 FaceUv::Water
-            } else if material.cutout
+            } else if material.leaf != Leaf::None
                 && matches!(
                     direction,
                     Direction::Up | Direction::North | Direction::East
@@ -738,7 +768,7 @@ fn mesh_tile<L: Look>(
         neighbors,
         stride,
         |x, z| cell_step(x, z) == stride,
-        |span| material(span, Direction::Up, [ox, oz]).fluid != 0,
+        |span| material(span, Direction::Up, [ox, oz]),
     );
     // A cell's faces take the colours at its centre. The tile's neighbours'
     // columns only hide faces, so their colours never show.
@@ -839,6 +869,30 @@ fn mesh_tile<L: Look>(
                     for segment in column {
                         if skip.is_some_and(|p| p.includes(segment.span.min, segment.span.max)) {
                             continue;
+                        }
+                        // Only the planes strictly inside the sampled span.
+                        // Neither cut of a vertical window is a new leaf cap.
+                        if segment.interior_caps() {
+                            let rect = Rect {
+                                u0: x0,
+                                u1: x1,
+                                v0: z0,
+                                v1: z1,
+                            };
+                            let down =
+                                material(segment.span, Direction::Down, centre(z * CELLS + x));
+                            for plane in
+                                i32::from(segment.span.min) + 1..i32::from(segment.span.max)
+                            {
+                                add_face(
+                                    &mut faces,
+                                    Direction::Up,
+                                    plane as f32,
+                                    rect,
+                                    segment.material,
+                                );
+                                add_face(&mut faces, Direction::Down, plane as f32, rect, down);
+                            }
                         }
                         if segment.top {
                             add_face(
@@ -1114,7 +1168,7 @@ mod refinement_tests {
                 fluid: 0,
                 water_inset: 0,
                 opaque: true,
-                cutout: false,
+                leaf: Leaf::None,
             },
         );
         let [ox, _, oz] = parent.origin();
@@ -1204,7 +1258,7 @@ mod refinement_tests {
                     fluid: 0,
                     water_inset: 0,
                     opaque: true,
-                    cutout: false,
+                    leaf: Leaf::None,
                 },
             );
             mesh.solid
@@ -1244,12 +1298,12 @@ impl FilledSpans<'_> {
 /// the sky through any clearing, where filling it raised pillars of the floor
 /// block. Unknown neighbours, and cells that `whole` rejects (they meet
 /// full-detail or finer terrain), count as open; those cells keep their gaps.
-fn fill_buried_gaps<'a>(
+fn fill_buried_gaps<'a, L>(
     columns: &'a [&'a [Span]],
     neighbors: &'a [Vec<EdgeColumn<'a>>; 4],
     stride: i32,
     whole: impl Fn(usize, usize) -> bool,
-    mut fluid: impl FnMut(&Span) -> bool,
+    mut material: impl FnMut(&Span) -> Material<L>,
 ) -> Vec<FilledSpans<'a>> {
     let top = |spans: &[Span]| {
         spans
@@ -1338,13 +1392,30 @@ fn fill_buried_gaps<'a>(
         .into_iter()
         .min()
         .unwrap_or(i16::MIN);
-        for (g, &(_, lo, hi)) in gaps[i].iter().enumerate() {
+        for (g, &(above, lo, hi)) in gaps[i].iter().enumerate() {
             let gap = (lo, hi);
+            // A whole tile of treetops can close the flood from above,
+            // even though the floor is still visible between the leaves.
+            // Preserve the connected air space through cutout walls too.
+            let mut through_leaves = || {
+                let mut leaf = |span: &Span| material(span).leaf.cutout();
+                if leaf(&columns[i][above]) || leaf(&columns[i][above - 1]) {
+                    return true;
+                }
+                let mut across =
+                    |column: &[Span]| column.iter().any(|s| s.min < hi && lo < s.max && leaf(s));
+                around(i).any(|j| across(columns[j]))
+                    || (x == 0 && touching(0, z).any(|e| across(e.spans)))
+                    || (x + 1 == CELLS && touching(1, z).any(|e| across(e.spans)))
+                    || (z == 0 && touching(2, x).any(|e| across(e.spans)))
+                    || (z + 1 == CELLS && touching(3, x).any(|e| across(e.spans)))
+            };
             if hi > lowest
                 || (x == 0 && edge_gap(0, z, gap))
                 || (x + 1 == CELLS && edge_gap(1, z, gap))
                 || (z == 0 && edge_gap(2, x, gap))
                 || (z + 1 == CELLS && edge_gap(3, x, gap))
+                || (stride <= 2 && through_leaves())
             {
                 open[i][g] = true;
                 reached.push((i, g));
@@ -1377,7 +1448,7 @@ fn fill_buried_gaps<'a>(
                     .zip(&open[i])
                     .any(|(&(above, _, _), &open)| above == k && !open);
                 if buried && let Some(below) = filled.last_mut() {
-                    if fluid(&span) {
+                    if material(&span).fluid != 0 {
                         span.min = below.max;
                     } else {
                         below.max = span.min;
@@ -1788,7 +1859,7 @@ mod tests {
             fluid: u8::from(water),
             water_inset: 0,
             opaque: !water,
-            cutout: false,
+            leaf: Leaf::None,
         }
     }
     fn mesh(columns: &[Column]) -> SectionMesh {
@@ -2019,7 +2090,7 @@ mod tests {
                 fluid: 0,
                 water_inset: 0,
                 opaque: true,
-                cutout: false,
+                leaf: Leaf::None,
             }
         }
         let mut columns = columns();
@@ -2126,7 +2197,7 @@ mod tests {
                 fluid: u8::from(water),
                 water_inset: 0,
                 opaque: !water,
-                cutout: false,
+                leaf: Leaf::None,
             }
         };
         let mut columns = columns();
@@ -2265,9 +2336,16 @@ mod tests {
             v0: -7.,
             v1: -6.,
         };
-        for direction in Direction::ALL {
+        for (direction, leaf) in Direction::ALL
+            .into_iter()
+            .flat_map(|d| [(d, Leaf::Shell), (d, Leaf::Opaque)])
+        {
             let paint = Paint {
-                layer: 7,
+                layer: if leaf == Leaf::Opaque {
+                    7 | OPAQUE_LAYER
+                } else {
+                    7
+                },
                 light: 0xf0,
                 color: 0xff00aa11,
                 translucent: false,
@@ -2278,7 +2356,7 @@ mod tests {
                 opaque: true,
                 fluid: 0,
                 water_inset: 0,
-                cutout: true,
+                leaf,
             };
             let mut faces = Faces::new();
             add_face(&mut faces, direction, 1., rect, mat);
@@ -2328,7 +2406,7 @@ mod tests {
                 fluid: u8::from(water),
                 water_inset: 0,
                 opaque: !water,
-                cutout: false,
+                leaf: Leaf::None,
             }
         }
         let mut columns = columns();
@@ -2579,6 +2657,97 @@ mod tests {
         assert!(cave[0].iter().all(|v| v.light == 0));
     }
     #[test]
+    fn maxless_layered_leaves_keep_their_interior_without_capping_window_cuts() {
+        let stacks = [span(-2, 1, 3)];
+        let mut columns = [&[][..]; CELLS * CELLS];
+        columns[5] = &stacks;
+        columns[6] = &stacks;
+        for (leaf, expected) in [(Leaf::Layers, 2), (Leaf::Shell, 0)] {
+            let mesh = mesh_tile(
+                TileKey {
+                    x: 0,
+                    z: 0,
+                    level: 0,
+                },
+                &columns,
+                &FxHashSet::default(),
+                None,
+                &Default::default(),
+                &[],
+                Some(CutPlanes {
+                    bottom: Some(-2),
+                    top: Some(1),
+                }),
+                None,
+                |span, d, at| Material {
+                    leaf,
+                    ..material(span, d, at)
+                },
+            );
+            let planes = |axis: usize, plane: f32| {
+                mesh.solid
+                    .chunks_exact(4)
+                    .filter(|q| q.iter().all(|v| v.pos[axis] == plane))
+                    .count()
+            };
+            for y in [-2., 1.] {
+                assert_eq!(planes(1, y), 0);
+            }
+            for y in [-1., 0.] {
+                assert_eq!(planes(1, y), expected);
+            }
+            assert_eq!(planes(0, 6.), expected);
+        }
+    }
+    #[test]
+    fn maxless_cutout_leaves_expose_enclosed_ground_through_the_roof_or_side() {
+        let (x, z) = (7, 6);
+        let i = z * CELLS + x;
+        for level in [0, 1] {
+            for roof in [false, true] {
+                let mut grid = columns();
+                for column in &mut grid {
+                    column.spans.push(span(0, 20, 1));
+                }
+                // The gap continues one cell past the window. Preserve its
+                // whole floor, even through a single patch of leaves.
+                for col in &mut grid[i..=i + 1] {
+                    col.spans = vec![span(0, 5, 1), span(10, 20, 1)].into();
+                }
+                if roof {
+                    grid[i].spans[1].state = BlockStateId(3);
+                } else {
+                    grid[i - 1].spans[0].state = BlockStateId(3);
+                }
+                for cutout in [false, true] {
+                    let mesh = mesh_columns(
+                        TileKey { x: 0, z: 0, level },
+                        &grid,
+                        &FxHashSet::default(),
+                        None,
+                        |s, dir, at| {
+                            let mut m = material(s, dir, at);
+                            if s.state.0 == 3 {
+                                m.leaf = if cutout { Leaf::Shell } else { Leaf::Opaque };
+                            }
+                            m
+                        },
+                    );
+                    let floor = mesh
+                        .solid
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .find(|q| q.iter().all(|v| v.pos[1] == 5.));
+                    assert_eq!(floor.is_some(), cutout, "roof={roof}, level={level}");
+                    if let Some(q) = floor {
+                        assert_eq!(q[1].pos[0] - q[0].pos[0], (2 << level) as f32);
+                    }
+                }
+            }
+        }
+    }
+    #[test]
     fn air_under_a_canopy_stays_open_through_a_clearing() {
         let column = |spans: Vec<Span>| Column {
             surface: None,
@@ -2595,10 +2764,16 @@ mod tests {
         let neighbors = [vec![hill()], vec![hill()], vec![hill()], vec![hill()]];
         let fill = |columns: &[Column]| -> Vec<Vec<Span>> {
             let columns: Vec<&[Span]> = columns.iter().map(|c| c.spans.as_slice()).collect();
-            fill_buried_gaps(&columns, &neighbors, 1, |_, _| true, |_| false)
-                .iter()
-                .map(|filled| filled.as_slice().to_vec())
-                .collect()
+            fill_buried_gaps(
+                &columns,
+                &neighbors,
+                1,
+                |_, _| true,
+                |s| material(s, Direction::Up, [0; 2]),
+            )
+            .iter()
+            .map(|filled| filled.as_slice().to_vec())
+            .collect()
         };
         let mut forest = vec![column(vec![span(0, 5, 1), span(10, 14, 3)]); CELLS * CELLS];
         // A closed canopy hides the floor: filling it under there shows nowhere.

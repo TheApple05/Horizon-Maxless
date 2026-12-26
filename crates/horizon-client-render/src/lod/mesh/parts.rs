@@ -80,13 +80,19 @@ fn describe<L>(
             }
             // Zero ends the column. A crossing segment has no cap at
             // the cut. A real top on the lower edge remains drawable.
+            // A run crossing the lower plane can add two internal caps
+            // exactly on that plane. A layer beginning there cannot. Its
+            // original height also decides whether internal caps exist.
+            let interior = segment.interior_caps();
             bytes.extend([
                 (lo.max(band.start) - band.start + 1) as u8,
                 (hi.min(band.end) - band.start) as u8,
                 u8::from(segment.bottom && lo >= band.start)
                     | (u8::from(segment.top && hi < band.end) << 1)
                     | (u8::from(segment.material.fluid == 1 && segment.top && hi == band.end) << 2)
-                    | (u8::from(segment.material.cutout) << 3),
+                    | ((segment.material.leaf as u8) << 3)
+                    | (u8::from(interior) << 5)
+                    | (u8::from(interior && lo < band.start) << 6),
             ]);
             bytes.extend(span.state.0.to_le_bytes());
             bytes.extend(span.biome.to_le_bytes());

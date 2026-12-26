@@ -414,7 +414,7 @@ struct Request {
     plan: u64,
     looks: u8,
     shader_pack: bool,
-    cutout_leaves: bool,
+    leaf_faces: u8,
 }
 
 struct ResultTile {
@@ -556,7 +556,7 @@ impl Worker {
                     mesher.window = Some(band.cuts);
                     mesher.looks = request.looks;
                     mesher.shader_pack = request.shader_pack;
-                    mesher.cutout_leaves = request.cutout_leaves;
+                    mesher.leaf_faces = request.leaf_faces;
                     let mut quads_left = capacity;
                     let meshes = sampler.and_then(|sampler| {
                         let parts = piece.parts(request.refine, request.from);
@@ -778,7 +778,7 @@ impl Vertical {
         renderer: &mut Renderer,
         looks: u8,
         shader_pack: bool,
-        cutout_leaves: bool,
+        leaf_faces: u8,
         loading: bool,
     ) -> bool {
         if self.worker.is_none() {
@@ -910,7 +910,7 @@ impl Vertical {
                 plan: self.plan,
                 looks,
                 shader_pack,
-                cutout_leaves,
+                leaf_faces,
             };
             if worker.jobs.as_ref().unwrap().try_send(request).is_err() {
                 return false;
@@ -979,7 +979,7 @@ impl Lod {
                 renderer,
                 self.shared.looks.load(Ordering::Relaxed),
                 self.shared.shader_pack.load(Ordering::Relaxed),
-                self.shared.cutout_leaves.load(Ordering::Relaxed),
+                self.shared.leaf_faces.load(Ordering::Relaxed),
                 self.near_loading,
             );
             if outer.source.current() {
