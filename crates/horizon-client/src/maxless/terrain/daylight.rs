@@ -3,6 +3,12 @@ use crate::chunk::sky_frame::SkyFrame;
 use crate::light::LightTables;
 use std::collections::BTreeMap;
 
+// Direct skylight loses one level per block of water. Bound the bed
+// without splitting the surface or brightening an existing shadow.
+pub(super) fn bed_sky(depth: i32) -> u16 {
+    ((15 - depth.clamp(0, 15)) as u16) << 4
+}
+
 /// Maxless has one illuminated sky per island belt. The continental surface
 /// shares the first belt's sun; its daylight can enter cave mouths and shafts
 /// to this global depth. Below it, ordinary light propagation still applies.
@@ -291,6 +297,22 @@ impl Terrain {
         for (i, column) in columns.iter_mut().enumerate() {
             if column.spans.is_empty() {
                 continue;
+            }
+            // Reconstructed pages may contain edited or drained rivers.
+            // Use only consecutive water actually present above a face.
+            let mut depth = 0;
+            let mut bottom = None;
+            for span in column.spans.iter_mut().rev() {
+                if bottom != Some(span.max) {
+                    depth = 0;
+                }
+                if span.state.0 == self.mat.id(Block::Water) {
+                    depth += i32::from(span.max) - i32::from(span.min);
+                } else if depth > 0 {
+                    span.light = (span.light & 0xff00) | (span.light & 0xff).min(bed_sky(depth));
+                    depth = 0;
+                }
+                bottom = Some(span.min);
             }
             let x = i64::from(cx) * 16 + (i % 16) as i64;
             let z = i64::from(cz) * 16 + (i / 16) as i64;

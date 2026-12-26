@@ -208,7 +208,7 @@ impl IntegratedView {
         })
     }
 
-    pub fn saved_changes(&mut self) -> Option<[i32; 4]> {
+    pub fn saved_changes(&mut self) -> Option<Vec<[i32; 4]>> {
         self.scope.upgrade()?;
         super::changes::local(&self.log, &mut self.sampled)
     }
@@ -366,7 +366,14 @@ mod tests {
             assert!(view.current());
             assert!(grant.still_valid(&log, &mut remote));
         }
-        assert_eq!(view.saved_changes(), Some([-64, 80, 16, 160]));
+        assert_eq!(
+            view.saved_changes(),
+            Some(vec![
+                [0, 80, 16, 96],
+                [-32, 112, -16, 128],
+                [-64, 144, -48, 160]
+            ])
+        );
         assert_eq!(view.saved_changes(), None);
         assert_eq!(view.began, 0);
         assert_eq!(remote, 3);

@@ -188,7 +188,11 @@ impl View {
 // A split replaces a single leaf with four. Narrow views can spend the
 // same sixteen splits along the aim ray, down to a one-block stride.
 const MAX_SPLITS: usize = 16;
-const MAX_STAGED_QUADS: usize = 4 * MAX_QUADS;
+// Keep a focused replacement atomic, even when the producer is ahead.
+// Leave room for a second group while the first awaits its frame. This
+// changes neither the one-millisecond drain nor the near-stream job limit.
+const MAX_GROUP_QUADS: usize = 4 * MAX_QUADS;
+const MAX_STAGED_QUADS: usize = 2 * MAX_GROUP_QUADS;
 type Detail = FxHashMap<Piece, Splits>;
 
 /// The coarsest footprint has level four. Its internal quadtree nodes
@@ -472,7 +476,7 @@ impl Staging {
     }
 
     fn charge(&mut self, quads: usize) -> Option<()> {
-        debug_assert!(quads <= MAX_STAGED_QUADS);
+        debug_assert!(quads <= MAX_GROUP_QUADS);
         while self.free < quads {
             self.free += self.refunds.recv().ok()?;
             debug_assert!(self.free <= MAX_STAGED_QUADS);
@@ -541,7 +545,7 @@ impl Worker {
                     let capacity = if request.refine == Splits::BASE {
                         MAX_QUADS
                     } else {
-                        MAX_STAGED_QUADS
+                        MAX_GROUP_QUADS
                     };
                     if quit.load(Ordering::Acquire) {
                         break;
@@ -1438,13 +1442,16 @@ mod tests {
         // wave. No frame or refund has happened yet.
         assert_eq!(stage.charge(4 * 512), Some(()));
         assert_eq!(stage.free, MAX_STAGED_QUADS - charged - 2048);
+        // A full focused replacement can finish behind a wave of small
+        // replies. Its own size bound stays independent of queue space.
+        assert_eq!(stage.charge(MAX_GROUP_QUADS), Some(()));
         drop(Refund(&tx, 2048));
         for _ in 0..AHEAD {
             drop(Refund(&tx, 128));
         }
         drop(tx);
-        // A dense refinement needs the entire budget back.
-        assert_eq!(stage.charge(MAX_STAGED_QUADS), Some(()));
+        // The next full group needs every refund from the small replies.
+        assert_eq!(stage.charge(MAX_GROUP_QUADS), Some(()));
         assert_eq!(stage.free, 0);
         // Stop wakes a blocked producer, even if nothing else was uploaded.
         assert_eq!(stage.charge(1), None);

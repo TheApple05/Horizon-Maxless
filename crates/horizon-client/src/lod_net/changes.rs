@@ -37,19 +37,34 @@ fn bounds(x: i32, z: i32, size: i32) -> [i32; 4] {
     [x, z, x.saturating_add(size), z.saturating_add(size)].map(|n| n.clamp(-LIMIT, LIMIT))
 }
 
-/// Integrated viewers have an exact writer and need no wire history.
-pub(super) fn local(log: &FarChanges, cursor: &mut u64) -> Option<[i32; 4]> {
-    let Changed::Chunks(chunks) = changes(log, cursor)? else {
-        return Some(ALL);
+/// Keep unrelated lit observations between sparse local writes. Cap the
+/// number of renderer refresh walks, falling back to the original envelope
+/// for a large burst. Remote viewers still receive one negotiated notice.
+pub(super) fn local(log: &FarChanges, cursor: &mut u64) -> Option<Vec<[i32; 4]>> {
+    const MAX_AREAS: usize = 4;
+    let Changed::Chunks(mut chunks) = changes(log, cursor)? else {
+        return Some(vec![ALL]);
     };
-    let mut out = None;
+    chunks.sort_unstable_by_key(|&(x, z)| (z, x));
+    chunks.dedup();
+    let mut areas: Vec<[i32; 4]> = Vec::new();
+    let mut envelope = None;
     for (x, z) in chunks {
-        include(
-            &mut out,
-            bounds(x.saturating_mul(16), z.saturating_mul(16), 16),
-        );
+        let area = bounds(x.saturating_mul(16), z.saturating_mul(16), 16);
+        include(&mut envelope, area);
+        if let Some(last) = areas.last_mut()
+            && last[1] == area[1]
+            && last[2] == area[0]
+        {
+            last[2] = area[2];
+        } else if areas.len() <= MAX_AREAS {
+            areas.push(area);
+        }
     }
-    out
+    if areas.len() > MAX_AREAS {
+        return envelope.map(|area| vec![area]);
+    }
+    (!areas.is_empty()).then_some(areas)
 }
 
 #[derive(Default)]
@@ -220,7 +235,10 @@ mod tests {
         log.test_save((1, 2));
         log.test_save((64, 0));
         assert!(watch.poll(&log, 7, 16, [0.; 3]).is_none());
-        assert_eq!(local(&log, &mut local_at), Some([16, 0, 1040, 48]));
+        assert_eq!(
+            local(&log, &mut local_at),
+            Some(vec![[1024, 0, 1040, 16], [16, 32, 32, 48]])
+        );
         log.test_save((-1, 0));
         let packet = watch.poll(&log, 7, 16, [0.; 3]).unwrap();
         assert_eq!(read(&packet, 7), Some([-16, 0, 0, 16]));
@@ -231,16 +249,38 @@ mod tests {
             read(&watch.poll(&log, 7, 16, [0.; 3]).unwrap(), 7),
             Some([-64, 0, 0, 64])
         );
-        assert_eq!(local(&log, &mut local_at), Some([-48, 0, 0, 48]));
+        assert_eq!(
+            local(&log, &mut local_at),
+            Some(vec![[-16, 0, 0, 16], [-48, 32, -32, 48]])
+        );
         assert!(local(&log, &mut local_at).is_none());
         for _ in 0..=MAX_EDITS {
             log.test_save((12, 14));
         }
+        assert_eq!(local(&log, &mut local_at), Some(vec![ALL]));
         assert_eq!(
             read(&watch.poll(&log, 7, 16, [0.; 3]).unwrap(), 7),
             Some(ALL)
         );
         assert!(watch.poll(&log, 7, 16, [0.; 3]).is_none());
+    }
+
+    #[test]
+    fn maxless_sparse_saves_leave_the_lit_river_between_them_alone() {
+        let log = FarChanges::default();
+        let mut at = 0;
+        for x in [8, -8, -9, 8] {
+            log.test_save((x, 9));
+        }
+        assert_eq!(
+            local(&log, &mut at),
+            Some(vec![[-144, 144, -112, 160], [128, 144, 144, 160]])
+        );
+        for z in 0..8 {
+            log.test_save((1, z));
+        }
+        assert_eq!(local(&log, &mut at), Some(vec![[16, 0, 32, 128]]));
+        assert_eq!(local(&log, &mut at), None);
     }
 
     #[test]
