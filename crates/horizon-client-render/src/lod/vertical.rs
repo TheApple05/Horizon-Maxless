@@ -384,18 +384,22 @@ fn take_next(
     priority: &mut Vec<Piece>,
     loaded: &FxHashSet<Piece>,
     loading: bool,
+    refining: usize,
     turn: u64,
 ) -> Option<Piece> {
-    // Under near pressure cover any remaining holes first. Once covered,
-    // a continuously moving camera can still make refinement progress
-    // with at most one batch of ordinary tiles outstanding.
-    let covering = loading && queue.iter().any(|p| !loaded.contains(p));
+    // A continuous climb can add a new peripheral tile on every update.
+    // Allow a single focused upgrade every eight turns even then. The
+    // next turn still belongs to the oldest eligible coverage job.
+    let focus_turn = turn % 8 == 2 && refining == 0;
+    let covering = refining >= NEAR_AHEAD
+        || (loading && !focus_turn && queue.iter().any(|p| !loaded.contains(p)));
     let eligible = |p: &Piece| !covering || !loaded.contains(p);
     if turn % 4 != 3 {
-        while let Some(wanted) = priority.pop() {
-            if eligible(&wanted)
-                && let Some(i) = queue.iter().position(|p| *p == wanted)
-            {
+        // Leave the magnified targets in priority order when all four
+        // refinement slots are busy. Base coverage can still dispatch.
+        while let Some(index) = priority.iter().rposition(eligible) {
+            let wanted = priority.remove(index);
+            if let Some(i) = queue.iter().position(|p| *p == wanted) {
                 return queue.remove(i);
             }
         }
@@ -445,7 +449,9 @@ impl BandSamplers {
     }
 }
 
-/// One producer. It waits only when it cannot fit a worst-case result.
+/// One producer with one bounded work item. Charge the completed result
+/// before publishing it, so a small zoom refinement need not wait for the
+/// entire previous frame's geometry to be returned.
 /// The render thread never blocks. A refund is sent only for nonempty
 /// geometry, so at most MAX_STAGED_QUADS messages can accumulate.
 struct Staging {
@@ -465,17 +471,14 @@ impl Staging {
         )
     }
 
-    fn wait_for_space(&mut self, refine: Splits) -> Option<usize> {
-        let capacity = if refine == Splits::BASE {
-            MAX_QUADS
-        } else {
-            MAX_STAGED_QUADS
-        };
-        while self.free < capacity {
+    fn charge(&mut self, quads: usize) -> Option<()> {
+        debug_assert!(quads <= MAX_STAGED_QUADS);
+        while self.free < quads {
             self.free += self.refunds.recv().ok()?;
             debug_assert!(self.free <= MAX_STAGED_QUADS);
         }
-        Some(capacity)
+        self.free -= quads;
+        Some(())
     }
 }
 
@@ -535,8 +538,10 @@ impl Worker {
                             continue;
                         }
                     };
-                    let Some(capacity) = stage.wait_for_space(request.refine) else {
-                        break;
+                    let capacity = if request.refine == Splits::BASE {
+                        MAX_QUADS
+                    } else {
+                        MAX_STAGED_QUADS
                     };
                     if quit.load(Ordering::Acquire) {
                         break;
@@ -581,6 +586,9 @@ impl Worker {
                             if mesh.far_match.is_none() {
                                 mesh.sort_solid_for_lod();
                                 super::packed::lay_out(&mut mesh);
+                                if !mesher.shader_pack && mesher.looks == 0 {
+                                    mesh.prepare_far_copy();
+                                }
                             }
                             let count = mesh.far_match.as_ref().map_or_else(
                                 || (mesh.solid.len() + mesh.translucent.len()) / 4,
@@ -596,7 +604,9 @@ impl Worker {
                     } else {
                         0
                     };
-                    stage.free -= quads;
+                    if stage.charge(quads).is_none() || quit.load(Ordering::Acquire) {
+                        break;
+                    }
                     let result = ResultTile {
                         quads,
                         piece,
@@ -760,7 +770,7 @@ impl Vertical {
         self.priority
             .extend(plan.iter().copied().filter(|p| next.contains(p)));
         self.priority
-            .sort_by_key(|p| (self.loaded.contains(p), !self.sharpen.contains_key(p)));
+            .sort_by_key(|p| (!self.sharpen.contains_key(p), self.loaded.contains(p)));
         self.priority.reverse();
     }
     fn advance(
@@ -845,6 +855,9 @@ impl Vertical {
                 }
                 if desired != refine {
                     self.queue.push_back(piece);
+                    if desired != Splits::BASE {
+                        self.priority.push(piece);
+                    }
                 }
             } else if plan != self.plan {
                 self.queue.push_back(piece);
@@ -863,12 +876,18 @@ impl Vertical {
             }
         }
         // A job stays pending through sampling, meshing AND the reply queue.
+        let mut refining = self
+            .pending
+            .iter()
+            .filter(|p| self.loaded.contains(*p))
+            .count();
         while self.pending.len() < job_limit(loading) {
             let Some(piece) = take_next(
                 &mut self.queue,
                 &mut self.priority,
                 &self.loaded,
                 loading,
+                refining,
                 self.dispatched,
             ) else {
                 break;
@@ -882,12 +901,7 @@ impl Vertical {
             } else {
                 Splits::BASE
             };
-            // Bound speculative zoom work too. Turning away should not
-            // strand the new view behind a long run of refinements.
-            if refine != Splits::BASE && self.pending.len() >= NEAR_AHEAD {
-                self.queue.push_front(piece);
-                break;
-            }
+            refining += usize::from(from.is_some());
             self.dispatched = self.dispatched.wrapping_add(1);
             let request = Request {
                 piece,
@@ -1416,20 +1430,24 @@ mod tests {
         let (mut stage, tx) = Staging::new();
         // An entire burst of small meshes fits before the first frame.
         for _ in 0..AHEAD {
-            assert_eq!(stage.wait_for_space(Splits::BASE), Some(MAX_QUADS));
-            stage.free -= 128;
+            assert_eq!(stage.charge(128), Some(()));
         }
         let charged = AHEAD * 128;
         assert_eq!(stage.free, MAX_STAGED_QUADS - charged);
+        // A completed four-child refinement still fits beside the base
+        // wave. No frame or refund has happened yet.
+        assert_eq!(stage.charge(4 * 512), Some(()));
+        assert_eq!(stage.free, MAX_STAGED_QUADS - charged - 2048);
+        drop(Refund(&tx, 2048));
         for _ in 0..AHEAD {
             drop(Refund(&tx, 128));
         }
         drop(tx);
         // A dense refinement needs the entire budget back.
-        assert_eq!(stage.wait_for_space(Splits::FIRST), Some(MAX_STAGED_QUADS));
-        stage.free -= MAX_STAGED_QUADS;
+        assert_eq!(stage.charge(MAX_STAGED_QUADS), Some(()));
+        assert_eq!(stage.free, 0);
         // Stop wakes a blocked producer, even if nothing else was uploaded.
-        assert_eq!(stage.wait_for_space(Splits::BASE), None);
+        assert_eq!(stage.charge(1), None);
     }
 
     #[test]
@@ -1443,25 +1461,68 @@ mod tests {
         let mut priority: Vec<_> = (0..5).map(p).collect();
         assert!(job_limit(true) > 0 && job_limit(true) < job_limit(false));
         assert_eq!(
-            take_next(&mut queue, &mut priority, &loaded, true, 0),
+            take_next(&mut queue, &mut priority, &loaded, true, 0, 0),
             Some(p(4))
         );
         assert_eq!(
-            take_next(&mut queue, &mut priority, &loaded, true, 3),
+            take_next(&mut queue, &mut priority, &loaded, true, 0, 3),
             Some(p(1))
         );
         assert_eq!(
-            take_next(&mut queue, &mut priority, &loaded, true, 4),
+            take_next(&mut queue, &mut priority, &loaded, true, 0, 4),
             Some(p(3))
         );
         assert_eq!(
-            take_next(&mut queue, &mut priority, &loaded, true, 5),
+            take_next(&mut queue, &mut priority, &loaded, true, 0, 5),
             Some(p(2))
         );
         assert_eq!(
-            take_next(&mut queue, &mut priority, &loaded, true, 6),
+            take_next(&mut queue, &mut priority, &loaded, true, 0, 6),
             Some(p(0))
         );
         assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn maxless_focus_recovers_its_turn_while_peripheral_tiles_keep_progressing() {
+        let p = |x| Piece {
+            key: TileKey { x, z: 0, level: 2 },
+            dy: -640,
+        };
+        let loaded = [p(0)].into_iter().collect();
+        let mut queue = VecDeque::from([p(1), p(2), p(3), p(0)]);
+        let mut priority = vec![p(1), p(2), p(3), p(0)];
+        // A full refinement queue must neither block the base work nor
+        // discard the focus request. Every fourth turn is still FIFO.
+        assert_eq!(
+            take_next(&mut queue, &mut priority, &loaded, false, NEAR_AHEAD, 2),
+            Some(p(3))
+        );
+        assert_eq!(
+            take_next(&mut queue, &mut priority, &loaded, false, 0, 3),
+            Some(p(1))
+        );
+        assert_eq!(
+            take_next(&mut queue, &mut priority, &loaded, false, 0, 4),
+            Some(p(0))
+        );
+        assert_eq!(
+            take_next(&mut queue, &mut priority, &loaded, false, 0, 5),
+            Some(p(2))
+        );
+        let mut queue = VecDeque::from([p(1), p(2), p(3), p(0)]);
+        let mut priority = vec![p(1), p(2), p(3), p(0)];
+        assert_eq!(
+            take_next(&mut queue, &mut priority, &loaded, true, 0, 1),
+            Some(p(3))
+        );
+        assert_eq!(
+            take_next(&mut queue, &mut priority, &loaded, true, 0, 2),
+            Some(p(0))
+        );
+        assert_eq!(
+            take_next(&mut queue, &mut priority, &loaded, true, 1, 3),
+            Some(p(1))
+        );
     }
 }
