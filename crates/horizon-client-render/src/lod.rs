@@ -5215,7 +5215,19 @@ impl Lod {
         // a rebase. After the first job starts, at most one newer version
         // of that key can wait for the next immutable snapshot.
         let limit = (self.mesh_workers * 8).max(16);
-        let priority = |key: TileKey| i64::from(key.distance(camera)) * 16 / i64::from(key.size());
+        // A distant coarse mesh can outrank the entire inner ring when
+        // distance is divided by width. In a stacked view this exposes
+        // lower windows through the missing surface. Grow outwards from
+        // near coverage. Keep the age share below and the zoom ordering.
+        let stacked = self.window_top.is_some() && self.area.is_none_or(|a| a.5.is_none());
+        let priority = |key: TileKey| {
+            let distance = i64::from(key.distance(camera));
+            if stacked {
+                distance
+            } else {
+                distance * 16 / i64::from(key.size())
+            }
+        };
         // Rank once per tile, not on each partition comparison. The
         // single-job first-load path needs only distance until it picks
         // the one tile it can send.
@@ -10674,6 +10686,33 @@ mod tests {
         assert_eq!(sent.job.version, newest);
         let columns = sent.job.snapshot.samples.get(&far).unwrap();
         assert_eq!(columns.surface(0).unwrap().height, 70);
+    }
+
+    #[test]
+    fn maxless_surface_mesh_fills_the_near_ring_before_a_remote_coarse_tile() {
+        let mut lod = Lod::scheduler_for_test();
+        lod.window_top = Some(576);
+        let near = TileKey {
+            x: 9,
+            z: 2,
+            level: 0,
+        };
+        let far = TileKey {
+            x: 5,
+            z: 1,
+            level: 2,
+        };
+        Arc::make_mut(&mut lod.plan.nodes).extend([far, near]);
+        for key in [far, near] {
+            lod.active.insert(key);
+            lod.ready.insert(key, TileColumns::empty());
+            lod.sync_sample(key);
+            lod.mark_mesh(key);
+        }
+        lod.dispatch_meshes([0, 0]);
+        let mut heap = lod.shared.mesh_jobs.lock().unwrap();
+        assert_eq!(heap.pop().unwrap().job.key, near);
+        assert_eq!(heap.pop().unwrap().job.key, far);
     }
 
     #[test]

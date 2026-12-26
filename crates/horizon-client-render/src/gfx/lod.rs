@@ -24,9 +24,6 @@ pub(super) use cells::Tiles;
 /// once every mesh is in) and the columns they leave out.
 #[derive(Default)]
 pub(super) struct Pending {
-    /// This queue began with no primary terrain on screen. Only then can
-    /// an independent new leaf go straight from empty sky to fully drawn.
-    initial: bool,
     meshes: FxHashMap<TileKey, SectionMesh>,
     /// The order they go up in: as handed over (`Lod::update`: finer tiles
     /// first, so no tile clipped around a finer one is drawn before it).
@@ -151,7 +148,11 @@ impl TakenColumns {
 
 impl LodTracker {
     fn show_initial<M>(&mut self, lods: &mut Tiles<M>, key: TileKey, now: Instant) {
-        if !self.unshown.contains(&key) || lods.retained.is_some() || self.has_fading() {
+        if !self.unshown.contains(&key)
+            || lods.retained.is_some()
+            || !self.dying.is_empty()
+            || self.previous.contains(&key)
+        {
             return;
         }
         // A later job may have joined the same queue with finer tiles.
@@ -681,6 +682,12 @@ impl Renderer {
         }
         // A stand-in owns all its visible parts until expire_previous.
         // The next mesh stays whole in that uncommon case.
+        // An unshown Maxless mesh cannot be covering a hole. Retaining
+        // it here would also join its replacement's slabs and repeat the
+        // whole upload. A visible tile keeps its original handoff.
+        let keep = keep
+            && (!self.lods.history.enabled()
+                || self.lods.get(&key).is_some_and(|old| old.shown.is_some()));
         let stand_in = self
             .lods
             .get(&key)
@@ -823,12 +830,7 @@ impl Renderer {
             return;
         }
         self.lod_pending
-            .get_or_insert_with(|| Pending {
-                initial: self.lods.history.enabled()
-                    && self.lods.base_is_empty()
-                    && self.lods.retained.is_none(),
-                ..Default::default()
-            })
+            .get_or_insert_default()
             .add(meshes, removed, cutout);
     }
 
@@ -876,12 +878,24 @@ impl Renderer {
         };
         // An earlier cutout-only job may have published near coverage.
         // It is safe to add away from it, never to uncover it early.
-        let initial = pending.initial
+        let initial = self.lods.history.enabled()
+            && self.lods.retained.is_none()
             && pending
                 .cutout
                 .as_ref()
-                .is_none_or(|cut| self.lod_cutout.is_subset(cut))
-            && !pending.removed.iter().any(|k| self.lods.get(k).is_some());
+                .is_none_or(|cut| self.lod_cutout.is_subset(cut));
+        // Only replacements overlapping a live removal must wait. One
+        // far edge changing level shouldn't stall the whole new surface.
+        let replacing = if initial {
+            ancestors_of(
+                pending
+                    .removed
+                    .iter()
+                    .filter(|k| self.lods.get(k).is_some_and(|tile| tile.shown.is_some())),
+            )
+        } else {
+            FxHashSet::default()
+        };
         while let Some(pending) = &mut self.lod_pending {
             // Keys meshed again keep their place; removed ones are skipped.
             let next = std::iter::from_fn(|| pending.order.pop_front())
@@ -912,7 +926,7 @@ impl Renderer {
             self.upload_lod(key, &mesh, keep);
             // At this point all the slabs, or the complete fallback, are
             // resident. Clipped parents and near transitions still wait.
-            if initial && !keep {
+            if initial && !keep && !replacing.contains(&key) {
                 self.lod_tracker.show_initial(&mut self.lods, key, start);
             }
             if start.elapsed() >= budget {
@@ -1129,6 +1143,14 @@ mod tests {
         lods.insert(parent, whole_tile(1, None));
         lods.slices.insert(part, whole_tile(2, None));
         tracker.record_uploaded(parent, false, false);
+        // The adjacent region still has a stand-in. It must not keep
+        // this complete column invisible while lower decks load.
+        let unrelated = TileKey { x: 30, ..parent };
+        tracker.previous.insert(unrelated);
+        tracker.previous.insert(parent);
+        tracker.show_initial(&mut lods, parent, now);
+        assert!(lods.get(&parent).unwrap().shown.is_none());
+        tracker.previous.remove(&parent);
         tracker.show_initial(&mut lods, parent, now);
         let shown = lods.get(&parent).unwrap().shown;
         assert_eq!(fade_code(shown, 1, now), Some(0));
