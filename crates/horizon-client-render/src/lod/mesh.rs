@@ -3,6 +3,7 @@
 use super::Column;
 use super::{Span, Spans, TileKey, reuse::Previous};
 mod parts;
+mod tint;
 use crate::{
     fast_hash::{FxHashMap, FxHashSet},
     mesher::{OPAQUE_LAYER, SectionMesh, TerrainVertex, as_fluid},
@@ -11,6 +12,7 @@ use crate::{
 use horizon_assets::model::Direction;
 use horizon_core::position::BlockPos;
 use horizon_world::registry::BlockStateId;
+use tint::TileTints;
 
 const CELLS: usize = 16;
 
@@ -23,7 +25,7 @@ pub(super) struct EdgeColumn<'a> {
     pub unknown: bool,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Tint {
     None,
     Grass,
@@ -119,6 +121,7 @@ pub(super) struct Mesher {
     /// `shader_pack` gives it (`crate::mesher::for_shaders_format`).
     pub(super) shader_pack: bool,
     pub(super) leaf_faces: u8,
+    pub(super) biome_blend: u8,
 }
 pub(super) fn fluid_kind(name: &str) -> u8 {
     match name {
@@ -179,9 +182,11 @@ impl Mesher {
         let (c, b) = (covered, covered_bounds);
         let vertical = self.window;
         let leaves = self.leaf_mode(key.level);
+        let mut tints = TileTints::new(key, columns, neighbors, self.biome_blend);
         match self.looks != 0 {
             false => {
-                let material = |s: &Span, d, at| self.material(s, d, at, context, leaves);
+                let material =
+                    |s: &Span, d, at| self.material(s, d, at, context, leaves, &mut tints);
                 mesh_tile::<()>(
                     key,
                     columns,
@@ -195,7 +200,8 @@ impl Mesher {
                 )
             }
             true => {
-                let material = |s: &Span, d, at| self.material(s, d, at, context, leaves);
+                let material =
+                    |s: &Span, d, at| self.material(s, d, at, context, leaves, &mut tints);
                 mesh_tile::<[u32; 2]>(
                     key, columns, c, b, neighbors, finer, vertical, None, material,
                 )
@@ -211,6 +217,7 @@ impl Mesher {
         at: [i32; 2],
         context: &WorkerContext,
         leaves: Leaf,
+        tints: &mut TileTints<'_>,
     ) -> Material<L> {
         let styles = *self
             .styles
@@ -317,7 +324,6 @@ impl Mesher {
                     water_inset: 0,
                 }
             });
-        let biome = context.biomes.get(span.biome);
         let looks = self.looks;
         let fluid = styles.fluid != 0;
         let shade = match direction {
@@ -333,15 +339,8 @@ impl Mesher {
                 face.map(|face| {
                     let rgb = match face.tint {
                         Tint::None => 0xffffff,
-                        Tint::Grass => {
-                            context
-                                .biomes
-                                .grass(span.biome, f64::from(at[0]), f64::from(at[1]))
-                        }
-                        Tint::Foliage => biome.foliage,
-                        Tint::Dry => biome.dry_foliage,
-                        Tint::Water => biome.water,
                         Tint::Constant(color) => color,
+                        tint => tints.resolve(tint, span, at, &context.biomes),
                     };
                     let level = context.tables.facts(span.state).map_or(0, |f| f.emission);
                     let color = far_color(
@@ -709,7 +708,7 @@ fn mesh_tile<L: Look>(
     let heightmap_neighbors: [Vec<EdgeColumn<'_>>; 4];
     let (columns, neighbors) = if window.is_none() && key.level >= HEIGHTMAP_LEVEL {
         let [ox, _, oz] = key.origin();
-        let mut fluid = |span: &Span| material(span, Direction::Up, [ox, oz]).fluid != 0;
+        let mut fluid = |span: &Span| material(span, Direction::Up, [ox - 1, oz]).fluid != 0;
         heightmap_columns = columns
             .iter()
             .map(|column| heightmap(column, &mut fluid))
@@ -768,7 +767,7 @@ fn mesh_tile<L: Look>(
         neighbors,
         stride,
         |x, z| cell_step(x, z) == stride,
-        |span| material(span, Direction::Up, [ox, oz]),
+        |span| material(span, Direction::Up, [ox - 1, oz]),
     );
     // A cell's faces take the colours at its centre. The tile's neighbours'
     // columns only hide faces, so their colours never show.
@@ -779,7 +778,7 @@ fn mesh_tile<L: Look>(
                 oz + (i / CELLS) as i32 * stride + stride / 2,
             ]
         } else {
-            [ox, oz]
+            [ox - 1, oz]
         }
     };
     let cuts = window.unwrap_or_default();

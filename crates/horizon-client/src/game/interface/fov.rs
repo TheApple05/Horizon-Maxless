@@ -341,6 +341,13 @@ impl Game<'_> {
         } else {
             None
         };
+        let inner = inner.or_else(|| {
+            if vertical && self.remote.is_none() {
+                ZoomAim::surface(yaw, pitch, fov.max(self.settings.fov), viewport)
+            } else {
+                None
+            }
+        });
         (inner, outer)
     }
     /// `Camera.calculateHudFov`: the first-person hand's field of view.

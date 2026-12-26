@@ -97,6 +97,13 @@ fn describe<L>(
             bytes.extend(span.state.0.to_le_bytes());
             bytes.extend(span.biome.to_le_bytes());
             bytes.extend(span.light.to_le_bytes());
+            // An adjacent biome near a slab boundary can change the
+            // blended colour even when the clipped span stays identical.
+            if i < CELLS * CELLS && segment.material.fluid == 0 {
+                for paint in segment.material.faces.iter().flatten() {
+                    bytes.extend(paint.color.to_le_bytes());
+                }
+            }
         }
         bytes.push(0);
     }

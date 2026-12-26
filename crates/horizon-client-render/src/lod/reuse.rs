@@ -66,6 +66,11 @@ impl Inputs {
         let first = columns.iter().find_map(|c| c.first())?.min;
         let mut buf = Vec::with_capacity(4096);
         buf.push(mesher.leaf_mode(key.level) as u8);
+        buf.push(mesher.biome_blend);
+        // Blended colours use the quart height of the upper face.
+        if mesher.biome_blend != 0 {
+            buf.push((first & 3) as u8);
+        }
         for cut in [cuts.bottom, cuts.top] {
             buf.extend(
                 cut.map_or(i32::MIN, |y| i32::from(y) - i32::from(first))

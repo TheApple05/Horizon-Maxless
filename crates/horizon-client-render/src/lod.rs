@@ -194,6 +194,7 @@ const ZOOM_YAW_STEP: f32 = 5.0;
 /// cone is the narrowed view's, and `MAX_ZOOM_BOOST` caps how far it goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ZoomAim {
+    surface_reach: i32,
     reach_sq: i64,
     /// The view direction in x/z, in thousandths of a unit vector.
     dir: [i32; 2],
@@ -223,12 +224,46 @@ impl ZoomAim {
         // `view_vector`'s x and z: yaw 0 looks toward +z.
         let thousandths = |v: f32| (v * 1000.0).round() as i32;
         Some(Self {
+            surface_reach: 0,
             reach_sq: i64::MAX,
             dir: [thousandths(-radians.sin()), thousandths(radians.cos())],
             cos_half: thousandths(half.to_radians().cos()),
             boost,
         })
     }
+    /// Use the actual viewport at ordinary FOV as well. Give primary
+    /// terrain the same opportunity to refine as an adjacent island.
+    /// Quantise normal turns so camera jitter doesn't resubmit the plan.
+    pub fn surface(yaw: f32, pitch: f32, fov: f32, [width, height]: [u32; 2]) -> Option<Self> {
+        if !yaw.is_finite()
+            || !pitch.is_finite()
+            || !(1.0..179.).contains(&fov)
+            || width == 0
+            || height == 0
+        {
+            return None;
+        }
+        let tangent = (0.5 * fov.to_radians()).tan();
+        let reach = ((height as f32 / (3. * tangent) / 32.).round() as i32).min(16) * 32;
+        if reach <= 256 {
+            return None;
+        }
+        let step = 20.;
+        let mut aim = Self::new((yaw / step).round() * step, fov, 2.)?;
+        let slope = ((pitch.abs() / 10.).ceil() * 10.).min(90.).to_radians();
+        let forward = slope.cos() - tangent * slope.sin();
+        // The adjacent-band planner handles views through either pole.
+        // Avoid requesting the entire circle of primary terrain there.
+        let half = (tangent * width as f32 / height as f32)
+            .atan2(forward.max(0.))
+            .to_degrees()
+            + step / 2.;
+        aim.cos_half = (half.min(90.).to_radians().cos() * 1000.).round() as i32;
+        aim.boost = 1;
+        aim.surface_reach = reach;
+        Some(aim)
+    }
+
     /// Project this viewport into the horizontal plane. A pole can lie
     /// inside the view, in which case yaw alone cannot choose the islands.
     /// Bound that wider cone by the height the active window can supply.
@@ -2499,10 +2534,8 @@ impl Plan {
         // further; every other tile keeps the plan it would have had
         // ([`ZoomAim`]). The world-wide threshold is boosted too: the horizon is
         // where a spyglass shows the coarsest cells of all.
-        let boost = match self.aim {
-            Some(aim) if aim.covers(key, state.camera) => i64::from(aim.boost),
-            _ => 1,
-        };
+        let aim = self.aim.filter(|aim| aim.covers(key, state.camera));
+        let boost = aim.map_or(1, |aim| i64::from(aim.boost));
         let threshold = i64::from(key.size())
             * i64::from(if world {
                 WORLD_SPLIT
@@ -2512,6 +2545,17 @@ impl Plan {
                 split
             })
             * boost;
+        // Only subdivide cells inside the existing decoration footprint.
+        // A two-block cell projecting to three pixels can hide a whole
+        // trunk. Never raise the resident or generation radius.
+        let threshold = if !state.reduced
+            && (1..=DETAIL_LEVEL).contains(&key.level)
+            && let Some(aim) = aim.filter(|a| a.surface_reach != 0)
+        {
+            threshold.max(i64::from(aim.surface_reach) << (key.level - 1))
+        } else {
+            threshold
+        };
         // The 8 to 10 band above is wide already. The ring of full detail
         // around the camera and the world-wide threshold have none: a tile
         // split last plan stays split until it is 5% past them, or it
@@ -2954,6 +2998,7 @@ struct Shared {
     shader_pack: AtomicBool,
     /// 0 opaque, 1 cutout shell, 2 retain fancy leaf interiors where possible.
     leaf_faces: std::sync::atomic::AtomicU8,
+    biome_blend: std::sync::atomic::AtomicU8,
     /// The reduction levels `Lod::apply_detail` reads, one bit each (level
     /// `i` is a cell `2 << i` blocks wide), so the far terrain thread builds
     /// them before it sends a chunk's columns on.
@@ -3247,6 +3292,11 @@ impl Lod {
         };
         self.shared.leaf_faces.store(faces, Ordering::Relaxed);
     }
+    pub fn set_biome_blend(&self, radius: i32) {
+        self.shared
+            .biome_blend
+            .store(radius.clamp(0, 7) as u8, Ordering::Relaxed);
+    }
     pub fn new(source: Arc<dyn LodSource>, context: Arc<WorkerContext>) -> Self {
         Self::assemble(Some(source), Some(context), true, None)
     }
@@ -3298,6 +3348,7 @@ impl Lod {
             looks: Default::default(),
             shader_pack: AtomicBool::new(false),
             leaf_faces: Default::default(),
+            biome_blend: Default::default(),
             detail_widths: std::sync::atomic::AtomicU8::new(0),
             mesh_held: AtomicBool::new(false),
             near_loading: AtomicBool::new(false),
@@ -3349,6 +3400,7 @@ impl Lod {
                                 mesher.looks = shared.looks.load(Ordering::Relaxed);
                                 mesher.shader_pack = shared.shader_pack.load(Ordering::Relaxed);
                                 mesher.leaf_faces = shared.leaf_faces.load(Ordering::Relaxed);
+                                mesher.biome_blend = shared.biome_blend.load(Ordering::Relaxed);
                                 let mut mesh = shared.previous.build(
                                     &mut mesher,
                                     job.key,
@@ -4668,6 +4720,10 @@ impl Lod {
         covered: Option<FxHashSet<(i32, i32)>>,
         aim: Option<ZoomAim>,
     ) -> Vec<(TileKey, SectionMesh)> {
+        let aim = aim.filter(|a| {
+            a.surface_reach == 0
+                || (!self.small && !self.reduced_detail && self.window_top.is_some())
+        });
         let top = self.window_top.unwrap_or(MIN_Y + crate::chunk::HEIGHT);
         let elevation = ((camera[1] - f64::from(top)).clamp(0., 16384.) as i32 / 32) * 32;
         let camera = [camera[0].floor() as i32, camera[2].floor() as i32];
@@ -5896,6 +5952,23 @@ mod tests {
     /// A zoom too slight to change which level a tile wants is not worth
     /// rebuilding the quadtree for, and an unzoomed view must plan exactly as
     /// it did before this feature.
+    #[test]
+    fn maxless_visible_canopies_refine_without_growing_the_generation_ring() {
+        let camera = [8, 8];
+        let plain = Plan::new(camera, 8, 128);
+        let aim = ZoomAim::surface(0., 23., 70., [1920, 1080]).unwrap();
+        assert_eq!(Some(aim), ZoomAim::surface(3., 22., 70., [1920, 1080]));
+        let view = Plan::with_previous(camera, 8, 128, &Plan::default(), 0, false, Some(aim));
+        assert_eq!(view.planned_leaf((0, 22)).unwrap().level, 0);
+        assert_eq!(view.planned_leaf((0, -22)).unwrap().level, 1);
+        assert_eq!(view.planned_leaf((0, 40)).unwrap().level, 1);
+        for key in view.nodes.difference(&plain.nodes) {
+            assert!(key.level < DETAIL_LEVEL);
+        }
+        let reduced = |aim| Plan::with_previous(camera, 8, 128, &Plan::default(), 0, true, aim);
+        assert_eq!(reduced(Some(aim)).nodes, reduced(None).nodes);
+    }
+
     #[test]
     fn a_slight_zoom_does_not_replan() {
         assert_eq!(ZoomAim::new(0.0, 70.0, 1.0), None, "not zoomed");

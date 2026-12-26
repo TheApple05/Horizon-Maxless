@@ -415,6 +415,7 @@ struct Request {
     looks: u8,
     shader_pack: bool,
     leaf_faces: u8,
+    biome_blend: u8,
 }
 
 struct ResultTile {
@@ -557,6 +558,7 @@ impl Worker {
                     mesher.looks = request.looks;
                     mesher.shader_pack = request.shader_pack;
                     mesher.leaf_faces = request.leaf_faces;
+                    mesher.biome_blend = request.biome_blend;
                     let mut quads_left = capacity;
                     let meshes = sampler.and_then(|sampler| {
                         let parts = piece.parts(request.refine, request.from);
@@ -779,6 +781,7 @@ impl Vertical {
         looks: u8,
         shader_pack: bool,
         leaf_faces: u8,
+        biome_blend: u8,
         loading: bool,
     ) -> bool {
         if self.worker.is_none() {
@@ -911,6 +914,7 @@ impl Vertical {
                 looks,
                 shader_pack,
                 leaf_faces,
+                biome_blend,
             };
             if worker.jobs.as_ref().unwrap().try_send(request).is_err() {
                 return false;
@@ -980,6 +984,7 @@ impl Lod {
                 self.shared.looks.load(Ordering::Relaxed),
                 self.shared.shader_pack.load(Ordering::Relaxed),
                 self.shared.leaf_faces.load(Ordering::Relaxed),
+                self.shared.biome_blend.load(Ordering::Relaxed),
                 self.near_loading,
             );
             if outer.source.current() {
