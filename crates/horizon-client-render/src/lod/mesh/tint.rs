@@ -109,18 +109,35 @@ impl<'a> TileTints<'a> {
     ) -> u32 {
         let r = i32::from(self.radius);
         let coord = |n: i32| (n + 1).clamp(0, SIDE as i32 - 1) as usize;
+        // Use the same height band. A deep cave must not colour a
+        // tree above it, nor a canopy change an underground lake.
+        let sample = |x: usize, z: usize| {
+            self.grid[z * SIDE + x]
+                .iter()
+                .rev()
+                .find(|s| s.min >> 2 <= band && (s.max.saturating_sub(1) >> 2) >= band)
+                .map(|s| s.biome)
+        };
         let mut sum = [0u32; 3];
         for dz in -r..=r {
-            let row = coord(z + dz) * SIDE;
+            let row = coord(z + dz);
             for dx in -r..=r {
-                let col = self.grid[row + coord(x + dx)];
-                // Use the same height band. A deep cave must not colour a
-                // tree above it, nor a canopy change an underground lake.
-                let id = col
-                    .iter()
-                    .rev()
-                    .find(|s| s.min >> 2 <= band && (s.max.saturating_sub(1) >> 2) >= band)
-                    .map_or(biome, |s| s.biome);
+                let col = coord(x + dx);
+                let id = if (row == 0 || row == SIDE - 1) && (col == 0 || col == SIDE - 1) {
+                    // No diagonal tile is available. Continue a straight
+                    // biome boundary when one halo agrees with our corner.
+                    let cx = col.clamp(1, CELLS);
+                    let cz = row.clamp(1, CELLS);
+                    let corner = sample(cx, cz).unwrap_or(biome);
+                    match (sample(col, cz), sample(cx, row)) {
+                        (Some(a), Some(b)) if a == b || b == corner => a,
+                        (Some(a), Some(b)) if a == corner => b,
+                        (Some(a), None) | (None, Some(a)) => a,
+                        _ => corner,
+                    }
+                } else {
+                    sample(col, row).unwrap_or(biome)
+                };
                 let c = color(id, dx, dz);
                 sum[0] += c >> 16 & 255;
                 sum[1] += c >> 8 & 255;
@@ -136,6 +153,56 @@ impl<'a> TileTints<'a> {
 mod tests {
     use super::*;
     use horizon_world::registry::BlockStateId;
+
+    #[test]
+    fn straight_biome_edge_keeps_the_same_gradient_through_both_tile_corners() {
+        let land = [Span {
+            min: 60,
+            max: 64,
+            state: BlockStateId(1),
+            biome: 1,
+            light: 240,
+        }];
+        let river = [Span {
+            biome: 2,
+            ..land[0]
+        }];
+        let key = TileKey {
+            x: -1,
+            z: -1,
+            level: 0,
+        };
+        for side in 0..4 {
+            let columns = [&land[..]; CELLS * CELLS];
+            let edges = std::array::from_fn(|i| {
+                vec![EdgeColumn {
+                    start: 0,
+                    end: 16,
+                    spans: if side == i { &river } else { &land },
+                    unknown: false,
+                }]
+            });
+            let tints = TileTints::new(key, &columns, &edges, 2);
+            for along in [0, 1, 7, 14, 15] {
+                for (distance, expected) in [(0, 102), (1, 51), (2, 0)] {
+                    let across = if side % 2 == 0 {
+                        distance
+                    } else {
+                        15 - distance
+                    };
+                    let cell = if side < 2 {
+                        [across, along]
+                    } else {
+                        [along, across]
+                    };
+                    assert_eq!(
+                        tints.average(cell, 1, 15, |id, _, _| if id == 2 { 255 } else { 0 }),
+                        expected
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn shore_blends_across_a_loaded_tile_edge_but_not_with_a_cave_or_pending_tile() {
