@@ -43,6 +43,7 @@ struct Styles {
     leaves: bool,
     faces: [Option<Style>; 2],
     fluid: u8,
+    water_inset: u8,
     opaque: bool,
 }
 #[derive(Clone, Copy)]
@@ -60,6 +61,7 @@ struct Material<L> {
     cutout: bool,
     faces: [Option<Paint<L>>; 2],
     fluid: u8,
+    water_inset: u8,
     opaque: bool,
 }
 /// What a far face carries of its quad's look, chosen once per tile: nothing (`()`) where tiles
@@ -192,16 +194,14 @@ impl Mesher {
             .entry((span.state, direction as u8))
             .or_insert_with(|| {
                 let assets = &context.assets;
-                let name = assets
-                    .registry
-                    .state(span.state)
-                    .map_or("", |s| s.name.as_str());
+                let state = assets.registry.state(span.state);
+                let name = state.map_or("", |s| s.name.as_str());
                 let fluid = fluid_kind(name);
                 if fluid != 0 {
-                    let sprite = if fluid == 1 {
-                        "block/water_still"
-                    } else {
-                        "block/lava_still"
+                    let sprite = match (fluid, direction) {
+                        (1, Direction::Up | Direction::Down) => "block/water_still",
+                        (1, _) => "block/water_flow",
+                        _ => "block/lava_still",
                     };
                     let render = &context.render;
                     let layer = render
@@ -221,6 +221,17 @@ impl Mesher {
                             None,
                         ],
                         fluid,
+                        // Full and falling water both hold eight ninths
+                        // of a block. Thin streams can hold as little as one.
+                        water_inset: if name == "minecraft:water" {
+                            state
+                                .and_then(|state| {
+                                    horizon_world::fluid::FluidState::from_block(state).ok()
+                                })
+                                .map_or(0, |water| 8 - water.amount())
+                        } else {
+                            0
+                        },
                         opaque: fluid == 2,
                     };
                 }
@@ -280,6 +291,7 @@ impl Mesher {
                     opaque,
                     faces,
                     fluid,
+                    water_inset: 0,
                 }
             });
         let biome = context.biomes.get(span.biome);
@@ -331,6 +343,7 @@ impl Mesher {
                 })
             }),
             fluid: styles.fluid,
+            water_inset: styles.water_inset,
             opaque: styles.opaque,
         }
     }
@@ -397,6 +410,7 @@ pub(crate) fn far_top_vertex(light: (u8, u8), layer: u16) -> TerrainVertex {
             None,
         ],
         fluid: 0,
+        water_inset: 0,
         opaque: true,
         cutout: false,
     };
@@ -446,6 +460,16 @@ fn hides<L>(
         || (material.fluid != 0 && material.fluid == current_material.fluid)
 }
 
+/// Still one byte in the face key. Water walls use a half-scale
+/// flow sprite and the caps use a different axis from other terrain.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum FaceUv {
+    Normal,
+    Mirror,
+    Water,
+    WaterBothSides,
+}
+
 /// What faces merge by. The colour's alpha holds the HDR class and the block's light level
 /// (`mesher::giving_off`), which a pack's `emission` reads, so faces of other levels stay apart.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -457,7 +481,7 @@ struct FaceKey {
     light: u16,
     color: u32,
     translucent: bool,
-    mirror: bool,
+    uv: FaceUv,
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Rect {
@@ -480,8 +504,8 @@ impl FaceKey {
             | u64::from(self.layer);
         let lo = u64::from(self.light) << 40
             | u64::from(self.color) << 8
-            | u64::from(self.translucent) << 1
-            | u64::from(self.mirror);
+            | u64::from(self.translucent) << 2
+            | self.uv as u64;
         (hi, lo)
     }
     fn from_order((hi, lo): FaceOrder) -> Self {
@@ -492,8 +516,13 @@ impl FaceKey {
             layer: hi as u16,
             light: (lo >> 40) as u16,
             color: (lo >> 8) as u32,
-            translucent: lo & 2 != 0,
-            mirror: lo & 1 != 0,
+            translucent: lo & 4 != 0,
+            uv: [
+                FaceUv::Normal,
+                FaceUv::Mirror,
+                FaceUv::Water,
+                FaceUv::WaterBothSides,
+            ][(lo & 3) as usize],
         }
     }
 }
@@ -514,12 +543,18 @@ fn add_face<L: Look>(
             light: paint.light,
             color: paint.color,
             translucent: paint.translucent,
-            // Match the native leaf cube or each cutout shows the wrong blocks.
-            mirror: material.cutout
+            uv: if material.fluid == 1 {
+                FaceUv::Water
+            } else if material.cutout
                 && matches!(
                     direction,
                     Direction::Up | Direction::North | Direction::East
-                ),
+                )
+            {
+                FaceUv::Mirror
+            } else {
+                FaceUv::Normal
+            },
         };
         faces.push(((key.order(), paint.look), rect));
     }
@@ -746,7 +781,11 @@ fn mesh_tile<L: Look>(
                         span,
                         min: f32::from(span.min),
                         max: f32::from(span.max)
-                            - if current.fluid != 0 && top {
+                            - if current.fluid == 1 && top {
+                                // Only real exposed tops get FluidRenderer's
+                                // epsilon. A writer cut retains the full span.
+                                (1. + f32::from(current.water_inset)) / 9. + 0.001
+                            } else if current.fluid != 0 && top {
                                 1.0 / 9.0
                             } else {
                                 0.0
@@ -986,7 +1025,13 @@ fn mesh_tile<L: Look>(
     let mut alternate = Vec::new();
     for group in faces.chunk_by(|a, b| a.0 == b.0) {
         let ((order, look), first) = group[0];
-        let key = (FaceKey::from_order(order), look);
+        let mut face = FaceKey::from_order(order);
+        // Translucent terrain culls back faces. Only exposed water caps
+        // and walls need both windings for the fine one- and two-block cells.
+        if key.level <= 1 && face.uv == FaceUv::Water && face.direction != Direction::Down {
+            face.uv = FaceUv::WaterBothSides;
+        }
+        let key = (face, look);
         if group.len() == 1 && parts.is_none() {
             emit(&mut mesh, key, first);
             continue;
@@ -1067,6 +1112,7 @@ mod refinement_tests {
                     None,
                 ],
                 fluid: 0,
+                water_inset: 0,
                 opaque: true,
                 cutout: false,
             },
@@ -1156,6 +1202,7 @@ mod refinement_tests {
                         None,
                     ],
                     fluid: 0,
+                    water_inset: 0,
                     opaque: true,
                     cutout: false,
                 },
@@ -1629,6 +1676,9 @@ fn emit_quad(mesh: &mut SectionMesh, grouped: (FaceKey, impl Look), rect: Rect, 
         };
         looks.resize(quads, crate::mesher::QuadLook::default());
         looks.push(crate::mesher::QuadLook(look));
+        if key.uv == FaceUv::WaterBothSides {
+            looks.push(crate::mesher::QuadLook(look));
+        }
     }
     let out = if key.translucent {
         &mut mesh.translucent
@@ -1639,10 +1689,18 @@ fn emit_quad(mesh: &mut SectionMesh, grouped: (FaceKey, impl Look), rect: Rect, 
     // retain the world texture phase without distant-coordinate precision loss;
     // a whole number of blocks off each UV keeps it (terrain.wgsl's `tile_uv`
     // repeats the sprite per block) and counts it from the face's corner.
+    // FluidRenderer reads +Z on the horizontal faces. Its wall
+    // texture is twice the block size and runs +X on north, +Z on east.
+    let water = matches!(key.uv, FaceUv::Water | FaceUv::WaterBothSides);
+    let flow = water && !matches!(key.direction, Direction::Up | Direction::Down);
+    let uv_scale = if flow { uv_scale * 0.5 } else { uv_scale };
     let uvs = points.map(|pos| match key.direction {
-        Direction::Up if key.mirror => [pos[0], pos[2]],
-        Direction::North if key.mirror => [-pos[0], -pos[1]],
-        Direction::East if key.mirror => [-pos[2], -pos[1]],
+        Direction::Up | Direction::Down if water => [pos[0], pos[2]],
+        Direction::South if flow => [-pos[0], -pos[1]],
+        Direction::West if flow => [-pos[2], -pos[1]],
+        Direction::Up if key.uv == FaceUv::Mirror => [pos[0], pos[2]],
+        Direction::North if key.uv == FaceUv::Mirror => [-pos[0], -pos[1]],
+        Direction::East if key.uv == FaceUv::Mirror => [-pos[2], -pos[1]],
         Direction::Up | Direction::Down => [pos[0], -pos[2]],
         Direction::North | Direction::South => [pos[0], -pos[1]],
         Direction::West | Direction::East => [pos[2], -pos[1]],
@@ -1665,6 +1723,13 @@ fn emit_quad(mesh: &mut SectionMesh, grouped: (FaceKey, impl Look), rect: Rect, 
             key.light,
         )
     }));
+    if key.uv == FaceUv::WaterBothSides {
+        // Match the near mesher's [0,3,2,1] winding. Keep the same
+        // triangle diagonal even if a shader displaces the surface.
+        let n = out.len();
+        out.extend_from_within(n - 4..n);
+        out[n + 1..].reverse();
+    }
 }
 
 #[cfg(test)]
@@ -1721,6 +1786,7 @@ mod tests {
                 None,
             ],
             fluid: u8::from(water),
+            water_inset: 0,
             opaque: !water,
             cutout: false,
         }
@@ -1748,7 +1814,7 @@ mod tests {
             direction: Direction::Up,
             plane: 64.0f32.to_bits(),
             overlay: 0,
-            mirror: false,
+            uv: FaceUv::Normal,
             layer: 1,
             light: 0,
             color: 0,
@@ -1812,12 +1878,8 @@ mod tests {
     }
     #[test]
     fn maxless_writer_cuts_have_no_false_lids_or_lowered_water_edges() {
-        let key = TileKey {
-            x: 0,
-            z: 0,
-            level: 2,
-        };
-        for state in [1, 2] {
+        for (level, state) in [(2, 1), (2, 2), (0, 2), (1, 2)] {
+            let key = TileKey { x: 0, z: 0, level };
             let block = [span(-16, 32, state)];
             let mut refs = vec![&[][..]; CELLS * CELLS];
             refs[CELLS * 8 + 8] = &block;
@@ -1840,7 +1902,8 @@ mod tests {
                 top: Some(32),
             });
             let faces = |mesh: &SectionMesh| mesh.solid.len() + mesh.translucent.len();
-            assert_eq!(faces(&ordinary), faces(&clipped) + 8);
+            let cap_vertices = if level <= 1 { 12 } else { 8 };
+            assert_eq!(faces(&ordinary), faces(&clipped) + cap_vertices);
             assert!(faces(&clipped) >= 16);
             for quad in clipped
                 .solid
@@ -1899,7 +1962,7 @@ mod tests {
             direction: Direction::Up,
             plane: 64.0f32.to_bits(),
             overlay: 0,
-            mirror: false,
+            uv: FaceUv::Normal,
             layer: 1,
             light: 0,
             color: 0,
@@ -1954,6 +2017,7 @@ mod tests {
             Material {
                 faces: [Some(paint), None],
                 fluid: 0,
+                water_inset: 0,
                 opaque: true,
                 cutout: false,
             }
@@ -2060,6 +2124,7 @@ mod tests {
             Material {
                 faces: [Some(paint), None],
                 fluid: u8::from(water),
+                water_inset: 0,
                 opaque: !water,
                 cutout: false,
             }
@@ -2149,7 +2214,11 @@ mod tests {
                     plane: i.wrapping_mul(0x9e37_79b1),
                     overlay: (i % 2) as u8,
                     translucent: i >= 256,
-                    mirror: i & 4 != 0,
+                    uv: if i & 4 != 0 {
+                        FaceUv::Mirror
+                    } else {
+                        FaceUv::Normal
+                    },
                     layer: u16::MAX - i as u16,
                     light: (i.rotate_left(8) | 0x73) as u16,
                     color: i.wrapping_mul(0xffaa_9635),
@@ -2162,7 +2231,19 @@ mod tests {
                         ..key
                     },
                     FaceKey {
-                        mirror: !key.mirror,
+                        uv: if key.uv == FaceUv::Mirror {
+                            FaceUv::Normal
+                        } else {
+                            FaceUv::Mirror
+                        },
+                        ..key
+                    },
+                    FaceKey {
+                        uv: FaceUv::Water,
+                        ..key
+                    },
+                    FaceKey {
+                        uv: FaceUv::WaterBothSides,
                         ..key
                     },
                 ] {
@@ -2196,6 +2277,7 @@ mod tests {
                 faces: [Some(paint), None],
                 opaque: true,
                 fluid: 0,
+                water_inset: 0,
                 cutout: true,
             };
             let mut faces = Faces::new();
@@ -2244,6 +2326,7 @@ mod tests {
             Material {
                 faces: [Some(paint), None],
                 fluid: u8::from(water),
+                water_inset: 0,
                 opaque: !water,
                 cutout: false,
             }
@@ -2629,9 +2712,59 @@ mod tests {
         );
         assert!(mesh.translucent.as_chunks::<4>().0.iter().any(|q| {
             q.iter()
-                .all(|v| (v.pos[1] - (6.0 - 1.0 / 9.0)).abs() < 0.001)
+                .all(|v| (v.pos[1] - (5.0 + 8.0 / 9.0 - 0.001)).abs() < 0.00001)
                 && normal(q).y > 0.0
         }));
+    }
+    #[test]
+    fn merged_water_has_a_surface_from_below_and_flow_oriented_walls() {
+        let mut grid = columns();
+        for c in &mut grid[0..2] {
+            c.spans = vec![span(-3, -2, 1), span(-2, -1, 2)].into();
+        }
+        let fine = mesh(&grid);
+        let quads = fine.translucent.as_chunks::<4>().0;
+        // One 2x1 cap, no shared wall or bottom. The reverse winding
+        // is culled from above and visible from below.
+        assert_eq!(quads.len(), 10);
+        for pair in quads.chunks_exact(2) {
+            let [a, b] = [pair[0], pair[1]];
+            assert_eq!(normal(&a), -normal(&b));
+            for (v, back) in a.iter().zip([&b[0], &b[3], &b[2], &b[1]]) {
+                assert_eq!(bytemuck::bytes_of(v), bytemuck::bytes_of(back));
+                let [x, y, z] = v.pos;
+                let n = normal(&a);
+                let uv = if n.y > 0. {
+                    [x, z]
+                } else {
+                    let u = if n.z < 0. {
+                        x
+                    } else if n.z > 0. {
+                        2. - x
+                    } else if n.x < 0. {
+                        1. - z
+                    } else {
+                        z
+                    };
+                    [u * 0.5, (-1. - y) * 0.5]
+                };
+                for (actual, expected) in tiled_uv(v).into_iter().zip(uv) {
+                    assert!((actual - expected).abs() <= 1. / 64.);
+                }
+            }
+        }
+        let coarse = mesh_columns(
+            TileKey {
+                x: 0,
+                z: 0,
+                level: 2,
+            },
+            &grid,
+            &FxHashSet::default(),
+            None,
+            material,
+        );
+        assert_eq!(coarse.translucent.len(), 5 * 4);
     }
     #[test]
     fn coarse_edge_clips_separate_fine_neighbor_heights() {

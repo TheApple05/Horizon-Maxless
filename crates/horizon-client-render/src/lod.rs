@@ -7619,7 +7619,7 @@ mod tests {
             }
             registry.id(&state).unwrap().0
         };
-        let blocks: [(&str, &[(&str, &str)], u32); 10] = [
+        let blocks: [(&str, &[(&str, &str)], u32); 11] = [
             ("minecraft:glowstone", &[], 15),
             ("minecraft:jack_o_lantern", &[], 15),
             ("minecraft:redstone_lamp", &[("lit", "true")], 15),
@@ -7630,6 +7630,7 @@ mod tests {
             ("minecraft:stone", &[], 0),
             ("minecraft:lava", &[], 15),
             ("minecraft:water", &[], 0),
+            ("minecraft:water", &[("level", "7")], 0),
         ];
         for (name, properties, level) in blocks {
             let mut chunk = Chunk::empty(0, 0);
@@ -7659,6 +7660,21 @@ mod tests {
                 let vertices: Vec<&TerrainVertex> =
                     mesh.solid.iter().chain(&mesh.translucent).collect();
                 assert!(!vertices.is_empty(), "{name} {properties:?}");
+                if name == "minecraft:water" {
+                    let still = context.render.sprite_layers["minecraft:block/water_still"] as u16;
+                    let flow = context.render.sprite_layers["minecraft:block/water_flow"] as u16;
+                    for q in mesh.translucent.as_chunks::<4>().0 {
+                        let cap = q.iter().all(|v| v.pos[1] == q[0].pos[1]);
+                        assert!(q.iter().all(|v| v.layer == if cap { still } else { flow }));
+                    }
+                    let height = mesh
+                        .translucent
+                        .iter()
+                        .map(|v| v.pos[1])
+                        .fold(f32::NEG_INFINITY, f32::max);
+                    let amount = if properties.is_empty() { 8. } else { 1. };
+                    assert!((height - (90. + amount / 9. - 0.001)).abs() < 0.00001);
+                }
                 let levels: FxHashSet<u32> =
                     vertices.iter().map(|v| 15 - (v.color >> 28)).collect();
                 assert_eq!(
@@ -7812,7 +7828,10 @@ mod tests {
         };
         let expected = (key.size() * key.size() - 16 * 16) as f32;
         assert_eq!(top_area(&mesh.solid, 70.0), expected);
-        assert_eq!(top_area(&mesh.translucent, 80.0 - 1.0 / 9.0), expected);
+        assert_eq!(
+            top_area(&mesh.translucent, 79.0 + 8.0 / 9.0 - 0.001),
+            expected
+        );
         assert!(mesh.translucent.iter().all(|v| v.light == 240));
         let side = |axis: usize, plane: f32, low: f32, high: f32| {
             let other = if axis == 0 { 2 } else { 0 };
