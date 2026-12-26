@@ -1015,9 +1015,11 @@ impl Game<'_> {
             }
             if let (Some(lod), Some(player)) = (&mut self.lod, &self.player) {
                 if let Some(host) = &mut self.lod_host
-                    && let Some(area) = host.view.saved_changes()
+                    && let Some(areas) = host.view.saved_changes()
                 {
-                    lod.refresh_saved_window(area);
+                    for area in areas {
+                        lod.refresh_saved_window(area);
+                    }
                 }
                 let lod_distance = far_distance.min(horizon_client::lod::MAX_CHUNKS);
                 lod.set_window_covered(renderer.lod_handoff().is_some());
