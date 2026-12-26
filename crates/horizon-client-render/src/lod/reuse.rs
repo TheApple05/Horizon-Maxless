@@ -123,6 +123,7 @@ impl Inputs {
 /// exact final words including fallback vertices and unused padding.
 /// Recovered parts with unchanged inputs take the Arc fast path and
 /// never have to expand this copy.
+#[derive(Clone)]
 pub(crate) enum Solid {
     Direct(Box<[[u32; 6]]>),
     Compressed { count: usize, data: Box<[u8]> },
@@ -168,9 +169,80 @@ impl Solid {
     }
 }
 
+// The upload thread has a two millisecond budget shared by all primary
+// tiles. Do the expensive encoding alongside meshing. Pending copies have
+// a separate process-wide bound and own no GPU object or world data.
+static QUEUED_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+const MAX_QUEUED_BYTES: usize = 24 << 20;
+
+pub(crate) struct Prepared(Solid);
+
+impl Prepared {
+    pub(crate) fn bytes(&self) -> usize {
+        self.0.bytes() + size_of::<Self>()
+    }
+}
+
+impl Drop for Prepared {
+    fn drop(&mut self) {
+        QUEUED_BYTES.fetch_sub(self.bytes(), Ordering::Relaxed);
+    }
+}
+
+impl SectionMesh {
+    pub(super) fn prepare_far_copy(&mut self) {
+        let words = Geometry::solid_words(self);
+        if self.far_match.is_some()
+            || self.far_copy.is_some()
+            || QUEUED_BYTES.load(Ordering::Relaxed) >= MAX_QUEUED_BYTES
+            || !Solid::COMPRESS.contains(&std::mem::size_of_val(words))
+        {
+            return;
+        }
+        let copy = Solid::from(words);
+        let cost = copy.bytes() + size_of::<Prepared>();
+        if QUEUED_BYTES
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                (n + cost <= MAX_QUEUED_BYTES).then_some(n + cost)
+            })
+            .is_ok()
+        {
+            self.far_copy = Some(Box::new(Prepared(copy)));
+        }
+    }
+
+    pub(crate) fn far_solid_copy(&self) -> Solid {
+        let words = Geometry::solid_words(self);
+        // A fallback may have joined or repacked the mesh. Only the
+        // actual submitted words can authorize a later allocation reuse.
+        if let Some(copy) = &self.far_copy
+            && copy.0.read().as_ref() == words
+        {
+            return copy.0.clone();
+        }
+        Solid::from(words)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::Solid;
+
+    #[test]
+    fn maxless_queued_copy_follows_the_submitted_words_after_repacking() {
+        let mut mesh = super::SectionMesh {
+            packed_far: true,
+            packed: vec![[42; 6]; 200],
+            ..Default::default()
+        };
+        mesh.prepare_far_copy();
+        assert!(mesh.far_copy.is_some());
+        assert_eq!(mesh.far_solid_copy().read().as_ref(), mesh.packed);
+        mesh.packed[100][3] ^= 1;
+        assert_eq!(mesh.far_solid_copy().read().as_ref(), mesh.packed);
+        mesh.clear();
+        assert!(mesh.far_copy.is_none());
+    }
 
     #[test]
     fn maxless_slices_keep_exact_mixed_and_incompressible_records() {

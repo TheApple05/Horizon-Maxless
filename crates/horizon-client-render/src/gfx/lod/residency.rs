@@ -141,7 +141,7 @@ impl History {
         {
             return;
         }
-        let solid = Solid::from(words);
+        let solid = mesh.far_solid_copy();
         let bytes = solid.bytes() + overhead;
         if self.bytes + bytes <= MAX_BYTES {
             self.bytes += bytes;
@@ -256,15 +256,19 @@ impl<M> Tiles<M> {
         self.history.record_parts(key, mesh, pieces);
     }
 
-    fn matching_tile(&self, key: DrawKey, shift: i32, mesh: &SectionMesh) -> bool {
+    // A staged replacement has its own tracker entry. Keeping that same
+    // allocation must not make it visible early. A donor on the other
+    // hand must already be fully presented, even on a zero-delta return.
+    fn matching_tile(&self, key: DrawKey, donor_shift: Option<i32>, mesh: &SectionMesh) -> bool {
         let Some(record) = self.history.records.get(&key) else {
             return false;
         };
         let Some(tile) = self.get_active(&key) else {
             return false;
         };
+        let shift = donor_shift.unwrap_or_default();
         let delta = tile.gpu_y - shift;
-        if tile.shown.is_none()
+        if (donor_shift.is_some() && tile.shown.is_none())
             || tile.previous.is_some()
             || tile.dying.is_some()
             || !record.matches_body(mesh, delta)
@@ -276,15 +280,27 @@ impl<M> Tiles<M> {
                 dy: dy.checked_add(shift)?,
                 ..key
             };
-            let piece = self.slices.get(&band)?;
-            if piece.shown.is_none()
+            // record_root can reference a slab that has been confirmed
+            // for this replacement but is still drawn by the old scene.
+            let borrowed = donor_shift.is_none() && !self.slices.contains_key(&band);
+            let (owner, slot) = if borrowed {
+                let old = self.retained.as_ref()?;
+                if !old.visible || !old.confirmed.contains(&band) {
+                    return None;
+                }
+                (&old.scene, band.donor(old.shift)?.0)
+            } else {
+                (self, band)
+            };
+            let piece = owner.slices.get(&slot)?;
+            if ((donor_shift.is_some() || borrowed) && piece.shown.is_none())
                 || piece.previous.is_some()
                 || piece.dying.is_some()
                 || piece.gpu_y != 0
             {
                 return None;
             }
-            self.history.records.get(&band)
+            owner.history.records.get(&slot)
         };
         if let Some(proof) = &mesh.far_match {
             return mesh.far_slices.is_empty()
@@ -332,7 +348,7 @@ impl<M> Tiles<M> {
                 .retained
                 .as_ref()
                 .is_some_and(|old| old.confirmed.contains(&key))
-            && self.matching_tile(key, 0, mesh)
+            && self.matching_tile(key, None, mesh)
     }
 
     /// Move, never alias, the allocation and its cull slot. Reinsert so
@@ -400,7 +416,7 @@ impl<M> Tiles<M> {
         let Some((source, translation)) = key.donor(old.shift) else {
             return false;
         };
-        if !old.scene.matching_tile(source, translation, mesh) {
+        if !old.scene.matching_tile(source, Some(translation), mesh) {
             return false;
         }
         // A full match includes every slab. Either all are still available

@@ -3369,6 +3369,15 @@ impl Lod {
                                     }
                                     mesh.sort_solid_for_lod();
                                     crate::lod::packed::lay_out(&mut mesh);
+                                    if mesher.window.is_some()
+                                        && !mesher.shader_pack
+                                        && mesher.looks == 0
+                                    {
+                                        mesh.prepare_far_copy();
+                                        for (_, part) in &mut mesh.far_slices {
+                                            part.prepare_far_copy();
+                                        }
+                                    }
                                 }
                                 mesh.keep = keep_finer
                                     || tile_overlaps_covered(job.key, &job.covered, job.bounds);

@@ -337,8 +337,10 @@ impl Renderer {
         if let Some(mut previous) = self.lods.retained.take() {
             if previous.visible && !previous.shared && previous.follow(delta, center, now) {
                 let partial = std::mem::take(&mut self.lods);
+                // Count work already submitted even when the player turns
+                // around before this replacement can be presented.
+                self.lods.history = partial.history.next();
                 self.free_far_scene(partial);
-                self.lods.history = previous.scene.history.next();
                 self.lods.grid = previous.scene.grid.shifted(previous.shift);
                 self.lods.retained = Some(previous);
                 self.reset_lod_batches();
@@ -794,6 +796,34 @@ mod tests {
             assert!(lods.already_drawn(key, &make(-shift)));
             assert!(!lods.already_drawn(key, &source));
         }
+    }
+
+    #[test]
+    fn maxless_slices_verify_the_staged_root_with_a_confirmed_borrowed_slab() {
+        let now = Instant::now();
+        let key: DrawKey = KEY.into();
+        let mut lods = Tiles::default();
+        lods.history.enable();
+        let donor = DrawKey { dy: 200, ..key };
+        let mut part = quad(12);
+        part.translucent.clear();
+        lods.slices.insert(donor, tile(1, now));
+        lods.history.record(donor, &part);
+        lods.retain_scene(128, (0, 0), now, 1, 4096);
+        let band = DrawKey { dy: 72, ..key };
+        assert!(lods.claim(band, &part));
+        let mut root = quad(-113);
+        root.far_slices = vec![(band.dy, part)].into();
+        let mut staged = tile(2, now);
+        staged.shown = None;
+        lods.insert(KEY, staged);
+        lods.record_root(key, &root);
+        assert!(lods.already_drawn(key, &root), "identical pending upload");
+        root.far_slices[0].1.solid[1].light ^= 1;
+        assert!(!lods.already_drawn(key, &root), "stale light");
+        root.far_slices[0].1.solid[1].light ^= 1;
+        lods.retained.as_mut().unwrap().confirmed.remove(&band);
+        assert!(!lods.already_drawn(key, &root), "withdrawn slab");
     }
 
     #[test]
