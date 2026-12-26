@@ -3129,6 +3129,8 @@ pub struct Lod {
     small: bool,
     /// Sample jobs that may be queued or running at once.
     sample_jobs: usize,
+    /// The server decides which far samples can be supplied.
+    waiting_for_server: bool,
     /// The near terrain is loading (`set_near_loading`).
     near_loading: bool,
     /// The world entry's first near load limits far work (`limited`).
@@ -3556,6 +3558,7 @@ impl Lod {
             detail_request_at: std::time::Instant::now(),
             small: cores <= 4,
             sample_jobs: queued_samples(cores, waiting),
+            waiting_for_server: waiting.is_some(),
             near_loading: false,
             // Armed explicitly on world entry (`arm_first_load`), so rebuilds
             // (shader pack changes, resource reloads, settings toggles) in an
@@ -5148,6 +5151,34 @@ impl Lod {
         }
         self.cutout = self.cutout_pending.take();
     }
+    /// Releasing zoom can replace four drawn children with a leaf that
+    /// hasn't even been sampled. It isn't active yet, so the mesh check
+    /// alone would retire all four. On a reversal the original leaf can
+    /// itself be awaiting fresh samples at the seam.
+    ///
+    /// Hold only the current local leaf or its immediate children, never
+    /// a trail of successively finer descendants or a failed request.
+    fn awaiting_local_replacement(&self, key: TileKey) -> bool {
+        let Some((_, _, distance, ..)) = self.area else {
+            return false;
+        };
+        if self.window_top.is_none()
+            || self.covered_window
+            || self.keeps_observed
+            || self.waiting_for_server
+            || key.reach(self.plan.camera) > (i64::from(distance.min(MAX_CHUNKS)) * 16).pow(2)
+        {
+            return false;
+        }
+        let leaf = if self.plan.nodes.contains(&key) {
+            key
+        } else {
+            key.parent()
+        };
+        self.complete.get(&leaf) == Some(&false)
+            && !self.plan.split.contains(&leaf)
+            && !self.retry.contains_key(&leaf)
+    }
     /// Releases tiles whose every overlapping replacement already has a mesh.
     /// Quadtree tiles are nested or disjoint, so blocking is an ancestor test:
     /// O(pending + unm meshed active) tree walks, not pending x active.
@@ -5158,15 +5189,22 @@ impl Lod {
         let mut blocked = FxHashSet::default();
         for &removed in &self.removed_pending {
             let mut node = removed;
+            let mut covered = false;
             loop {
-                if self.active.contains(&node) && !self.meshed.contains(&node) {
-                    blocked.insert(removed);
-                    break;
+                if self.active.contains(&node) {
+                    covered = true;
+                    if !self.meshed.contains(&node) {
+                        blocked.insert(removed);
+                        break;
+                    }
                 }
                 if node.level >= MAX_LEVEL {
                     break;
                 }
                 node = node.parent();
+            }
+            if !covered && self.awaiting_local_replacement(removed) {
+                blocked.insert(removed);
             }
         }
         for &active in &self.unmeshed {
@@ -9137,6 +9175,94 @@ mod tests {
         assert!(lod.dirty.is_empty(), "completion remeshed descendants");
         assert!(lod.complete[&parent]);
         assert!(!lod.active.contains(&parent));
+    }
+
+    #[test]
+    fn maxless_zoom_release_keeps_drawn_children_until_the_unsampled_parent_is_meshed() {
+        let mut lod = Lod::scheduler_for_test();
+        lod.window_top = Some(448);
+        let aim = ZoomAim::new(0., 7., 10.);
+        let camera = [0., 144., 0.];
+        let parent = TileKey {
+            x: 0,
+            z: 10,
+            level: 1,
+        };
+        let children = parent.children();
+        let accept = |lod: &mut Lod, key| {
+            let mut meshes = Vec::new();
+            lod.accept_mesh(
+                key,
+                lod.mesh_version[&key],
+                SectionMesh::default(),
+                false,
+                &mut meshes,
+            );
+            assert_eq!(meshes.len(), 1);
+        };
+
+        // Zoom subdivides this tile, inside the seam with no parent backdrop.
+        lod.update(camera, 18, 64, None, aim);
+        assert!(lod.plan.split.contains(&parent));
+        assert!(!lod.plan.stands_in(parent));
+        for child in children {
+            lod.finish_sample(child, samples(100));
+        }
+        for child in children {
+            accept(&mut lod, child);
+        }
+
+        // Releasing zoom asks for a 2x2-cell mesh instead.
+        lod.update(camera, 18, 64, None, None);
+        assert_eq!(lod.plan.planned_leaf((0, 20)), Some(parent));
+        assert!(!lod.ready.contains_key(&parent));
+        assert!(lod.removed().is_empty(), "released before sampling");
+        // Turn back before the sample arrives. The seam requests fresh
+        // children on return instead of trusting cached columns.
+        lod.update(camera, 18, 64, None, aim);
+        assert!(lod.removed().is_empty(), "released during reversal");
+        lod.update(camera, 18, 64, None, None);
+        assert!(lod.removed().is_empty());
+        lod.finish_sample(parent, samples(100));
+        lod.release_removed();
+        assert!(lod.removed().is_empty(), "released before meshing");
+        accept(&mut lod, parent);
+        lod.release_removed();
+        let removed: FxHashSet<_> = lod.removed().into_iter().collect();
+        assert_eq!(removed, children.into_iter().collect::<FxHashSet<_>>());
+        assert!(!lod.has_pending_removals());
+    }
+
+    #[test]
+    fn maxless_unsampled_parent_respects_window_cover_range_failures_and_server_access() {
+        let mut lod = Lod::scheduler_for_test();
+        let parent = TileKey {
+            x: 0,
+            z: 10,
+            level: 1,
+        };
+        let child = parent.children()[0];
+        lod.window_top = Some(448);
+        lod.update([0., 144., 0.], 18, 64, None, None);
+        let release = |lod: &mut Lod| {
+            lod.removed_pending.insert(child);
+            lod.release_removed();
+            assert_eq!(lod.removed(), [child]);
+        };
+        lod.finish_sample(parent, Vec::new());
+        release(&mut lod);
+        lod.retry.clear();
+        lod.keeps_observed = true;
+        release(&mut lod);
+        lod.keeps_observed = false;
+        lod.waiting_for_server = true;
+        release(&mut lod);
+        lod.waiting_for_server = false;
+        lod.set_window_covered(true);
+        release(&mut lod);
+        lod.set_window_covered(false);
+        lod.update([0., 144., 0.], 18, 19, None, None);
+        release(&mut lod);
     }
 
     #[test]
