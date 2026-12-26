@@ -93,7 +93,7 @@ fn describe<L>(
                     | ((segment.material.leaf as u8) << 3)
                     | (u8::from(interior) << 5)
                     | (u8::from(interior && lo < band.start) << 6)
-                    | (u8::from(segment.material.casts) << 7),
+                    | (u8::from(segment.material.occlusion.casts()) << 7),
             ]);
             bytes.extend(span.state.0.to_le_bytes());
             bytes.extend(span.biome.to_le_bytes());

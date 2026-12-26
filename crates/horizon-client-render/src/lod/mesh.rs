@@ -73,15 +73,38 @@ impl Leaf {
         matches!(self, Self::Shell | Self::Layers)
     }
 }
+// Keep the three independent flags in the byte beside the leaf and fluid
+// fields. Emissive blocks can cast shadows without receiving them.
+#[derive(Clone, Copy)]
+struct Occlusion(u8);
+impl Occlusion {
+    fn new(opaque: bool) -> Self {
+        Self(u8::from(opaque))
+    }
+
+    fn with_shading(self, casts: bool, receives: bool) -> Self {
+        Self((self.0 & 1) | (u8::from(casts) << 1) | (u8::from(receives) << 2))
+    }
+
+    fn opaque(self) -> bool {
+        self.0 & 1 != 0
+    }
+
+    fn casts(self) -> bool {
+        self.0 & 2 != 0
+    }
+
+    fn receives(self) -> bool {
+        self.0 & 4 != 0
+    }
+}
 #[derive(Clone, Copy)]
 struct Material<L> {
-    casts: bool,
-    receives: bool,
+    occlusion: Occlusion,
     leaf: Leaf,
     faces: [Option<Paint<L>>; 2],
     fluid: u8,
     water_inset: u8,
-    opaque: bool,
 }
 /// What a far face carries of its quad's look, chosen once per tile: nothing (`()`) where tiles
 /// carry no looks, so the paints, materials and segments a tile keeps and the key its faces
@@ -344,8 +367,8 @@ impl Mesher {
             && !styles.leaves
             && facts.is_some_and(|f| f.shade <= 0.2);
         Material {
-            casts,
-            receives: casts && facts.is_some_and(|f| f.emission == 0),
+            occlusion: Occlusion::new(styles.opaque)
+                .with_shading(casts, casts && facts.is_some_and(|f| f.emission == 0)),
             leaf,
             faces: styles.faces.map(|face| {
                 face.map(|face| {
@@ -378,7 +401,6 @@ impl Mesher {
             }),
             fluid: styles.fluid,
             water_inset: styles.water_inset,
-            opaque: styles.opaque,
         }
     }
 }
@@ -433,8 +455,6 @@ pub(crate) fn far_top_vertex(light: (u8, u8), layer: u16) -> TerrainVertex {
         level: 0,
     };
     let paint = |s: &Span, _, _| Material::<()> {
-        casts: false,
-        receives: false,
         faces: [
             Some(Paint {
                 layer,
@@ -447,7 +467,7 @@ pub(crate) fn far_top_vertex(light: (u8, u8), layer: u16) -> TerrainVertex {
         ],
         fluid: 0,
         water_inset: 0,
-        opaque: true,
+        occlusion: Occlusion::new(true),
         leaf: Leaf::None,
     };
     let (no_edges, covered) = (Default::default(), FxHashSet::default());
@@ -498,7 +518,7 @@ fn hides<L>(
     if current_material.leaf == Leaf::Layers && material.leaf.cutout() {
         return false;
     }
-    (material.opaque && (!material.leaf.cutout() || current_material.leaf.cutout()))
+    (material.occlusion.opaque() && (!material.leaf.cutout() || current_material.leaf.cutout()))
         || neighbor.state == current.state
         || (material.fluid != 0 && material.fluid == current_material.fluid)
 }
@@ -909,13 +929,15 @@ fn mesh_tile<L: Look>(
                         }
                         if segment.top {
                             let mut cap = segment.material;
-                            if cap.receives && key.level <= 1 {
+                            if cap.occlusion.receives() && key.level <= 1 {
                                 // The first block above this cap belongs to the same
                                 // reuse band as the cap. No extra slab dependency.
                                 let y = segment.span.max;
                                 let blocks = |i: usize| {
                                     prepared[i].iter().rev().any(|s| {
-                                        s.span.min <= y && s.span.max > y && s.material.casts
+                                        s.span.min <= y
+                                            && s.span.max > y
+                                            && s.material.occlusion.casts()
                                     })
                                 };
                                 let edge = |side: usize, along: usize| {
@@ -1038,7 +1060,7 @@ fn mesh_tile<L: Look>(
                             // opaque only, as the near water carries on into the far
                             // water and a seal shows through it as a wall.
                             if is_covered(nw[0], nw[1]) {
-                                if segment.material.opaque {
+                                if segment.material.occlusion.opaque() {
                                     // A seal has no sampled neighbor to lend it sky.
                                     // Using the island cap lights up its entire keel.
                                     let seal_sky = if window.is_some() {
@@ -1224,8 +1246,6 @@ mod refinement_tests {
             &[Vec::new(), Vec::new(), Vec::new(), Vec::new()],
             &[fine],
             |_, _, _| Material {
-                casts: false,
-                receives: false,
                 faces: [
                     Some(Paint {
                         layer: 1,
@@ -1238,7 +1258,7 @@ mod refinement_tests {
                 ],
                 fluid: 0,
                 water_inset: 0,
-                opaque: true,
+                occlusion: Occlusion::new(true),
                 leaf: Leaf::None,
             },
         );
@@ -1316,8 +1336,6 @@ mod refinement_tests {
                 &neighbors,
                 &[],
                 |_, _, _| Material {
-                    casts: false,
-                    receives: false,
                     faces: [
                         Some(Paint {
                             layer: 1,
@@ -1330,7 +1348,7 @@ mod refinement_tests {
                     ],
                     fluid: 0,
                     water_inset: 0,
-                    opaque: true,
+                    occlusion: Occlusion::new(true),
                     leaf: Leaf::None,
                 },
             );
@@ -1919,8 +1937,6 @@ mod tests {
     pub(super) fn material(span: &Span, _: Direction, _: [i32; 2]) -> Material<()> {
         let water = span.state.0 == 2;
         Material {
-            casts: false,
-            receives: false,
             faces: [
                 Some(Paint {
                     layer: span.state.0 as u16,
@@ -1933,7 +1949,7 @@ mod tests {
             ],
             fluid: u8::from(water),
             water_inset: 0,
-            opaque: !water,
+            occlusion: Occlusion::new(!water),
             leaf: Leaf::None,
         }
     }
@@ -1970,8 +1986,7 @@ mod tests {
                 &FxHashSet::default(),
                 None,
                 |s, d, at| Material {
-                    casts,
-                    receives: true,
+                    occlusion: Occlusion::new(true).with_shading(casts, true),
                     ..material(s, d, at)
                 },
             );
@@ -2198,12 +2213,10 @@ mod tests {
                 look: (),
             };
             Material {
-                casts: false,
-                receives: false,
                 faces: [Some(paint), None],
                 fluid: 0,
                 water_inset: 0,
-                opaque: true,
+                occlusion: Occlusion::new(true),
                 leaf: Leaf::None,
             }
         }
@@ -2307,12 +2320,10 @@ mod tests {
                 look: [span.state.0, direction as u32],
             };
             Material {
-                casts: false,
-                receives: false,
                 faces: [Some(paint), None],
                 fluid: u8::from(water),
                 water_inset: 0,
-                opaque: !water,
+                occlusion: Occlusion::new(!water),
                 leaf: Leaf::None,
             }
         };
@@ -2468,10 +2479,8 @@ mod tests {
                 look: (),
             };
             let mat = Material {
-                casts: false,
-                receives: false,
                 faces: [Some(paint), None],
-                opaque: true,
+                occlusion: Occlusion::new(true),
                 fluid: 0,
                 water_inset: 0,
                 leaf,
@@ -2520,12 +2529,10 @@ mod tests {
                 look: L::make(|| [0; 2]),
             };
             Material {
-                casts: false,
-                receives: false,
                 faces: [Some(paint), None],
                 fluid: u8::from(water),
                 water_inset: 0,
-                opaque: !water,
+                occlusion: Occlusion::new(!water),
                 leaf: Leaf::None,
             }
         }
