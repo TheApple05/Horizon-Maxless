@@ -6,7 +6,7 @@ use crate::{
     fast_hash::FxHashMap,
     graphics::GraphicsApi,
     hud::{HudBatch, HudRenderer},
-    mesher::{Part as Quads, SectionMesh, Sides, TerrainVertex, Vertex, packed},
+    mesher::{LodBatch, Part as Quads, SectionMesh, Sides, TerrainVertex, Vertex, packed},
     section_mask::SectionMask,
     sprites::SpriteAnimation,
 };
@@ -1119,6 +1119,8 @@ struct SectionGpu {
     packed_far: bool,
     /// Where the solid quads' buckets by facing side end (`mesher::Sides`).
     sides: Sides,
+    /// In this allocation's coordinates, including while it stands in for a new tile.
+    far_batches: Option<Arc<[LodBatch]>>,
     translucent: u32,
     /// Whether any translucent quad in this section uses a sprite with alpha > 252
     /// (`> 0.99`, OIT's `OIT_FULLY_OPAQUE_ALPHA` threshold).
@@ -7025,6 +7027,10 @@ impl Renderer {
             solid_slots,
             packed,
             packed_far: packed && mesh.packed_far,
+            far_batches: mesh
+                .far_batches
+                .clone()
+                .filter(|_| mesh.sides.quads() == solid),
             sides: if mesh.sides.quads() == solid {
                 mesh.sides
             } else {
@@ -11379,6 +11385,27 @@ impl Renderer {
                 }
             }
         }
+        // Refine only the single native eye. The mirror and custom projections
+        // can share this draw list, and a displaced face can leave its flat box.
+        let far_view = eye
+            .filter(|eye| {
+                eye.is_finite()
+                    && views.views().len() == 1
+                    && mirror_plane.is_none()
+                    && !displaced
+                    && !shaders_pack
+                    && self.external.is_none()
+                    && !self.terrain_looks
+            })
+            .map(|eye| {
+                (
+                    eye,
+                    Frustum {
+                        planes: frustum(jittered),
+                        warp: None,
+                    },
+                )
+            });
         // Distant terrain tiles are occlusion tested as sections are, with their meshes'
         // bounds, but for those fading or with a stand-in (`lod::Tile::cull_bounds`).
         for (i, v) in visible_lods.iter_mut().enumerate() {
@@ -11400,11 +11427,29 @@ impl Renderer {
             let mut runs = [(0, 0, 0); 2];
             for (run, &(group, part)) in runs.iter_mut().zip(parts) {
                 let start = draws.len();
-                facing_runs_from(&s.sides, eye, mirror_low, v.origin, part, |first, quads| {
+                let mut draw = |first: u32, quads: u32| {
                     indices += quads * 6;
                     let base = s.solid_base() + first * 4;
                     draws.push([quads * 6, instances, 0, base, index as u32]);
                     pages.push((s.page, None));
+                };
+                facing_runs_from(&s.sides, eye, mirror_low, v.origin, part, |first, quads| {
+                    if let (Some((eye, view)), Some(batches)) = (&far_view, &s.far_batches) {
+                        let origin = Vec3::from(v.origin);
+                        let pad = Vec3::splat(SectionMesh::BOUNDS_PAD);
+                        LodBatch::draw(
+                            batches,
+                            first,
+                            quads,
+                            *eye - origin,
+                            |min, max| {
+                                view.intersects_sides(origin + min - pad, origin + max + pad)
+                            },
+                            &mut draw,
+                        );
+                    } else {
+                        draw(first, quads);
+                    }
                 });
                 *run = (group, start, draws.len() - start);
             }
@@ -18285,6 +18330,7 @@ mod tests {
             packed_far: false,
             packed: false,
             sides: crate::mesher::Sides::unsorted(solid),
+            far_batches: None,
             translucent,
             has_opaque_translucent: translucent > 0,
             sort: super::translucency::SortState::new(Vec::new()),

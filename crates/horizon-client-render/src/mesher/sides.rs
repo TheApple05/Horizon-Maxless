@@ -31,6 +31,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::{OPAQUE_LAYER, QuadLook, TerrainSource, TerrainVertex};
 
+mod lod;
+pub(crate) use lod::LodBatch;
+
 /// The buckets in mesh order: +X, +Z, other, +Y, -Z, -X, -Y. Seen from
 /// above (+Y, the commonest case), each pair of horizontal sides with a
 /// common corner is then one run, or two.
@@ -1542,6 +1545,85 @@ mod tests {
         .into_iter()
         .flat_map(|q| quad(q, layer))
         .collect()
+    }
+
+    #[test]
+    fn maxless_batches_preserve_every_front_triangle_across_vertical_reversals() {
+        use glam::Vec3;
+        for grouped in [false, true] {
+            let mut solid = Vec::new();
+            for i in 0..256 {
+                let layer = if i % 2 == 0 { OPAQUE_LAYER } else { 0 };
+                solid.extend(cube([2.0, (i - 128) as f32, 3.0], layer));
+            }
+            // Sloped cutout, with neither triangle in an axis plane.
+            solid.extend(quad(
+                [[0., 0., 0.], [2., 1., 0.], [2., 1., 2.], [0., 0., 2.]],
+                1,
+            ));
+            let sides = sort_parts(&mut solid, grouped);
+            let batches = LodBatch::build(&sides, &solid).unwrap();
+            assert_eq!(
+                LodBatch::bounds(&batches),
+                [Vec3::new(0., -128., 0.), Vec3::new(3., 128., 4.)]
+            );
+            for height in [-256., 0.01, 256., -0.01, -256.] {
+                let eye = [1.0, height, 2.0];
+                for part in [Part::All, Part::Opaque, Part::Cutout] {
+                    let mut kept = Vec::new();
+                    let mut source = Vec::new();
+                    sides.visible_from(eye, height, part, |first, count| {
+                        source.extend(first..first + count);
+                        LodBatch::draw(
+                            &batches,
+                            first,
+                            count,
+                            eye.into(),
+                            |_, _| true,
+                            |a, n| kept.extend(a..a + n),
+                        );
+                    });
+                    assert!(kept.windows(2).all(|w| w[0] < w[1]));
+                    let quads = solid.as_chunks::<4>().0;
+                    for &q in &source {
+                        if !front_facing(&quads[q as usize], eye).is_empty() {
+                            assert!(kept.binary_search(&q).is_ok());
+                        }
+                    }
+                    assert!(kept.iter().all(|q| source.binary_search(q).is_ok()));
+                    if height.abs() < 1.0 {
+                        assert!(kept.len() < source.len());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn maxless_batch_clip_keeps_crossing_edges_and_coalesces_adjacent_draws() {
+        let mut solid = Vec::new();
+        for x in [1., 5., 12., 7., 8.] {
+            for _ in 0..32 {
+                solid.extend(quad(
+                    [[x, 0., 0.], [x + 3., 0., 0.], [x + 3., 1., 0.], [x, 1., 0.]],
+                    1,
+                ));
+            }
+        }
+        let sides = Sides::unsorted(160);
+        let batches = LodBatch::build(&sides, &solid).unwrap();
+        let mut draws = Vec::new();
+        LodBatch::draw(
+            &batches,
+            3,
+            150,
+            glam::Vec3::ZERO,
+            |min, max| min.x <= 9. && max.x >= 4.,
+            |first, count| draws.push((first, count)),
+        );
+        assert_eq!(draws, [(3, 61), (96, 57)]);
+        solid[4].pos[2] = f32::NAN;
+        assert!(LodBatch::build(&sides, &solid).is_none());
     }
 
     /// Where each bucket ends, in a mesh sorted for one pass.

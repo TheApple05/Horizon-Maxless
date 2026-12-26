@@ -89,6 +89,7 @@ fn copy(mesh: &SectionMesh) -> SectionMesh {
         far_match: None,
         far_copy: None,
         far_slices: Box::default(),
+        far_batches: None,
         solid: mesh.solid.clone(),
         solid_sources: mesh.solid_sources.clone(),
         sides: mesh.sides,

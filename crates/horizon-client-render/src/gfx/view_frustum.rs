@@ -69,10 +69,10 @@ impl Frustum {
         (((nx * Vec4::splat(point.x)) + (ny * Vec4::splat(point.y))) + (nz * Vec4::splat(point.z)))
             + w
     }
-    /// Whether the camera-relative box `min..max` is at least partly inside.
+    /// Test the projected edges only, after applying any world warp.
+    /// An LOD fade can shift depth without moving these edges.
     #[inline]
-    pub fn intersects(&self, min: Vec3, max: Vec3) -> bool {
-        let (min, max) = self.bent(min, max);
+    pub(super) fn intersects_sides(&self, min: Vec3, max: Vec3) -> bool {
         let d03 = Self::eval4(
             [
                 self.planes[0],
@@ -84,7 +84,13 @@ impl Frustum {
             max,
             true,
         );
-        if d03.cmplt(Vec4::ZERO).any() {
+        !d03.cmplt(Vec4::ZERO).any()
+    }
+    /// Whether the camera-relative box `min..max` is at least partly inside.
+    #[inline]
+    pub fn intersects(&self, min: Vec3, max: Vec3) -> bool {
+        let (min, max) = self.bent(min, max);
+        if !self.intersects_sides(min, max) {
             return false;
         }
         let d45 = Self::eval4(
@@ -271,6 +277,32 @@ mod tests {
 
     fn looking_down_minus_z() -> Frustum {
         Frustum::from_view_projection(world_projection(FOV, ASPECT, FAR))
+    }
+
+    #[test]
+    fn maxless_lod_screen_edges_follow_jitter_zoom_and_vertical_reversals() {
+        let pad = Vec3::splat(0.5);
+        for pitch in [-89.0_f32, 23.0, 89.0] {
+            for fov in [FOV, FOV / 10.0] {
+                let jitter = Mat4::from_translation(Vec3::new(1.0 / 1920.0, -1.0 / 1080.0, 0.0));
+                let clip = jitter
+                    * world_projection(fov, ASPECT, FAR)
+                    * Mat4::from_rotation_x(pitch.to_radians());
+                let view = Frustum::from_view_projection(clip);
+                for x in [-1., 0., 1.] {
+                    for y in [-1., 0., 1.] {
+                        let edge = clip.inverse().project_point3(Vec3::new(x, y, 0.0001));
+                        assert!(view.intersects_sides(edge - pad, edge + pad));
+                    }
+                }
+                let outside = clip.inverse().project_point3(Vec3::new(1.5, 0., 0.0001));
+                assert!(!view.intersects_sides(outside - pad, outside + pad));
+                // Depth shifts do not provide evidence for rejecting a batch.
+                let beyond = clip.inverse().project_point3(Vec3::new(0., 0., -0.00001));
+                assert!(!view.intersects(beyond - pad, beyond + pad));
+                assert!(view.intersects_sides(beyond - pad, beyond + pad));
+            }
+        }
     }
 
     fn tangents() -> (f32, f32) {

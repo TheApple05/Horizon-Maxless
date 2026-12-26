@@ -44,6 +44,7 @@ pub use mod_tint::{
     ModTintValues, has_custom_block_tint_sources, register_block_tint_sources,
     register_color_resolvers,
 };
+pub(crate) use sides::LodBatch;
 #[cfg(test)]
 pub(crate) use sides::sort_tinted;
 pub use sides::{Part, Sides, group_parts};
@@ -390,6 +391,29 @@ mod section_mesh_tests {
     }
 
     #[test]
+    fn maxless_lod_batches_keep_water_bounds_and_expire_on_recycle() {
+        let mut mesh = SectionMesh::default();
+        let face = |y: f32| {
+            [[0., y, 0.], [0., y, 4.], [4., y, 4.], [4., y, 0.]]
+                .map(|pos| TerrainVertex::tiled(pos, [0.; 2], 1, 0, 0))
+        };
+        for i in 0..65 {
+            mesh.solid.extend(face((i - 128) as f32));
+        }
+        mesh.translucent.extend(face(19.75));
+        let original = mesh.compute_bounds();
+        mesh.sort_solid_for_lod();
+        assert!(mesh.far_batches.is_some());
+        assert_eq!(mesh.bounds, original);
+        mesh.clear();
+        assert!(mesh.far_batches.is_none());
+        mesh.translucent.extend(face(-96.25));
+        mesh.sort_solid_for_lod();
+        assert!(mesh.far_batches.is_none());
+        assert_eq!(mesh.bounds, mesh.compute_bounds());
+    }
+
+    #[test]
     fn sort_solid_for_lod_matches_sort_solid_without_meshlets() {
         let quad = |positions: [[f32; 3]; 4], layer: u16, color: u32| {
             positions.map(|pos| TerrainVertex::tiled(pos, [0.0, 0.0], layer, color, 0xF0F0))
@@ -596,6 +620,7 @@ pub struct SectionMesh {
     pub(crate) far_copy: Option<Box<crate::lod::reuse::Prepared>>,
     /// Disjoint Maxless solid ranges. Never nested.
     pub(crate) far_slices: Box<[(i32, SectionMesh)]>,
+    pub(crate) far_batches: Option<Arc<[LodBatch]>>,
     pub solid: Vec<TerrainVertex>,
     /// One source per quad when a shader pack meshes terrain; independent of its sprite
     /// and geometry. Empty on native/default meshes and on distant terrain.
@@ -649,6 +674,7 @@ impl Default for SectionMesh {
             far_match: None,
             far_copy: None,
             far_slices: Box::default(),
+            far_batches: None,
             solid: Vec::new(),
             solid_sources: Vec::new(),
             sides: Sides::default(),
@@ -697,6 +723,7 @@ impl SectionMesh {
         self.far_copy = None;
         self.far_inputs = None;
         self.far_slices = Box::default();
+        self.far_batches = None;
         self.solid.clear();
         self.solid_sources.clear();
         self.translucent.clear();
@@ -717,6 +744,7 @@ impl SectionMesh {
     }
     pub(crate) fn capacity_bytes(&self) -> usize {
         std::mem::size_of_val(&*self.far_slices)
+            + self.far_batches.as_deref().map_or(0, LodBatch::bytes)
             + self
                 .far_slices
                 .iter()
@@ -744,6 +772,7 @@ impl SectionMesh {
     /// leave out those facing away from the eye (`sides`).
     /// Then lays them out compactly (`packed`) while the renderer reads that.
     pub fn sort_solid(&mut self) {
+        self.far_batches = None;
         let quads = self.solid.len() / 4;
         if !self.solid_tints.is_empty() {
             self.solid_tints.resize(quads, packed::UNKNOWN_TINT);
@@ -804,7 +833,16 @@ impl SectionMesh {
             &mut self.solid_sources,
             &mut self.solid_looks,
         );
-        self.bounds = self.compute_bounds();
+        // Aggregate the worker's solid extrema from the same scan that builds
+        // the draw batches. Water still contributes to the full tile bounds.
+        self.far_batches = LodBatch::build(&self.sides, &self.solid);
+        self.bounds = match self.far_batches.as_deref() {
+            Some(batches) => {
+                let [min, max] = LodBatch::bounds(batches);
+                Some(self.finish_bounds(min.to_array(), max.to_array()))
+            }
+            None => self.compute_bounds(),
+        };
         self.packed.clear();
         self.meshlets.clear();
         self.packed_far = false;

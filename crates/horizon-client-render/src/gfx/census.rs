@@ -185,9 +185,16 @@ impl Renderer {
             .values()
             .map(|s| s.animated_layers.len() * size_of::<u16>())
             .sum();
+        let batches: usize = self
+            .lods
+            .values()
+            .flat_map(|tile| tile.meshes())
+            .filter_map(|mesh| mesh.far_batches.as_deref())
+            .map(super::LodBatch::bytes)
+            .sum();
         [
             ("resident_sections", self.sections.heap_bytes() + animated),
-            ("far_tiles", self.lods.heap_bytes()),
+            ("far_tiles", self.lods.heap_bytes() + batches),
             ("block_entities", lists(&self.block_entities)),
             (
                 "light_sources",

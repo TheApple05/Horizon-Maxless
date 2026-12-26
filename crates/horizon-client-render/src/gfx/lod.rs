@@ -567,6 +567,9 @@ impl Tile {
         self.mesh.packed || self.previous.as_ref().is_some_and(|p| p.mesh.packed)
     }
     /// Both meshes it holds in the arena: its own and the stand-in, if any.
+    pub fn meshes(&self) -> impl Iterator<Item = &SectionGpu> {
+        std::iter::once(&*self.mesh).chain(self.previous.as_deref().map(|p| &p.mesh))
+    }
     pub fn meshes_mut(&mut self) -> impl Iterator<Item = &mut SectionGpu> {
         std::iter::once(&mut *self.mesh).chain(self.previous.as_deref_mut().map(|p| &mut p.mesh))
     }
