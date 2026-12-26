@@ -21,6 +21,12 @@ fn shifted(entries: &[([i32; 3], u32)], delta: i32) -> Vec<([i32; 3], u32)> {
 }
 
 impl Renderer {
+    /// Padded air no longer counts as detail once the incoming band
+    /// contains terrain. The next actual upload restores this bit.
+    pub fn uncover_window_section(&mut self, key: SectionKey) {
+        self.set_detail(key, false);
+    }
+
     /// Like remove_columns, retaining only the overlap for which the caller
     /// installs matching block snapshots in the same packet turn. The next
     /// server packet can replace any of these provisional meshes normally.
@@ -43,6 +49,10 @@ impl Renderer {
             return;
         }
         let stride = delta / 16;
+        // Mod meshes and tint sources can depend on model data from
+        // neighbouring columns, reloaded independently of section data.
+        let stable_models = !crate::mesher::has_section_geometry()
+            && !crate::mesher::has_custom_block_tint_sources();
         let keys: Vec<_> = self
             .sections
             .iter()
@@ -79,7 +89,8 @@ impl Renderer {
                 .map_or_else(Vec::new, |v| shifted(v, delta));
             // Only a successful, resident upload with a complete halo can
             // skip its rebuild. Model data is loaded anew from the server.
-            if entities.is_empty()
+            if stable_models
+                && entities.is_empty()
                 && self.upload_retries.is_empty()
                 && (-1..=1)
                     .all(|dx| (-1..=1).all(|dz| retained.contains(&(old.0 + dx, old.2 + dz))))

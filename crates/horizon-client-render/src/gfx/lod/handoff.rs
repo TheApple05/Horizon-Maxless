@@ -44,7 +44,7 @@ impl<M> Retained<M> {
         }
         let shift = self.shift + delta;
         // Three fast descents fit inside the original six-second deadline.
-        // Keep a full two-slab margin inside the old 640-block view.
+        // The windows still overlap by two slabs. The adjacent bands cover the eye.
         if shift.unsigned_abs() > 384 {
             return false;
         }

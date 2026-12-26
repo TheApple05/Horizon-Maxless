@@ -2132,6 +2132,14 @@ impl Streaming {
         world.dirty_sections.insert_column_mask(key, mask);
     }
 
+    /// Abandon work that could publish the placeholder after the real
+    /// band arrives. A late worker reply no longer has a matching job.
+    pub fn invalidate_window_air(&mut self, world: &mut World, key: (i32, i32, i32)) {
+        self.meshing.remove(&key);
+        self.compile_started.remove(&key);
+        world.dirty_sections.insert(key);
+    }
+
     /// Preserve only the accepted compile clock, never a pending job.
     pub fn clean_window_mesh(&self, world: &World, key: (i32, i32, i32)) -> Option<u64> {
         if world.dirty_sections.contains(&key)

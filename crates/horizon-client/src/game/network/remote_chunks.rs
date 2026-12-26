@@ -1218,10 +1218,31 @@ impl Game<'_> {
         // A column sent again while it is resident (a bulk edit): only what changed is lit and meshed again.
         let previous = self.world.chunks.get(&(x, z));
         let resident = previous.is_some();
-        if resident {
-            if previous.is_some_and(|c| c.partial_window) {
-                // A complete packet can close a far-terrain cutout even if
-                // the newly confirmed band really was all air.
+        if let Some(previous) = previous {
+            if previous.partial_window {
+                // A provisional empty upload must not hide far terrain while
+                // the new band is being meshed. Retire queued and in-flight
+                // placeholders as well as details already on the GPU.
+                let air = self.world.air.0;
+                let mut incoming = horizon_client::section_mask::SectionMask::EMPTY;
+                for (sy, (old, new)) in previous.sections.iter().zip(&chunk.sections).enumerate() {
+                    if old.is_uniform(air) && !new.is_uniform(air) {
+                        incoming.insert(sy);
+                    }
+                }
+                let keys = || incoming.iter().map(|sy| (x, sy as i32, z));
+                if !self.pending_uploads.is_empty() && !incoming.is_empty() {
+                    let mut spent = Vec::new();
+                    self.pending_uploads.remove_keys(keys(), &mut spent);
+                    self.streaming.free(spent);
+                }
+                for key in keys() {
+                    self.streaming.invalidate_window_air(&mut self.world, key);
+                    if let Some(renderer) = &mut self.renderer {
+                        renderer.uncover_window_section(key);
+                    }
+                }
+                // Unchanged air can now count towards a complete column.
                 self.lod_covered_at = None;
             }
             horizon_client::spans::time("replace_remote", || {
