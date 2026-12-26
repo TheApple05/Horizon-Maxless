@@ -2373,6 +2373,7 @@ impl Game<'_> {
                 "failed": failed,
                 "resident_tiles": tiles,
                 "resident_quads": quads,
+                "timing": self.lod.as_ref().unwrap().vertical_timing(),
                 "refined": refined,
                 "focus": focus,
                 "level_zero_tiles": renderer.vertical_level_zero_tiles(),

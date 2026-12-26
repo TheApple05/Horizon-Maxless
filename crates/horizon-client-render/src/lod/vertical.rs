@@ -422,12 +422,36 @@ struct Request {
 }
 
 struct ResultTile {
+    times: WorkTimes,
     quads: usize,
     piece: Piece,
     plan: u64,
     refine: Splits,
     from: Option<Splits>,
     meshes: Option<Vec<(Piece, SectionMesh)>>,
+}
+
+// One snapshot per completed job. Worker and render times overlap.
+#[derive(Default, Clone, Copy)]
+struct WorkTimes {
+    sample: Duration,
+    mesh: Duration,
+    pack: Duration,
+    proof: Duration,
+    staging: Duration,
+}
+
+#[derive(Default, serde::Serialize)]
+struct VerticalTiming {
+    jobs: u64,
+    sample_us: u64,
+    mesh_us: u64,
+    pack_us: u64,
+    proof_us: u64,
+    staging_us: u64,
+    upload_us: u64,
+    max_upload_frame_us: u64,
+    elapsed_us: u64,
 }
 
 #[derive(Default)]
@@ -525,6 +549,7 @@ impl Worker {
                 let mut samplers = BandSamplers::default();
                 let mut mesher = mesh::Mesher::new(true);
                 let mut shore = shore::Grids::default();
+                let mut times = WorkTimes::default();
                 let registry = context.assets.registry;
                 let liquids: Vec<bool> = (0..registry.len())
                     .map(|id| {
@@ -554,6 +579,8 @@ impl Worker {
                     let Some(band) = source.band(piece.dy) else {
                         break;
                     };
+                    let started = Instant::now();
+                    let before = times;
                     let sampler = samplers.get(request.plan, piece.dy, || {
                         (source.open)(piece.dy, band.visible.clone()).map(|owner| owner.sampler())
                     });
@@ -571,6 +598,7 @@ impl Worker {
                             }
                             let mut mesh =
                                 shore.build(part, sampler, &liquids, &quit, |columns, edges| {
+                                    let t = Instant::now();
                                     let refs: [&[super::Span]; CELLS * CELLS] =
                                         std::array::from_fn(|i| columns[i].spans.as_slice());
                                     let mesh = previous.build(
@@ -584,14 +612,19 @@ impl Worker {
                                         edges,
                                         &[],
                                     );
+                                    times.mesh += t.elapsed();
                                     ((mesh.solid.len() + mesh.translucent.len()) / 4 <= MAX_QUADS)
                                         .then_some(mesh)
                                 })?;
                             if mesh.far_match.is_none() {
+                                let t = Instant::now();
                                 mesh.sort_solid_for_lod();
                                 super::packed::lay_out(&mut mesh);
+                                times.pack += t.elapsed();
                                 if !mesher.shader_pack && mesher.looks == 0 {
+                                    let t = Instant::now();
                                     mesh.prepare_far_copy();
+                                    times.proof += t.elapsed();
                                 }
                             }
                             let count = mesh.far_match.as_ref().map_or_else(
@@ -608,10 +641,20 @@ impl Worker {
                     } else {
                         0
                     };
+                    // Opening readers, sampling and preparing shoreline inputs
+                    // surround the (possibly retried) mesh callbacks.
+                    times.sample += started.elapsed().saturating_sub(
+                        (times.mesh - before.mesh)
+                            + (times.pack - before.pack)
+                            + (times.proof - before.proof),
+                    );
+                    let t = Instant::now();
                     if stage.charge(quads).is_none() || quit.load(Ordering::Acquire) {
                         break;
                     }
+                    times.staging += t.elapsed();
                     let result = ResultTile {
+                        times,
                         quads,
                         piece,
                         plan: request.plan,
@@ -667,6 +710,8 @@ fn coarser(columns: &[Column; CELLS * CELLS], width: usize) -> Vec<Column> {
 }
 
 pub(super) struct Vertical {
+    started: Option<Instant>,
+    timing: VerticalTiming,
     pub(super) previous: Arc<super::reuse::Previous>,
     shape: LevelShape,
     source: VerticalSource,
@@ -704,6 +749,8 @@ impl Vertical {
             source,
             context,
             previous: Default::default(),
+            started: None,
+            timing: Default::default(),
             worker: None,
             view: None,
             focus: None,
@@ -789,6 +836,7 @@ impl Vertical {
             if self.queue.is_empty() {
                 return true;
             }
+            self.started = Some(Instant::now());
             self.worker = match Worker::start(
                 self.source.clone(),
                 self.context.clone(),
@@ -803,8 +851,10 @@ impl Vertical {
         }
         let worker = self.worker.as_ref().unwrap();
         let start = Instant::now();
+        let mut upload = Duration::ZERO;
         while start.elapsed() < Duration::from_millis(1) {
             let ResultTile {
+                times,
                 quads,
                 piece,
                 plan,
@@ -817,6 +867,12 @@ impl Vertical {
                 Err(mpsc::TryRecvError::Disconnected) => return false,
             };
             let _refund = Refund(worker.refunds.as_ref().unwrap(), quads);
+            self.timing.jobs += 1;
+            self.timing.sample_us = times.sample.as_micros() as u64;
+            self.timing.mesh_us = times.mesh.as_micros() as u64;
+            self.timing.pack_us = times.pack.as_micros() as u64;
+            self.timing.proof_us = times.proof.as_micros() as u64;
+            self.timing.staging_us = times.staging.as_micros() as u64;
             self.pending.remove(&piece);
             if !self.wanted.contains(&piece) || !self.source.current() {
                 continue;
@@ -834,6 +890,7 @@ impl Vertical {
                 // The player let go of zoom or turned away before the reply.
                 continue;
             }
+            let uploading = Instant::now();
             let published = meshes.is_some_and(|meshes| {
                 for (part, mesh) in &meshes {
                     if !self.source.current()
@@ -847,6 +904,8 @@ impl Vertical {
                 }
                 true
             });
+            upload += uploading.elapsed();
+            self.timing.elapsed_us = self.started.unwrap().elapsed().as_micros() as u64;
             if published {
                 if live.is_some() && prior != refine {
                     piece.retire(renderer, prior, Some(refine));
@@ -879,6 +938,9 @@ impl Vertical {
                 self.failed.insert(piece);
             }
         }
+        let us = upload.as_micros() as u64;
+        self.timing.upload_us += us;
+        self.timing.max_upload_frame_us = self.timing.max_upload_frame_us.max(us);
         // A job stays pending through sampling, meshing AND the reply queue.
         let mut refining = self
             .pending
@@ -1002,6 +1064,11 @@ impl Lod {
         } else {
             outer.revoke(renderer);
         }
+    }
+
+    /// Cumulative through the last drained result in this source window.
+    pub fn vertical_timing(&self) -> Option<impl serde::Serialize + '_> {
+        self.vertical.as_ref().map(|v| &v.timing)
     }
 
     /// Fully resident refined footprints and the number currently desired.
