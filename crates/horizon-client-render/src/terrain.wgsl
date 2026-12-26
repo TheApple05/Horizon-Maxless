@@ -319,10 +319,13 @@ fn faded(code: u32, local: vec3<f32>, dx: vec3<f32>, dy: vec3<f32>) -> bool {
 // tile's (vanilla's fluid corner heights), and under a smaller step the
 // tile's drew over it, two waters, opaque. A tile's UV step is 1/32, a
 // section's 1/32768 (`terrain_uv`).
+fn whole_depth_scale(tile: bool) -> f32 {
+    return select(1.0, 1.0 - 2e-3, tile);
+}
 fn fade_depth(clip: vec4<f32>, w: f32) -> vec4<f32> {
     let code = fade_code(w);
     let tile = instance_step(w) > 0.001;
-    var scale = select(1.0, 1.0 - 2e-3, tile);
+    var scale = whole_depth_scale(tile);
     if code != 0u && (code - 1u) % 129u < 64u {
         scale *= 1.0 + 5e-6 * f32(64u - (code - 1u) % 129u);
     } else if code != 0u && !tile {
@@ -581,28 +584,23 @@ fn far_corner(lo: vec3<u32>, hi: vec3<u32>, corner: u32) -> ArenaCorner {
     let plane = f32(bitcast<i32>(lo.z));
     let u0 = f32(bitcast<i32>(hi.x));
     let v0 = f32(bitcast<i32>(hi.y));
-    let u1 = u0 + f32((hi.z >> 3u) & 0x7ffu);
-    let v1 = v0 + f32((hi.z >> 14u) & 0x7ffu);
-    // `points.reverse()`, which is what the mesher does for Down, South and East.
-    let c = select(corner, 3u - corner, reversed == 1u);
-    let far_v = select(v0, v1, c <= 1u);
-    // Axis X runs its u the other way round, as that function's `points` do.
-    let first = c == 0u || c == 3u;
-    let far_u = select(select(u1, u0, first), select(u0, u1, first), axis == 2u);
+    let du = (hi.z >> 3u) & 0x7ffu;
+    let dv = (hi.z >> 14u) & 0x7ffu;
+    // Reversing all four points swaps the ends of V only. X swaps U.
+    let high_u = (corner == 1u || corner == 2u) != (axis == 2u);
+    let high_v = (corner < 2u) != (reversed != 0u);
+    let far_u = u0 + f32(select(0u, du, high_u));
+    let far_v = v0 + f32(select(0u, dv, high_v));
     // 0: the plane is y, u is x and v is z. 1: the plane is z, u is x, v is y.
     // 2: the plane is x, u is z and v is y.
-    var pos = vec3(far_u, plane, far_v);
-    if axis == 1u {
-        pos = vec3(far_u, far_v, plane);
-    } else if axis == 2u {
-        pos = vec3(plane, far_v, far_u);
-    }
-    // Most faces use [u,-v]. Cutout leaves can reflect the local
-    // texture along V on the top, or U on a vertical face.
+    let pos = select(vec3(far_u, plane, far_v),
+        select(vec3(far_u, far_v, plane), vec3(plane, far_v, far_u), axis == 2u), axis != 0u);
+    // The record only admits integral, unscaled tiled UVs. Use its exact
+    // extents directly, including the reflected cutout leaf variants.
     let mirror = (hi.z & 0x02000000u) != 0u;
-    let tex_u = select(far_u - u0, u1 - far_u, mirror && axis != 0u);
-    let tex_v = select(v1 - far_v, far_v - v0, mirror && axis == 0u);
-    let uv = vec2<u32>(vec2(tex_u, tex_v) * TILED_UV_STEPS);
+    let tex_u = select(0u, du, high_u != (mirror && axis != 0u));
+    let tex_v = select(0u, dv, high_v == (mirror && axis == 0u));
+    let uv = vec2(tex_u, tex_v) * u32(TILED_UV_STEPS);
     // Word 1 is the layer with the light, word 0 the colour, as a vertex holds them.
     return ArenaCorner(bitcast<vec3<u32>>(pos), vec3(uv.x | (uv.y << 16u), lo.y, lo.x));
 }
@@ -672,6 +670,34 @@ fn corner_vertex(c: ArenaCorner, origin: vec4<f32>) -> TerrainOut {
 @vertex fn vs_section(@builtin(vertex_index) vertex: u32,
     @location(5) origin: vec4<f32>) -> TerrainWire {
     return to_wire(corner_vertex(section_corner(vertex).c, origin));
+}
+// Main view with whole instances and only lightmap lighting. At this
+// point origin.w is the bare UV step. No dither coordinates, visibility,
+// reflected height or emission metadata need to cross the rasterizer.
+struct WholeWire {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) color: vec4<f32>,
+    @location(1) uv_fog: vec4<f32>,
+    @location(2) @interpolate(flat) layer: u32,
+}
+@vertex fn vs_whole(@builtin(vertex_index) vertex: u32,
+    @location(5) origin: vec4<f32>) -> WholeWire {
+    let i = corner_inputs(section_corner(vertex).c);
+    let pos = i.position + origin.xyz;
+    var clip = globals.view_proj * vec4(pos, 1.0);
+    clip.z *= whole_depth_scale(origin.w > 0.001);
+    let color = vec4(i.color.rgb, 1.0) * sample_lightmap(f32(i.light.x) / 16.0, f32(i.light.y) / 16.0);
+    let uv = vec2<f32>(i.uv) * origin.w;
+    return WholeWire(clip, color, vec4(uv, length(pos), max(length(pos.xz), abs(pos.y))), i.layer);
+}
+@fragment fn fs_whole(w: WholeWire) -> @location(0) vec4<f32> {
+    let color = sprite(w.uv_fog.xy, w.layer & 0x7fffu) * w.color;
+    if cutout_hole(color.a, w.layer) { discard; }
+    var fog: TerrainOut;
+    fog.clip = w.clip;
+    fog.spherical = w.uv_fog.z;
+    fog.cylindrical = w.uv_fog.w;
+    return solid_light(apply_terrain_fog(vec4(color.rgb, 1.0), fog));
 }
 @vertex fn vs_section_opaque(@builtin(vertex_index) vertex: u32,
     @location(5) origin: vec4<f32>) -> TerrainWire {
@@ -814,10 +840,13 @@ struct TerrainMsaa {
     if in.height < globals.fog_ends.w { discard; }
     return solid_color(in);
 }
+fn cutout_hole(alpha: f32, layer: u32) -> bool {
+    // Bit 15 of the layer marks opaque leaves (forceOpaque): no alpha cutout.
+    return alpha < 0.5 && (layer & 0x8000u) == 0u;
+}
 fn solid_color(in: TerrainOut) -> vec4<f32> {
     let s = solid_uncut(in);
-    // Bit 15 of the layer marks opaque leaves (forceOpaque): no alpha cutout.
-    if s.color.a < 0.5 && (in.layer & 0x8000u) == 0u { discard; }
+    if cutout_hole(s.color.a, in.layer) { discard; }
     return solid_finish(in, s.texel, s.color, s.du, s.dv);
 }
 // A solid pixel's sprite texel, colour and UV screen gradients before its cutout, which

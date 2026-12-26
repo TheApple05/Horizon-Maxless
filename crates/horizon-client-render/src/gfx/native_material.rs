@@ -2851,6 +2851,30 @@ struct TestOut {{
         assert_eq!(packed::packed_quads(&compact, quads.len()), 64);
         let wide: Vec<TerrainVertex> = quads.concat();
         let corners = wide.len() as u32;
+        // Exercise the far decoder against the CPU's actual vertex words
+        // on every axis, winding and leaf reflection, plus a fractional spill.
+        let mut far: Vec<_> = (0..64u32)
+            .map(|i| {
+                let axis = i % 3;
+                let winding = (i / 3) % 2;
+                let mirror = (i / 6) % 2;
+                let width = [1, 17, 1024, 2047][(i / 12 % 4) as usize];
+                let flags = axis | winding << 2 | width << 3 | (i + 3) << 14 | mirror << 25;
+                let words = [
+                    next(),
+                    next(),
+                    25,
+                    (-523i32) as u32,
+                    (-321i32) as u32,
+                    flags,
+                ];
+                crate::lod::packed::corners(words).unwrap()
+            })
+            .collect();
+        far.push(spill);
+        let far = far.concat();
+        let far_records = crate::lod::packed::layout(&far);
+        assert_eq!(packed::packed_quads(&far_records, quads.len()), 64);
         // Each corner's fields as the section path `p` (the engine's names, or the material's
         // prefixed ones) gives them, by its index in the layout.
         let entries = |p: &str| {
@@ -2981,12 +3005,19 @@ struct TestOut {{
             let storage_usage = wgpu::BufferUsages::STORAGE;
             let wide_page = buffer(bytemuck::cast_slice(&wide), storage_usage);
             let compact_page = buffer(bytemuck::cast_slice(&compact), storage_usage);
-            let layouts =
-                [(&wide_page, 0), (&compact_page, packed::PACKED_BASE)].map(|(page, base)| {
-                    let indices: Vec<u32> = (0..corners).map(|i| base + i).collect();
-                    let indices = buffer(bytemuck::cast_slice(&indices), wgpu::BufferUsages::INDEX);
-                    (bind(&pages, arena, page), indices)
-                });
+            let far_page = buffer(bytemuck::cast_slice(&far), storage_usage);
+            let far_compact = buffer(bytemuck::cast_slice(&far_records), storage_usage);
+            let layouts = [
+                (&wide_page, 0),
+                (&compact_page, packed::PACKED_BASE),
+                (&far_page, 0),
+                (&far_compact, crate::lod::packed::FAR_BASE),
+            ]
+            .map(|(page, base)| {
+                let indices: Vec<u32> = (0..corners).map(|i| base + i).collect();
+                let indices = buffer(bytemuck::cast_slice(&indices), wgpu::BufferUsages::INDEX);
+                (bind(&pages, arena, page), indices)
+            });
             let out_size = u64::from(corners) * 48;
             let out = |usage| {
                 device.create_buffer(&wgpu::BufferDescriptor {
@@ -3062,6 +3093,13 @@ struct TestOut {{
                 "light.y",
             ];
             let engine_wide = draw(&pipelines[0], &layouts[0]);
+            let far_wide = draw(&pipelines[0], &layouts[2]);
+            for pipeline in &pipelines {
+                let decoded = draw(pipeline, &layouts[3]);
+                for (i, (raw, got)) in far_wide.iter().zip(decoded).enumerate() {
+                    assert_eq!(*raw, got, "{device_name}: far corner {i}");
+                }
+            }
             for (name, pipeline, layout) in [
                 ("the engine's records", &pipelines[0], &layouts[1]),
                 ("the pack's vertices", &pipelines[1], &layouts[0]),

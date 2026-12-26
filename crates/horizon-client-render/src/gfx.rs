@@ -1984,6 +1984,8 @@ pub struct Renderer {
     device_lost: Arc<std::sync::atomic::AtomicBool>,
     pub config: wgpu::SurfaceConfiguration,
     solid: SolidPipeline,
+    /// Main-view pulled solids with no fades or lighting extensions.
+    solid_whole: Option<wgpu::RenderPipeline>,
     /// `solid` split in two passes for the world pass (terrain.wgsl's `opaque_quad`).
     solid_opaque: SolidPipeline,
     solid_cutout: SolidPipeline,
@@ -5332,6 +5334,7 @@ impl Renderer {
         // With flat draws' page groups the per-section solid draws read their vertices from
         // the page too (`Flat::page_group`), in either layout of the solid quads
         // (`mesher::packed`): only the origins stay a vertex buffer, at slot 1.
+        let mut solid_whole = None;
         let (solid, solid_opaque, solid_cutout, solid_mirror, flipped) = match &flat {
             Some(f) => {
                 let pulled_layout = kept.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -5344,6 +5347,23 @@ impl Renderer {
                     solid_in(&pulled_layout, label, vertex, fragment, &origins, cull)
                 };
                 let (back, front) = (wgpu::Face::Back, wgpu::Face::Front);
+                if !tiled_solid_gpu(&adapter.get_info()) {
+                    solid_whole = Some(pipeline_with(
+                        &plain_constants,
+                        &pulled_layout,
+                        "Terrain solid (whole)",
+                        "vs_whole",
+                        "fs_whole",
+                        &origins,
+                        tri,
+                        Some(back),
+                        true,
+                        true,
+                        None,
+                        None,
+                        1,
+                    ));
+                }
                 (
                     solid("Terrain solid", "vs_section", "fs_solid", back),
                     solid(
@@ -5630,6 +5650,7 @@ impl Renderer {
             device_lost,
             config,
             solid,
+            solid_whole,
             solid_opaque,
             solid_cutout,
             translucent,
@@ -13592,6 +13613,27 @@ impl Renderer {
             let multisampled = m.msaa.filter(|_| msaa.is_some());
             multisampled.map_or(m.solid, |(solid, _)| solid)
         });
+        // With near mesh shaders this pipeline only draws LODs. On the
+        // combined indirect path every near section must be whole too.
+        let solid_pipeline = self
+            .solid_whole
+            .as_ref()
+            .filter(|_| {
+                material.is_none()
+                    && !hdr
+                    && !msaa_on
+                    && msaa.is_none()
+                    && !flat_frame
+                    && !gpu_frame
+                    && frame.world_warp.is_none()
+                    && frame.dynamic_lights.is_empty()
+                    && frame.colored_lights.is_empty()
+                    && frame.emissive_layers.is_empty()
+                    && (mesh_frame || (!fading_in && !fading_over_lods))
+                    && !visible_lods.is_empty()
+                    && visible_lods.iter().all(|v| v.fade == 0)
+            })
+            .unwrap_or(solid_pipeline);
         // Two solid passes only where a discard costs the GPU its hidden surface
         // removal: Apple's tiled GPUs, behind Metal. Elsewhere the second pass
         // would double the solid draw calls and vertex work for nothing.
