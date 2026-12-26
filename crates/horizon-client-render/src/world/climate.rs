@@ -8,6 +8,8 @@ use horizon_world::{level::WeatherBands, registry::BlockStateId};
 pub struct VerticalClimate {
     /// Local zero in global coordinates. Saturated only beyond i64.
     pub origin: i64,
+    /// True low eight bits, retained even if the offset saturates.
+    pub phase: u8,
     pub spacing: u16,
     /// Absolute height of the independent sky over the first island belt.
     pub first_sky: i32,
@@ -15,9 +17,18 @@ pub struct VerticalClimate {
 }
 
 impl VerticalClimate {
-    /// The pack defines one global cloud layer, shared by every window.
-    pub fn cloud_height(self, base: f32) -> f32 {
-        (f64::from(base) - self.origin as f64) as f32
+    /// The first deck uses the resource pack's height. Further decks
+    /// repeat every 256 blocks above it. At the midpoint both are hidden.
+    pub fn cloud_deck(self, local: f64, base: f32) -> (f32, f32) {
+        let base = f64::from(base);
+        if self.origin as f64 + local < base {
+            return ((base - self.origin as f64) as f32, 1.0);
+        }
+        let delta = (base - f64::from(self.phase) - local + 128.0).rem_euclid(256.0) - 128.0;
+        (
+            (local + delta) as f32,
+            ((128.0 - delta.abs()) / 20.0).clamp(0.0, 1.0) as f32,
+        )
     }
 }
 

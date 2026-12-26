@@ -693,6 +693,7 @@ pub fn climate(origin: &BigInt, spacing: u32) -> crate::world::VerticalClimate {
                 i64::MAX
             }
         }),
+        phase: compact::low16(origin) as u8,
         spacing: spacing as u16,
         first_sky: terrain::FIRST_ISLAND + spacing as i32 / 2,
         bands: horizon_world::level::WeatherBands::new(

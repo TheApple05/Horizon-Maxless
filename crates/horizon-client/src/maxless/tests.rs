@@ -267,7 +267,7 @@ fn weather_is_invariant_under_every_section_phase_at_both_integer_edges() {
     }
     let deep = climate(&-(BigInt::from(1) << 120usize), 512);
     assert!(deep.bands.at(190).is_none());
-    assert!(deep.cloud_height(192.0) > 448.0);
+    assert!(deep.cloud_deck(193.0, 192.0).0 > 448.0);
 }
 
 #[test]
@@ -283,14 +283,17 @@ fn a_roof_in_another_sky_cannot_stop_rain_here() {
 
 #[test]
 fn clouds_and_cave_fog_ignore_the_choice_of_origin() {
-    for spacing in [128, 256, 512, 4096] {
-        for origin in [-256, 0, 128, 256, 512, 499840] {
-            let local = climate(&origin.into(), spacing).cloud_height(192.25);
-            assert_eq!(local + origin as f32, 192.25);
+    for base in [BigInt::from(0), BigInt::from(1) << 207usize] {
+        for y in -64..448 {
+            let local = f64::from(y) + 0.25;
+            let a = climate(&base, 256).cloud_deck(local, 192.25);
+            for shift in (-256..=256).step_by(16) {
+                let dy = f64::from(shift);
+                let b = climate(&(&base + shift), 256).cloud_deck(local - dy, 192.25);
+                assert_eq!(a, (b.0 + dy as f32, b.1));
+            }
         }
     }
-    let distant = climate(&(BigInt::from(1) << 207usize), 512).cloud_height(192.25);
-    assert!(distant.is_finite() && distant < -192.0);
     // A descent past local Y 32 can still be far above the global horizon.
     let high = BigInt::from(1) << 207usize;
     for origin in [BigInt::from(128), high] {
