@@ -1170,10 +1170,12 @@ impl Terrain {
         // contains the surface. A pure surface lookup can skip the caves
         // when the overlying skin already supplies the highest solid.
         let spring_base = spring.map_or(i32::MAX, |s| s.base.min(ground.top));
-        let surface_start = if entrance { throat } else { ground.top - 2 };
+        // Outside a mouth, Caves::sample seals the top four rows. Keep
+        // that material boundary independent of the three sunlit rows.
+        let surface_start = if entrance { throat } else { ground.top - 3 };
         let rock_end = (rows.end - 1).min(surface_start - 1).min(spring_base - 1);
         if rock_end.min(self.ceiling - 1) >= rows.start.max(self.floor + 1)
-            && (VOLUME || ground.top - 2 > MAX || entrance)
+            && (VOLUME || surface_start > MAX || entrance)
         {
             let caves = self.caves();
             let line = line.unwrap_or_else(|| caves.line(x, z));
@@ -1212,12 +1214,20 @@ impl Terrain {
                 y = end;
             }
         } else {
-            span(
-                ground.top - 2,
-                ground.top.min(spring_base - 1),
-                ground.skin,
-                ground.biome,
-            );
+            // Land::block changes at the surface and one row below it
+            // (snow). Keep the coarse stone fallback beneath the soil.
+            let mut low = surface_start.max(rows.start);
+            let end = ground.top.min(spring_base - 1).min(rows.end - 1);
+            for limit in [ground.top - 1, ground.top, ground.top + 1] {
+                if low > end {
+                    break;
+                }
+                let high = (limit - 1).min(end);
+                if low <= high {
+                    span(low, high, ground.block(low, Block::Stone), ground.biome);
+                    low = high + 1;
+                }
+            }
         }
         if let Some(s) = spring {
             span(spring_base, s.top - 1, s.rim, ground.biome);

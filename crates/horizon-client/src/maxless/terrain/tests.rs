@@ -688,6 +688,41 @@ fn far_slices_build_only_the_fields_their_visible_spans_use() {
 }
 
 #[test]
+fn far_mainland_subsoil_matches_native_across_a_section_cut() {
+    let cfg = crate::maxless::Settings {
+        structures: false,
+        ..settings()
+    };
+    let t = terrain(671233, &BigInt::ZERO, &cfg);
+    for skin in [Block::Grass, Block::Sand] {
+        let (x, z, top) = (-512..=512)
+            .step_by(8)
+            .flat_map(|x| (-512..=512).step_by(8).map(move |z| (x, z)))
+            .find_map(|(x, z)| {
+                let land = mainland(t.seed, t.zero, x, z);
+                (land.skin == skin && land.top.rem_euclid(16) < 3 && !t.entrances(land, x, z))
+                    .then_some((x as i32, z as i32, land.top))
+            })
+            .expect("soil crossing a section boundary");
+        let native = t.base_column(x >> 4, z >> 4);
+        let entire = t.far_column(x, z);
+        let cut = top.div_euclid(16) * 16;
+        for start in [cut - 16, cut] {
+            let rows = Rows {
+                start,
+                end: start + 16,
+            };
+            let section = t.geology::<true>(x, z, rows);
+            for y in (top - 3).max(start)..=top.min(rows.end - 1) {
+                let expected = native.get(x, y, z);
+                assert_eq!(far_state(&entire, y), expected, "whole {x} {y} {z}");
+                assert_eq!(far_state(&section, y), expected, "cut {x} {y} {z}");
+            }
+        }
+    }
+}
+
+#[test]
 fn maxless_cave_mouth_matches_the_surface_and_the_same_cut_through_a_new_frame() {
     let seed = 671233;
     let cfg = crate::maxless::Settings {
