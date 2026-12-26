@@ -2952,7 +2952,8 @@ struct Shared {
     looks: std::sync::atomic::AtomicU8,
     /// A `shaders/` pack draws the terrain: `mesh::Mesher::shader_pack`.
     shader_pack: AtomicBool,
-    cutout_leaves: AtomicBool,
+    /// 0 opaque, 1 cutout shell, 2 retain fancy leaf interiors where possible.
+    leaf_faces: std::sync::atomic::AtomicU8,
     /// The reduction levels `Lod::apply_detail` reads, one bit each (level
     /// `i` is a cell `2 << i` blocks wide), so the far terrain thread builds
     /// them before it sends a chunk's columns on.
@@ -3232,10 +3233,17 @@ impl Lod {
     pub fn set_shader_pack(&self, on: bool) {
         self.shared.shader_pack.store(on, Ordering::Relaxed);
     }
-    /// Block-sized leaves match the section renderer. A graphics change
+    /// Match the section renderer's leaf settings. A graphics change
     /// replaces both meshes through all_sections_changed.
-    pub fn set_cutout_leaves(&self, on: bool) {
-        self.shared.cutout_leaves.store(on, Ordering::Relaxed);
+    pub fn set_leaf_faces(&self, on: bool, culling: crate::graphics::LeafCullingMode) {
+        let faces = if !on {
+            0
+        } else if culling == crate::graphics::LeafCullingMode::Off {
+            2
+        } else {
+            1
+        };
+        self.shared.leaf_faces.store(faces, Ordering::Relaxed);
     }
     pub fn new(source: Arc<dyn LodSource>, context: Arc<WorkerContext>) -> Self {
         Self::assemble(Some(source), Some(context), true, None)
@@ -3287,7 +3295,7 @@ impl Lod {
             approximate: AtomicBool::new(false),
             looks: Default::default(),
             shader_pack: AtomicBool::new(false),
-            cutout_leaves: AtomicBool::new(false),
+            leaf_faces: Default::default(),
             detail_widths: std::sync::atomic::AtomicU8::new(0),
             mesh_held: AtomicBool::new(false),
             near_loading: AtomicBool::new(false),
@@ -3338,7 +3346,7 @@ impl Lod {
                                 let input = job.snapshot.mesh_input(job.key, job.finer);
                                 mesher.looks = shared.looks.load(Ordering::Relaxed);
                                 mesher.shader_pack = shared.shader_pack.load(Ordering::Relaxed);
-                                mesher.cutout_leaves = shared.cutout_leaves.load(Ordering::Relaxed);
+                                mesher.leaf_faces = shared.leaf_faces.load(Ordering::Relaxed);
                                 let mut mesh = shared.previous.build(
                                     &mut mesher,
                                     job.key,
@@ -9264,7 +9272,7 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn maxless_leaf_cutouts_follow_settings_even_when_the_old_mesh_survives() -> crate::Result<()> {
-        use super::reuse::{Geometry, Previous};
+        use super::reuse::Previous;
         use crate::mesher::OPAQUE_LAYER;
         let (context, _) = test_context()?;
         let key = TileKey {
@@ -9314,22 +9322,77 @@ mod tests {
         assert_eq!(roof(&opaque, 14.), Some(true));
         assert_eq!(roof(&opaque, 13.), None);
         assert!(opaque.far_inputs.is_some());
-        let record = Arc::new(Geometry {
-            solid: Geometry::solid_words(&opaque).into(),
-            solid_quads: opaque.solid.len() / 4,
-            water: Box::default(),
-            packed: false,
-            inputs: opaque.far_inputs,
-            pieces: Box::default(),
-        });
+        let (record, _parts) = remember_layers(&opaque);
         let previous = Previous::default();
         previous.set_test_entry(key, &record, 0);
-        mesher.cutout_leaves = true;
+        mesher.leaf_faces = 1;
         let cutout = build(&previous, &mut mesher, 0);
         assert_eq!(roof(&cutout, 14.), Some(false));
         // The face below a leaf must still be visible through the cutout.
         assert_eq!(roof(&cutout, 13.), Some(true));
-        assert_eq!(roof(&build(&previous, &mut mesher, 1), 14.), Some(true));
+        let pair = build(&previous, &mut mesher, 1);
+        assert_eq!(roof(&pair, 14.), Some(false));
+        assert_eq!(roof(&pair, 13.), Some(true));
+        assert_eq!(roof(&build(&previous, &mut mesher, 2), 14.), Some(true));
+        let (record, _parts) = remember_layers(&pair);
+        let previous = Previous::default();
+        previous.set_test_entry(TileKey { level: 1, ..key }, &record, 0);
+        assert!(build(&previous, &mut mesher, 1).far_match.is_some());
+        mesher.leaf_faces = 0;
+        let opaque_pair = build(&previous, &mut mesher, 1);
+        assert_eq!(roof(&opaque_pair, 14.), Some(true));
+        assert_eq!(roof(&opaque_pair, 13.), None);
+
+        // A full window of separate crowns crosses all four internal
+        // slab cuts. A shell recovered from a previous window cannot
+        // supply the inner planes when the culling setting changes.
+        let stacks = [-65_i16, 63, 191, 319].map(|min| Span {
+            min,
+            max: min + 3,
+            ..leaves
+        });
+        let mut forest = [&[][..]; CELLS * CELLS];
+        for i in (0..CELLS * CELLS).step_by(17) {
+            forest[i] = &stacks;
+        }
+        let draw = |cache: &Previous, faces| {
+            let mut worker = mesh::Mesher::new(true);
+            worker.leaf_faces = faces;
+            cache.build(
+                &mut worker,
+                key,
+                0,
+                &forest,
+                &FxHashSet::default(),
+                None,
+                &context,
+                &Default::default(),
+                &[],
+            )
+        };
+        let shell = draw(&Previous::default(), 1);
+        let (record, parts) = remember_layers(&shell);
+        assert!(parts.len() >= 3);
+        let previous = Previous::default();
+        previous.set_test_entry(key, &record, 0);
+        assert!(draw(&previous, 1).far_match.is_some());
+        let changed = draw(&previous, 2);
+        assert!(changed.far_match.is_none());
+        assert!(
+            changed
+                .far_slices
+                .iter()
+                .all(|(_, p)| p.far_match.is_none())
+        );
+        let full = changed.joined_maxless_faces();
+        for plane in [-64., 64., 192., 320.] {
+            let caps = full
+                .solid
+                .chunks_exact(4)
+                .filter(|q| q.iter().all(|v| v.pos[1] == plane))
+                .count();
+            assert_eq!(caps, 2 * CELLS, "both leaf faces at {plane}");
+        }
         Ok(())
     }
 
