@@ -1216,8 +1216,14 @@ impl Game<'_> {
         }
         let (x, z) = (p.x, p.z);
         // A column sent again while it is resident (a bulk edit): only what changed is lit and meshed again.
-        let resident = self.world.chunks.contains_key(&(x, z));
+        let previous = self.world.chunks.get(&(x, z));
+        let resident = previous.is_some();
         if resident {
+            if previous.is_some_and(|c| c.partial_window) {
+                // A complete packet can close a far-terrain cutout even if
+                // the newly confirmed band really was all air.
+                self.lod_covered_at = None;
+            }
             horizon_client::spans::time("replace_remote", || {
                 self.streaming.replace_remote(&mut self.world, chunk)
             });

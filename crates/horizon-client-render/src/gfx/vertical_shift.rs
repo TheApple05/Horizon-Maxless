@@ -29,6 +29,7 @@ impl Renderer {
         gone: &FxHashSet<(i32, i32)>,
         retained: &FxHashSet<(i32, i32)>,
         delta: i32,
+        mut reusable: impl FnMut(SectionKey, SectionKey),
     ) {
         // Scene capture requires CPU copies with the original key layout.
         // A capture or an unaligned delta takes the ordinary rebuild path.
@@ -76,6 +77,15 @@ impl Renderer {
                 .light_blocks
                 .get(&old)
                 .map_or_else(Vec::new, |v| shifted(v, delta));
+            // Only a successful, resident upload with a complete halo can
+            // skip its rebuild. Model data is loaded anew from the server.
+            if entities.is_empty()
+                && self.upload_retries.is_empty()
+                && (-1..=1)
+                    .all(|dx| (-1..=1).all(|dz| retained.contains(&(old.0 + dx, old.2 + dz))))
+            {
+                reusable(old, new);
+            }
             let visibility = self.occlusion.section_visibility(old);
             moved.push((new, section, bounds, entities, lights, visibility));
         }

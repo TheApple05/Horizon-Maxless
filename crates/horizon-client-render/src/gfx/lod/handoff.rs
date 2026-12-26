@@ -43,7 +43,9 @@ impl<M> Retained<M> {
             return false;
         }
         let shift = self.shift + delta;
-        if shift.unsigned_abs() > 256 {
+        // Three fast descents fit inside the original six-second deadline.
+        // Keep a full two-slab margin inside the old 640-block view.
+        if shift.unsigned_abs() > 384 {
             return false;
         }
         // Never renew the lifetime or attach a second old scene.
@@ -262,10 +264,11 @@ mod tests {
         assert!(old.replaceable(true, now + 2 * FADE));
         assert!(old.follow(128, (3, 3), now + Duration::from_secs(2)));
         assert!(!old.replaceable(true, now + Duration::from_secs(2)));
-        assert!(!old.follow(128, (3, 3), now + Duration::from_secs(2)));
-        assert!(!old.follow(-128, (4, 3), now + Duration::from_secs(2)));
-        assert_eq!(old.shift, 256);
-        assert!(old.follow(-128, (2, 3), now + Duration::from_secs(3)));
+        assert!(old.follow(128, (3, 3), now + Duration::from_secs(4)));
+        assert!(!old.follow(128, (3, 3), now + Duration::from_secs(5)));
+        assert!(!old.follow(-128, (4, 3), now + Duration::from_secs(5)));
+        assert_eq!(old.shift, 384);
+        assert!(old.follow(-128, (2, 3), now + Duration::from_secs(5)));
         assert!(!old.follow(-128, (2, 3), now + TIMEOUT));
         assert!(old.scene.retained.is_none());
         lods.insert(KEY, tile(2, now));

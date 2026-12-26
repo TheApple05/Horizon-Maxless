@@ -373,7 +373,7 @@ impl Game<'_> {
         &mut self,
         gone: &mut horizon_client::fast_hash::FxHashSet<(i32, i32)>,
         keep_terrain: bool,
-        shift: Option<(i32, &horizon_client::fast_hash::FxHashSet<(i32, i32)>)>,
+        shift: Option<super::maxless::MeshTransfer<'_>>,
     ) -> Vec<(i32, i32)> {
         if gone.is_empty() {
             return Vec::new();
@@ -396,7 +396,6 @@ impl Game<'_> {
         }
         let freed =
             horizon_client::streaming::Streaming::take_remote_columns(&mut self.world, gone);
-        self.streaming.forget_columns(&mut self.world, gone);
         if keep_terrain && let Some(lod) = &mut self.lod {
             for chunk in &freed {
                 lod.observe(chunk, self.res.facts());
@@ -404,10 +403,19 @@ impl Game<'_> {
         }
         if let Some(renderer) = self.renderer.as_mut() {
             match shift {
-                Some((dy, retained)) => renderer.shift_columns(gone, retained, dy),
+                Some(transfer) => {
+                    renderer.shift_columns(gone, transfer.columns, transfer.dy, |old, new| {
+                        if !self.pending_uploads.contains(&old)
+                            && let Some(seq) = self.streaming.clean_window_mesh(&self.world, old)
+                        {
+                            transfer.clean.push((new, seq));
+                        }
+                    });
+                }
                 None => renderer.remove_columns(gone.iter().copied()),
             }
         }
+        self.streaming.forget_columns(&mut self.world, gone);
         horizon_client::chunk::free_columns(freed, gone.len());
         let gone_chunks: Vec<(i32, i32)> = gone.iter().copied().collect();
         self.world.block_entities.unload_chunks(&gone_chunks);

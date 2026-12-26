@@ -455,10 +455,16 @@ impl Game<'_> {
         // overlap as a rebase. Jumps have no stride and cannot reach this path.
         let shift = reuse.filter(|_| !self.replay.playing());
         self.reset_lod(shift.map(|dy| (dy, center)));
+        let mut clean = Vec::new();
         if let Some(dy) = reuse {
             let retained = overlap.iter().map(|c| (c.x, c.z)).collect();
             let mut gone = self.world.chunks.keys().copied().collect();
-            self.forget_remote_columns_body(&mut gone, false, Some((dy, &retained)));
+            let transfer = MeshTransfer {
+                dy,
+                columns: &retained,
+                clean: &mut clean,
+            };
+            self.forget_remote_columns_body(&mut gone, false, Some(transfer));
         } else {
             self.forget_all_remote_columns();
         }
@@ -548,8 +554,9 @@ impl Game<'_> {
                     }
                 }
             }
-            self.streaming.insert_remote(&mut self.world, chunk);
+            self.streaming.insert_window_column(&mut self.world, chunk);
         }
+        self.streaming.restore_window_meshes(&mut self.world, clean);
         if !self.world.immediate_sections.is_empty()
             && let Some(renderer) = self.renderer.as_mut()
         {
@@ -583,10 +590,15 @@ impl Game<'_> {
         if self.world.chunks.is_empty() {
             return Vec::new();
         }
-        // Include one mesh-neighbor ring through the default 12-chunk view.
-        let radius = self.streaming.radius.saturating_add(1).clamp(2, 13);
+        // Keep a mesh-neighbor ring through a 32-chunk detailed view.
+        let radius = self.streaming.radius.saturating_add(1).clamp(2, 33);
         let shift = WindowShift::new(dy);
-        let mut columns = Vec::with_capacity((2 * radius + 1).pow(2) as usize);
+        let capacity = self
+            .world
+            .chunks
+            .len()
+            .min((2 * radius + 1).pow(2) as usize);
+        let mut columns = Vec::with_capacity(capacity);
         for x in cx - radius..=cx + radius {
             for z in cz - radius..=cz + radius {
                 if let Some(chunk) = self.world.chunks.get(&(x, z)) {
@@ -667,6 +679,13 @@ fn continued_step(
             || recent.any(|p| distance(shifted(p), target) < 1e-12))
         && horizon_client::maxless::covers(b.y))
     .then_some((a, b))
+}
+
+/// Meshes are re-addressed before the streamer's old sequence numbers retire.
+pub(super) struct MeshTransfer<'a> {
+    pub dy: i32,
+    pub columns: &'a horizon_client::fast_hash::FxHashSet<(i32, i32)>,
+    pub clean: &'a mut Vec<((i32, i32, i32), u64)>,
 }
 
 struct WindowShift {

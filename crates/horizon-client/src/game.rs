@@ -9017,14 +9017,10 @@ impl Game<'_> {
         let vertical_sky = !self.shows_panorama() && self.remote_y_origin().is_some();
         if vertical_sky {
             let sun = self.maxless_sky_visibility(camera.y);
-            let (height, fade) = self
-                .world
-                .vertical_climate
-                .map_or((sky.cloud_height, 1.0), |weather| {
-                    weather.cloud_deck(camera.y, sky.cloud_height)
-                });
-            sky.cloud_height = height;
-            sky.cloud_color[3] *= fade * sun;
+            if let Some(climate) = self.world.vertical_climate {
+                sky.cloud_height = climate.cloud_height(sky.cloud_height);
+            }
+            sky.cloud_color[3] *= sun;
             sky.sunrise_color[3] *= sun;
             sky.star_brightness *= sun;
             for channel in sky.sky_color.iter_mut().chain(&mut sky.fog_color) {
@@ -9609,6 +9605,9 @@ impl Game<'_> {
             // LevelExtractor.extract / LevelRenderer.prepareTranslucents: the sampled
             // color controls visibility, even for a dimension without an overworld skybox.
             clouds: (!title
+                && (!vertical_sky
+                    || (f64::from(sky.cloud_height) - camera.y).abs()
+                        <= f64::from(fog.cloud_end) + 4.0)
                 && horizon_client::clouds::visible(&self.settings.clouds, sky.cloud_color[3]))
             .then(|| self.gui.atlas.sprites.get("horizon/white"))
             .flatten()

@@ -982,6 +982,10 @@ impl Game<'_> {
                             .lod_detail_columns()
                             .filter(|&(x, z)| {
                                 horizon_client::streaming::in_view_distance(at.1, at.2, x, z)
+                                    // Dark padding in an incoming band is not
+                                    // evidence that its terrain is empty.
+                                    && (!self.world.vertical_window
+                                        || self.world.chunks.get(&(x, z)).is_some_and(|c| !c.partial_window))
                             })
                             .collect()
                     })
@@ -1015,12 +1019,11 @@ impl Game<'_> {
                     renderer.upload_lods(std::time::Duration::from_millis(2))
                 });
                 if renderer.lod_handoff().is_some() {
-                    if solo && lod.vertical_progress().is_some() {
-                        let (total, sampled) = lod.progress();
-                        let complete = total == sampled
-                            && lod
-                                .vertical_progress()
-                                .is_some_and(|(wanted, done, _, _)| wanted == done);
+                    if solo && let Some((wanted, done, _, _)) = lod.vertical_progress() {
+                        let complete = wanted == done && {
+                            let (total, sampled) = lod.progress();
+                            total == sampled
+                        };
                         renderer.present_lods(camera, complete);
                     } else {
                         renderer.release_lod_handoff();

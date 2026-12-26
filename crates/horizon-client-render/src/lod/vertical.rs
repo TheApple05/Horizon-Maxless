@@ -512,11 +512,15 @@ impl Lod {
         };
         if outer.source.current() {
             outer.replan(View::new(camera, distance, self.reduced_detail), renderer);
+            // Fast back-to-back crossings can keep near terrain loading for
+            // the entire handoff. Let the one bounded worker fill the next
+            // bands while the previous private scene is still displayed.
+            let wait = self.near_loading && !(private && renderer.lod_handoff().is_some());
             let ok = outer.advance(
                 renderer,
                 self.shared.looks.load(Ordering::Relaxed),
                 self.shared.shader_pack.load(Ordering::Relaxed),
-                self.near_loading,
+                wait,
             );
             if outer.source.current() {
                 if !ok {

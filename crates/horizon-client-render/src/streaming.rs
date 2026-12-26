@@ -2113,16 +2113,57 @@ impl Streaming {
         self.light_snapshots.clear();
         self.light_log.clear();
     }
-    /// A column received from a server, with the light it sent
-    /// (`ClientPacketListener.handleLevelChunkWithLight`): nothing is
-    /// relit, and it and its neighbours remesh (`enableChunkLight`).
-    pub fn insert_remote(&mut self, world: &mut World, chunk: Chunk) {
+    fn register_remote(&mut self, world: &mut World, chunk: Chunk) {
         let key = (chunk.x, chunk.z);
         self.lighting.remove(&key);
         self.light_snapshots.remove(&key);
         world.chunks.insert(key, Arc::new(chunk));
         self.lit.insert(key);
         self.generated_total += 1;
+    }
+
+    /// A provisional member of a whole-window transfer. Every neighbour
+    /// is also installed in this batch, so mark each column exactly once.
+    pub fn insert_window_column(&mut self, world: &mut World, chunk: Chunk) {
+        debug_assert!(chunk.partial_window);
+        let key = (chunk.x, chunk.z);
+        self.register_remote(world, chunk);
+        let mask = SectionMask::below(world.layout().sections());
+        world.dirty_sections.insert_column_mask(key, mask);
+    }
+
+    /// Preserve only the accepted compile clock, never a pending job.
+    pub fn clean_window_mesh(&self, world: &World, key: (i32, i32, i32)) -> Option<u64> {
+        if world.dirty_sections.contains(&key)
+            || world.immediate_sections.contains(&key)
+            || self.is_meshing(key)
+            || self
+                .waiting
+                .get(&(key.0, key.2))
+                .is_some_and(|mask| mask.contains(key.1 as usize))
+        {
+            return None;
+        }
+        self.compile_start(key)
+    }
+
+    /// Empty, missing, dirty and boundary sections remain scheduled. The
+    /// authoritative column can invalidate any retained section as usual.
+    pub fn restore_window_meshes(&mut self, world: &mut World, clean: Vec<((i32, i32, i32), u64)>) {
+        for (key, seq) in clean {
+            if !world.immediate_sections.contains(&key) {
+                world.dirty_sections.remove(key);
+                self.compile_started.insert(key, seq);
+            }
+        }
+    }
+
+    /// A column received from a server, with the light it sent
+    /// (`ClientPacketListener.handleLevelChunkWithLight`): nothing is
+    /// relit, and it and its neighbours remesh (`enableChunkLight`).
+    pub fn insert_remote(&mut self, world: &mut World, chunk: Chunk) {
+        let key = (chunk.x, chunk.z);
+        self.register_remote(world, chunk);
         let mask = SectionMask::below(world.layout().sections());
         for dz in -1..=1 {
             for dx in -1..=1 {

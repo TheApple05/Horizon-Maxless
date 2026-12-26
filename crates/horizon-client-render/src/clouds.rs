@@ -183,7 +183,7 @@ struct MeshKey {
     sub_z: i32,
 }
 
-// A Maxless climb crosses a new deck every 256 blocks. Each face has
+// Keep selection independent of the moving window. Each face has
 // two exterior views, from the snapped origin, and 4 x 4 interior views,
 // from the camera's subcell. The texture determines which walls exist.
 const SUBCELLS: usize = SNAP_CELLS as usize;
