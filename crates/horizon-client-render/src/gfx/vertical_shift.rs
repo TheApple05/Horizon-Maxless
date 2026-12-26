@@ -29,7 +29,14 @@ impl Renderer {
         delta: i32,
         pending: impl Fn(SectionKey) -> bool,
     ) -> Vec<SectionKey> {
-        if self.capture_copies.is_some() || delta == 0 || delta % 16 != 0 {
+        // Mod callbacks may use frame-local positions or block entity
+        // snapshots. Keep showing the old geometry but let those jobs rerun.
+        if self.capture_copies.is_some()
+            || crate::mesher::has_section_geometry()
+            || crate::mesher::has_custom_block_tint_sources()
+            || delta == 0
+            || delta % 16 != 0
+        {
             return Vec::new();
         }
         let count = self.layout.sections() as i32;
