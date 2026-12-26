@@ -272,9 +272,19 @@ impl Game<'_> {
         distance.min(horizon_client::lod::MAX_CHUNKS)
     }
 
+    /// A continuous Maxless move can still draw the previous far scene
+    /// while its replacement sampler waits for the new window.
+    pub(super) fn has_distant_terrain(&self) -> bool {
+        self.lod.is_some()
+            || self
+                .renderer
+                .as_ref()
+                .is_some_and(|renderer| renderer.lod_handoff().is_some())
+    }
+
     /// Only enabled LOD worlds extend the renderer's range, never simulation.
     pub(super) fn terrain_distance(&self) -> i32 {
-        if self.lod.is_some() {
+        if self.has_distant_terrain() {
             self.streaming.radius.max(self.lod_distance() as i32)
         } else {
             self.streaming.radius

@@ -721,6 +721,9 @@ def far_flight(launch, settle, record, capture):
         assert int(after["player"]["origin_y"]) == prior + dy
         assert 0 < lod.get("carried_quads", 0)
         assert 0 < lod["carried_vertex_bytes"] <= 128 * 1024 * 1024
+        # The retained scene can still be resident but clipped by near fog
+        # before the new window has a sampler.
+        assert lod["terrain_distance"] == before["lod"]["terrain_distance"], lod
         capture(call, label + "-during")
 
     with launch("flight", "--maxless", "--maxless-spacing", "512") as (call, _, _):

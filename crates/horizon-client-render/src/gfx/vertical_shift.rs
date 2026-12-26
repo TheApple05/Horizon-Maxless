@@ -88,13 +88,15 @@ impl Renderer {
                 bounds,
                 empty: false,
             };
-            // Preserve the upload time so an existing floor never fades in
-            // a second time under the camera.
+            // This mesh is already visible. A section that arrived over
+            // distant terrain has no vanilla upload timestamp. Registering
+            // a fresh upload would fade it in from fog again.
+            self.set_mesh_facts(key, &facts);
+            self.release_section(key);
             if let Some(when) = section.uploaded {
                 self.section_uploaded.insert(key, when);
             }
             let fade = section.fading;
-            self.before_mesh(key, &facts);
             self.after_mesh(key, &facts, Some(section), fade);
         }
     }
