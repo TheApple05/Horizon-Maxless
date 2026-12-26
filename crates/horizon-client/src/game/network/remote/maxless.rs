@@ -451,7 +451,9 @@ impl Game<'_> {
         // Forgetting all columns also retires worker job sequence numbers.
         // Late old meshes/lights cannot attach to newly reused column keys.
         self.streaming.use_server_lighting();
-        let shift = reuse.filter(|_| change == Change::Rebase && !self.replay.playing());
+        // A continuous remount replaces the seat but shares the same terrain
+        // overlap as a rebase. Jumps have no stride and cannot reach this path.
+        let shift = reuse.filter(|_| !self.replay.playing());
         self.reset_lod(shift.map(|dy| (dy, center)));
         if let Some(dy) = reuse {
             let retained = overlap.iter().map(|c| (c.x, c.z)).collect();
