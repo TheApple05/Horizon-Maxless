@@ -141,7 +141,7 @@ mod tests {
         let below = DrawKey { dy: -1280, ..a };
         let horizon = key(-36);
         assert_eq!(
-            keep([(below, 1, 4), (horizon, 1, 4)].into_iter(), 1, 4),
+            choose((-4, -2), [(below, 1, 4), (horizon, 1, 4)].into_iter(), 1, 4),
             [below].into_iter().collect()
         );
         assert_eq!(distance(DrawKey::from(a.tile.parent()), (-3, -1)), 0);
