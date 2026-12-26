@@ -12,6 +12,14 @@ pub fn visible(mode: &str, alpha: f32) -> bool {
     mode != "false" && has_color(alpha)
 }
 
+/// Skip a distant Maxless layer only once the fog hides even its nearest face.
+/// Fancy clouds extend four blocks above the flat cloud plane.
+pub fn in_vertical_range(bottom: f32, eye: f64, fog_end: f32) -> bool {
+    let offset = eye - f64::from(bottom);
+    let range = f64::from(fog_end);
+    (-range..=range + 4.0).contains(&offset)
+}
+
 /// `compute_cloud_color`'s answer: the edited colour replaces the game's only when every
 /// component is finite and in 0..=1; otherwise the game's whole colour stays.
 pub fn accepted_color(original: [f32; 4], edited: [f32; 4]) -> [f32; 4] {
@@ -183,7 +191,7 @@ struct MeshKey {
     sub_z: i32,
 }
 
-// A Maxless climb crosses a new deck every 256 blocks. Each face has
+// A Maxless climb can cross the layer in either direction. Each face has
 // two exterior views, from the snapped origin, and 4 x 4 interior views,
 // from the camera's subcell. The texture determines which walls exist.
 const SUBCELLS: usize = SNAP_CELLS as usize;
@@ -1036,6 +1044,16 @@ impl Mesh {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn maxless_fog_keeps_the_nearest_cloud_face_on_both_sides() {
+        // With 32 blocks of visibility the top face at 196 is still in
+        // range for a camera at 227, even though the bottom is hidden.
+        assert!(in_vertical_range(192.0, 227.0, 32.0));
+        assert!(in_vertical_range(192.0, 161.0, 32.0));
+        assert!(!in_vertical_range(192.0, 229.0, 32.0));
+        assert!(!in_vertical_range(192.0, 159.0, 32.0));
+    }
+
     #[test]
     fn cached_mesh_tracks_geometry_but_not_subcell_motion_or_color() {
         let texture = (8, 8, (0..64).map(|i| i % 3 != 0).collect());

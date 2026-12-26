@@ -782,7 +782,7 @@ impl MobWorld<'_> {
             .world
             .vertical_climate
             .map_or(dimension.cloud_height, |climate| {
-                climate.cloud_deck(y, dimension.cloud_height).0
+                climate.healing_cloud_height(y, dimension.cloud_height)
             });
         if y + height < f64::from(bottom) {
             return false;

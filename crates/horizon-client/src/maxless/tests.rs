@@ -267,7 +267,7 @@ fn weather_is_invariant_under_every_section_phase_at_both_integer_edges() {
     }
     let deep = climate(&-(BigInt::from(1) << 120usize), 512);
     assert!(deep.bands.at(190).is_none());
-    assert!(deep.cloud_deck(193.0, 192.0).0 > 448.0);
+    assert!(deep.healing_cloud_height(193.0, 192.0) > 448.0);
 }
 
 #[test]
@@ -282,15 +282,40 @@ fn a_roof_in_another_sky_cannot_stop_rain_here() {
 }
 
 #[test]
+fn maxless_clouds_stay_at_the_pack_height_through_climbs_and_descents() {
+    for spacing in [128, 256, 513, 4096] {
+        let layer = |origin: i32| climate(&origin.into(), spacing).cloud_height(192.25);
+        // The same camera at Y 160 before and after a 128-block shift.
+        assert_eq!(layer(0) - 160.0, 32.25);
+        assert_eq!(layer(128) - 32.0, 32.25);
+        // At Y 416 and Y 672 the old projection put a fresh deck overhead.
+        for origin in [256, 512, 499712] {
+            assert!(!crate::clouds::in_vertical_range(
+                layer(origin),
+                160.0,
+                128.0
+            ));
+        }
+        assert_eq!(climate(&(-128).into(), spacing).cloud_height(120.5), 248.5);
+    }
+    let far = BigInt::from(1) << 207usize;
+    for origin in [-&far, far] {
+        let bottom = climate(&origin, 512).cloud_height(192.25);
+        assert!(bottom.is_finite());
+        assert!(!crate::clouds::in_vertical_range(bottom, 192.25, 2048.0));
+    }
+}
+
+#[test]
 fn clouds_and_cave_fog_ignore_the_choice_of_origin() {
     for base in [BigInt::from(0), BigInt::from(1) << 207usize] {
         for y in -64..448 {
             let local = f64::from(y) + 0.25;
-            let a = climate(&base, 256).cloud_deck(local, 192.25);
+            let a = climate(&base, 256).healing_cloud_height(local, 192.25);
             for shift in (-256..=256).step_by(16) {
                 let dy = f64::from(shift);
-                let b = climate(&(&base + shift), 256).cloud_deck(local - dy, 192.25);
-                assert_eq!(a, (b.0 + dy as f32, b.1));
+                let b = climate(&(&base + shift), 256).healing_cloud_height(local - dy, 192.25);
+                assert_eq!(a, b + dy as f32);
             }
         }
     }
