@@ -32,14 +32,14 @@ pub(super) struct Parts {
 // interval can still affect the sky on an exposed wall (see add_side).
 fn describe<L>(
     band: Range<i32>,
-    columns: &[Vec<Segment<'_, L>>],
+    columns: &[&[Segment<'_, L>]],
     edges: &[Vec<EdgeColumn<'_>>; 4],
     bytes: &mut Vec<u8>,
 ) -> Option<bool> {
     bytes.clear();
     let mut occupied = false;
     let mut wet = false;
-    for (i, column) in columns.iter().enumerate() {
+    for (i, &column) in columns.iter().enumerate() {
         if i == CELLS * CELLS && !occupied {
             return None;
         }
@@ -113,7 +113,7 @@ impl Parts {
         key: TileKey,
         previous: &Previous,
         context: &WorkerContext,
-        columns: &[Vec<Segment<'_, L>>],
+        columns: &[&[Segment<'_, L>]],
         edges: &[Vec<EdgeColumn<'_>>; 4],
     ) -> Self {
         let grid = previous.grid.get().copied().unwrap_or_default();
@@ -125,7 +125,7 @@ impl Parts {
         };
         let mut bytes = Vec::new();
         let mut present = 0;
-        for segment in columns[..CELLS * CELLS].iter().flatten() {
+        for segment in columns[..CELLS * CELLS].iter().copied().flatten() {
             present |= grid.mask(segment.span.min, segment.span.max);
         }
         for base in grid.levels() {

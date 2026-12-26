@@ -719,15 +719,20 @@ fn mesh_tile<L: Look>(
     };
     let cuts = window.unwrap_or_default();
     let mut materials = Vec::new();
-    let prepared: Vec<Vec<Segment<'_, L>>> = filled
+    // Allocate the segments once for this tile, including arbitrary halo
+    // widths. Retain the original column order for clipping and part proofs.
+    let inputs = filled
         .iter()
         .map(FilledSpans::as_slice)
-        .chain(neighbors.iter().flatten().map(|edge| edge.spans))
-        .enumerate()
-        .map(|(index, column)| {
-            let at = centre(index);
-            materials.clear();
-            materials.extend(column.iter().map(|s| material(s, Direction::Up, at)));
+        .chain(neighbors.iter().flatten().map(|edge| edge.spans));
+    let mut segments = Vec::with_capacity(inputs.clone().map(|c| c.len()).sum());
+    let mut ends = Vec::with_capacity(count + 1);
+    ends.push(0);
+    for (index, column) in inputs.enumerate() {
+        let at = centre(index);
+        materials.clear();
+        materials.extend(column.iter().map(|s| material(s, Direction::Up, at)));
+        segments.extend(
             column
                 .iter()
                 .enumerate()
@@ -755,10 +760,11 @@ fn mesh_tile<L: Look>(
                         top,
                         bottom,
                     }
-                })
-                .collect()
-        })
-        .collect();
+                }),
+        );
+        ends.push(segments.len());
+    }
+    let prepared: Vec<_> = ends.windows(2).map(|w| &segments[w[0]..w[1]]).collect();
     // Only split tiles whose faces use normal tiled UVs. At very
     // large strides a wall can instead use scaled texture coordinates.
     let parts = reuse
@@ -770,6 +776,7 @@ fn mesh_tile<L: Look>(
     let mut finer_levels: Vec<_> = finer.iter().map(|key| key.level).collect();
     finer_levels.sort_unstable();
     finer_levels.dedup();
+    let clipped = !covered.is_empty() || !finer_levels.is_empty();
     let is_covered = |x: i32, z: i32| {
         covered.contains(&(x.div_euclid(16), z.div_euclid(16)))
             || finer_levels.iter().any(|&level| {
@@ -785,11 +792,14 @@ fn mesh_tile<L: Look>(
         for x in 0..CELLS {
             let (wx, wz) = (ox + x as i32 * stride, oz + z as i32 * stride);
             let step = cell_step(x, z);
-            let column = &prepared[z * CELLS + x];
+            let column = prepared[z * CELLS + x];
+            if column.is_empty() {
+                continue;
+            }
             let own_sky = column.last().map_or(0, |top| top.span.light & 0xff);
             for dz in (0..stride).step_by(step as usize) {
                 for dx in (0..stride).step_by(step as usize) {
-                    if is_covered(wx + dx, wz + dz) {
+                    if clipped && is_covered(wx + dx, wz + dz) {
                         continue;
                     }
                     let (x0, z0) = (
@@ -797,6 +807,18 @@ fn mesh_tile<L: Look>(
                         (z as i32 * stride + dz) as f32,
                     );
                     let (x1, z1) = (x0 + step as f32, z0 + step as f32);
+                    let seals = if clipped {
+                        [
+                            is_covered(wx + dx - 1, wz + dz),
+                            is_covered(wx + dx + step, wz + dz),
+                            is_covered(wx + dx, wz + dz - 1),
+                            is_covered(wx + dx, wz + dz + step),
+                        ]
+                    } else {
+                        [false; 4]
+                    };
+                    let mut cursors = [0; 4];
+                    let mut prior = f32::NEG_INFINITY;
                     for segment in column {
                         if skip.is_some_and(|p| p.includes(segment.span.min, segment.span.max)) {
                             continue;
@@ -829,23 +851,17 @@ fn mesh_tile<L: Look>(
                                 material(segment.span, Direction::Down, centre(z * CELLS + x)),
                             );
                         }
-                        for (direction, nx, nz, edge, nw, plane, u0, u1) in [
-                            (
-                                Direction::West,
-                                x as i32 - 1,
-                                z as i32,
-                                dx == 0,
-                                [wx + dx - 1, wz + dz],
-                                x0,
-                                z0,
-                                z1,
-                            ),
+                        if segment.min < prior {
+                            cursors.fill(0);
+                        }
+                        prior = segment.min;
+                        for (side, (direction, nx, nz, edge, plane, u0, u1)) in [
+                            (Direction::West, x as i32 - 1, z as i32, dx == 0, x0, z0, z1),
                             (
                                 Direction::East,
                                 x as i32 + 1,
                                 z as i32,
                                 dx + step == stride,
-                                [wx + dx + step, wz + dz],
                                 x1,
                                 z0,
                                 z1,
@@ -855,7 +871,6 @@ fn mesh_tile<L: Look>(
                                 x as i32,
                                 z as i32 - 1,
                                 dz == 0,
-                                [wx + dx, wz + dz - 1],
                                 z0,
                                 x0,
                                 x1,
@@ -865,17 +880,19 @@ fn mesh_tile<L: Look>(
                                 x as i32,
                                 z as i32 + 1,
                                 dz + step == stride,
-                                [wx + dx, wz + dz + step],
                                 z1,
                                 x0,
                                 x1,
                             ),
-                        ] {
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        {
                             // Near meshes may have culled against the real neighbor.
                             // Keep a finite seal where their full-detail area begins:
                             // opaque only, as the near water carries on into the far
                             // water and a seal shows through it as a wall.
-                            if is_covered(nw[0], nw[1]) {
+                            if seals[side] {
                                 if segment.material.opaque {
                                     // A seal has no sampled neighbor to lend it sky.
                                     // Using the island cap lights up its entire keel.
@@ -911,6 +928,16 @@ fn mesh_tile<L: Look>(
                             } else if (0..CELLS as i32).contains(&nx)
                                 && (0..CELLS as i32).contains(&nz)
                             {
+                                // Cave columns contain many intervals. Advance each
+                                // neighbor once, retaining its last span even when
+                                // fully below us because it still supplies the sky.
+                                let adjacent = prepared[nz as usize * CELLS + nx as usize];
+                                let cursor = &mut cursors[side];
+                                while *cursor + 1 < adjacent.len()
+                                    && adjacent[*cursor].max <= segment.min
+                                {
+                                    *cursor += 1;
+                                }
                                 add_side(
                                     &mut faces,
                                     direction,
@@ -918,7 +945,7 @@ fn mesh_tile<L: Look>(
                                     u0,
                                     u1,
                                     segment,
-                                    &prepared[nz as usize * CELLS + nx as usize],
+                                    &adjacent[*cursor..],
                                     || material(segment.span, direction, centre(z * CELLS + x)),
                                     own_sky,
                                 );
@@ -959,7 +986,7 @@ fn mesh_tile<L: Look>(
                                             start,
                                             end,
                                             segment,
-                                            &prepared[edge_offsets[edge_side] + i],
+                                            prepared[edge_offsets[edge_side] + i],
                                             || {
                                                 material(
                                                     segment.span,
@@ -1216,32 +1243,31 @@ fn fill_buried_gaps<'a>(
             .map_or(i16::MIN, |span| span.max)
     };
     // Each column's gaps: the index of the span above, the gap's bottom and top.
-    let gaps_of = |spans: &[Span]| -> Vec<(usize, i16, i16)> {
+    fn gaps_of(spans: &[Span]) -> impl Iterator<Item = (usize, i16, i16)> + '_ {
         spans
             .windows(2)
             .enumerate()
             .filter(|(_, pair)| pair[0].max < pair[1].min)
             .map(|(k, pair)| (k + 1, pair[0].max, pair[1].min))
-            .collect()
-    };
+    }
     let meets =
         |(lo, hi): (i16, i16), (other_lo, other_hi): (i16, i16)| lo < other_hi && other_lo < hi;
-    let tops: [i16; CELLS * CELLS] = std::array::from_fn(|i| {
+    // Keep one flood fill per tile. Each column names a contiguous range
+    // of gap indices, including empty ranges for clipped cells.
+    let mut gaps = Vec::new();
+    let mut ends = [0usize; CELLS * CELLS + 1];
+    let mut tops = [i16::MIN; CELLS * CELLS];
+    for (i, column) in columns.iter().enumerate() {
         if whole(i % CELLS, i / CELLS) {
-            top(columns[i])
-        } else {
-            i16::MIN
+            tops[i] = top(column);
+            gaps.extend(gaps_of(column));
         }
-    });
-    let gaps: Vec<Vec<(usize, i16, i16)>> = (0..CELLS * CELLS)
-        .map(|i| {
-            if whole(i % CELLS, i / CELLS) {
-                gaps_of(columns[i])
-            } else {
-                Vec::new()
-            }
-        })
-        .collect();
+        ends[i + 1] = gaps.len();
+    }
+    if gaps.is_empty() {
+        return columns.iter().copied().map(FilledSpans::Borrowed).collect();
+    }
+    let range = |i: usize| ends[i]..ends[i + 1];
     let touching = |side: usize, cell: usize| {
         let (start, end) = (cell as i32 * stride, (cell as i32 + 1) * stride);
         neighbors[side]
@@ -1257,11 +1283,7 @@ fn fill_buried_gaps<'a>(
     // A gap of the tile's neighbour may be open through tiles this one can't
     // see: it counts as open.
     let edge_gap = |side: usize, cell: usize, gap: (i16, i16)| {
-        touching(side, cell).any(|edge| {
-            gaps_of(edge.spans)
-                .iter()
-                .any(|&(_, lo, hi)| meets((lo, hi), gap))
-        })
+        touching(side, cell).any(|edge| gaps_of(edge.spans).any(|(_, lo, hi)| meets((lo, hi), gap)))
     };
     let around = |i: usize| {
         let (x, z) = (i % CELLS, i / CELLS);
@@ -1274,9 +1296,12 @@ fn fill_buried_gaps<'a>(
         .into_iter()
         .flatten()
     };
-    let mut open: Vec<Vec<bool>> = gaps.iter().map(|g| vec![false; g.len()]).collect();
+    let mut open = vec![false; gaps.len()];
     let mut reached = Vec::new();
     for i in 0..CELLS * CELLS {
+        if range(i).is_empty() {
+            continue;
+        }
         let (x, z) = (i % CELLS, i / CELLS);
         let lowest = [
             if x > 0 { tops[i - 1] } else { edge(0, z) },
@@ -1295,7 +1320,8 @@ fn fill_buried_gaps<'a>(
         .into_iter()
         .min()
         .unwrap_or(i16::MIN);
-        for (g, &(_, lo, hi)) in gaps[i].iter().enumerate() {
+        for g in range(i) {
+            let (_, lo, hi) = gaps[g];
             let gap = (lo, hi);
             if hi > lowest
                 || (x == 0 && edge_gap(0, z, gap))
@@ -1303,17 +1329,18 @@ fn fill_buried_gaps<'a>(
                 || (z == 0 && edge_gap(2, x, gap))
                 || (z + 1 == CELLS && edge_gap(3, x, gap))
             {
-                open[i][g] = true;
+                open[g] = true;
                 reached.push((i, g));
             }
         }
     }
     while let Some((i, g)) = reached.pop() {
-        let (_, lo, hi) = gaps[i][g];
+        let (_, lo, hi) = gaps[g];
         for j in around(i) {
-            for (h, &(_, other_lo, other_hi)) in gaps[j].iter().enumerate() {
-                if !open[j][h] && meets((lo, hi), (other_lo, other_hi)) {
-                    open[j][h] = true;
+            for h in range(j) {
+                let (_, other_lo, other_hi) = gaps[h];
+                if !open[h] && meets((lo, hi), (other_lo, other_hi)) {
+                    open[h] = true;
                     reached.push((j, h));
                 }
             }
@@ -1323,17 +1350,16 @@ fn fill_buried_gaps<'a>(
         .iter()
         .enumerate()
         .map(|(i, &spans)| {
-            if open[i].iter().all(|&open| open) {
+            if open[range(i)].iter().all(|&open| open) {
                 return FilledSpans::Borrowed(spans);
             }
             let mut filled = Spans::with_capacity(spans.len());
+            let mut buried = range(i).filter(|&g| !open[g]).map(|g| gaps[g].0).peekable();
             for (k, &span) in spans.iter().enumerate() {
                 let mut span = span;
-                let buried = gaps[i]
-                    .iter()
-                    .zip(&open[i])
-                    .any(|(&(above, _, _), &open)| above == k && !open);
-                if buried && let Some(below) = filled.last_mut() {
+                if buried.next_if_eq(&k).is_some()
+                    && let Some(below) = filled.last_mut()
+                {
                     if fluid(&span) {
                         span.min = below.max;
                     } else {
@@ -2838,6 +2864,50 @@ mod tests {
             && (1.0..=2.0).contains(&v.pos[2])
             && (8.0..=16.0).contains(&v.pos[1])));
         assert_eq!(normal(wall).length(), 8.0);
+    }
+    #[test]
+    fn maxless_stacked_cave_walls_match_an_independent_halo_scan() {
+        let mut cells = columns();
+        let mut halo = cells[..4 * CELLS].to_vec();
+        // Compare an interior column against the same one on the west
+        // boundary, where each span sees the entire neighboring column.
+        let mut source = Vec::new();
+        let mut adjacent = Vec::new();
+        for i in 0..12 {
+            let y = -80 + i * 10;
+            source.push(Span {
+                light: 0x3000,
+                ..span(y, y + 7, 1)
+            });
+            if i < 10 {
+                adjacent.push(span(y + 2, y + 5, 1));
+            }
+        }
+        cells[CELLS].spans = source.clone().into();
+        halo[1].spans = adjacent.clone().into();
+        cells[CELLS + 6].spans = source.into();
+        cells[CELLS + 5].spans = adjacent.into();
+        let key = TileKey {
+            x: 0,
+            z: 0,
+            level: 0,
+        };
+        let mesh =
+            mesh_columns_with_neighbors(key, &cells, &FxHashSet::default(), None, &halo, material);
+        let west = |x| {
+            mesh.solid
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|q| q[0].pos[0] == x && normal(q).x < 0.0)
+                .flatten()
+                .map(|v| (v.pos[1], v.pos[2], v.uv, v.light, v.layer, v.color))
+                .collect::<Vec<_>>()
+        };
+        let edge = west(0.0);
+        assert_eq!(edge.len(), 22 * 4);
+        assert!(edge.iter().any(|v| v.3 == 0x30f0));
+        assert_eq!(edge, west(6.0));
     }
     #[test]
     fn tile_halo_culls_shared_walls_but_keeps_steps_and_gaps() {
