@@ -336,15 +336,28 @@ impl Game<'_> {
         // Forgetting all columns also retires worker job sequence numbers.
         // Late old meshes/lights cannot attach to newly reused column keys.
         self.streaming.use_server_lighting();
-        let shift = reuse.filter(|_| change == Change::Rebase && !self.replay.playing());
+        // A remount changes how the rider resumes movement, not the terrain.
+        // Both continuous placements have already passed the stride, overlap
+        // and prediction checks. Jumps never have a stride.
+        let shift = reuse.filter(|_| !self.replay.playing());
         self.reset_lod(shift.map(|dy| (dy, center)));
         if let Some(remote) = &self.remote {
             remote
                 .session
                 .maxless_lod_placement(teleport.teleport, &origin, shift.is_some());
         }
+        let mut settled = Vec::new();
         if let Some(dy) = reuse {
             let retained = overlap.iter().map(|c| (c.x, c.z)).collect();
+            if let Some(renderer) = &self.renderer {
+                settled = renderer.settled_shift_meshes(&retained, dy, |key| {
+                    self.world.dirty_sections.contains(&key)
+                        || self.world.immediate_sections.contains(&key)
+                        || self.streaming.is_meshing(key)
+                        || self.streaming.mesh_waiting(key)
+                        || self.pending_uploads.contains(&key)
+                });
+            }
             let mut gone = self.world.chunks.keys().copied().collect();
             self.forget_remote_columns_body(&mut gone, false, Some((dy, &retained)));
         } else {
@@ -428,6 +441,16 @@ impl Game<'_> {
             }
             self.streaming.insert_remote(&mut self.world, chunk);
         }
+        // insert_remote dirties the whole column and its neighbors. Only
+        // cancel that work after the last insert and an actual GPU transfer.
+        // Later packets still invalidate changed blocks, biomes and light.
+        if let Some(renderer) = &self.renderer {
+            for key in settled {
+                if renderer.has_section(key) && !self.world.immediate_sections.contains(&key) {
+                    self.world.dirty_sections.remove(key);
+                }
+            }
+        }
         if !self.world.immediate_sections.is_empty()
             && let Some(renderer) = self.renderer.as_mut()
         {
@@ -455,21 +478,18 @@ impl Game<'_> {
 
     /// Keep the collision scene around the player during an overlapping rebase.
     /// Only share immutable sections; cached absolute heights and entity positions
-    /// belong to the old window. Bound the temporary view to a nearby
-    /// neighborhood even at very large render distances.
+    /// belong to the old window. Only translate columns already resident in
+    /// this viewer's range, including the one-column mesh neighbor ring.
     fn maxless_overlap(&self, (cx, cz): (i32, i32), dy: i32) -> Vec<Chunk> {
         if self.world.chunks.is_empty() {
             return Vec::new();
         }
-        // Include one mesh-neighbor ring through the default 12-chunk view.
-        let radius = self.streaming.radius.saturating_add(1).clamp(2, 13);
+        let radius = self.streaming.radius.saturating_add(1).max(2) as u32;
         let shift = WindowShift::new(dy);
-        let mut columns = Vec::with_capacity((2 * radius + 1).pow(2) as usize);
-        for x in cx - radius..=cx + radius {
-            for z in cz - radius..=cz + radius {
-                if let Some(chunk) = self.world.chunks.get(&(x, z)) {
-                    columns.push(shift.translate(chunk));
-                }
+        let mut columns = Vec::with_capacity(self.world.chunks.len());
+        for (&(x, z), chunk) in self.world.chunks.iter() {
+            if x.abs_diff(cx) <= radius && z.abs_diff(cz) <= radius {
+                columns.push(shift.translate(chunk));
             }
         }
         // A prediction is local until confirmed. Undo any such edits in the
@@ -738,6 +758,34 @@ mod tests {
             assert!(wait_for_window(&mut missing, false));
         }
         assert!(!wait_for_window(&mut missing, false));
+    }
+
+    #[test]
+    fn maxless_overlap_preserves_the_visible_outer_ring_during_a_reversal() {
+        use crate::game::native_entity_refs::tests::with_client_game;
+        with_client_game(|game| {
+            game.streaming.radius = 16;
+            let layout = horizon_client_lib::maxless::SHAPE.column();
+            let center = (-28, 4);
+            for x in [-46, -45, -44, -42, -28, -12, -11, -10] {
+                let mut chunk = Chunk::with_layout(x, 4, layout);
+                chunk.set(0, 200, 0, 7);
+                game.world.chunks.insert((x, 4), Arc::new(chunk));
+            }
+            let shifted = game.maxless_overlap(center, 128);
+            assert_eq!(shifted.len(), 6);
+            game.world.chunks.clear();
+            for column in shifted {
+                assert_eq!(column.get(0, 72, 0), 7);
+                game.world.chunks.insert((column.x, 4), Arc::new(column));
+            }
+            let returned = game.maxless_overlap(center, -128);
+            for x in [-45, -44, -42, -28, -12, -11] {
+                let column = returned.iter().find(|c| c.x == x).unwrap();
+                assert_eq!(column.get(0, 200, 0), 7);
+                assert!(column.partial_window);
+            }
+        });
     }
 
     #[test]

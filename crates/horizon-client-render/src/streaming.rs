@@ -2614,6 +2614,13 @@ impl Streaming {
     pub fn is_meshing(&self, section: (i32, i32, i32)) -> bool {
         self.meshing.contains_key(&section)
     }
+    /// A deferred out-of-view edit is no longer in the world's dirty set.
+    /// It still invalidates a resident mesh on a change of window.
+    pub fn mesh_waiting(&self, (x, sy, z): (i32, i32, i32)) -> bool {
+        self.waiting
+            .get(&(x, z))
+            .is_some_and(|mask| mask.contains(sy as usize))
+    }
     pub fn pending(&self) -> usize {
         self.shared.queue.lock().unwrap().len()
     }
