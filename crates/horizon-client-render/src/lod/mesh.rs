@@ -616,6 +616,7 @@ fn mesh_tile<L: Look>(
         columns,
         neighbors,
         stride,
+        window.is_some(),
         |x, z| cell_step(x, z) == stride,
         |span| material(span, Direction::Up, [ox, oz]).fluid != 0,
     );
@@ -1069,6 +1070,7 @@ fn fill_buried_gaps<'a>(
     columns: &'a [&'a [Span]],
     neighbors: &'a [Vec<EdgeColumn<'a>>; 4],
     stride: i32,
+    vertical_window: bool,
     whole: impl Fn(usize, usize) -> bool,
     mut fluid: impl FnMut(&Span) -> bool,
 ) -> Vec<FilledSpans<'a>> {
@@ -1118,13 +1120,17 @@ fn fill_buried_gaps<'a>(
             .min()
             .unwrap_or(i16::MIN)
     };
-    // A gap of the tile's neighbour may be open through tiles this one can't
-    // see: it counts as open.
+    // Air below a floating island is open too. An upper span in the
+    // next column does not seal the gap beneath it.
+    let open_below =
+        |spans: &[Span], lo: i16| vertical_window && spans.first().is_some_and(|s| lo < s.min);
+    // A gap across a tile edge may be open through tiles we cannot see.
     let edge_gap = |side: usize, cell: usize, gap: (i16, i16)| {
         touching(side, cell).any(|edge| {
-            gaps_of(edge.spans)
-                .iter()
-                .any(|&(_, lo, hi)| meets((lo, hi), gap))
+            open_below(edge.spans, gap.0)
+                || gaps_of(edge.spans)
+                    .iter()
+                    .any(|&(_, lo, hi)| meets((lo, hi), gap))
         })
     };
     let around = |i: usize| {
@@ -1162,6 +1168,7 @@ fn fill_buried_gaps<'a>(
         for (g, &(_, lo, hi)) in gaps[i].iter().enumerate() {
             let gap = (lo, hi);
             if hi > lowest
+                || (vertical_window && around(i).any(|j| open_below(columns[j], lo)))
                 || (x == 0 && edge_gap(0, z, gap))
                 || (x + 1 == CELLS && edge_gap(1, z, gap))
                 || (z == 0 && edge_gap(2, x, gap))
@@ -1553,6 +1560,32 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn maxless_floating_roof_does_not_stretch_a_tree_to_the_next_island() {
+        let roof = [span(370, 390, 1)];
+        let tree = [span(-90, -81, 3), roof[0]];
+        let mut cells = vec![roof.as_slice(); CELLS * CELLS];
+        cells[5 * CELLS + 5] = &tree;
+        let mesh = mesh_tile(
+            TileKey {
+                x: 0,
+                z: 0,
+                level: 0,
+            },
+            &cells,
+            &FxHashSet::default(),
+            None,
+            &Default::default(),
+            &[],
+            Some(CutPlanes::default()),
+            material,
+        );
+        assert!(mesh.solid.iter().any(|v| v.pos[1] == -81.));
+        for quad in mesh.solid.as_chunks::<4>().0 {
+            assert!(quad.iter().all(|v| v.pos[1] <= -81.) || quad.iter().all(|v| v.pos[1] >= 370.));
+        }
+    }
+
     #[test]
     fn maxless_writer_cuts_have_no_false_lids_or_lowered_water_edges() {
         let key = TileKey {
@@ -2123,7 +2156,7 @@ mod tests {
         let neighbors = [vec![hill()], vec![hill()], vec![hill()], vec![hill()]];
         let fill = |columns: &[Column]| -> Vec<Vec<Span>> {
             let columns: Vec<&[Span]> = columns.iter().map(|c| c.spans.as_slice()).collect();
-            fill_buried_gaps(&columns, &neighbors, 1, |_, _| true, |_| false)
+            fill_buried_gaps(&columns, &neighbors, 1, false, |_, _| true, |_| false)
                 .iter()
                 .map(|filled| filled.as_slice().to_vec())
                 .collect()

@@ -91,6 +91,9 @@ impl VerticalSource {
 }
 
 const AHEAD: usize = 4;
+// A fast descent can leave fewer than 50 display frames to replace nearly
+// 500 adjacent tiles. Keep the same worker and per-frame upload budget.
+const HANDOFF_AHEAD: usize = 16;
 const MAX_CHUNKS: u32 = 64;
 const MAX_QUADS: usize = 4096;
 const CAMERA_STEP: [i32; 3] = [64, 32, 64];
@@ -228,7 +231,7 @@ struct Worker {
 
 impl Worker {
     fn start(source: VerticalSource, context: Arc<WorkerContext>) -> std::io::Result<Self> {
-        let (tx, rx) = mpsc::sync_channel::<Request>(AHEAD);
+        let (tx, rx) = mpsc::sync_channel::<Request>(HANDOFF_AHEAD);
         let (done, finished) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
         let quit = stop.clone();
@@ -449,7 +452,12 @@ impl Vertical {
         }
         // A job stays pending through sampling, meshing AND the reply queue.
         // The bound holds even when the render thread stalls or turns away.
-        while !loading && self.pending.len() < AHEAD {
+        let limit = if renderer.lod_handoff().is_some() {
+            HANDOFF_AHEAD
+        } else {
+            AHEAD
+        };
+        while !loading && self.pending.len() < limit {
             let Some(piece) = self.queue.pop_front() else {
                 break;
             };
