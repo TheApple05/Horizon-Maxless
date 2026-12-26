@@ -1,9 +1,9 @@
 //! Membership and revisions of block entities attached to section meshes.
 use super::*;
 impl Renderer {
-    /// What goes with section `key`'s new mesh, before its quads go in: its old mesh is
-    /// released. The fade it keeps.
-    pub(super) fn before_mesh(&mut self, key: SectionKey, mesh: &MeshFacts) -> Option<Instant> {
+    /// Register section metadata for both a new upload and an existing mesh
+    /// moved to a different section key.
+    pub(super) fn set_mesh_facts(&mut self, key: SectionKey, mesh: &MeshFacts) {
         self.occlusion.set(key, mesh.visibility);
         let changed = if mesh.block_entities.is_empty() {
             self.block_entities.remove(&key).is_some()
@@ -39,6 +39,11 @@ impl Renderer {
         if !self.lod_retiring.is_empty() {
             self.lod_retiring.remove(&key);
         }
+    }
+
+    /// A new upload releases the old mesh but keeps its fade.
+    pub(super) fn before_mesh(&mut self, key: SectionKey, mesh: &MeshFacts) -> Option<Instant> {
+        self.set_mesh_facts(key, mesh);
         let was_resident = self.sections.contains(key);
         self.shrink_gate.mesh_arrived(Instant::now(), was_resident);
         let fading = match self.sections.find(key) {

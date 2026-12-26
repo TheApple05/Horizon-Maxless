@@ -21,6 +21,34 @@ fn shifted(entries: &[([i32; 3], u32)], delta: i32) -> Vec<([i32; 3], u32)> {
 }
 
 impl Renderer {
+    /// Previously drawn sections for which all the mesh inputs survive a
+    /// vertical move. Record the new keys before the old job queues go away.
+    pub fn settled_shift_meshes(
+        &self,
+        retained: &FxHashSet<(i32, i32)>,
+        delta: i32,
+        pending: impl Fn(SectionKey) -> bool,
+    ) -> Vec<SectionKey> {
+        if self.capture_copies.is_some() || delta == 0 || delta % 16 != 0 {
+            return Vec::new();
+        }
+        let count = self.layout.sections() as i32;
+        self.sections
+            .iter()
+            .filter_map(|(old, section, _)| {
+                let new = destination(old, delta / 16, count)?;
+                let (x, _, z) = old;
+                if section.leaving.is_some()
+                    || pending(old)
+                    || !(-1..=1).all(|dx| (-1..=1).all(|dz| retained.contains(&(x + dx, z + dz))))
+                {
+                    return None;
+                }
+                Some(new)
+            })
+            .collect()
+    }
+
     /// Like remove_columns, retaining only the overlap for which the caller
     /// installs matching block snapshots in the same packet turn. The next
     /// server packet can replace any of these provisional meshes normally.
@@ -88,13 +116,15 @@ impl Renderer {
                 bounds,
                 empty: false,
             };
-            // Preserve the upload time so an existing floor never fades in
-            // a second time under the camera.
+            // This mesh is already visible. A section that arrived over
+            // distant terrain has no vanilla upload timestamp. Registering
+            // a fresh upload would fade it in from fog again.
+            self.set_mesh_facts(key, &facts);
+            self.release_section(key);
             if let Some(when) = section.uploaded {
                 self.section_uploaded.insert(key, when);
             }
             let fade = section.fading;
-            self.before_mesh(key, &facts);
             self.after_mesh(key, &facts, Some(section), fade);
         }
     }
