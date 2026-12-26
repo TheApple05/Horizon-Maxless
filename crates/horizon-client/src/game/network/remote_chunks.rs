@@ -1225,10 +1225,20 @@ impl Game<'_> {
                 // placeholders as well as details already on the GPU.
                 let air = self.world.air.0;
                 let mut incoming = horizon_client::section_mask::SectionMask::EMPTY;
+                let mut empty = horizon_client::section_mask::SectionMask::EMPTY;
                 for (sy, (old, new)) in previous.sections.iter().zip(&chunk.sections).enumerate() {
-                    if old.is_uniform(air) && !new.is_uniform(air) {
-                        incoming.insert(sy);
+                    if old.is_uniform(air) {
+                        if new.is_uniform(air) {
+                            empty.insert(sy);
+                        } else {
+                            incoming.insert(sy);
+                        }
                     }
+                }
+                // This column may now close its far-terrain cutout. Resolve
+                // the air that the provisional batch deliberately skipped.
+                if !empty.is_empty() && !horizon_client::mesher::has_section_geometry() {
+                    self.world.dirty_sections.insert_column_mask((x, z), empty);
                 }
                 let keys = || incoming.iter().map(|sy| (x, sy as i32, z));
                 if !self.pending_uploads.is_empty() && !incoming.is_empty() {

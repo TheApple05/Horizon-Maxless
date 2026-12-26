@@ -966,7 +966,14 @@ impl Game<'_> {
             }
             if let (Some(lod), Some(player)) = (&mut self.lod, &self.player) {
                 let lod_distance = far_distance.min(horizon_client::lod::MAX_CHUNKS);
-                lod.set_near_loading(self.streaming.terrain_loading());
+                // Re-addressing a wide view keeps near jobs pending for
+                // several seconds, even with the previous island meshes on
+                // screen. A four-job queue cannot supply the next scene by
+                // the handoff deadline. Use the ordinary steady-state pool
+                // during private handoffs, retaining the small-machine hold.
+                let replacing =
+                    solo && renderer.lod_handoff().is_some() && horizon_threads::worker_count() > 4;
+                lod.set_near_loading(self.streaming.terrain_loading() && !replacing);
                 lod.set_reduced_detail(far_reduced);
                 // The covered columns change only with the complete ones and
                 // the render area: rebuilt then, not every frame.

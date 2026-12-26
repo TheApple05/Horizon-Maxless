@@ -543,6 +543,9 @@ impl Game<'_> {
         self.sync_maxless_command_y();
         // Normal packet ingress replaces these temporary columns with the
         // authoritative snapshots, including all block entities and heightmaps.
+        // No empty mesh is needed to replace a mesh we did not move.
+        // Delay recording empty coverage until an authoritative packet.
+        let defer_air = !horizon_client::mesher::has_section_geometry();
         for chunk in overlap {
             if (chunk.x, chunk.z) == center {
                 // Remesh the floor in the same frame as the coordinate change.
@@ -554,7 +557,30 @@ impl Game<'_> {
                     }
                 }
             }
+            let column = (chunk.x, chunk.z);
+            let mut occupied = horizon_client::section_mask::SectionMask::EMPTY;
+            if defer_air {
+                for (sy, section) in chunk.sections.iter().enumerate() {
+                    // A recently emptied section may still have its old
+                    // upload. Keep it dirty so that geometry is removed.
+                    if !section.is_uniform(self.world.air.0)
+                        || self.renderer.as_ref().is_some_and(|renderer| {
+                            renderer.has_section((column.0, sy as i32, column.1))
+                        })
+                    {
+                        occupied.insert(sy);
+                    }
+                }
+            }
             self.streaming.insert_window_column(&mut self.world, chunk);
+            if defer_air {
+                self.world.dirty_sections.take_column(column.0, column.1);
+                if !occupied.is_empty() {
+                    self.world
+                        .dirty_sections
+                        .insert_column_mask(column, occupied);
+                }
+            }
         }
         self.streaming.restore_window_meshes(&mut self.world, clean);
         if !self.world.immediate_sections.is_empty()
