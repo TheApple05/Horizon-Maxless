@@ -983,6 +983,7 @@ fn mesh_tile<L: Look>(
     // scratch allocation through every cut, including single tall walls.
     faces.sort_by_key(|&(key, _)| key);
     let mut rects = Vec::new();
+    let mut alternate = Vec::new();
     for group in faces.chunk_by(|a, b| a.0 == b.0) {
         let ((order, look), first) = group[0];
         let key = (FaceKey::from_order(order), look);
@@ -993,7 +994,18 @@ fn mesh_tile<L: Look>(
         rects.clear();
         rects.extend(group.iter().map(|&(_, rect)| rect));
         let grid = parts.as_ref().and_then(|p| p.partition(key.0, &mut rects));
-        merge(&mut rects, grid);
+        // Try both axes on the native 16x16 lattice, only within one
+        // exact plane/material/light key. Leave sides, water, subcells
+        // at cutouts and scaled UVs on the existing path.
+        if !(window.is_some()
+            && !key.0.translucent
+            && matches!(key.0.direction, Direction::Up | Direction::Down)
+            && stride <= MAX_FACE as i32 / CELLS as i32
+            && rects.len() >= 4
+            && merge_flat(&mut rects, &mut alternate, stride as f32))
+        {
+            merge(&mut rects, grid);
+        }
         for &rect in &rects {
             emit(&mut mesh, key, rect)
         }
@@ -1399,6 +1411,123 @@ fn add_side<L: Look>(
     if floor < segment.max {
         add(floor, segment.max);
     }
+}
+
+/// Form maximal equal runs in each direction. The row-first result
+/// covers exactly the same rectangles as merge, without two sorts.
+fn merge_flat(rects: &mut Vec<Rect>, alternate: &mut Vec<Rect>, step: f32) -> bool {
+    let mut rows = [0u16; 16];
+    let mut cols = [0u16; 16];
+    for r in rects.iter() {
+        let x = (r.u0 / step) as usize;
+        let z = (r.v0 / step) as usize;
+        if x >= 16
+            || z >= 16
+            || x as f32 * step != r.u0
+            || z as f32 * step != r.v0
+            || r.u1 != r.u0 + step
+            || r.v1 != r.v0 + step
+            || rows[z] & (1 << x) != 0
+        {
+            return false;
+        }
+        rows[z] |= 1 << x;
+        cols[x] |= 1 << z;
+    }
+    let runs = |mut lines: [u16; 16], transpose: bool, out: &mut Vec<Rect>| {
+        out.clear();
+        for i in 0..16 {
+            while lines[i] != 0 {
+                let start = lines[i].trailing_zeros();
+                let width = (lines[i] >> start).trailing_ones();
+                let bits = (((1u32 << width) - 1) << start) as u16;
+                let border = bits | (bits >> 1) | (bits << 1);
+                let mut j = i + 1;
+                lines[i] &= !bits;
+                while j < 16 && lines[j] & border == bits {
+                    lines[j] &= !bits;
+                    j += 1;
+                }
+                let (u0, u1) = (start as f32 * step, (start + width) as f32 * step);
+                let (v0, v1) = (i as f32 * step, j as f32 * step);
+                out.push(if transpose {
+                    Rect {
+                        u0: v0,
+                        u1: v1,
+                        v0: u0,
+                        v1: u1,
+                    }
+                } else {
+                    Rect { u0, u1, v0, v1 }
+                });
+            }
+        }
+    };
+    runs(rows, false, rects);
+    if rects.len() > 2 {
+        runs(cols, true, alternate);
+        if alternate.len() < rects.len() {
+            std::mem::swap(rects, alternate);
+        }
+    }
+    true
+}
+
+#[test]
+fn maxless_flat_runs_preserve_every_cell_and_never_use_more_faces() {
+    let mut alternate = Vec::new();
+    let mut improved = 0;
+    // Include a hole, a T, separate runs and every other 4x3 footprint.
+    for mask in 1u32..4096 {
+        let mut cells = Vec::new();
+        for i in 0..12 {
+            if mask & (1 << i) != 0 {
+                let (u0, v0) = ((i % 4) as f32 * 2., (i / 4) as f32 * 2.);
+                cells.push(Rect {
+                    u0,
+                    v0,
+                    u1: u0 + 2.,
+                    v1: v0 + 2.,
+                });
+            }
+        }
+        let mut original = cells.clone();
+        merge(&mut original, None);
+        assert!(merge_flat(&mut cells, &mut alternate, 2.));
+        assert!(cells.len() <= original.len());
+        improved += usize::from(cells.len() < original.len());
+        let mut seen = 0;
+        for face in cells {
+            for y in face.v0 as u32 / 2..face.v1 as u32 / 2 {
+                for x in face.u0 as u32 / 2..face.u1 as u32 / 2 {
+                    let bit = 1 << (x + y * 4);
+                    assert_eq!(seen & bit, 0);
+                    seen |= bit;
+                }
+            }
+        }
+        assert_eq!(seen, mask);
+    }
+    assert!(improved > 0);
+    let mut row: Vec<_> = (0..16)
+        .map(|x| Rect {
+            u0: x as f32,
+            u1: x as f32 + 1.,
+            v0: 15.,
+            v1: 16.,
+        })
+        .collect();
+    assert!(merge_flat(&mut row, &mut alternate, 1.));
+    assert_eq!(
+        row,
+        [Rect {
+            u0: 0.,
+            u1: 16.,
+            v0: 15.,
+            v1: 16.
+        }]
+    );
+    assert!(!merge_flat(&mut row, &mut alternate, 2.));
 }
 
 fn merge(rects: &mut Vec<Rect>, grid: Option<super::slices::Grid>) {
