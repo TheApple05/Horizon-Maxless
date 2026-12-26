@@ -796,11 +796,49 @@ fn mesh_tile<L: Look>(
         // coarse for as long as such a tile stands in for its children.
         step.max(stride / MAX_STEPS)
     };
+    let finer_keys: FxHashSet<_> = finer.iter().copied().collect();
+    let mut finer_levels: Vec<_> = finer.iter().map(|key| key.level).collect();
+    finer_levels.sort_unstable();
+    finer_levels.dedup();
+    let is_covered = |x: i32, z: i32| {
+        covered.contains(&(x.div_euclid(16), z.div_euclid(16)))
+            || finer_levels.iter().any(|&level| {
+                let size = 16 << level;
+                finer_keys.contains(&TileKey {
+                    x: x.div_euclid(size),
+                    z: z.div_euclid(size),
+                    level,
+                })
+            })
+    };
+    // A full cell can still be replaced wholesale by a near chunk or a
+    // finer tile. Never use its old column as a wall around visible air.
+    // Across a tile boundary the seal has no sampled neighbour either.
+    let near = !covered.is_empty()
+        && covered_bounds.is_none_or(|[x0, z0, x1, z1]| {
+            ox <= x1 && ox + key.size() >= x0 && oz <= z1 && oz + key.size() >= z0
+        });
+    let has_cut = window.is_some() && (near || !finer.is_empty());
+    let whole = |x: usize, z: usize| {
+        if cell_step(x, z) != stride {
+            return false;
+        }
+        if !has_cut {
+            return true;
+        }
+        let (wx, wz) = (ox + x as i32 * stride, oz + z as i32 * stride);
+        !(is_covered(wx, wz)
+            || (x == 0 && is_covered(wx - 1, wz))
+            || (x + 1 == CELLS && is_covered(wx + stride, wz))
+            || (z == 0 && is_covered(wx, wz - 1))
+            || (z + 1 == CELLS && is_covered(wx, wz + stride)))
+    };
     let filled = fill_buried_gaps(
         columns,
         neighbors,
         stride,
-        |x, z| cell_step(x, z) == stride,
+        window.is_some(),
+        whole,
         |span| material(span, Direction::Up, [ox - 1, oz]),
     );
     // A cell's faces take the colours at its centre. The tile's neighbours'
@@ -868,21 +906,6 @@ fn mesh_tile<L: Look>(
         .map(|(cache, context)| parts::Parts::prepare(key, cache, context, &prepared, neighbors));
     let skip = parts.as_ref().filter(|parts| parts.any());
     let mut faces = Faces::<L>::new();
-    let finer_keys: FxHashSet<_> = finer.iter().copied().collect();
-    let mut finer_levels: Vec<_> = finer.iter().map(|key| key.level).collect();
-    finer_levels.sort_unstable();
-    finer_levels.dedup();
-    let is_covered = |x: i32, z: i32| {
-        covered.contains(&(x.div_euclid(16), z.div_euclid(16)))
-            || finer_levels.iter().any(|&level| {
-                let size = 16 << level;
-                finer_keys.contains(&TileKey {
-                    x: x.div_euclid(size),
-                    z: z.div_euclid(size),
-                    level,
-                })
-            })
-    };
     for z in 0..CELLS {
         for x in 0..CELLS {
             let (wx, wz) = (ox + x as i32 * stride, oz + z as i32 * stride);
@@ -1389,10 +1412,13 @@ impl FilledSpans<'_> {
 /// the sky through any clearing, where filling it raised pillars of the floor
 /// block. Unknown neighbours, and cells that `whole` rejects (they meet
 /// full-detail or finer terrain), count as open; those cells keep their gaps.
+/// In vertical windows, air under a floating island can reach a gap too.
+/// A liquid span there records real bounds, even inside a closed cavity.
 fn fill_buried_gaps<'a, L>(
     columns: &'a [&'a [Span]],
     neighbors: &'a [Vec<EdgeColumn<'a>>; 4],
     stride: i32,
+    vertical_window: bool,
     whole: impl Fn(usize, usize) -> bool,
     mut material: impl FnMut(&Span) -> Material<L>,
 ) -> Vec<FilledSpans<'a>> {
@@ -1414,16 +1440,12 @@ fn fill_buried_gaps<'a, L>(
     };
     let meets =
         |(lo, hi): (i16, i16), (other_lo, other_hi): (i16, i16)| lo < other_hi && other_lo < hi;
-    let tops: [i16; CELLS * CELLS] = std::array::from_fn(|i| {
-        if whole(i % CELLS, i / CELLS) {
-            top(columns[i])
-        } else {
-            i16::MIN
-        }
-    });
+    let whole: [bool; CELLS * CELLS] = std::array::from_fn(|i| whole(i % CELLS, i / CELLS));
+    let tops: [i16; CELLS * CELLS] =
+        std::array::from_fn(|i| if whole[i] { top(columns[i]) } else { i16::MIN });
     let gaps: Vec<Vec<(usize, i16, i16)>> = (0..CELLS * CELLS)
         .map(|i| {
-            if whole(i % CELLS, i / CELLS) {
+            if whole[i] {
                 gaps_of(columns[i])
             } else {
                 Vec::new()
@@ -1442,13 +1464,18 @@ fn fill_buried_gaps<'a, L>(
             .min()
             .unwrap_or(i16::MIN)
     };
-    // A gap of the tile's neighbour may be open through tiles this one can't
-    // see: it counts as open.
+    // A roof can extend past the floor. In that case the first span of
+    // the next column starts above the gap's floor, leaving an opening.
+    let open_below = |spans: &[Span], lo: i16| spans.first().is_some_and(|s| lo < s.min);
+    // A gap across a tile edge may be open through tiles we cannot see.
     let edge_gap = |side: usize, cell: usize, gap: (i16, i16)| {
         touching(side, cell).any(|edge| {
-            gaps_of(edge.spans)
-                .iter()
-                .any(|&(_, lo, hi)| meets((lo, hi), gap))
+            edge.unknown
+                || (vertical_window && open_below(edge.spans, gap.0))
+                || edge
+                    .spans
+                    .windows(2)
+                    .any(|pair| pair[0].max < pair[1].min && meets((pair[0].max, pair[1].min), gap))
         })
     };
     let around = |i: usize| {
@@ -1464,7 +1491,25 @@ fn fill_buried_gaps<'a, L>(
     };
     let mut open: Vec<Vec<bool>> = gaps.iter().map(|g| vec![false; g.len()]).collect();
     let mut reached = Vec::new();
+    let mut flood = |open: &mut [Vec<bool>], i: usize, g: usize| {
+        open[i][g] = true;
+        reached.push((i, g));
+        while let Some((i, g)) = reached.pop() {
+            let (_, lo, hi) = gaps[i][g];
+            for j in around(i) {
+                for (h, &(_, other_lo, other_hi)) in gaps[j].iter().enumerate() {
+                    if !open[j][h] && meets((lo, hi), (other_lo, other_hi)) {
+                        open[j][h] = true;
+                        reached.push((j, h));
+                    }
+                }
+            }
+        }
+    };
     for i in 0..CELLS * CELLS {
+        if open[i].iter().all(|&v| v) {
+            continue;
+        }
         let (x, z) = (i % CELLS, i / CELLS);
         let lowest = [
             if x > 0 { tops[i - 1] } else { edge(0, z) },
@@ -1483,43 +1528,52 @@ fn fill_buried_gaps<'a, L>(
         .into_iter()
         .min()
         .unwrap_or(i16::MIN);
-        for (g, &(above, lo, hi)) in gaps[i].iter().enumerate() {
+        for (g, &(_, lo, hi)) in gaps[i].iter().enumerate() {
+            if open[i][g] {
+                continue;
+            }
             let gap = (lo, hi);
-            // A whole tile of treetops can close the flood from above,
-            // even though the floor is still visible between the leaves.
-            // Preserve the connected air space through cutout walls too.
-            let mut through_leaves = || {
-                let mut leaf = |span: &Span| material(span).leaf.cutout();
-                if leaf(&columns[i][above]) || leaf(&columns[i][above - 1]) {
-                    return true;
-                }
-                let mut across =
-                    |column: &[Span]| column.iter().any(|s| s.min < hi && lo < s.max && leaf(s));
-                around(i).any(|j| across(columns[j]))
-                    || (x == 0 && touching(0, z).any(|e| across(e.spans)))
-                    || (x + 1 == CELLS && touching(1, z).any(|e| across(e.spans)))
-                    || (z == 0 && touching(2, x).any(|e| across(e.spans)))
-                    || (z + 1 == CELLS && touching(3, x).any(|e| across(e.spans)))
-            };
             if hi > lowest
+                || (vertical_window && around(i).any(|j| open_below(columns[j], lo)))
                 || (x == 0 && edge_gap(0, z, gap))
                 || (x + 1 == CELLS && edge_gap(1, z, gap))
                 || (z == 0 && edge_gap(2, x, gap))
                 || (z + 1 == CELLS && edge_gap(3, x, gap))
-                || (stride <= 2 && through_leaves())
             {
-                open[i][g] = true;
-                reached.push((i, g));
+                flood(&mut open, i, g);
             }
         }
     }
-    while let Some((i, g)) = reached.pop() {
-        let (_, lo, hi) = gaps[i][g];
-        for j in around(i) {
-            for (h, &(_, other_lo, other_hi)) in gaps[j].iter().enumerate() {
-                if !open[j][h] && meets((lo, hi), (other_lo, other_hi)) {
-                    open[j][h] = true;
-                    reached.push((j, h));
+    // Check materials only in cavities the open-air flood didn't reach.
+    // Cutouts and water can reveal them. Maxless liquid spans must also
+    // keep their real bounds instead of stretching to a floor or roof.
+    if vertical_window || stride <= 2 {
+        let mut visible = |span: &Span| {
+            let m = material(span);
+            m.leaf.cutout() || (vertical_window && m.fluid != 0)
+        };
+        for i in 0..CELLS * CELLS {
+            let (x, z) = (i % CELLS, i / CELLS);
+            for (g, &(above, lo, hi)) in gaps[i].iter().enumerate() {
+                if open[i][g] {
+                    continue;
+                }
+                if visible(&columns[i][above]) || visible(&columns[i][above - 1]) {
+                    flood(&mut open, i, g);
+                    continue;
+                }
+                let mut across = |column: &[Span]| {
+                    column
+                        .iter()
+                        .any(|s| s.min < hi && lo < s.max && visible(s))
+                };
+                if around(i).any(|j| across(columns[j]))
+                    || (x == 0 && touching(0, z).any(|e| across(e.spans)))
+                    || (x + 1 == CELLS && touching(1, z).any(|e| across(e.spans)))
+                    || (z == 0 && touching(2, x).any(|e| across(e.spans)))
+                    || (z + 1 == CELLS && touching(3, x).any(|e| across(e.spans)))
+                {
+                    flood(&mut open, i, g);
                 }
             }
         }
@@ -2074,6 +2128,171 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn maxless_floating_roof_does_not_stretch_a_tree_to_the_next_island() {
+        let mut cells = columns();
+        for cell in &mut cells {
+            cell.spans.push(span(370, 390, 1));
+        }
+        cells[5 * CELLS + 5].spans = vec![span(-90, -81, 3), span(370, 390, 1)].into();
+        for level in [0, 1, 2, 4, HEIGHTMAP_LEVEL] {
+            let key = TileKey { x: -1, z: 0, level };
+            let mesh = vertical_water_fixture(key, &cells, &Default::default());
+            assert!(mesh.solid.iter().any(|v| v.pos[1] == -81.));
+            for q in mesh.solid.chunks_exact(4) {
+                assert!(
+                    q.iter().all(|v| v.pos[1] <= -81.) || q.iter().all(|v| v.pos[1] >= 370.),
+                    "pillar across open air at level {level}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn maxless_opening_under_one_finer_edge_cell_preserves_the_floor_and_a_real_drop() {
+        let key = TileKey {
+            x: -2,
+            z: 1,
+            level: 2,
+        };
+        let rock = [span(-90, 390, 1)];
+        let roof = [span(370, 390, 1)];
+        let edge = |start, end, spans| EdgeColumn {
+            start,
+            end,
+            spans,
+            unknown: false,
+        };
+        // Just one block of the four-wide west edge faces open air.
+        let west = vec![edge(0, 21, &rock), edge(21, 22, &roof), edge(22, 64, &rock)];
+        let neighbors = [west, Vec::new(), Vec::new(), Vec::new()];
+        let mut cells = columns();
+        for cell in &mut cells {
+            cell.spans.push(rock[0]);
+        }
+        for state in [3, 2] {
+            for cell in &mut cells[5 * CELLS..5 * CELLS + 3] {
+                cell.spans = vec![span(-90, -81, state), roof[0]].into();
+            }
+            let mesh = vertical_water_fixture(key, &cells, &neighbors);
+            let vertices = if state == 2 {
+                &mesh.translucent
+            } else {
+                &mesh.solid
+            };
+            let mut walls = vertices.as_chunks::<4>().0.iter().filter(|q| {
+                normal(q).x < 0.
+                    && q.iter()
+                        .all(|v| v.pos[0] == 0. && (21.0..=22.).contains(&v.pos[2]))
+            });
+            let wall = walls.next().expect("genuine exposed drop");
+            assert!(walls.next().is_none());
+            assert!(wall.iter().any(|v| v.pos[1] == -90.));
+            let top = if state == 2 {
+                -81. - 1. / 9. - 0.001
+            } else {
+                -81.
+            };
+            assert!(wall.iter().all(|v| v.pos[1] <= top + 0.0001));
+            assert!(vertices.as_chunks::<4>().0.iter().any(|q| {
+                normal(q).y > 0.
+                    && q.iter().all(|v| (v.pos[1] - top).abs() < 0.0001)
+                    && q.iter().any(|v| v.pos[0] == 12.)
+            }));
+        }
+    }
+
+    #[test]
+    fn maxless_enclosed_water_never_expands_to_a_floor_or_roof() {
+        let mut cells = columns();
+        for cell in &mut cells {
+            cell.spans.push(span(0, 100, 1));
+        }
+        let key = TileKey {
+            x: 0,
+            z: 0,
+            level: 3,
+        };
+        for (lower, upper, min, max) in [(2, 1, 0., 4.), (1, 2, 91., 100.)] {
+            cells[5 * CELLS + 5].spans = vec![span(0, 4, lower), span(91, 100, upper)].into();
+            let mesh = vertical_water_fixture(key, &cells, &Default::default());
+            assert!(!mesh.translucent.is_empty());
+            assert!(
+                mesh.translucent
+                    .iter()
+                    .all(|v| (min..=max).contains(&v.pos[1]))
+            );
+        }
+    }
+
+    #[test]
+    fn maxless_seals_at_near_and_finer_cutouts_stop_at_the_actual_gap() {
+        let key = TileKey {
+            x: 0,
+            z: 0,
+            level: 1,
+        };
+        let rock = [span(0, 100, 1)];
+        let west = EdgeColumn {
+            start: 0,
+            end: 32,
+            spans: &rock,
+            unknown: false,
+        };
+        let edges = [vec![west], Vec::new(), Vec::new(), Vec::new()];
+        // A stale solid sample behind the cut must not cause either an
+        // opaque pillar or a water curtain to be emitted along the seal.
+        for (x, finer) in [(0, false), (8, false), (8, true)] {
+            let cx = if x == 0 { -1 } else { 0 };
+            let mut covered = FxHashSet::default();
+            let mut children = Vec::new();
+            if finer {
+                children.push(TileKey {
+                    x: cx,
+                    z: 0,
+                    level: 0,
+                });
+            } else {
+                covered.insert((cx, 0));
+            }
+            for state in [2, 3] {
+                let spans = [span(0, 4, 1), span(4, 8, state), span(91, 100, 1)];
+                let mut refs = vec![rock.as_slice(); CELLS * CELLS];
+                refs[5 * CELLS + x] = &spans;
+                let mesh = mesh_tile(
+                    key,
+                    &refs,
+                    &covered,
+                    None,
+                    &edges,
+                    &children,
+                    Some(CutPlanes::default()),
+                    None,
+                    material,
+                );
+                let seal = |q: &[TerrainVertex; 4]| {
+                    q.iter().all(|v| v.pos[0] == (2 * x) as f32)
+                        && q.iter().any(|v| v.pos[2] < 11.)
+                        && q.iter().any(|v| v.pos[2] > 11.)
+                };
+                let mut lower = false;
+                for q in mesh.solid.as_chunks::<4>().0.iter().filter(|q| seal(q)) {
+                    lower |= q.iter().all(|v| v.pos[1] <= 8.);
+                    assert!(q.iter().all(|v| v.pos[1] <= 8.) || q.iter().all(|v| v.pos[1] >= 91.));
+                }
+                assert!(lower, "missing opaque seal");
+                assert!(!mesh.translucent.as_chunks::<4>().0.iter().any(seal));
+                if state == 2 {
+                    assert!(
+                        mesh.translucent
+                            .iter()
+                            .any(|v| v.pos[1] > 7. && v.pos[1] < 8.)
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn maxless_writer_cuts_have_no_false_lids_or_lowered_water_edges() {
         for (level, state) in [(2, 1), (2, 2), (0, 2), (1, 2)] {
@@ -2895,6 +3114,7 @@ mod tests {
                 &columns,
                 &neighbors,
                 1,
+                false,
                 |_, _| true,
                 |s| material(s, Direction::Up, [0; 2]),
             )
