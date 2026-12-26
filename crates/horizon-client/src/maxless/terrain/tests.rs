@@ -886,6 +886,58 @@ fn spawn_is_dry_open_and_supported_across_seeds() {
 }
 
 #[test]
+fn maxless_estuary_riverbed_matches_water_depth_across_cuts_and_saved_edits() {
+    let cfg = crate::maxless::Settings {
+        spacing: 512,
+        ..settings()
+    };
+    for origin in [0, 128] {
+        let t = Terrain::test_lod(671233, &BigInt::from(origin), &cfg);
+        for (x, z, y, light) in [(22, 151, 52, 0x50), (-13, 165, 53, 0x60)] {
+            let y = y - origin;
+            let fresh = t.far_column(x, z);
+            let bed = |c: &Column| {
+                c.spans
+                    .iter()
+                    .find(|s| i32::from(s.max) == y + 1)
+                    .unwrap()
+                    .light
+            };
+            assert_eq!(bed(&fresh), light);
+            let cut = t.geology::<true>(
+                x,
+                z,
+                Rows {
+                    start: y - 1,
+                    end: y + 1,
+                },
+            );
+            assert_eq!(bed(&cut), light);
+            let mut page = Box::new(std::array::from_fn(|_| Column::default()));
+            let i = ((z & 15) * 16 + (x & 15)) as usize;
+            page[i] = fresh.clone();
+            for s in &mut page[i].spans {
+                s.light = 0xb0f0;
+            }
+            t.shade_saved((x >> 4, z >> 4), &mut page, None);
+            assert_eq!(bed(&page[i]), 0xb000 | light);
+            let water = page[i]
+                .spans
+                .iter_mut()
+                .find(|s| i32::from(s.min) == y + 1)
+                .unwrap();
+            assert_eq!(water.light, 0xb0f0);
+            water.max = water.min + 1;
+            for s in &mut page[i].spans {
+                s.light = 0xb0f0;
+            }
+            t.shade_saved((x >> 4, z >> 4), &mut page, None);
+            assert_eq!(bed(&page[i]), 0xb0e0);
+        }
+    }
+}
+
+#[test]
 fn maxless_saved_estuary_keel_restores_the_natural_shadow_and_preserves_emission() {
     let cfg = crate::maxless::Settings {
         spacing: 512,
