@@ -13,6 +13,7 @@ const TILES: usize = 8192;
 const TIMEOUT: Duration = Duration::from_secs(6);
 
 mod budget;
+mod rollover;
 
 fn vertex_bytes(gpu: &super::SectionGpu) -> u64 {
     let slots = gpu
@@ -29,6 +30,10 @@ pub(super) struct Retained<M> {
     shared: bool,
     pub(super) confirmed: FxHashSet<DrawKey>,
     pub(super) regions: super::regions::Regions,
+    // Regions borrowed at the last private rollover cannot be borrowed twice.
+    pub(in crate::gfx::lod) inherited: FxHashSet<super::TileKey>,
+    // Unlike the local draw offset, this is never reset by a publication.
+    travel: i32,
     since: Instant,
     quads: u64,
     bytes: u64,
@@ -36,7 +41,15 @@ pub(super) struct Retained<M> {
 
 impl<M> Retained<M> {
     pub(super) fn expired(&self, now: Instant) -> bool {
-        now.saturating_duration_since(self.since) >= TIMEOUT
+        // Three rapid solo strides can take just over six seconds at
+        // low frame rates. Allow one final movement interval to roll
+        // forward. An idle view and every shared grant retain their cap.
+        let limit = if !self.shared && self.travel.unsigned_abs() == 384 {
+            TIMEOUT + Duration::from_secs(2)
+        } else {
+            TIMEOUT
+        };
+        now.saturating_duration_since(self.since) >= limit
     }
 
     fn valid(&self, center: (i32, i32), now: Instant) -> bool {
@@ -71,13 +84,16 @@ impl<M> Retained<M> {
             return false;
         }
         let shift = self.shift + delta;
-        if shift.unsigned_abs() > 256 {
+        // One more 128-block stride still leaves a full adjacent band
+        // ahead of the eye. A shared grant never follows a private move.
+        if self.shared || shift.unsigned_abs() > 384 || (self.travel + delta).unsigned_abs() > 384 {
             return false;
         }
         // Never renew the lifetime or attach a second old scene.
         self.regions = super::regions::Regions::for_scene(&self.scene);
         self.confirmed.clear();
         self.shift = shift;
+        self.travel += delta;
         true
     }
 }
@@ -117,6 +133,8 @@ impl<M> Tiles<M> {
             regions,
             center,
             shift,
+            inherited: Default::default(),
+            travel: shift,
             since: now,
             quads,
             bytes,
@@ -134,9 +152,7 @@ impl Renderer {
 
     pub fn release_lod_handoff(&mut self) {
         if let Some(mut old) = self.lods.retained.take() {
-            for key in old.confirmed.drain() {
-                self.lods.transfer(&mut old.scene, key, old.shift);
-            }
+            self.lods.resolve_confirmed(&mut old);
             self.free_far_scene(old.scene);
         }
     }
@@ -157,7 +173,7 @@ impl Renderer {
                 return None;
             }
             let mesh = tile.drawn();
-            if tile.shown.is_some() {
+            if tile.shown.is_some() && !(tile.alone && tile.dying.is_some()) {
                 quads += u64::from(mesh.solid) + u64::from(mesh.translucent);
             }
             for gpu in std::iter::once(&*tile.mesh).chain(tile.previous.iter().map(|t| &t.mesh)) {
@@ -334,8 +350,16 @@ impl Renderer {
             self.clear_lods();
             return;
         }
+        let mut inherited = FxHashSet::default();
+        let mut travel = delta;
+        let mut since = now;
         if let Some(mut previous) = self.lods.retained.take() {
-            if previous.visible && !previous.shared && previous.follow(delta, center, now) {
+            let bridge = previous.can_bridge(delta, center, now);
+            if !bridge
+                && previous.visible
+                && !previous.shared
+                && previous.follow(delta, center, now)
+            {
                 let partial = std::mem::take(&mut self.lods);
                 // Count work already submitted even when the player turns
                 // around before this replacement can be presented.
@@ -346,13 +370,39 @@ impl Renderer {
                 self.reset_lod_batches();
                 return;
             }
-            self.free_far_scene(previous.scene);
+            // A further private stride can catch the new scene mid-upload.
+            // Preserve whole, still-visible groups instead of promoting a
+            // half-built view. The same geometry may bridge only once.
+            if bridge {
+                if previous.travel != 3 * delta {
+                    // Preserve a completed region across the very next
+                    // stride without renewing the fallback's lifetime.
+                    travel += previous.travel;
+                    since = previous.since;
+                }
+                let mut discarded = Vec::new();
+                inherited = self.lods.bridge(&mut previous, &mut discarded);
+                for tile in discarded {
+                    self.lod_cull_free.push(tile.cull_slot);
+                    self.release_tile(tile);
+                }
+            } else {
+                // A matching allocation is still owned by the previous scene
+                // until the staging scene explicitly takes possession.
+                if previous.visible && !previous.shared {
+                    self.lods.resolve_confirmed(&mut previous);
+                }
+                self.free_far_scene(previous.scene);
+            }
         }
         let Some((quads, bytes)) = self.bounded_scene(center) else {
             self.clear_lods();
             return;
         };
-        self.lods.retain_scene(delta, center, now, quads, bytes);
+        self.lods.retain_scene(delta, center, since, quads, bytes);
+        let old = self.lods.retained.as_mut().unwrap();
+        old.inherited = inherited;
+        old.travel = travel;
         self.reset_lod_batches();
     }
 
@@ -699,6 +749,100 @@ mod tests {
     }
 
     #[test]
+    fn maxless_early_publication_keeps_air_and_does_not_revive_a_faded_island() {
+        let now = Instant::now();
+        let faded = TileKey { x: -6, ..KEY };
+        let stable = TileKey { x: 6, ..KEY };
+        let mut old_tile = tile(2, now);
+        old_tile.dying = Some(now.checked_sub(FADE).unwrap());
+        old_tile.alone = true;
+        let mut lods = Tiles::default();
+        lods.insert(KEY, tile(1, now));
+        lods.insert(faded, old_tile);
+        lods.insert(stable, tile(3, now));
+        lods.retain_scene(-128, (0, 0), now, 3, 72);
+        lods.insert(faded, tile(4, now));
+        let mut old = lods.retained.take().unwrap();
+        assert!(!old.can_bridge(-128, (0, 0), now));
+        old.regions
+            .publish(&[(KEY, true), (faded, false), (stable, false)]);
+        assert!(old.can_bridge(-128, (0, 0), now));
+        let mut freed = Vec::new();
+        assert!(lods.bridge(&mut old, &mut freed).is_empty());
+        assert!(lods.get(&KEY).is_none());
+        assert_eq!(lods.get(&faded).unwrap().cull_slot, 4);
+        assert_eq!(lods.get(&stable).unwrap().gpu_y(), 128);
+        assert_eq!(freed.len(), 2);
+    }
+
+    #[test]
+    fn maxless_rollover_bridges_one_generation_and_respects_new_air_and_confirmed_slices() {
+        let now = Instant::now();
+        let mut lods = Tiles::default();
+        let upper = TileKey { x: 4, ..KEY };
+        let empty = TileKey { x: 8, ..KEY };
+        let lower = DrawKey {
+            tile: KEY,
+            dy: -640,
+        };
+        let slab = DrawKey {
+            tile: upper,
+            dy: -184,
+        };
+        let moved = DrawKey {
+            tile: upper,
+            dy: 200,
+        };
+        lods.vertical.insert(lower, tile(1, now));
+        lods.insert(upper, tile(2, now));
+        lods.slices.insert(slab, tile(3, now));
+        lods.insert(empty, tile(4, now));
+        lods.retain_scene(-384, (0, 0), now, 4, 96);
+        lods.insert(KEY, tile(5, now));
+        lods.insert(upper, tile(6, now));
+        let mut old = lods.retained.take().unwrap();
+        old.confirmed.insert(moved);
+        old.regions
+            .publish(&[(KEY, false), (upper, true), (empty, true)]);
+        assert!(old.can_bridge(-128, (0, 0), now));
+        assert!(!old.can_bridge(128, (0, 0), now));
+        assert!(old.can_bridge(-128, (0, 0), now + Duration::from_millis(6500)));
+        assert!(!old.can_bridge(-128, (0, 0), now + Duration::from_secs(8)));
+        assert!(!old.can_bridge(-128, (4, 0), now));
+        old.shared = true;
+        assert!(!old.can_bridge(-128, (0, 0), now));
+        old.shared = false;
+        let mut freed = Vec::new();
+        let inherited = lods.bridge(&mut old, &mut freed);
+        assert_eq!(inherited, [KEY].into_iter().collect());
+        assert_eq!(lods.slices[&moved].cull_slot, 3);
+        assert_eq!(lods.vertical[&lower].bounds.min.y, 384.);
+        assert!(lods.get(&empty).is_none());
+        assert_eq!(lods.get(&upper).unwrap().cull_slot, 6);
+        lods.retain_scene(-128, (0, 0), now, 3, 72);
+        lods.retained.as_mut().unwrap().inherited = inherited;
+        let mut presented = lods
+            .presented_tiles(DVec3::ZERO)
+            .map(|(k, t, eye)| (t.cull_slot, k.dy + t.gpu_y() - eye.y as i32))
+            .collect::<Vec<_>>();
+        presented.sort_unstable();
+        assert_eq!(presented, [(1, -128), (3, 328), (6, 128)]);
+        let mut old = lods.retained.take().unwrap();
+        assert!(old.follow(-128, (0, 0), now));
+        assert!(old.follow(-128, (0, 0), now));
+        lods.vertical.insert(lower, tile(7, now));
+        lods.bridge(&mut old, &mut freed);
+        assert_eq!(lods.vertical[&lower].cull_slot, 7);
+        let mut slots: Vec<_> = freed
+            .into_iter()
+            .chain(lods.into_tiles())
+            .map(|t| t.cull_slot)
+            .collect();
+        slots.sort_unstable();
+        assert_eq!(slots, [1, 2, 3, 4, 5, 6, 7]);
+    }
+
+    #[test]
     fn maxless_rapid_shifts_never_nest_or_renew_the_retained_scene() {
         let now = Instant::now();
         let mut lods = Tiles::default();
@@ -706,9 +850,10 @@ mod tests {
         lods.retain_scene(128, (2, 3), now, 1, 24);
         let old = lods.retained.as_mut().unwrap();
         assert!(old.follow(128, (3, 3), now + Duration::from_secs(2)));
+        assert!(old.follow(128, (3, 3), now + Duration::from_secs(2)));
         assert!(!old.follow(128, (3, 3), now + Duration::from_secs(2)));
         assert!(!old.follow(-128, (4, 3), now + Duration::from_secs(2)));
-        assert_eq!(old.shift, 256);
+        assert_eq!(old.shift, 384);
         assert!(old.follow(-128, (2, 3), now + Duration::from_secs(3)));
         assert!(!old.follow(-128, (2, 3), now + TIMEOUT));
         assert!(old.scene.retained.is_none());

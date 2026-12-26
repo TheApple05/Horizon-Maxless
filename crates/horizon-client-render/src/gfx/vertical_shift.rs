@@ -21,6 +21,12 @@ fn shifted(entries: &[([i32; 3], u32)], delta: i32) -> Vec<([i32; 3], u32)> {
 }
 
 impl Renderer {
+    /// A genuine section is arriving in place of temporary window padding.
+    /// The next successful upload will restore the detail bit.
+    pub fn uncover_window_section(&mut self, key: SectionKey) {
+        self.set_detail(key, false);
+    }
+
     /// Previously drawn sections for which all the mesh inputs survive a
     /// vertical move. Record the new keys before the old job queues go away.
     pub fn settled_shift_meshes(

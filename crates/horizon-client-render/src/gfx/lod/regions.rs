@@ -55,7 +55,7 @@ impl Regions {
             .retain(|done| done.level >= key.level || ancestor(*done, key.level) != key);
     }
 
-    fn group(&self, key: TileKey) -> TileKey {
+    pub(super) fn group(&self, key: TileKey) -> TileKey {
         let floor = key.level.max(BASE);
         let mut levels = self.levels & (u32::MAX << (floor + 1));
         while levels != 0 {
@@ -267,7 +267,16 @@ impl Renderer {
         let now = Instant::now();
         if !old.visible
             || old.expired(now)
-            || self.lod_pending.is_some()
+            || self.lod_pending.as_ref().is_some_and(|p| {
+                // An unuploaded, wider replacement must not redraw an
+                // older island over a published child containing air.
+                old.shared
+                    || p.cutout.is_some()
+                    || p.meshes
+                        .keys()
+                        .chain(&p.removed)
+                        .any(|k| k.level > BASE && !old.regions.wide.contains(k))
+            })
             || old
                 .regions
                 .last
@@ -279,6 +288,17 @@ impl Renderer {
         let Some(mut targets) = lod.window_targets() else {
             return;
         };
+        // A pending cutout is global, but unrelated distant uploads and
+        // removals need only block the groups that contain those tiles.
+        if let Some(batch) = self.lod_pending.as_ref() {
+            targets.extend(
+                batch
+                    .meshes
+                    .keys()
+                    .chain(&batch.removed)
+                    .map(|&k| (k, false)),
+            );
+        }
         for (key, tile) in self.lods.active_tiles() {
             if tile.previous.is_some()
                 || tile.dying.is_some()

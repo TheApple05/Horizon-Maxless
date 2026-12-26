@@ -1022,8 +1022,15 @@ impl Game<'_> {
                     lod.refresh_saved_window(area);
                 }
                 let lod_distance = far_distance.min(horizon_client::lod::MAX_CHUNKS);
-                lod.set_window_covered(renderer.lod_handoff().is_some());
-                lod.set_near_loading(self.streaming.terrain_loading());
+                let covered_window = renderer.lod_handoff().is_some();
+                lod.set_window_covered(covered_window);
+                // Retained geometry covers the player during a private rebase.
+                // Give the replacement the normal worker pool until it arrives.
+                let replacing = solo
+                    && covered_window
+                    && !renderer.shared_lod_handoff()
+                    && horizon_threads::worker_count() > 4;
+                lod.set_near_loading(self.streaming.terrain_loading() && !replacing);
                 lod.set_reduced_detail(far_reduced);
                 // The covered columns change only with the complete ones and
                 // the render area: rebuilt then, not every frame.
@@ -1039,6 +1046,9 @@ impl Game<'_> {
                             .lod_detail_columns()
                             .filter(|&(x, z)| {
                                 horizon_client::streaming::in_view_distance(at.1, at.2, x, z)
+                                    // Padding in a provisional band is not confirmed air.
+                                    && (!self.world.vertical_window
+                                        || self.world.chunks.get(&(x, z)).is_some_and(|c| !c.partial_window))
                             })
                             .collect()
                     })

@@ -274,6 +274,7 @@ impl<M> Tiles<M> {
                 size_of_val(&**old)
                     + old.scene.heap_bytes()
                     + old.regions.heap_bytes()
+                    + old.inherited.capacity() * (size_of::<TileKey>() + 1)
                     + old.confirmed.capacity() * (size_of::<DrawKey>() + 1)
             })
     }

@@ -1217,8 +1217,45 @@ impl Game<'_> {
         }
         let (x, z) = (p.x, p.z);
         // A column sent again while it is resident (a bulk edit): only what changed is lit and meshed again.
-        let resident = self.world.chunks.contains_key(&(x, z));
-        if resident {
+        let previous = self.world.chunks.get(&(x, z));
+        let resident = previous.is_some();
+        if let Some(previous) = previous {
+            if previous.partial_window {
+                // A provisional empty upload must not hide far terrain while
+                // the new band is being meshed. Retire queued and in-flight
+                // placeholders as well as details already on the GPU.
+                let air = self.world.air.0;
+                let mut incoming = horizon_client::section_mask::SectionMask::EMPTY;
+                let mut empty = horizon_client::section_mask::SectionMask::EMPTY;
+                for (sy, (old, new)) in previous.sections.iter().zip(&chunk.sections).enumerate() {
+                    if old.is_uniform(air) {
+                        if new.is_uniform(air) {
+                            empty.insert(sy);
+                        } else {
+                            incoming.insert(sy);
+                        }
+                    }
+                }
+                // This column may now close its far-terrain cutout. Resolve
+                // the air that the provisional batch deliberately skipped.
+                if !empty.is_empty() && !horizon_client::mesher::has_section_geometry() {
+                    self.world.dirty_sections.insert_column_mask((x, z), empty);
+                }
+                let keys = || incoming.iter().map(|sy| (x, sy as i32, z));
+                if !self.pending_uploads.is_empty() && !incoming.is_empty() {
+                    let mut spent = Vec::new();
+                    self.pending_uploads.remove_keys(keys(), &mut spent);
+                    self.streaming.free(spent);
+                }
+                for key in keys() {
+                    self.streaming.invalidate_window_air(&mut self.world, key);
+                    if let Some(renderer) = &mut self.renderer {
+                        renderer.uncover_window_section(key);
+                    }
+                }
+                // Unchanged air can now count towards a complete column.
+                self.lod_covered_at = None;
+            }
             horizon_client::spans::time("replace_remote", || {
                 self.streaming.replace_remote(&mut self.world, chunk)
             });

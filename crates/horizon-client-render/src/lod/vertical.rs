@@ -190,8 +190,10 @@ impl View {
 const MAX_SPLITS: usize = 16;
 // A steep view sees both decks through the gaps between islands. Leave
 // room for the normal peripheral ring while tracing the aim through both.
-// At most 48 more leaves, still with the same per-frame drain.
-const DOWN_SPLITS: usize = 2 * MAX_SPLITS;
+// A 110-degree view projects the entire first ring into the picture.
+// Keep the same per-frame drain, and refine beyond the aim after the
+// broad coverage pass. Each split adds just three resident leaves.
+const DOWN_SPLITS: usize = 6 * MAX_SPLITS;
 // Keep a focused replacement atomic, even when the producer is ahead.
 // Leave room for a second group while the first awaits its frame. This
 // changes neither the one-millisecond drain nor the near-stream job limit.
@@ -285,7 +287,11 @@ impl Focus {
     /// Coverage moves in large cells. A magnified ray at the edge of
     /// such a cell can miss a whole island if cast from its centre.
     pub fn from_eye(mut self, camera: [f64; 3]) -> Self {
-        let step = if self.narrow { 4. } else { 16. };
+        let step = if self.narrow || self.looking_down() {
+            4.
+        } else {
+            16.
+        };
         if camera.iter().all(|v| v.is_finite()) {
             self.eye = Some(camera.map(|v| ((v / step).round() * step) as i32));
         }
@@ -293,9 +299,9 @@ impl Focus {
     }
 
     fn looking_down(self) -> bool {
-        // The ray is normalized to 4096. About 70 degrees down keeps
-        // ordinary flight and the existing narrow zoom budget unchanged.
-        !self.narrow && self.dir[1] <= -3840
+        // Wide views expose the next band well before facing straight
+        // down. Leave near-horizontal flight and narrow zoom unchanged.
+        !self.narrow && self.dir[1] <= -2896
     }
 
     /// Nearest point on the aim ray to this vertical column, limited to
@@ -323,7 +329,15 @@ impl Focus {
         if depth <= 0. || miss > reach * if held { 1.25 } else { 1. } {
             return None;
         }
-        let error = f64::from(self.focal_px) * (width / CELLS as f64) / depth.max(1.);
+        // At steep pitch the closest point to the ray can be the
+        // *bottom* of the preview. Project the cell at its near face as
+        // well, or the same island loses detail on one side of the aim.
+        let near = if self.looking_down() && hi < 0. {
+            depth.min((x * dx + hi * dy + z * dz).max(-0.5 * hi))
+        } else {
+            depth
+        };
+        let error = f64::from(self.focal_px) * (width / CELLS as f64) / near.max(1.);
         if error < if held { 1. } else { 1.5 } {
             return None;
         }
@@ -399,7 +413,14 @@ fn refinement_set(
         }
     }
     let mut result = Detail::default();
-    let limit = if down { DOWN_SPLITS } else { MAX_SPLITS };
+    // Spread the extra work over a tilt. One degree at the threshold
+    // should not switch the entire lower view to the maximum budget.
+    let limit = if down {
+        let tilt = (-focus.dir[1] - 2896).clamp(0, 1024) as usize;
+        MAX_SPLITS + (DOWN_SPLITS - MAX_SPLITS) * tilt / 1024
+    } else {
+        MAX_SPLITS
+    };
     for _ in 0..limit {
         let Some((_, Reverse(index), Reverse(node), key)) = ranked.pop() else {
             break;

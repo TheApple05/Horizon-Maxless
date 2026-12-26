@@ -26,7 +26,15 @@ fn choose(
         if size > limit || count > slots {
             continue;
         }
-        let item = (distance(key, center), key, count, size);
+        // Sparse adjacent bands have no stand-in at any resolution.
+        // Reserve their central footprints before spending the rest on
+        // the horizontal horizon. Still charge real bytes and all slices.
+        let rank = if key.dy == 0 {
+            distance(key, center)
+        } else {
+            16 * 16 + distance(DrawKey::from(key.tile), center) / 4
+        };
+        let item = (rank, key, count, size);
         if nearest.len() < slots {
             nearest.push(item);
         } else if let Some(mut last) = nearest.peek_mut()
@@ -130,6 +138,12 @@ mod tests {
             [b, far].into_iter().collect()
         );
         assert!(keep(groups.into_iter(), 2, 1).is_empty());
+        let below = DrawKey { dy: -1280, ..a };
+        let horizon = key(-36);
+        assert_eq!(
+            keep([(below, 1, 4), (horizon, 1, 4)].into_iter(), 1, 4),
+            [below].into_iter().collect()
+        );
         assert_eq!(distance(DrawKey::from(a.tile.parent()), (-3, -1)), 0);
     }
 }

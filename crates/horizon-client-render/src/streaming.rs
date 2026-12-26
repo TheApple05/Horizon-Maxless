@@ -2110,16 +2110,39 @@ impl Streaming {
         self.light_snapshots.clear();
         self.light_log.clear();
     }
-    /// A column received from a server, with the light it sent
-    /// (`ClientPacketListener.handleLevelChunkWithLight`): nothing is
-    /// relit, and it and its neighbours remesh (`enableChunkLight`).
-    pub fn insert_remote(&mut self, world: &mut World, chunk: Chunk) {
+    fn register_remote(&mut self, world: &mut World, chunk: Chunk) {
         let key = (chunk.x, chunk.z);
         self.lighting.remove(&key);
         self.light_snapshots.remove(&key);
         world.chunks.insert(key, Arc::new(chunk));
         self.lit.insert(key);
         self.generated_total += 1;
+    }
+
+    /// A provisional member of a whole-window transfer. Every neighbour
+    /// is also installed in this batch, so mark each column exactly once.
+    pub fn insert_window_column(&mut self, world: &mut World, chunk: Chunk) {
+        debug_assert!(chunk.partial_window);
+        let key = (chunk.x, chunk.z);
+        self.register_remote(world, chunk);
+        let mask = SectionMask::below(world.layout().sections());
+        world.dirty_sections.insert_column_mask(key, mask);
+    }
+
+    /// Abandon work that could publish the placeholder after the real
+    /// band arrives. A late worker reply no longer has a matching job.
+    pub fn invalidate_window_air(&mut self, world: &mut World, key: (i32, i32, i32)) {
+        self.meshing.remove(&key);
+        self.compile_started.remove(&key);
+        world.dirty_sections.insert(key);
+    }
+
+    /// A column received from a server, with the light it sent
+    /// (`ClientPacketListener.handleLevelChunkWithLight`): nothing is
+    /// relit, and it and its neighbours remesh (`enableChunkLight`).
+    pub fn insert_remote(&mut self, world: &mut World, chunk: Chunk) {
+        let key = (chunk.x, chunk.z);
+        self.register_remote(world, chunk);
         let mask = SectionMask::below(world.layout().sections());
         for dz in -1..=1 {
             for dx in -1..=1 {
