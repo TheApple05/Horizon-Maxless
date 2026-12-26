@@ -995,16 +995,20 @@ fn mesh_tile<L: Look>(
         rects.extend(group.iter().map(|&(_, rect)| rect));
         let grid = parts.as_ref().and_then(|p| p.partition(key.0, &mut rects));
         // Try both axes on the native 16x16 lattice, only within one
-        // exact plane/material/light key. Leave sides, water, subcells
-        // at cutouts and scaled UVs on the existing path.
-        if !(window.is_some()
-            && !key.0.translucent
-            && matches!(key.0.direction, Direction::Up | Direction::Down)
-            && stride <= MAX_FACE as i32 / CELLS as i32
+        // exact plane/material/light key. Leave water, subcells at
+        // cutouts and scaled UVs on the existing path.
+        let lattice =
+            window.is_some() && !key.0.translucent && stride <= MAX_FACE as i32 / CELLS as i32;
+        let flat = matches!(key.0.direction, Direction::Up | Direction::Down);
+        if !(lattice
+            && flat
             && rects.len() >= 4
             && merge_flat(&mut rects, &mut alternate, stride as f32))
         {
             merge(&mut rects, grid);
+            if lattice && !flat && rects.len() >= 3 {
+                merge_walls(&mut rects, &mut alternate, stride as f32);
+            }
         }
         for &rect in &rects {
             emit(&mut mesh, key, rect)
@@ -1434,43 +1438,156 @@ fn merge_flat(rects: &mut Vec<Rect>, alternate: &mut Vec<Rect>, step: f32) -> bo
         rows[z] |= 1 << x;
         cols[x] |= 1 << z;
     }
-    let runs = |mut lines: [u16; 16], transpose: bool, out: &mut Vec<Rect>| {
-        out.clear();
-        for i in 0..16 {
-            while lines[i] != 0 {
-                let start = lines[i].trailing_zeros();
-                let width = (lines[i] >> start).trailing_ones();
-                let bits = (((1u32 << width) - 1) << start) as u16;
-                let border = bits | (bits >> 1) | (bits << 1);
-                let mut j = i + 1;
-                lines[i] &= !bits;
-                while j < 16 && lines[j] & border == bits {
-                    lines[j] &= !bits;
-                    j += 1;
-                }
-                let (u0, u1) = (start as f32 * step, (start + width) as f32 * step);
-                let (v0, v1) = (i as f32 * step, j as f32 * step);
-                out.push(if transpose {
-                    Rect {
-                        u0: v0,
-                        u1: v1,
-                        v0: u0,
-                        v1: u1,
-                    }
-                } else {
-                    Rect { u0, u1, v0, v1 }
-                });
-            }
-        }
-    };
-    runs(rows, false, rects);
+    row_runs(rows, false, step, step, 0., rects);
     if rects.len() > 2 {
-        runs(cols, true, alternate);
+        row_runs(cols, true, step, step, 0., alternate);
         if alternate.len() < rects.len() {
             std::mem::swap(rects, alternate);
         }
     }
     true
+}
+
+fn row_runs(
+    mut lines: [u16; 16],
+    transpose: bool,
+    dx: f32,
+    dy: f32,
+    base: f32,
+    out: &mut Vec<Rect>,
+) {
+    out.clear();
+    for i in 0..16 {
+        while lines[i] != 0 {
+            let start = lines[i].trailing_zeros();
+            let width = (lines[i] >> start).trailing_ones();
+            let bits = (((1u32 << width) - 1) << start) as u16;
+            let border = bits | (bits >> 1) | (bits << 1);
+            let mut j = i + 1;
+            lines[i] &= !bits;
+            while j < 16 && lines[j] & border == bits {
+                lines[j] &= !bits;
+                j += 1;
+            }
+            let (u0, u1) = (start as f32 * dx, (start + width) as f32 * dx);
+            let (v0, v1) = (base + i as f32 * dy, base + j as f32 * dy);
+            out.push(if transpose {
+                Rect {
+                    u0: v0,
+                    u1: v1,
+                    v0: u0,
+                    v1: u1,
+                }
+            } else {
+                Rect { u0, u1, v0, v1 }
+            });
+        }
+    }
+}
+
+// A stepped wall may need fewer horizontal strips than vertical columns.
+// Process 16-high bands independently: a reused slab always ends at such
+// a boundary, even for a negative Y or a multiplayer placement. Never cut
+// an existing tall face or combine disjoint material or light keys here.
+fn merge_walls(rects: &mut Vec<Rect>, alternate: &mut Vec<Rect>, step: f32) {
+    let band = |r: &Rect| (r.v0 as i32).div_euclid(16);
+    if !rects.is_sorted_by_key(band) {
+        rects.sort_unstable_by_key(band);
+    }
+    let mut start = 0;
+    let mut written = 0;
+    while start < rects.len() {
+        let b = band(&rects[start]);
+        let mut end = start + 1;
+        while end < rects.len() && band(&rects[end]) == b {
+            end += 1;
+        }
+        let base = (b * 16) as f32;
+        let mut rows = [0u16; 16];
+        if end - start >= 3
+            && rects[start..end].iter().all(|r| {
+                let x = (r.u0 / step) as usize;
+                let x1 = (r.u1 / step) as usize;
+                let y = (r.v0 - base) as usize;
+                let y1 = (r.v1 - base) as usize;
+                if x >= x1
+                    || x1 > 16
+                    || y >= y1
+                    || y1 > 16
+                    || x as f32 * step != r.u0
+                    || x1 as f32 * step != r.u1
+                    || base + y as f32 != r.v0
+                    || base + y1 as f32 != r.v1
+                {
+                    return false;
+                }
+                let bits = ((1u32 << x1) - (1u32 << x)) as u16;
+                for row in &mut rows[y..y1] {
+                    if *row & bits != 0 {
+                        return false;
+                    }
+                    *row |= bits;
+                }
+                true
+            })
+        {
+            row_runs(rows, false, step, 1., base, alternate);
+            if alternate.len() < end - start {
+                rects[written..written + alternate.len()].copy_from_slice(alternate);
+                written += alternate.len();
+                start = end;
+                continue;
+            }
+        }
+        if start != written {
+            rects.copy_within(start..end, written);
+        }
+        written += end - start;
+        start = end;
+    }
+    rects.truncate(written);
+}
+
+#[test]
+fn maxless_wall_runs_preserve_signed_steps_and_independent_slab_cuts() {
+    for step in [1., 2., 4., 16.] {
+        let wall = |x: i32, y: f32, height: f32| Rect {
+            u0: x as f32 * step,
+            u1: (x + 1) as f32 * step,
+            v0: y,
+            v1: y + height,
+        };
+        let mut scratch = Vec::new();
+        let ridge = |y| [wall(0, y, 1.), wall(1, y, 2.), wall(2, y + 1., 1.)];
+        let mut lower = ridge(-64.).to_vec();
+        merge_walls(&mut lower, &mut scratch, step);
+        assert_eq!(
+            lower,
+            [
+                Rect {
+                    u1: 2. * step,
+                    ..wall(0, -64., 1.)
+                },
+                Rect {
+                    u1: 3. * step,
+                    ..wall(1, -63., 1.)
+                }
+            ]
+        );
+        let mut both = [ridge(64.), ridge(-64.)].concat();
+        merge_walls(&mut both, &mut scratch, step);
+        assert_eq!(&both[..2], &lower);
+        assert_eq!(both.len(), 4);
+        for mut keep in [
+            ridge(-65.).to_vec(),
+            ridge(-63.5).to_vec(),
+            vec![wall(0, 0., 2.), wall(0, 1., 2.), wall(1, 0., 3.)],
+        ] {
+            let old = keep.clone();
+            merge_walls(&mut keep, &mut scratch, step);
+            assert_eq!(keep, old);
+        }
+    }
 }
 
 #[test]
@@ -1493,6 +1610,26 @@ fn maxless_flat_runs_preserve_every_cell_and_never_use_more_faces() {
         }
         let mut original = cells.clone();
         merge(&mut original, None);
+        // Cover the same masks as signed walls, with unequal horizontal
+        // and vertical steps and pre-existing tall faces from merge().
+        let mut walls = original.clone();
+        for r in &mut walls {
+            r.v0 = r.v0 * 0.5 - 64.;
+            r.v1 = r.v1 * 0.5 - 64.;
+        }
+        merge_walls(&mut walls, &mut alternate, 2.);
+        assert!(walls.len() <= original.len());
+        let mut wall_mask = 0;
+        for r in walls {
+            for y in (r.v0 + 64.) as u32..(r.v1 + 64.) as u32 {
+                for x in r.u0 as u32 / 2..r.u1 as u32 / 2 {
+                    let bit = 1 << (x + y * 4);
+                    assert_eq!(wall_mask & bit, 0);
+                    wall_mask |= bit;
+                }
+            }
+        }
+        assert_eq!(wall_mask, mask);
         assert!(merge_flat(&mut cells, &mut alternate, 2.));
         assert!(cells.len() <= original.len());
         improved += usize::from(cells.len() < original.len());
