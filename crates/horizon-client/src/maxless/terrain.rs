@@ -1159,7 +1159,14 @@ impl Terrain {
         let mut shade = daylight::MainlandShade::default();
         let mut span = |low: i32, high: i32, block: Block, biome: Biome| {
             let sky = if low <= high && high >= lit && high >= rows.start && low < rows.end {
-                shade.limit(self, x, z, high, 0xf0)
+                // Measure the whole water column before clipping to a grid
+                // slice. The surface may be in a different cache entry.
+                let cap = if spring.is_none() && high == ground.top {
+                    daylight::bed_sky((self.zero + SEA).min(self.ceiling - 1) - high)
+                } else {
+                    0xf0
+                };
+                shade.limit(self, x, z, high, cap)
             } else {
                 0xf0
             };
