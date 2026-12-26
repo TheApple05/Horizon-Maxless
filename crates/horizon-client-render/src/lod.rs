@@ -201,7 +201,7 @@ pub struct ZoomAim {
     /// The cosine of the cone's half-angle, in thousandths.
     cos_half: i32,
     /// How many times further than the unzoomed plan a tile inside the cone
-    /// may split. Two or more; [`ZoomAim::new`] gives `None` for less.
+    /// may split. One for ordinary viewport refinement; [`ZoomAim::new`] gives `None` for less.
     boost: i32,
 }
 
@@ -2998,6 +2998,7 @@ struct Shared {
     shader_pack: AtomicBool,
     /// 0 opaque, 1 cutout shell, 2 retain fancy leaf interiors where possible.
     leaf_faces: std::sync::atomic::AtomicU8,
+    smooth_lighting: AtomicBool,
     biome_blend: std::sync::atomic::AtomicU8,
     /// The reduction levels `Lod::apply_detail` reads, one bit each (level
     /// `i` is a cell `2 << i` blocks wide), so the far terrain thread builds
@@ -3292,6 +3293,9 @@ impl Lod {
         };
         self.shared.leaf_faces.store(faces, Ordering::Relaxed);
     }
+    pub fn set_smooth_lighting(&self, on: bool) {
+        self.shared.smooth_lighting.store(on, Ordering::Relaxed);
+    }
     pub fn set_biome_blend(&self, radius: i32) {
         self.shared
             .biome_blend
@@ -3348,6 +3352,7 @@ impl Lod {
             looks: Default::default(),
             shader_pack: AtomicBool::new(false),
             leaf_faces: Default::default(),
+            smooth_lighting: Default::default(),
             biome_blend: Default::default(),
             detail_widths: std::sync::atomic::AtomicU8::new(0),
             mesh_held: AtomicBool::new(false),
@@ -3400,6 +3405,8 @@ impl Lod {
                                 mesher.looks = shared.looks.load(Ordering::Relaxed);
                                 mesher.shader_pack = shared.shader_pack.load(Ordering::Relaxed);
                                 mesher.leaf_faces = shared.leaf_faces.load(Ordering::Relaxed);
+                                mesher.smooth_lighting =
+                                    shared.smooth_lighting.load(Ordering::Relaxed);
                                 mesher.biome_blend = shared.biome_blend.load(Ordering::Relaxed);
                                 let mut mesh = shared.previous.build(
                                     &mut mesher,
@@ -5321,7 +5328,11 @@ impl Lod {
         // distance is divided by width. In a stacked view this exposes
         // lower windows through the missing surface. Grow outwards from
         // near coverage. Keep the age share below and the zoom ordering.
-        let stacked = self.window_top.is_some() && self.area.is_none_or(|a| a.5.is_none());
+        let stacked = self.window_top.is_some()
+            && self
+                .area
+                .and_then(|a| a.5)
+                .is_none_or(|aim| aim.surface_reach != 0);
         let priority = |key: TileKey| {
             let distance = i64::from(key.distance(camera));
             if stacked {
@@ -10973,6 +10984,8 @@ mod tests {
     fn maxless_surface_mesh_fills_the_near_ring_before_a_remote_coarse_tile() {
         let mut lod = Lod::scheduler_for_test();
         lod.window_top = Some(576);
+        let view = ZoomAim::surface(0., 0., 70., [1920, 1080]).unwrap();
+        lod.area = Some(([0, 0], 8, 32, 0, false, Some(view)));
         let near = TileKey {
             x: 9,
             z: 2,

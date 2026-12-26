@@ -343,7 +343,9 @@ impl Game<'_> {
         };
         let inner = inner.or_else(|| {
             if vertical && self.remote.is_none() {
-                ZoomAim::surface(yaw, pitch, fov.max(self.settings.fov), viewport)
+                // The flying and sprint FOV eases every frame. The fixed
+                // ten-degree margin of the base cone covers that motion.
+                ZoomAim::surface(yaw, pitch, self.settings.fov, viewport)
             } else {
                 None
             }

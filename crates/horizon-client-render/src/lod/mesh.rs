@@ -75,6 +75,8 @@ impl Leaf {
 }
 #[derive(Clone, Copy)]
 struct Material<L> {
+    casts: bool,
+    receives: bool,
     leaf: Leaf,
     faces: [Option<Paint<L>>; 2],
     fluid: u8,
@@ -121,6 +123,7 @@ pub(super) struct Mesher {
     /// `shader_pack` gives it (`crate::mesher::for_shaders_format`).
     pub(super) shader_pack: bool,
     pub(super) leaf_faces: u8,
+    pub(super) smooth_lighting: bool,
     pub(super) biome_blend: u8,
 }
 pub(super) fn fluid_kind(name: &str) -> u8 {
@@ -333,7 +336,16 @@ impl Mesher {
             Direction::West | Direction::East => 0.6,
         };
         let leaf = if styles.leaves { leaves } else { Leaf::None };
+        let facts = context.tables.facts(span.state);
+        let casts = self.smooth_lighting
+            && !self.shader_pack
+            && looks == 0
+            && !fluid
+            && !styles.leaves
+            && facts.is_some_and(|f| f.shade <= 0.2);
         Material {
+            casts,
+            receives: casts && facts.is_some_and(|f| f.emission == 0),
             leaf,
             faces: styles.faces.map(|face| {
                 face.map(|face| {
@@ -342,7 +354,7 @@ impl Mesher {
                         Tint::Constant(color) => color,
                         tint => tints.resolve(tint, span, at, &context.biomes),
                     };
-                    let level = context.tables.facts(span.state).map_or(0, |f| f.emission);
+                    let level = facts.map_or(0, |f| f.emission);
                     let color = far_color(
                         rgb,
                         shade,
@@ -421,6 +433,8 @@ pub(crate) fn far_top_vertex(light: (u8, u8), layer: u16) -> TerrainVertex {
         level: 0,
     };
     let paint = |s: &Span, _, _| Material::<()> {
+        casts: false,
+        receives: false,
         faces: [
             Some(Paint {
                 layer,
@@ -894,6 +908,62 @@ fn mesh_tile<L: Look>(
                             }
                         }
                         if segment.top {
+                            let mut cap = segment.material;
+                            if cap.receives && key.level <= 1 {
+                                // The first block above this cap belongs to the same
+                                // reuse band as the cap. No extra slab dependency.
+                                let y = segment.span.max;
+                                let blocks = |i: usize| {
+                                    prepared[i].iter().rev().any(|s| {
+                                        s.span.min <= y && s.span.max > y && s.material.casts
+                                    })
+                                };
+                                let edge = |side: usize, along: usize| {
+                                    let at = along as i32 * stride + stride / 2;
+                                    neighbors[side].iter().enumerate().any(|(n, col)| {
+                                        !col.unknown
+                                            && col.start <= at
+                                            && at < col.end
+                                            && blocks(edge_offsets[side] + n)
+                                    })
+                                };
+                                let i = z * CELLS + x;
+                                let count = [
+                                    if x == 0 { edge(0, z) } else { blocks(i - 1) },
+                                    if x + 1 == CELLS {
+                                        edge(1, z)
+                                    } else {
+                                        blocks(i + 1)
+                                    },
+                                    if z == 0 {
+                                        edge(2, x)
+                                    } else {
+                                        blocks(i - CELLS)
+                                    },
+                                    if z + 1 == CELLS {
+                                        edge(3, x)
+                                    } else {
+                                        blocks(i + CELLS)
+                                    },
+                                ]
+                                .into_iter()
+                                .map(u32::from)
+                                .sum::<u32>();
+                                // Each cardinal neighbour shades two corners by
+                                // 20%. Average them in the packed solid colour.
+                                if count != 0 {
+                                    for paint in cap.faces.iter_mut().flatten() {
+                                        let channel = |s: u32| {
+                                            ((((paint.color >> s) & 255) * (10 - count) + 5) / 10)
+                                                << s
+                                        };
+                                        paint.color = (paint.color & 0xff00_0000)
+                                            | channel(0)
+                                            | channel(8)
+                                            | channel(16);
+                                    }
+                                }
+                            }
                             add_face(
                                 &mut faces,
                                 Direction::Up,
@@ -904,7 +974,7 @@ fn mesh_tile<L: Look>(
                                     u1: x1,
                                     v1: z1,
                                 },
-                                segment.material,
+                                cap,
                             );
                         }
                         if segment.bottom {
@@ -1154,6 +1224,8 @@ mod refinement_tests {
             &[Vec::new(), Vec::new(), Vec::new(), Vec::new()],
             &[fine],
             |_, _, _| Material {
+                casts: false,
+                receives: false,
                 faces: [
                     Some(Paint {
                         layer: 1,
@@ -1244,6 +1316,8 @@ mod refinement_tests {
                 &neighbors,
                 &[],
                 |_, _, _| Material {
+                    casts: false,
+                    receives: false,
                     faces: [
                         Some(Paint {
                             layer: 1,
@@ -1845,6 +1919,8 @@ mod tests {
     pub(super) fn material(span: &Span, _: Direction, _: [i32; 2]) -> Material<()> {
         let water = span.state.0 == 2;
         Material {
+            casts: false,
+            receives: false,
             faces: [
                 Some(Paint {
                     layer: span.state.0 as u16,
@@ -1876,6 +1952,43 @@ mod tests {
     }
     fn tiled_uv(v: &TerrainVertex) -> [f32; 2] {
         v.uv.map(|u| f32::from(u) / crate::mesher::TILED_UV_STEPS)
+    }
+    #[test]
+    fn maxless_recessed_cap_shades_against_adjacent_rock_only() {
+        let key = TileKey {
+            x: 0,
+            z: 0,
+            level: 0,
+        };
+        let check = |level, raised, casts| {
+            let mut cells = columns();
+            cells[0].spans.push(span(0, 1, 1));
+            cells[1].spans.push(span(0, raised, 1));
+            let mesh = mesh_columns(
+                TileKey { level, ..key },
+                &cells,
+                &FxHashSet::default(),
+                None,
+                |s, d, at| Material {
+                    casts,
+                    receives: true,
+                    ..material(s, d, at)
+                },
+            );
+            let quad = mesh
+                .solid
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .find(|q| q.iter().all(|v| v.pos[1] == 1.))
+                .unwrap();
+            quad[0].color
+        };
+        assert_eq!(check(0, 2, true), 0xffe6e6e6);
+        assert_eq!(check(1, 2, true), 0xffe6e6e6);
+        assert_eq!(check(0, 1, true), u32::MAX);
+        assert_eq!(check(0, 2, false), u32::MAX);
+        assert_eq!(check(2, 2, true), u32::MAX);
     }
     #[test]
     fn wide_faces_split_and_keep_their_texture_phase() {
@@ -2085,6 +2198,8 @@ mod tests {
                 look: (),
             };
             Material {
+                casts: false,
+                receives: false,
                 faces: [Some(paint), None],
                 fluid: 0,
                 water_inset: 0,
@@ -2192,6 +2307,8 @@ mod tests {
                 look: [span.state.0, direction as u32],
             };
             Material {
+                casts: false,
+                receives: false,
                 faces: [Some(paint), None],
                 fluid: u8::from(water),
                 water_inset: 0,
@@ -2351,6 +2468,8 @@ mod tests {
                 look: (),
             };
             let mat = Material {
+                casts: false,
+                receives: false,
                 faces: [Some(paint), None],
                 opaque: true,
                 fluid: 0,
@@ -2401,6 +2520,8 @@ mod tests {
                 look: L::make(|| [0; 2]),
             };
             Material {
+                casts: false,
+                receives: false,
                 faces: [Some(paint), None],
                 fluid: u8::from(water),
                 water_inset: 0,
