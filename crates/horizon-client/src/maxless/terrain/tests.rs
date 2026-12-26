@@ -886,6 +886,41 @@ fn spawn_is_dry_open_and_supported_across_seeds() {
 }
 
 #[test]
+fn maxless_saved_estuary_keel_restores_the_natural_shadow_and_preserves_emission() {
+    let cfg = crate::maxless::Settings {
+        spacing: 512,
+        ..settings()
+    };
+    // The bright rectangle at the left of the estuary is page (9, 2).
+    for origin in [0, 128] {
+        let t = Terrain::test_lod(671233, &BigInt::from(origin), &cfg);
+        let fresh = t.far_column(150, 40);
+        let land = t.first_sky.unwrap().land(150, 40).unwrap();
+        let mut page = Box::new(std::array::from_fn(|_| Column::default()));
+        let i = 8 * 16 + 6;
+        page[i] = fresh.clone();
+        for s in &mut page[i].spans {
+            s.light = 0xb0f0;
+        }
+        t.shade_saved((9, 2), &mut page, None);
+        let light = |col: &Column, y: i32| {
+            col.spans
+                .iter()
+                .find(|s| i32::from(s.min) <= y && y < i32::from(s.max))
+                .map(|s| s.light)
+        };
+        assert_eq!(light(&fresh, land.bottom), Some(0));
+        for y in land.bottom..=land.top {
+            assert_eq!(
+                light(&page[i], y),
+                light(&fresh, y).map(|v| v | 0xb000),
+                "row {y} at {origin}"
+            );
+        }
+    }
+}
+
+#[test]
 fn maxless_far_keel_keeps_native_stone_bands_and_takes_the_shadow_below_it() {
     let seed = 671233;
     let cfg = crate::maxless::Settings {

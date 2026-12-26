@@ -877,6 +877,13 @@ fn mesh_tile<L: Look>(
                             // water and a seal shows through it as a wall.
                             if is_covered(nw[0], nw[1]) {
                                 if segment.material.opaque {
+                                    // A seal has no sampled neighbor to lend it sky.
+                                    // Using the island cap lights up its entire keel.
+                                    let seal_sky = if window.is_some() {
+                                        segment.span.light & 0xff
+                                    } else {
+                                        own_sky
+                                    };
                                     add_side(
                                         &mut faces,
                                         direction,
@@ -886,7 +893,7 @@ fn mesh_tile<L: Look>(
                                         segment,
                                         &[],
                                         || material(segment.span, direction, centre(z * CELLS + x)),
-                                        own_sky,
+                                        seal_sky,
                                     );
                                 }
                             } else if !edge {
@@ -2275,6 +2282,52 @@ mod tests {
             7.0
         );
     }
+    #[test]
+    fn maxless_seal_at_the_near_boundary_keeps_the_shadow_below_the_island_cap() {
+        let mut cells = columns();
+        cells[0].spans = vec![
+            Span {
+                light: 0xb000,
+                ..span(193, 254, 1)
+            },
+            span(254, 258, 1),
+        ]
+        .into();
+        let columns: Vec<_> = cells.iter().map(|c| c.spans.as_slice()).collect();
+        let mesh = mesh_tile(
+            TileKey {
+                x: 9,
+                z: 3,
+                level: 0,
+            },
+            &columns,
+            &[(8, 3)].into_iter().collect(),
+            None,
+            &Default::default(),
+            &[],
+            Some(CutPlanes::default()),
+            None,
+            material,
+        );
+        let west: Vec<_> = mesh
+            .solid
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|q| normal(q).x < 0.0)
+            .collect();
+        for y in 193..258 {
+            let at = y as f32 + 0.5;
+            let mut sides = west
+                .iter()
+                .filter(|q| q.iter().any(|v| v.pos[1] < at) && q.iter().any(|v| v.pos[1] > at));
+            let wall = sides.next().expect("no hole at the near boundary");
+            assert!(sides.next().is_none());
+            let expected = if y < 254 { 0xb000 } else { 0xf0 };
+            assert!(wall.iter().all(|v| v.light == expected), "seal at {y}");
+        }
+    }
+
     #[test]
     fn exposed_buried_sides_take_the_sky_light_over_their_neighbor() {
         let mut columns = columns();

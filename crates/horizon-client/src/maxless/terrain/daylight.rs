@@ -288,34 +288,66 @@ impl Terrain {
         columns: &mut [Column; 256],
         present: Option<&[bool; SLABS]>,
     ) {
-        let Some(layer) = self.first_sky else { return };
         for (i, column) in columns.iter_mut().enumerate() {
             if column.spans.is_empty() {
                 continue;
             }
             let x = i64::from(cx) * 16 + (i % 16) as i64;
             let z = i64::from(cz) * 16 + (i / 16) as i64;
-            let Some(land) = layer.land(x, z) else {
-                continue;
-            };
-            // A real excavation of the entire roof takes priority over
-            // generation. An omitted slab, however, is still procedural.
-            if land.bottom >= MIN
-                && land.top <= MAX
-                && present.is_none_or(|mask| {
-                    let slab = |y| ((y - MIN) / SLAB_HEIGHT) as usize;
-                    mask[slab(land.bottom)..=slab(land.top)].iter().all(|&v| v)
-                })
-                && !column
-                    .spans
+            // The first roof can be above this window. Higher belts
+            // have independent skies and shade only their own rock.
+            for layer in self.first_sky.into_iter().chain(
+                self.layers
                     .iter()
-                    .any(|s| i32::from(s.max) > land.bottom && i32::from(s.min) <= land.top)
-            {
-                continue;
-            }
-            let mut shade = MainlandShade::default();
-            for span in &mut column.spans {
-                span.light = shade.limit(self, x, z, i32::from(span.max) - 1, span.light);
+                    .copied()
+                    .filter(|l| !l.first || self.first_sky.is_none()),
+            ) {
+                let Some(land) = layer.land(x, z) else {
+                    continue;
+                };
+                // A completely excavated roof lets light through. An
+                // omitted slab, however, still contains procedural rock.
+                if land.bottom >= MIN
+                    && land.top <= MAX
+                    && present.is_none_or(|mask| {
+                        let slab = |y| ((y - MIN) / SLAB_HEIGHT) as usize;
+                        mask[slab(land.bottom)..=slab(land.top)].iter().all(|&v| v)
+                    })
+                    && !column
+                        .spans
+                        .iter()
+                        .any(|s| i32::from(s.max) > land.bottom && i32::from(s.min) <= land.top)
+                {
+                    continue;
+                }
+                // Match geology's upper four sunlit rows. A saved run
+                // may cross the light boundary without changing material.
+                let lo = if layer.first { MIN } else { land.bottom };
+                let hi = (land.top - 3).max(land.bottom);
+                if lo >= hi
+                    || !column.spans.iter().any(|s| {
+                        i32::from(s.min) < hi && i32::from(s.max) > lo && s.light & 0xff != 0
+                    })
+                {
+                    continue;
+                }
+                let sky = MainlandShade::under(layer, x, z);
+                for cut in [lo, hi] {
+                    if let Some(i) = column.spans.iter().position(|s| {
+                        i32::from(s.min) < cut && cut < i32::from(s.max) && s.light & 0xff > sky
+                    }) {
+                        let mut upper = column.spans[i];
+                        upper.min = cut as i16;
+                        column.spans[i].max = upper.min;
+                        column.spans.push(upper);
+                        column.spans[i + 1..].rotate_right(1);
+                    }
+                }
+                for span in &mut column.spans {
+                    if i32::from(span.min) >= lo && i32::from(span.max) <= hi {
+                        span.light = (span.light & 0xff00) | (span.light & 0xff).min(sky);
+                    }
+                }
             }
         }
     }
