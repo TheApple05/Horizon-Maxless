@@ -270,7 +270,7 @@ impl Renderer {
             || self.lod_pending.as_ref().is_some_and(|p| {
                 // An unuploaded, wider replacement must not redraw an
                 // older island over a published child containing air.
-                old.shared
+                self.shared_lod_handoff()
                     || p.cutout.is_some()
                     || p.meshes
                         .keys()
