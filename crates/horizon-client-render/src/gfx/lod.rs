@@ -24,6 +24,9 @@ pub(super) use cells::Tiles;
 /// once every mesh is in) and the columns they leave out.
 #[derive(Default)]
 pub(super) struct Pending {
+    /// This queue began with no primary terrain on screen. Only then can
+    /// an independent new leaf go straight from empty sky to fully drawn.
+    initial: bool,
     meshes: FxHashMap<TileKey, SectionMesh>,
     /// The order they go up in: as handed over (`Lod::update`: finer tiles
     /// first, so no tile clipped around a finer one is drawn before it).
@@ -147,6 +150,26 @@ impl TakenColumns {
 }
 
 impl LodTracker {
+    fn show_initial<M>(&mut self, lods: &mut Tiles<M>, key: TileKey, now: Instant) {
+        if !self.unshown.contains(&key) || lods.retained.is_some() || self.has_fading() {
+            return;
+        }
+        // A later job may have joined the same queue with finer tiles.
+        // Leave a child over a live parent to the usual atomic handoff.
+        let mut ancestor = key;
+        while ancestor.level < MAX_LEVEL {
+            ancestor = ancestor.parent();
+            if lods.get(&ancestor).is_some_and(|tile| tile.shown.is_some()) {
+                return;
+            }
+        }
+        if let Some(tile) = lods.get_mut(&key) {
+            tile.shown = Some(now.checked_sub(FADE).unwrap_or(now));
+            self.unshown.remove(&key);
+            lods.sync_slices(key);
+        }
+    }
+
     /// Whether removed or replaced tiles are still fading out before
     /// `upload_lods` drops them (`dying` or `previous`).
     pub(super) fn has_fading(&self) -> bool {
@@ -800,7 +823,12 @@ impl Renderer {
             return;
         }
         self.lod_pending
-            .get_or_insert_default()
+            .get_or_insert_with(|| Pending {
+                initial: self.lods.history.enabled()
+                    && self.lods.base_is_empty()
+                    && self.lods.retained.is_none(),
+                ..Default::default()
+            })
             .add(meshes, removed, cutout);
     }
 
@@ -846,6 +874,14 @@ impl Renderer {
             let taken = TakenColumns::new(pending.cutout.as_ref(), &self.lod_cutout);
             (around_new, taken)
         };
+        // An earlier cutout-only job may have published near coverage.
+        // It is safe to add away from it, never to uncover it early.
+        let initial = pending.initial
+            && pending
+                .cutout
+                .as_ref()
+                .is_none_or(|cut| self.lod_cutout.is_subset(cut))
+            && !pending.removed.iter().any(|k| self.lods.get(k).is_some());
         while let Some(pending) = &mut self.lod_pending {
             // Keys meshed again keep their place; removed ones are skipped.
             let next = std::iter::from_fn(|| pending.order.pop_front())
@@ -874,6 +910,11 @@ impl Renderer {
                 || around_new.contains(&key)
                 || taken.overlaps(key, pending.cutout.as_ref(), &self.lod_cutout);
             self.upload_lod(key, &mesh, keep);
+            // At this point all the slabs, or the complete fallback, are
+            // resident. Clipped parents and near transitions still wait.
+            if initial && !keep {
+                self.lod_tracker.show_initial(&mut self.lods, key, start);
+            }
             if start.elapsed() >= budget {
                 return;
             }
@@ -1068,6 +1109,36 @@ mod tests {
             previous: None,
             cull_slot: id,
         }
+    }
+
+    #[test]
+    fn maxless_initial_leaf_is_whole_but_a_child_over_a_parent_waits() {
+        let now = Instant::now();
+        let mut lods = Tiles::default();
+        let mut tracker = LodTracker::default();
+        let leaf = TileKey {
+            x: -3,
+            z: 1,
+            level: 0,
+        };
+        let parent = leaf.parent();
+        let part = DrawKey {
+            tile: parent,
+            dy: lods.grid.levels().next().unwrap(),
+        };
+        lods.insert(parent, whole_tile(1, None));
+        lods.slices.insert(part, whole_tile(2, None));
+        tracker.record_uploaded(parent, false, false);
+        tracker.show_initial(&mut lods, parent, now);
+        let shown = lods.get(&parent).unwrap().shown;
+        assert_eq!(fade_code(shown, 1, now), Some(0));
+        assert_eq!(lods.slices[&part].shown, shown);
+        assert!(tracker.unshown.is_empty());
+        lods.insert(leaf, whole_tile(3, None));
+        tracker.record_uploaded(leaf, false, false);
+        tracker.show_initial(&mut lods, leaf, now);
+        assert_eq!(lods.get(&leaf).unwrap().shown, None);
+        assert!(tracker.unshown.contains(&leaf));
     }
 
     #[test]
