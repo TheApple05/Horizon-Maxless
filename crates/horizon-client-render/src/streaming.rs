@@ -334,9 +334,6 @@ enum Job {
     /// Meshes the renderer is done with (`Streaming::free`): their memory
     /// is given back here, not in the frame.
     Free(Vec<((i32, i32, i32), SectionMesh)>),
-    /// Final shared references from the preceding terrain window. The old
-    /// chunk map, attachment index and writers have already been retired.
-    ReleaseColumns(Vec<Arc<Chunk>>),
 }
 /// What decoration wrote into the final chunks of its region.
 #[derive(Default)]
@@ -1105,6 +1102,9 @@ pub struct Streaming {
     jobs: Registration,
     /// A replacement in the same live world can reuse the bounded light pool.
     keep_light_scratch: bool,
+    /// Owned by the arriving frame. Never pass an earlier retirement along
+    /// to its successor, or a run of fast shifts could pin whole worlds.
+    retiring_window: Option<std::thread::JoinHandle<()>>,
     /// The workers its in-flight work is sized for.
     workers: usize,
     /// When the last update scheduled jobs: the next one keeps as many
@@ -1751,10 +1751,6 @@ impl<G: ChunkGenerator> Jobs<G> {
                 free_meshes(&shared.meshes, meshes);
                 return None;
             }
-            Job::ReleaseColumns(columns) => {
-                drop(columns);
-                return None;
-            }
             Job::Light(x, z, region, seq, sky) => {
                 Done::Lit(x, z, light_chunk(&borrow(&region), light, sky), seq)
             }
@@ -1893,6 +1889,7 @@ impl Streaming {
             forget_starts,
             jobs,
             keep_light_scratch: false,
+            retiring_window: None,
             workers,
             scheduled_at: None,
             order: 0,
@@ -2183,21 +2180,39 @@ impl Streaming {
             self.submit(None, 0, Job::Free(meshes));
         }
     }
-    /// A new Maxless frame has already taken over. Drop this streamer's
-    /// registration and finish writes normally, but let the incoming light
-    /// jobs reuse the pool. Idle workers and final world exit still trim it.
-    pub fn retire_for_window(mut self) {
-        self.keep_light_scratch = true;
-    }
-
-    /// Called once on the arriving streamer. There is at most one batch
-    /// per transition. If another move or shutdown overtakes it the old
-    /// streamer's queue and registration drain it before the next handoff.
-    pub fn release_previous_window(&mut self, columns: Vec<Arc<Chunk>>) {
-        if !columns.is_empty() {
-            self.submit(None, 0, Job::ReleaseColumns(columns));
+    fn finish_retirement(&mut self) {
+        if let Some(worker) = self.retiring_window.take()
+            && worker.join().is_err()
+        {
+            log::warn!("Maxless terrain cleanup ended unexpectedly");
         }
     }
+
+    /// Called after the durable save, storage checks and successful frame swap.
+    /// The old jobs have their own mailbox. Stop admitting work here, then
+    /// let the registration wait for running readers off the movement path.
+    pub fn retire_for_window(mut self, arriving: &mut Self, columns: Vec<Arc<Chunk>>) {
+        self.keep_light_scratch = true;
+        self.finish_retirement();
+        debug_assert!(arriving.retiring_window.is_none());
+        if self.crash_stopping() || self.save_waits() {
+            // Keep normal synchronous teardown on a crash or a timed-out drain.
+            return;
+        }
+        self.abort_generation();
+        // Joining from a pool job could wait on that very pool. Use one
+        // separate owner instead. If the spawn fails the closure drops here.
+        match std::thread::Builder::new()
+            .name("Maxless terrain cleanup".into())
+            .spawn(move || {
+                drop(self);
+                drop(columns);
+            }) {
+            Ok(worker) => arriving.retiring_window = Some(worker),
+            Err(error) => log::warn!("Could not defer Maxless terrain cleanup: {error}"),
+        }
+    }
+
     /// Remove resident columns before clearing their streaming and level state.
     pub fn take_remote_columns(world: &mut World, gone: &FxHashSet<(i32, i32)>) -> Vec<Arc<Chunk>> {
         let mut chunks = Vec::with_capacity(gone.len());
@@ -4863,6 +4878,7 @@ impl Ranges<'_> {
 impl Drop for Streaming {
     fn drop(&mut self) {
         self.abort_generation();
+        self.finish_retirement();
         // Saves in flight hold proto chunks nothing else would save.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         while self.saving > 0 && !self.crash_stopping() {

@@ -1172,16 +1172,16 @@ impl Game<'_> {
         // This replaces the data of an already-open dimension. There is no
         // LevelEvent.Load to bind the new lists. Retire the old producers
         // before publishing UUIDs for the arriving entities and their riders.
-        // Keep the field drop order. Distinguish joining the old workers
-        // from releasing the world and closing the remaining state.
+        // Stop work on the outgoing mailbox here. The new streamer owns
+        // the wait for readers and the last batch of column references.
         let (world_done, stream_done) = {
             let old = fresh;
             drop(old.world);
             let world_done = elapsed_ms();
-            old.streaming.retire_for_window();
+            old.streaming
+                .retire_for_window(&mut self.streaming, columns);
             (world_done, elapsed_ms())
         };
-        self.streaming.release_previous_window(columns);
         let retired = elapsed_ms();
         let journal = self.resident_entities.table.borrow().producer();
         self.bind_resident_owners(&journal, self.dim.key(), true);
