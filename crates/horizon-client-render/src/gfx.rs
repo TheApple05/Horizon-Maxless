@@ -9976,12 +9976,6 @@ impl Renderer {
         debug_assert_eq!(output.encoding, self.hdr.as_ref().map(|hdr| hdr.output));
         // Its steps as spans (HORIZON_SPIKES): each lap names the step that just ended.
         let mut laps = crate::spans::laps();
-        // During a Maxless rebase the previous scene stays drawable while
-        // the replacement uploads. An extra Vulkan poll here can retire a
-        // whole batch of those uploads in the middle of building the frame.
-        let use_ready_cull = cfg!(windows)
-            && self.info.backend == wgpu::Backend::Vulkan
-            && self.lod_handoff().is_some();
         let landing = Instant::now();
         self.land_frame();
         // Waiting for the previous frame (offscreen: at most two on the GPU), not work.
@@ -11150,14 +11144,12 @@ impl Renderer {
             }
         }
         if !self.origins.is_empty() {
-            crate::spans::time("upload_origins", || {
-                self.uploads.buffer(
-                    &mut encoder,
-                    &self.instances,
-                    0,
-                    bytemuck::cast_slice(&self.origins),
-                );
-            });
+            self.uploads.buffer(
+                &mut encoder,
+                &self.instances,
+                0,
+                bytemuck::cast_slice(&self.origins),
+            );
         }
         // `[displacement]`: the visible sections' solid quads, nearest first, for its grid to
         // take those it reaches.
@@ -11239,14 +11231,7 @@ impl Renderer {
                     && !mesh_frame
                     && visible.len() >= c.min_sections
             })
-            .and_then(|cull| {
-                let active = if use_ready_cull {
-                    crate::spans::time("cull_ready", || cull.begin_ready())
-                } else {
-                    cull.begin(&self.device)
-                };
-                active.then_some(cull)
-            });
+            .and_then(|cull| cull.begin(&self.device).then_some(cull));
         self.phase2_draws.clear();
         self.phase2_pages.clear();
         self.solid_runs.clear();
