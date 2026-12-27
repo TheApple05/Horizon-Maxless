@@ -15,10 +15,18 @@ const CACHE_TILES: usize = 96;
 const CACHE_BYTES: usize = 8 << 20;
 type Grid = Rc<Vec<Column>>;
 
-#[derive(Default)]
 pub(super) struct Grids {
     tiles: VecDeque<(Piece, Grid, usize)>,
     bytes: usize,
+    max_tiles: usize,
+    max_bytes: usize,
+}
+
+#[cfg(test)]
+impl Default for Grids {
+    fn default() -> Self {
+        Self::new(1)
+    }
 }
 
 fn edge_cell(side: usize, row: usize) -> usize {
@@ -48,6 +56,15 @@ fn wet(spans: &[Span], liquids: &[bool]) -> bool {
 }
 
 impl Grids {
+    pub(super) fn new(workers: usize) -> Self {
+        Self {
+            tiles: VecDeque::new(),
+            bytes: 0,
+            max_tiles: CACHE_TILES / workers,
+            max_bytes: CACHE_BYTES / workers,
+        }
+    }
+
     fn sample(
         &mut self,
         piece: Piece,
@@ -83,10 +100,10 @@ impl Grids {
                 .filter(|c| c.spans.0.spilled())
                 .map(|c| c.spans.0.capacity() * std::mem::size_of::<Span>())
                 .sum::<usize>();
-        if bytes > CACHE_BYTES {
+        if bytes > self.max_bytes {
             return;
         }
-        while self.tiles.len() >= CACHE_TILES || self.bytes + bytes > CACHE_BYTES {
+        while self.tiles.len() >= self.max_tiles || self.bytes + bytes > self.max_bytes {
             self.bytes -= self.tiles.pop_front().unwrap().2;
         }
         self.bytes += bytes;

@@ -464,11 +464,11 @@ struct Staging {
 }
 
 impl Staging {
-    fn new() -> (Self, mpsc::Sender<usize>) {
+    fn new(workers: usize) -> (Self, mpsc::Sender<usize>) {
         let (tx, refunds) = mpsc::channel();
         (
             Self {
-                free: MAX_STAGED_QUADS,
+                free: MAX_STAGED_QUADS / workers,
                 refunds,
             },
             tx,
@@ -501,7 +501,7 @@ impl Drop for Refund<'_> {
 /// in-progress grid away from stopping, even after a large teleport.
 struct Worker {
     jobs: Option<mpsc::SyncSender<Request>>,
-    finished: mpsc::Receiver<ResultTile>,
+    outstanding: usize,
     refunds: Option<mpsc::Sender<usize>>,
     stop: Arc<AtomicBool>,
     handle: Option<thread::JoinHandle<()>>,
@@ -512,10 +512,12 @@ impl Worker {
         source: VerticalSource,
         context: Arc<WorkerContext>,
         previous: Arc<super::reuse::Previous>,
+        index: usize,
+        count: usize,
+        done: mpsc::Sender<(usize, ResultTile)>,
     ) -> std::io::Result<Self> {
         let (tx, rx) = mpsc::sync_channel::<Request>(AHEAD);
-        let (done, finished) = mpsc::channel();
-        let (mut stage, refunds) = Staging::new();
+        let (mut stage, refunds) = Staging::new(count);
         let stop = Arc::new(AtomicBool::new(false));
         let quit = stop.clone();
         let handle = thread::Builder::new()
@@ -524,7 +526,7 @@ impl Worker {
                 horizon_threads::far_terrain_current();
                 let mut samplers = BandSamplers::default();
                 let mut mesher = mesh::Mesher::new(true);
-                let mut shore = shore::Grids::default();
+                let mut shore = shore::Grids::new(count);
                 let registry = context.assets.registry;
                 let liquids: Vec<bool> = (0..registry.len())
                     .map(|id| {
@@ -619,7 +621,7 @@ impl Worker {
                         from: request.from,
                         meshes,
                     };
-                    if !source.current() || done.send(result).is_err() {
+                    if !source.current() || done.send((index, result)).is_err() {
                         break;
                     }
                     horizon_threads::release_if_asked();
@@ -627,7 +629,7 @@ impl Worker {
             })?;
         Ok(Self {
             jobs: Some(tx),
-            finished,
+            outstanding: 0,
             refunds: Some(refunds),
             stop,
             handle: Some(handle),
@@ -651,6 +653,56 @@ impl Drop for Worker {
     }
 }
 
+/// Each reader owns its sampler and scratch. Only the render thread assigns
+/// pieces and commits replies, in completion order across both readers.
+struct Workers {
+    readers: Vec<Worker>,
+    finished: mpsc::Receiver<(usize, ResultTile)>,
+}
+
+impl Workers {
+    fn start(view: &Vertical) -> std::io::Result<Self> {
+        let count = if horizon_threads::worker_count() >= 8 {
+            2
+        } else {
+            1
+        };
+        let (done, finished) = mpsc::channel();
+        let mut readers = Vec::with_capacity(count);
+        for index in 0..count {
+            match Worker::start(
+                view.source.clone(),
+                view.context.clone(),
+                view.previous.clone(),
+                index,
+                count,
+                done.clone(),
+            ) {
+                Ok(reader) => readers.push(reader),
+                Err(e) if index == 0 => return Err(e),
+                Err(e) => log::warn!("Cannot start extra vertical terrain reader: {e}"),
+            }
+        }
+        Ok(Self { readers, finished })
+    }
+
+    fn submit(&mut self, request: Request, loading: bool) -> bool {
+        // Respect the existing near-load throttle even on large machines.
+        // Once clear, the faster reader picks up more work as its replies
+        // arrive. Counting queued replies also bounds a stalled reader.
+        let count = if loading { 1 } else { self.readers.len() };
+        let worker = self.readers[..count]
+            .iter_mut()
+            .min_by_key(|w| w.outstanding)
+            .unwrap();
+        if worker.jobs.as_ref().unwrap().try_send(request).is_err() {
+            return false;
+        }
+        worker.outstanding += 1;
+        true
+    }
+}
+
 /// In an unusually dense tile, merge adjacent columns with the same
 /// volume reduction used for saved terrain. Retain vertical layers.
 fn coarser(columns: &[Column; CELLS * CELLS], width: usize) -> Vec<Column> {
@@ -671,7 +723,7 @@ pub(super) struct Vertical {
     shape: LevelShape,
     source: VerticalSource,
     context: Arc<WorkerContext>,
-    worker: Option<Worker>,
+    workers: Option<Workers>,
     view: Option<View>,
     focus: Option<Focus>,
     sharpen: Detail,
@@ -689,8 +741,10 @@ pub(super) struct Vertical {
 
 impl Vertical {
     pub(super) fn stop(&mut self) {
-        if let Some(worker) = self.worker.as_mut() {
-            worker.stop();
+        if let Some(workers) = self.workers.as_mut() {
+            for worker in &mut workers.readers {
+                worker.stop();
+            }
         }
     }
 
@@ -704,7 +758,7 @@ impl Vertical {
             source,
             context,
             previous: Default::default(),
-            worker: None,
+            workers: None,
             view: None,
             focus: None,
             sharpen: Detail::default(),
@@ -785,15 +839,11 @@ impl Vertical {
         cutout_leaves: bool,
         loading: bool,
     ) -> bool {
-        if self.worker.is_none() {
+        if self.workers.is_none() {
             if self.queue.is_empty() {
                 return true;
             }
-            self.worker = match Worker::start(
-                self.source.clone(),
-                self.context.clone(),
-                self.previous.clone(),
-            ) {
+            self.workers = match Workers::start(self) {
                 Ok(worker) => Some(worker),
                 Err(e) => {
                     log::warn!("Cannot start vertical terrain worker: {e}");
@@ -801,21 +851,33 @@ impl Vertical {
                 }
             };
         }
-        let worker = self.worker.as_ref().unwrap();
+        let workers = self.workers.as_mut().unwrap();
+        if workers.readers.iter().any(|w| {
+            w.handle
+                .as_ref()
+                .is_some_and(thread::JoinHandle::is_finished)
+        }) {
+            return false;
+        }
         let start = Instant::now();
         while start.elapsed() < Duration::from_millis(1) {
-            let ResultTile {
-                quads,
-                piece,
-                plan,
-                refine,
-                from,
-                meshes,
-            } = match worker.finished.try_recv() {
+            let (
+                index,
+                ResultTile {
+                    quads,
+                    piece,
+                    plan,
+                    refine,
+                    from,
+                    meshes,
+                },
+            ) = match workers.finished.try_recv() {
                 Ok(item) => item,
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => return false,
             };
+            let worker = &mut workers.readers[index];
+            worker.outstanding -= 1;
             let _refund = Refund(worker.refunds.as_ref().unwrap(), quads);
             self.pending.remove(&piece);
             if !self.wanted.contains(&piece) || !self.source.current() {
@@ -916,7 +978,7 @@ impl Vertical {
                 shader_pack,
                 cutout_leaves,
             };
-            if worker.jobs.as_ref().unwrap().try_send(request).is_err() {
+            if !workers.submit(request, loading) {
                 return false;
             }
             self.pending.insert(piece);
@@ -947,10 +1009,13 @@ impl Lod {
     pub fn needs_vertical_source(&self) -> bool {
         self.vertical.as_ref().is_some_and(|v| {
             !v.source.current()
-                && v.worker
-                    .as_ref()
-                    .and_then(|w| w.handle.as_ref())
-                    .is_none_or(thread::JoinHandle::is_finished)
+                && v.workers.as_ref().is_none_or(|workers| {
+                    workers.readers.iter().all(|w| {
+                        w.handle
+                            .as_ref()
+                            .is_none_or(thread::JoinHandle::is_finished)
+                    })
+                })
         })
     }
 
@@ -1430,8 +1495,78 @@ mod tests {
     }
 
     #[test]
+    fn maxless_vertical_readers_share_staging_and_keep_near_loads_serial() {
+        let (_, finished) = mpsc::channel();
+        let mut workers = Workers {
+            readers: Vec::new(),
+            finished,
+        };
+        let mut inputs = Vec::new();
+        let mut stages = Vec::new();
+        for _ in 0..2 {
+            let (jobs, rx) = mpsc::sync_channel(AHEAD);
+            inputs.push(rx);
+            let (stage, refunds) = Staging::new(2);
+            stages.push(stage);
+            workers.readers.push(Worker {
+                jobs: Some(jobs),
+                outstanding: 0,
+                refunds: Some(refunds),
+                stop: Arc::new(AtomicBool::new(false)),
+                handle: None,
+            });
+        }
+        for x in 0..AHEAD {
+            let request = Request {
+                piece: Piece {
+                    key: TileKey {
+                        x: x as i32,
+                        z: 1,
+                        level: 2,
+                    },
+                    dy: -640,
+                },
+                refine: Splits::BASE,
+                from: None,
+                plan: 1,
+                looks: 0,
+                shader_pack: false,
+                cutout_leaves: true,
+            };
+            assert!(workers.submit(request, x < NEAR_AHEAD));
+            if x < NEAR_AHEAD {
+                assert!(inputs[1].try_recv().is_err());
+            }
+        }
+        let mut sent = Vec::new();
+        for rx in &inputs {
+            let pieces = rx.try_iter().map(|r| r.piece.key.x).collect::<Vec<_>>();
+            assert_eq!(pieces.len(), AHEAD / 2);
+            sent.extend(pieces);
+        }
+        sent.sort_unstable();
+        assert_eq!(sent, (0..AHEAD as i32).collect::<Vec<_>>());
+        assert_eq!(
+            stages.iter().map(|s| s.free).sum::<usize>(),
+            MAX_STAGED_QUADS
+        );
+        for stage in &mut stages {
+            assert_eq!(stage.charge(MAX_GROUP_QUADS), Some(()));
+        }
+        // A superseded reply on one reader must not credit its sibling.
+        drop(Refund(
+            workers.readers[1].refunds.as_ref().unwrap(),
+            MAX_GROUP_QUADS,
+        ));
+        drop(workers);
+        assert_eq!(stages[0].charge(1), None);
+        assert_eq!(stages[1].charge(MAX_GROUP_QUADS), Some(()));
+        assert_eq!(stages[1].charge(1), None);
+    }
+
+    #[test]
     fn maxless_stages_small_pieces_without_a_frame_roundtrip_and_returns_space_on_drop() {
-        let (mut stage, tx) = Staging::new();
+        let (mut stage, tx) = Staging::new(1);
         // An entire burst of small meshes fits before the first frame.
         for _ in 0..AHEAD {
             assert_eq!(stage.charge(128), Some(()));

@@ -271,6 +271,26 @@ fn dense_tile_reductions_keep_native_wet_contacts_on_both_sides() {
 }
 
 #[test]
+fn maxless_reader_cache_limits_apply_to_the_pair() {
+    let mut readers = [Grids::new(2), Grids::new(2)];
+    let grid = Rc::new(vec![ocean(); COUNT]);
+    for cache in &mut readers {
+        for x in 0..128 {
+            cache.retain(
+                Piece {
+                    key: TileKey { x, ..PIECE.key },
+                    ..PIECE
+                },
+                &grid,
+            );
+        }
+        assert_eq!(cache.tiles.len(), CACHE_TILES / 2);
+        assert_eq!(cache.tiles.back().unwrap().0.key.x, 127);
+    }
+    assert!(readers.iter().map(|c| c.bytes).sum::<usize>() <= CACHE_BYTES);
+}
+
+#[test]
 fn edge_cache_accounts_for_reserved_spans_and_never_wraps_the_world_border() {
     let mut grids = Grids::default();
     let mut large = vec![Column::default(); COUNT];
