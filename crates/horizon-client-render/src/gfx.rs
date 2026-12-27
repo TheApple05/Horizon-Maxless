@@ -442,13 +442,29 @@ fn metal_solid_bounds(
     }
 }
 
-/// Whether the adapter is one of Apple's tiled GPUs: the only ones where a
-/// discard costs hidden-surface removal enough to split solid terrain into
-/// opaque and cutout passes. Metal is just the API on a Mac — Intel and AMD
+/// Whether the adapter is one of Apple's tiled GPUs. Metal is just the API on a Mac — Intel and AMD
 /// Macs use it too, with no tiled-memory discard penalty. Metal reports no PCI
 /// vendor, so the name is what tells Apple's GPUs apart.
 fn tiled_solid_gpu(info: &wgpu::AdapterInfo) -> bool {
     info.backend == wgpu::Backend::Metal && info.name.starts_with("Apple")
+}
+
+/// The sorted terrain streams can use the opaque shader without another
+/// depth pass. Only split native multi-draw lists with actual distant terrain.
+/// GPU-resident section culling generates its own unsplit indirect commands.
+fn split_lod_solids(
+    info: &wgpu::AdapterInfo,
+    has_lods: bool,
+    multi_draw: bool,
+    gpu_frame: bool,
+    native: bool,
+) -> bool {
+    has_lods
+        && multi_draw
+        && !gpu_frame
+        && native
+        && info.backend == wgpu::Backend::Vulkan
+        && info.vendor == 0x10de
 }
 
 /// The vertices flat draws bind for a call's page key: a page of the section arena, or of
@@ -11242,13 +11258,29 @@ impl Renderer {
         self.phase2_pages.clear();
         self.solid_runs.clear();
         self.phase2_runs.clear();
-        // On Apple's tiled GPUs, phase 1 goes the opaque quads of every list,
+        // With split solids, phase 1 goes the opaque quads of every list,
         // then the cutout ones (`Part`), each solid pass drawing its own:
         // `[..opaque_draws]`, then the rest; phase 2 likewise. A fading list's
         // quads all draw in the cutout pass. A split shader pack's two programs get the
         // same two groups on any GPU, each quad by its part alone, fading or not, and a
         // distant tile's quads in both (`solid_parts`).
-        let split_solid = tiled_solid_gpu(&self.info) && !msaa_on;
+        let split_solid = !msaa_on
+            && (tiled_solid_gpu(&self.info)
+                || split_lod_solids(
+                    &self.info,
+                    !visible_lods.is_empty(),
+                    self.multi_draw,
+                    gpu_frame,
+                    !shaders_pack
+                        && !pack_terrain
+                        && !self.terrain_looks
+                        && self.external.is_none()
+                        && !frame.title
+                        && frame.world_warp.is_none()
+                        && mirror_plane.is_none()
+                        && shadow_view.is_none()
+                        && views.views().len() == 1,
+                ));
         let parts_split = split_solid || pack_split;
         // The pack's two lists end at phase 1 (`TerrainList::SolidOpaque`): its terrain is
         // never occlusion culled.
@@ -11260,7 +11292,7 @@ impl Renderer {
         let (mut opaque_draws, mut phase2_opaque) = (0, 0);
         debug_assert!(
             !(split_solid && gpu_frame),
-            "GPU culling is never offered on Metal"
+            "GPU culling needs unsplit draws"
         );
         // In a GPU frame the GPU draws the solid quads of the whole sections within the
         // render distance that have records (`SectionGpu::gpu_draws_solid`), and the walk
@@ -13637,10 +13669,7 @@ impl Renderer {
             let multisampled = m.msaa.filter(|_| msaa.is_some());
             multisampled.map_or(m.solid, |(solid, _)| solid)
         });
-        // Two solid passes only where a discard costs the GPU its hidden surface
-        // removal: Apple's tiled GPUs, behind Metal. Elsewhere the second pass
-        // would double the solid draw calls and vertex work for nothing.
-        let split_solid = tiled_solid_gpu(&self.info) && !msaa_on;
+        // Use the same split as the draw lists, including their phase 2 ranges.
         let translucent_pipeline = material.map_or(&self.translucent, |m| m.translucent);
         let pack_flat = material.and_then(|m| m.flat);
         let pack_flat_msaa = material
@@ -14143,7 +14172,7 @@ impl Renderer {
                 }
                 Some(flat) => {
                     let vertices = flat_vertices(&self.arena, self.translucent_arena.as_ref());
-                    // Without a pack, on Metal, the opaque pass, then the cutout one
+                    // Without a pack, when split, the opaque pass, then the cutout one
                     // (terrain.wgsl's `opaque_quad`), each over phase 1's and phase 2's
                     // calls with quads for it (phase 2's counted from its first).
                     let [opaque, cutout, phase2_split] = flat.pass_calls;
@@ -14239,7 +14268,7 @@ impl Renderer {
                     pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
                 }
                 None => {
-                    // Without a native material, on Metal, the opaque pass, then the
+                    // Without a native material, when split, the opaque pass, then the
                     // cutout one (terrain.wgsl's `opaque_quad`), each over phase 1's
                     // and phase 2's lists with quads for it. Lists laid out for a split
                     // pack (`pack_split`) reach here when its flat tables found no room
@@ -17189,7 +17218,7 @@ mod tests {
         assert!(!batchable(&gl, true));
     }
 
-    /// The two solid passes and the tiled culling gate are for Apple's GPUs only:
+    /// The tiled culling gate is for Apple's GPUs only:
     /// Metal is merely the API on an Intel or AMD Mac, which has no tiled-memory
     /// discard penalty. The name is the discriminator Metal leaves us.
     #[test]
@@ -17209,6 +17238,33 @@ mod tests {
         let mut vulkan = metal("Apple M4 Pro");
         vulkan.backend = wgpu::Backend::Vulkan;
         assert!(!tiled(&vulkan));
+    }
+
+    #[test]
+    fn maxless_opaque_lod_draws_keep_fades_and_cutouts_out_of_the_opaque_shader() {
+        use super::{Quads, solid_parts, split_lod_solids};
+        let mut info = adapter(wgpu::DeviceType::DiscreteGpu);
+        info.backend = wgpu::Backend::Vulkan;
+        info.vendor = 0x10de;
+        let split = split_lod_solids(&info, true, true, false, true);
+        assert!(matches!(
+            solid_parts(split, false, false, true),
+            [(0, Quads::Opaque), (1, Quads::Cutout)]
+        ));
+        assert!(matches!(
+            solid_parts(split, false, true, true),
+            [(1, Quads::All)]
+        ));
+        for (lods, mdi, gpu, native) in [
+            (false, true, false, true),
+            (true, false, false, true),
+            (true, true, true, true),
+            (true, true, false, false),
+        ] {
+            assert!(!split_lod_solids(&info, lods, mdi, gpu, native));
+        }
+        info.backend = wgpu::Backend::Dx12;
+        assert!(!split_lod_solids(&info, true, true, false, true));
     }
 
     /// #18478: translucent sections read the arena page only on OpenGL without indirect
