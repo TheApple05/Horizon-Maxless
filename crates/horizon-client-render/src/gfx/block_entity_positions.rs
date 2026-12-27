@@ -48,7 +48,11 @@ impl Renderer {
         self.shrink_gate.mesh_arrived(Instant::now(), was_resident);
         let fading = match self.sections.find(key) {
             Some(old) => old.fading,
-            None if !self.lods.base_is_empty() => {
+            // The new grid starts empty on a vertical shift, but the
+            // previous grid is still on screen. Cover it with the real
+            // near mesh, never a fresh section of fog. Hidden reserves
+            // are not visible terrain and do not count as a handoff.
+            None if !self.lods.base_is_empty() || self.lod_handoff().is_some() => {
                 let now = std::time::Instant::now();
                 self.newest_lod_fade = Some(now);
                 Some(now)

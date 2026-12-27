@@ -190,10 +190,10 @@ impl View {
 const MAX_SPLITS: usize = 16;
 // A steep view sees both decks through the gaps between islands. Leave
 // room for the normal peripheral ring while tracing the aim through both.
-// A 110-degree view projects the entire first ring into the picture.
-// Keep the same per-frame drain, and refine beyond the aim after the
-// broad coverage pass. Each split adds just three resident leaves.
-const DOWN_SPLITS: usize = 6 * MAX_SPLITS;
+// At 110 degrees the ground stretches across the first 16-tile
+// diameter. Budget for a disk of roots plus the central ray. Keep the
+// per-frame drain unchanged, with at most three extra leaves per split.
+const DOWN_SPLITS: usize = 224;
 // Keep a focused replacement atomic, even when the producer is ahead.
 // Leave room for a second group while the first awaits its frame. This
 // changes neither the one-millisecond drain nor the near-stream job limit.
@@ -1452,6 +1452,33 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn maxless_vertical_descent_keeps_both_river_banks_in_detail() {
+        // Y 474, origin 384. Through the first row of islands the
+        // mainland at Y 63 is visible across the width of a wide view.
+        let eye = [0.5, 90., 0.5];
+        let view = View::new(eye, 16384, false);
+        let bands = bands(SHAPE, |_| -192..448);
+        let plan = view.plan(SHAPE, &bands);
+        let aim = Focus::new(0., 68., 110., [1280, 720])
+            .unwrap()
+            .from_eye(eye);
+        let detail = refinement_set(view, Some(aim), &plan, &bands, &Detail::default());
+        for x in -4..4 {
+            for z in -1..3 {
+                let p = Piece {
+                    key: TileKey { x, z, level: 3 },
+                    dy: -640,
+                };
+                assert!(detail.contains_key(&p), "coarse bank at {x}, {z}");
+            }
+        }
+        assert_eq!(
+            detail,
+            refinement_set(view, Some(aim), &plan, &bands, &detail)
+        );
     }
 
     #[test]
