@@ -1221,7 +1221,14 @@ impl Cull {
     /// Start a frame: take in the results that came back, and tell whether
     /// the frame culls.
     pub fn begin(&mut self, device: &wgpu::Device) -> bool {
-        let _ = device.poll(wgpu::PollType::Poll);
+        let _ = crate::spans::time("cull_poll", || device.poll(wgpu::PollType::Poll));
+        self.begin_ready()
+    }
+
+    /// Apply completed maps without driving device maintenance. Submission
+    /// advances the remaining maps. Until then, the last result only decides
+    /// the draw order: phase two tests against this frame's depth as usual.
+    pub(super) fn begin_ready(&mut self) -> bool {
         for i in 0..READBACKS {
             let r = &mut self.readbacks[(self.next + i) % READBACKS];
             if r.state.load(Ordering::Acquire) != MAPPED {
