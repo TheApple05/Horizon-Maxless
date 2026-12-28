@@ -279,6 +279,12 @@ fn shift_anchors(fields: &mut Compound, delta: i32) -> Result<()> {
             shift_array(pos, delta)?;
         }
     }
+    if let Some(Tag::Int(y)) = fields
+        .get_mut(&"leash".into())
+        .and_then(|lead| lead.get_mut(crate::mobs::leash::HOLDER_Y))
+    {
+        *y = y.checked_add(delta).ok_or("leash holder height overflow")?;
+    }
     for key in ["TileY", "SleepingY"] {
         if let Some(Tag::Int(y)) = fields.get_mut(&key.into()) {
             *y = y.checked_add(delta).ok_or("entity anchor overflow")?;

@@ -820,6 +820,10 @@ fn passenger_trees_follow_the_root_and_absolute_anchors_move_without_changing_ve
     ]);
     let boat = Tag::compound([
         ("Pos", vector(63.875)),
+        (
+            "leash",
+            crate::mobs::leash::Pending::Framed([7, 8, 9, 10], 61).to_nbt(),
+        ),
         ("Passengers", Tag::List(vec![rider])),
     ]);
     let entities = root([
@@ -841,6 +845,10 @@ fn passenger_trees_follow_the_root_and_absolute_anchors_move_without_changing_ve
     let stored = read(&next, "entities");
     let boat = &items(&stored.tag, "Entities")[0];
     assert_eq!(boat.get("Pos"), Some(&vector(191.875)));
+    assert_eq!(
+        crate::mobs::leash::pending_from_nbt(boat.get("leash")),
+        Some(crate::mobs::leash::Pending::Framed([7, 8, 9, 10], 189))
+    );
     let rider = &items(boat, "Passengers")[0];
     assert_eq!(rider.get("Pos"), Some(&vector(192.25)));
     assert_eq!(rider.get("Motion"), Some(&vector(0.5)));

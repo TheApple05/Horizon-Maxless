@@ -334,7 +334,7 @@ impl Game<'_> {
     fn restore_boat_leash(&mut self, b: &mut Boat, pending: Pending) {
         let found = match pending {
             Pending::Knot(p) => Some((Holder::Knot(p), None)),
-            Pending::Uuid(u) => {
+            Pending::Uuid(u) | Pending::Framed(u, _) => {
                 let guest = self.lan.as_ref().is_some_and(|h| {
                     h.hub
                         .guests
@@ -361,7 +361,7 @@ impl Game<'_> {
             b.leash = Some(holder);
             b.leash_player = player;
             b.leash_pending = None;
-        } else if b.age > 100 {
+        } else if b.age > 100 && !self.maxless_leash_waits(pending) {
             b.leash_pending = None;
             self.drop_lead_item([b.position.x, b.position.y, b.position.z]);
         }
@@ -383,12 +383,11 @@ impl Game<'_> {
                 leash::to_nbt(Holder::Boat(id), Some(uuid))
             }
             (Some(h), _) => leash::to_nbt(h, player),
-            (None, Some(Pending::Knot(p))) => leash::to_nbt(Holder::Knot(p), None),
-            (None, Some(Pending::Uuid(u))) => leash::to_nbt(Holder::Player, Some(u)),
-            _ => None,
+            (None, pending) => pending.map(Pending::to_nbt),
         };
         if let Some(v) = value {
             map.insert("leash".into(), v);
+            self.remember_leash_height(tag, holder);
         }
     }
 
