@@ -126,6 +126,7 @@ impl super::Remote {
         self.maxless_seen |= origin.is_some();
         if self.maxless_origin != origin {
             self.maxless_preview = None;
+            self.maxless_camera = None;
             self.debug_query.forget_target();
             self.maxless_item_prefixes = Default::default();
             if let Some(position) = &origin {
@@ -451,6 +452,7 @@ impl Game<'_> {
         } else {
             None
         };
+        let camera = remote.maxless_camera.zip(stride);
         // A speculative client block could still be present in its GPU mesh.
         // Only transfer confirmed geometry between column addresses.
         let reuse = stride.filter(|_| remote.predictions.is_empty() && !overlap.is_empty());
@@ -537,6 +539,7 @@ impl Game<'_> {
                 Remount::default()
             };
             remote.maxless_steps.clear();
+            remote.maxless_camera = None;
             remote.predictions.clear();
             remote.placing = None;
             remote.use_target = None;
@@ -606,8 +609,46 @@ impl Game<'_> {
             body.old_position = previous;
             body.position = current;
             self.previous_position = previous;
+            if let (Some(remote), Some((camera, dy))) = (&mut self.remote, camera) {
+                remote.maxless_camera = camera.translated(dy, [previous.y, current.y]);
+            }
         }
         Ok(())
+    }
+
+    /// For straight solo flight, keep a short part of the already travelled
+    /// path available to the camera while the server saves. The player's
+    /// position, aim, input and all packets still use the normal tick.
+    pub(super) fn record_window_camera(&mut self) {
+        let Some(remote) = self.remote.as_mut() else {
+            return;
+        };
+        let last = remote.maxless_camera.take();
+        let Some(p) = self.player.as_ref() else {
+            return;
+        };
+        if !(self.creative || p.spectator)
+            || self.riding.is_some()
+            || !self.camera_type.is_first_person()
+            || self.replay.playing()
+            || remote.maxless_origin.is_none()
+            || !remote.predictions.is_empty()
+            || !self
+                .integrated
+                .as_ref()
+                .is_some_and(|s| s.published().is_none() && !s.has_split_players())
+        {
+            return;
+        }
+        let vertical = (self.previous_position.x - p.position.x).abs() <= 0.01
+            && (self.previous_position.z - p.position.z).abs() <= 0.01;
+        remote.maxless_camera =
+            FlightCamera::step(last, [self.previous_position.y, p.position.y], vertical);
+    }
+
+    pub(in crate::game) fn window_camera(&self, positions: [f64; 2]) -> Option<[f64; 2]> {
+        let camera = self.remote.as_ref()?.maxless_camera?;
+        (camera.logical == positions).then_some(camera.visible)
     }
 
     /// Begin translating immutable section references before the player
@@ -719,6 +760,9 @@ impl Game<'_> {
             player["window_min_y"] = self.world.shape.min_y.into();
             player["window_height"] = self.world.shape.height.into();
             player["global_y"] = position_y(origin, y).into();
+            if let Some(interval) = self.window_camera([self.previous_position.y, y]) {
+                player["interpolated_y"] = interval.into();
+            }
             // Match the recovery compass. Do not expose an unreachable
             // death origin or a different dimension's coordinates.
             player["recovery_target"] = serde_json::json!(
@@ -770,6 +814,54 @@ pub(super) struct MeshTransfer<'a> {
     pub dy: i32,
     pub columns: &'a horizon_client::fast_hash::FxHashSet<(i32, i32)>,
     pub clean: &'a mut Vec<((i32, i32, i32), u64)>,
+}
+
+/// A hold can straddle a simulation tick even if the disk transaction
+/// itself finishes in 15 ms. Build up at most one tick of vertical travel
+/// over the preceding second. A held tick uses up that interval once. A
+/// second held tick stays at the actual endpoint without repeating motion.
+#[derive(Clone, Copy)]
+pub(super) struct FlightCamera {
+    logical: [f64; 2],
+    visible: [f64; 2],
+    delay: f64,
+}
+
+impl FlightCamera {
+    fn step(last: Option<Self>, [a, b]: [f64; 2], vertical: bool) -> Option<Self> {
+        let dy = b - a;
+        if !dy.is_finite() || dy.abs() > 4.0 {
+            return None;
+        }
+        let prior = last.filter(|c| c.logical[1] == a);
+        let start = prior.map_or(a, |c| c.visible[1]);
+        let delay = prior.map_or(0.0, |c| c.delay);
+        let approaching = vertical && ((dy < -0.25 && b < 112.0) || (dy > 0.25 && b > 144.0));
+        let delay = if dy == 0.0 || (a - start) * dy < 0.0 {
+            0.0
+        } else if approaching {
+            (delay + 0.05).min(1.0)
+        } else {
+            (delay - 0.05).max(0.0)
+        };
+        if start == a && delay == 0.0 {
+            return None;
+        }
+        Some(Self {
+            logical: [a, b],
+            visible: [start, b - dy * delay],
+            delay,
+        })
+    }
+
+    fn translated(self, dy: i32, positions: [f64; 2]) -> Option<Self> {
+        let shift = |y| horizon_client::maxless::translated_y(y, -dy);
+        (self.logical.map(shift) == positions).then(|| Self {
+            logical: positions,
+            visible: self.visible.map(shift),
+            delay: self.delay,
+        })
+    }
 }
 
 fn occupied_sections(chunk: &Chunk, air: u32) -> SectionMask {
@@ -916,6 +1008,72 @@ impl WindowShift {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn maxless_flight_camera_crosses_both_ways_with_or_without_a_skipped_tick() {
+        for delta in [-128i32, 128] {
+            for stride in [1.5, 3.75] {
+                for held in [false, true] {
+                    let dy = stride * f64::from(delta.signum());
+                    let mut last = None;
+                    let mut y = 128.0;
+                    let mut shown = y;
+                    let advance =
+                        |pair: [f64; 2], last: &mut Option<FlightCamera>, shown: &mut f64| {
+                            *last = FlightCamera::step(*last, pair, true);
+                            let [start, end] = last.map_or(pair, |c| c.visible);
+                            assert_eq!(start, *shown);
+                            assert!(((end - start) / dy - 1.0).abs() <= 0.05001);
+                            assert!(((pair[1] - end) / dy).abs() <= 1.00001);
+                            assert!((end - pair[1]) * dy <= 0.0);
+                            *shown = end;
+                        };
+                    while (32.0..=224.0).contains(&y) {
+                        advance([y, y + dy], &mut last, &mut shown);
+                        y += dy;
+                    }
+                    if held {
+                        advance([y, y], &mut last, &mut shown);
+                    }
+                    let camera = last.unwrap();
+                    let shift = |p| p - f64::from(delta);
+                    last = camera.translated(delta, camera.logical.map(shift));
+                    assert!(last.is_some());
+                    y = shift(y);
+                    shown = shift(shown);
+                    // At terminal speed the next approach begins only
+                    // 12 ticks after this crossing.
+                    for _ in 0..if stride > 2.0 { 12 } else { 21 } {
+                        advance([y, y + dy], &mut last, &mut shown);
+                        y += dy;
+                    }
+                    if held || stride < 2.0 {
+                        assert_eq!(shown, y);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn maxless_flight_camera_consumes_its_interval_once_and_rejects_corrections() {
+        let mut last = None;
+        for i in 0..24 {
+            let y = 80.0 - f64::from(i) * 2.0;
+            last = FlightCamera::step(last, [y, y - 2.0], true);
+        }
+        let held = FlightCamera::step(last, [32.0, 32.0], true).unwrap();
+        assert_eq!(held.visible, [34.0, 32.0]);
+        assert!(FlightCamera::step(Some(held), [32.0, 32.0], true).is_none());
+        assert!(held.translated(-128, [160.0, 160.25]).is_none());
+        assert!(FlightCamera::step(last, [32.0, 128.0], true).is_none());
+        assert!(FlightCamera::step(last, [32.0, f64::NAN], true).is_none());
+        assert!(FlightCamera::step(last, [53.0, 53.0], true).is_none());
+        let reverse = FlightCamera::step(last, [32.0, 35.0], true).unwrap();
+        assert_eq!(reverse.visible, [34.0, 35.0]);
+        let diagonal = FlightCamera::step(last, [32.0, 30.0], false).unwrap();
+        assert_eq!(diagonal.visible, [34.0, 31.9]);
+    }
 
     #[test]
     fn denied_start_stops_only_the_matching_predicted_hand() {

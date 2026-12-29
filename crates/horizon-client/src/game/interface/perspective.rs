@@ -362,6 +362,13 @@ impl Game<'_> {
                     // between tick endpoints across a corner a second time.
                     entity.position = position;
                     entity.previous = position;
+                } else if self.world.vertical_window
+                    && self.camera_type.is_first_person()
+                    && let Some([from, to]) =
+                        self.window_camera([entity.previous[1], entity.position[1]])
+                {
+                    entity.previous[1] = from;
+                    entity.position[1] = to;
                 }
                 (
                     entity,

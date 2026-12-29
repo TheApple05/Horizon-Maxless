@@ -641,6 +641,8 @@ pub(super) struct Remote {
     maxless_steps: std::collections::VecDeque<Vec3>,
     /// Provisional collision and mesh coverage for the approaching slab.
     maxless_preview: Option<Box<maxless::Preview>>,
+    /// First-person presentation only. Never read for collision or movement packets.
+    maxless_camera: Option<maxless::FlightCamera>,
     /// The origin marker and following absolute teleport can arrive in different frames.
     /// Commit them together, before applying the new position.
     maxless_pending: Option<horizon_client::lan::hub::maxless::Marker>,

@@ -159,6 +159,7 @@ impl Game<'_> {
         r.maxless_hold_since = None;
         r.maxless_use = Default::default();
         r.maxless_steps.clear();
+        r.maxless_camera = None;
         if !same {
             r.set_maxless_origin(None);
             self.world.vertical_window = false;

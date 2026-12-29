@@ -189,6 +189,9 @@ impl Game<'_> {
             && let Some(body) = &self.player
         {
             self.previous_position = body.position;
+            if self.world.vertical_window {
+                self.record_window_camera();
+            }
         }
         if waiting_for_window
             || self.player.is_none()
@@ -239,6 +242,9 @@ impl Game<'_> {
         self.native_local_player_size();
         if let Some(player) = player {
             self.native_player_tick_post(mod_api::__private::PlayerTickPostCall { player });
+        }
+        if self.world.vertical_window {
+            self.record_window_camera();
         }
         result
     }
@@ -412,7 +418,8 @@ impl Game<'_> {
                     if bypass_square_movement {
                         motion.controlled_simulation_tick_with_linear_stick(keys, sprint_window)?;
                     } else {
-                        motion.controlled_simulation_tick_with_sprint_window(keys, sprint_window)?;
+                        motion
+                            .controlled_simulation_tick_with_sprint_window(keys, sprint_window)?;
                     }
                     Ok(())
                 })
