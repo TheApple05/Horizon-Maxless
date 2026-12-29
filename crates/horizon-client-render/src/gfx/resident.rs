@@ -181,6 +181,21 @@ impl<T> Resident<T> {
     pub fn insertions(&self) -> u64 {
         self.insertions
     }
+    /// Detach a complete coordinate frame in store order. Repeated
+    /// swap-removes have to repair a second column's slots on every move.
+    pub(super) fn take_window(
+        &mut self,
+    ) -> impl Iterator<Item = (SectionKey, T, Option<[Vec3; 2]>, bool)> + use<T> {
+        let items = std::mem::take(&mut self.items);
+        let bounds = std::mem::take(&mut self.bounds);
+        let marks = std::mem::take(&mut self.marked);
+        self.clear();
+        items
+            .into_iter()
+            .zip(bounds)
+            .zip(marks)
+            .map(|(((key, value), bounds), marked)| (key, value, bounds, marked))
+    }
     pub fn clear(&mut self) {
         self.flight.key = None;
         self.removals += 1;

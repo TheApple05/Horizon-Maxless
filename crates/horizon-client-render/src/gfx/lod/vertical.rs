@@ -13,7 +13,12 @@ impl DrawKey {
         for axis in [tile.x, tile.z] {
             axis.checked_mul(tile.size())?.checked_add(tile.size())?;
         }
-        Some(Self { tile, dy })
+        Some(Self {
+            tile,
+            dy,
+            incoming: false,
+            section: false,
+        })
     }
 
     fn vertical(tile: TileKey, dy: i32) -> Option<Self> {
@@ -22,7 +27,7 @@ impl DrawKey {
 }
 
 impl<M> Tile<M> {
-    fn vertical(mesh: M, bounds: Bounds, cull_slot: u32, now: Instant) -> Self {
+    pub(super) fn vertical(mesh: M, bounds: Bounds, cull_slot: u32, now: Instant) -> Self {
         Self {
             mesh: Box::new(mesh),
             bounds,
@@ -42,18 +47,32 @@ impl Renderer {
     /// bounds the grid and removes obsolete donors on a change of window.
     /// An empty mesh removes its old tile. Invalid addresses are ignored.
     pub fn upload_vertical_lod(&mut self, key: TileKey, dy: i32, mesh: &SectionMesh) {
+        self.try_upload_vertical_lod(key, dy, mesh);
+    }
+
+    /// A failed allocation cannot count as coverage or retire a visible donor.
+    pub(crate) fn try_upload_vertical_lod(
+        &mut self,
+        key: TileKey,
+        dy: i32,
+        mesh: &SectionMesh,
+    ) -> bool {
         let Some(draw) = DrawKey::vertical(key, dy) else {
-            return;
+            return false;
         };
-        self.release_vertical_lod(draw);
         let Some(bounds) = Bounds::mesh(mesh) else {
-            return;
+            if mesh.solid.is_empty() && mesh.translucent.is_empty() {
+                self.release_vertical_lod(draw);
+                return true;
+            }
+            return false;
         };
         let now = Instant::now();
         self.shrink_gate.wait(now, super::super::SHRINK_SETTLE);
         let Some(gpu) = self.upload_mesh(mesh, crate::mesher::TILED_UV_STEPS as u16) else {
-            return;
+            return false;
         };
+        self.release_vertical_lod(draw);
         if let Some(copies) = &mut self.capture_copies {
             copies.tile(draw, mesh);
         }
@@ -61,6 +80,7 @@ impl Renderer {
         self.lods
             .vertical
             .insert(draw, Tile::vertical(gpu, bounds, slot, now));
+        true
     }
 
     fn release_vertical_lod(&mut self, draw: DrawKey) {

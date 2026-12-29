@@ -119,24 +119,28 @@ impl<M> Tiles<M> {
     }
 
     pub(in crate::gfx) fn get_drawn(&self, key: &DrawKey) -> Option<&Tile<M>> {
-        if let Some(ref previous) = self.retained {
+        if !key.incoming
+            && let Some(ref previous) = self.retained
+        {
             return previous.scene.get_drawn(key);
         }
-        if key.dy == 0 {
+        if key.dy == 0 && !key.section {
             self.get(&key.tile)
         } else {
-            self.vertical.get(key)
+            self.vertical.get(&key.resident())
         }
     }
 
     pub(in crate::gfx) fn get_drawn_mut(&mut self, key: &DrawKey) -> Option<&mut Tile<M>> {
-        if let Some(ref mut previous) = self.retained {
+        if !key.incoming
+            && let Some(ref mut previous) = self.retained
+        {
             return previous.scene.get_drawn_mut(key);
         }
-        if key.dy == 0 {
+        if key.dy == 0 && !key.section {
             self.get_mut(&key.tile)
         } else {
-            self.vertical.get_mut(key)
+            self.vertical.get_mut(&key.resident())
         }
     }
 
@@ -146,14 +150,18 @@ impl<M> Tiles<M> {
             .chain(self.fine.values().flat_map(|c| &c.tiles))
     }
 
+    pub(super) fn active_len(&self) -> usize {
+        self.len + self.vertical.len()
+    }
+
     pub(super) fn active_tiles(&self) -> impl Iterator<Item = (DrawKey, &Tile<M>)> {
         self.iter()
             .map(|(&key, tile)| (key.into(), tile))
             .chain(self.vertical.iter().map(|(&key, tile)| (key, tile)))
     }
 
-    // Memory censuses and compaction must include both scenes even
-    // though at most one is selected by the view and shadow passes.
+    // Memory censuses and compaction include both scenes even before
+    // the incoming one starts drawing.
     pub(in crate::gfx) fn draw_tiles(&self) -> impl Iterator<Item = (DrawKey, &Tile<M>)> {
         self.active_tiles().chain(
             self.retained
@@ -229,11 +237,35 @@ impl<M> Tiles<M> {
         now: Instant,
         out: &mut Vec<Visible>,
     ) {
-        if self.retained.is_some() {
+        if let Some(old) = &self.retained {
             let (scene, eye) = self.presentation(camera);
-            scene.visible(eye, view, now, out);
+            let from = out.len();
+            scene.visible_active(eye, view, now, out);
+            let Some(since) = old.transition else { return };
+            // The two passes overlap. Keep the outgoing terrain solid
+            // until the incoming terrain has finished fading in. Dither
+            // masks in different coordinate frames need not agree.
+            let leaving = since + super::FADE;
+            for v in &mut out[from..] {
+                v.old = true;
+                if now >= leaving && v.fade == 0 {
+                    v.fade = super::fade_out_code(leaving, v.key.tile.level, now);
+                }
+            }
+            let to = out.len();
+            self.visible_active(camera, view, now, out);
+            for v in &mut out[to..] {
+                v.key.incoming = true;
+                if v.fade == 0 && now < leaving {
+                    v.fade = super::fade_code(Some(since), v.key.tile.level, now).unwrap();
+                }
+            }
             return;
         }
+        self.visible_active(camera, view, now, out);
+    }
+
+    fn visible_active(&self, camera: DVec3, view: &Frustum, now: Instant, out: &mut Vec<Visible>) {
         let whole = now.checked_sub(super::FADE);
         let fine = self.fine.iter().filter_map(|(&coord, group)| {
             group

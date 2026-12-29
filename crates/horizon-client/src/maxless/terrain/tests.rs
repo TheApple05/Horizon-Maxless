@@ -1049,7 +1049,7 @@ fn handoff_retention_is_bounded_and_releases_old_sections() {
     }
     let h = Handoff::capture(&w(-1024), &w(-1152), &columns).unwrap();
     assert_eq!(h.columns(), Handoff::MAX_COLUMNS);
-    assert_eq!(h.columns(), 29 * 29);
+    assert_eq!(h.columns(), 67 * 67);
 }
 
 fn tree_kinds(t: &Terrain) -> [u8; 256] {

@@ -361,6 +361,9 @@ impl Game<'_> {
     }
     pub(in crate::game) fn update_world(&mut self) {
         self.poll_network();
+        if self.world.vertical_window && self.renderer.is_some() {
+            self.prepare_window_overlap();
+        }
         self.handle_dropped_sections();
         horizon_client::spans::time("prepare_lod", || self.prepare_lod());
         self.apply_handoff_lod_edits();
@@ -969,7 +972,7 @@ impl Game<'_> {
                 // Re-addressing a wide view keeps near jobs pending for
                 // several seconds, even with the previous island meshes on
                 // screen. A four-job queue cannot supply the next scene by
-                // the handoff deadline. Use the ordinary steady-state pool
+                // the next crossing. Use the ordinary steady-state pool
                 // during private handoffs, retaining the small-machine hold.
                 let replacing =
                     solo && renderer.lod_handoff().is_some() && horizon_threads::worker_count() > 4;
@@ -1027,10 +1030,7 @@ impl Game<'_> {
                 });
                 if renderer.lod_handoff().is_some() {
                     if solo && let Some((wanted, done, _, _)) = lod.vertical_progress() {
-                        let complete = wanted == done && {
-                            let (total, sampled) = lod.progress();
-                            total == sampled
-                        };
+                        let complete = wanted == done && lod.window_drawable();
                         renderer.present_lods(camera, complete);
                     } else {
                         renderer.release_lod_handoff();

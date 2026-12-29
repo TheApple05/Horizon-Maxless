@@ -5,9 +5,10 @@ use super::{Chunk, Game, Result, Vec3, play};
 use horizon_client::{
     chunk::{Light, Section, sky_frame::SkyFrame},
     lan::hub::maxless::{Change, Marker, decode, decode_death},
-    maxless::{ADDRESS_BYTES, BigInt, SLAB_HEIGHT, compact::Projection, position_y},
+    maxless::{ADDRESS_BYTES, BigInt, SLAB_HEIGHT, STRIDE, compact::Projection, position_y},
+    section_mask::SectionMask,
 };
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 /// The server keeps a client-driven mount's position but deliberately
 /// zeroes its movement. Keep the client's last step across that one gap.
@@ -124,6 +125,7 @@ impl super::Remote {
         // Remember it through dimension travel until the next backend login.
         self.maxless_seen |= origin.is_some();
         if self.maxless_origin != origin {
+            self.maxless_preview = None;
             self.debug_query.forget_target();
             self.maxless_item_prefixes = Default::default();
             if let Some(position) = &origin {
@@ -405,6 +407,7 @@ impl Game<'_> {
         {
             return Err("Maxless window requires an absolute finite position".into());
         }
+        let mut preview = self.remote.as_mut().and_then(|r| r.maxless_preview.take());
         let Some(remote) = self.remote.as_ref() else {
             return Ok(());
         };
@@ -427,7 +430,11 @@ impl Game<'_> {
             });
         // Promoting a secondary slot can replace a seat without moving local zero.
         let stride = translation.filter(|dy| *dy != 0);
-        let overlap = stride.map_or_else(Vec::new, |dy| self.maxless_overlap(center, dy));
+        let overlap = horizon_client::spans::time("window_overlap", || {
+            stride.map_or_else(Vec::new, |dy| {
+                self.maxless_overlap(center, dy, preview.as_deref_mut())
+            })
+        });
         let continuity = if change == Change::Rebase
             && !self.replay.playing()
             && !overlap.is_empty()
@@ -457,14 +464,16 @@ impl Game<'_> {
         self.reset_lod(shift.map(|dy| (dy, center)));
         let mut clean = Vec::new();
         if let Some(dy) = reuse {
-            let retained = overlap.iter().map(|c| (c.x, c.z)).collect();
+            let retained = overlap.iter().map(|c| (c.chunk.x, c.chunk.z)).collect();
             let mut gone = self.world.chunks.keys().copied().collect();
             let transfer = MeshTransfer {
                 dy,
                 columns: &retained,
                 clean: &mut clean,
             };
-            self.forget_remote_columns_body(&mut gone, false, Some(transfer));
+            horizon_client::spans::time("window_transfer", || {
+                self.forget_remote_columns_body(&mut gone, false, Some(transfer));
+            });
         } else {
             self.forget_all_remote_columns();
         }
@@ -546,7 +555,8 @@ impl Game<'_> {
         // No empty mesh is needed to replace a mesh we did not move.
         // Delay recording empty coverage until an authoritative packet.
         let defer_air = !horizon_client::mesher::has_section_geometry();
-        for chunk in overlap {
+        let install = horizon_client::spans::guard("window_install");
+        for PreparedColumn { chunk, occupied } in overlap {
             if (chunk.x, chunk.z) == center {
                 // Remesh the floor in the same frame as the coordinate change.
                 for block_y in [y.floor() as i32, (y - 1.0).floor() as i32] {
@@ -558,31 +568,23 @@ impl Game<'_> {
                 }
             }
             let column = (chunk.x, chunk.z);
-            let mut occupied = horizon_client::section_mask::SectionMask::EMPTY;
-            if defer_air {
-                for (sy, section) in chunk.sections.iter().enumerate() {
-                    // A recently emptied section may still have its old
-                    // upload. Keep it dirty so that geometry is removed.
-                    if !section.is_uniform(self.world.air.0)
-                        || self.renderer.as_ref().is_some_and(|renderer| {
-                            renderer.has_section((column.0, sy as i32, column.1))
-                        })
-                    {
-                        occupied.insert(sy);
-                    }
-                }
-            }
-            self.streaming.insert_window_column(&mut self.world, chunk);
-            if defer_air {
-                self.world.dirty_sections.take_column(column.0, column.1);
-                if !occupied.is_empty() {
-                    self.world
-                        .dirty_sections
-                        .insert_column_mask(column, occupied);
-                }
-            }
+            let dirty = if defer_air {
+                // Include recently emptied sections with a resident mesh.
+                // The transfer only restores bits for sections it moved.
+                let moved = self
+                    .renderer
+                    .as_ref()
+                    .map(|r| r.window_detail(column))
+                    .unwrap_or_default();
+                moved | occupied
+            } else {
+                SectionMask::below(chunk.sections.len())
+            };
+            self.streaming
+                .insert_window_column(&mut self.world, chunk, dirty);
         }
         self.streaming.restore_window_meshes(&mut self.world, clean);
+        drop(install);
         if !self.world.immediate_sections.is_empty()
             && let Some(renderer) = self.renderer.as_mut()
         {
@@ -608,11 +610,59 @@ impl Game<'_> {
         Ok(())
     }
 
+    /// Begin translating immutable section references before the player
+    /// reaches the 32 or 224 boundary. One bounded batch per display frame.
+    /// Neither collision nor rendering sees these snapshots before the
+    /// corresponding position marker is accepted.
+    pub(in crate::game) fn prepare_window_overlap(&mut self) {
+        if self.replay.playing()
+            || !self
+                .integrated
+                .as_ref()
+                .is_some_and(|s| s.published().is_none() && !s.has_split_players())
+        {
+            return;
+        }
+        let (Some(remote), Some(body)) = (&mut self.remote, &self.player) else {
+            return;
+        };
+        if remote.maxless_origin.is_none() || !remote.predictions.is_empty() {
+            return;
+        }
+        let pos = body.position;
+        // Standing with gravity applied can still have a negative velocity.
+        // Use actual travel and an 80-block lead on the preferred interval.
+        let step = pos.y - body.old_position.y;
+        let dy = if pos.y < 112. && step < -0.01 {
+            -STRIDE
+        } else if pos.y > 144. && step > 0.01 {
+            STRIDE
+        } else {
+            return;
+        };
+        let center = (pos.x.floor() as i32 >> 4, pos.z.floor() as i32 >> 4);
+        let radius = self.streaming.radius.saturating_add(1).clamp(2, 33);
+        if remote
+            .maxless_preview
+            .as_ref()
+            .is_none_or(|p| !p.covers(dy, center, radius))
+        {
+            remote.maxless_preview = Some(Box::new(Preview::new(dy, center, radius)));
+        }
+        let preview = remote.maxless_preview.as_mut().unwrap();
+        preview.advance(&self.world.chunks, self.world.air.0);
+    }
+
     /// Keep the collision scene around the player during an overlapping rebase.
     /// Only share immutable sections; cached absolute heights and entity positions
     /// belong to the old window. Bound the temporary view to a nearby
     /// neighborhood even at very large render distances.
-    fn maxless_overlap(&self, (cx, cz): (i32, i32), dy: i32) -> Vec<Chunk> {
+    fn maxless_overlap(
+        &self,
+        (cx, cz): (i32, i32),
+        dy: i32,
+        mut preview: Option<&mut Preview>,
+    ) -> Vec<PreparedColumn> {
         if self.world.chunks.is_empty() {
             return Vec::new();
         }
@@ -628,7 +678,11 @@ impl Game<'_> {
         for x in cx - radius..=cx + radius {
             for z in cz - radius..=cz + radius {
                 if let Some(chunk) = self.world.chunks.get(&(x, z)) {
-                    columns.push(shift.translate(chunk));
+                    let column = preview
+                        .as_deref_mut()
+                        .and_then(|p| p.take(dy, chunk))
+                        .unwrap_or_else(|| shift.prepare(chunk, self.world.air.0));
+                    columns.push(column);
                 }
             }
         }
@@ -636,13 +690,17 @@ impl Game<'_> {
         // shared neighborhood before its old acknowledgements become irrelevant.
         if let Some(remote) = &self.remote {
             for (&[x, y, z], prediction) in &remote.predictions {
-                if let Some(chunk) = columns.iter_mut().find(|c| (c.x, c.z) == (x >> 4, z >> 4))
+                if let Some(column) = columns
+                    .iter_mut()
+                    .find(|c| (c.chunk.x, c.chunk.z) == (x >> 4, z >> 4))
                     && let Some(y) = y.checked_sub(dy)
                 {
                     // Match apply_block_write for a state this client lacks.
                     let state = prediction.state.max(0) as u32;
                     let known = horizon_client::chunk::known_block_state(state);
+                    let chunk = Arc::make_mut(&mut column.chunk);
                     chunk.set(x & 15, y, z & 15, if known { state } else { 0 });
+                    column.occupied = occupied_sections(chunk, self.world.air.0);
                 }
             }
         }
@@ -714,6 +772,100 @@ pub(super) struct MeshTransfer<'a> {
     pub clean: &'a mut Vec<((i32, i32, i32), u64)>,
 }
 
+fn occupied_sections(chunk: &Chunk, air: u32) -> SectionMask {
+    chunk
+        .sections
+        .iter()
+        .enumerate()
+        .filter_map(|(sy, s)| (!s.is_uniform(air)).then_some(sy))
+        .collect()
+}
+
+struct PreparedColumn {
+    chunk: Arc<Chunk>,
+    occupied: SectionMask,
+}
+
+/// At most one approaching frame. The weak identity check detects both a
+/// new server packet and a copy-on-write block/light edit. Holding a weak
+/// reference prevents a freed chunk address from being recycled underneath
+/// a preview, without keeping the original column's contents alive.
+pub(super) struct Preview {
+    shift: WindowShift,
+    center: (i32, i32),
+    radius: i32,
+    entries: Vec<Option<(Weak<Chunk>, PreparedColumn)>>,
+}
+
+impl Preview {
+    fn new(delta: i32, center: (i32, i32), radius: i32) -> Self {
+        Self {
+            shift: WindowShift::new(delta),
+            center,
+            radius,
+            entries: Vec::with_capacity((2 * radius + 1).pow(2) as usize),
+        }
+    }
+
+    fn covers(&self, delta: i32, center: (i32, i32), radius: i32) -> bool {
+        self.shift.section_offset * 16 == delta
+            && self.radius == radius
+            && self.center.0.abs_diff(center.0) <= 2
+            && self.center.1.abs_diff(center.1) <= 2
+    }
+
+    fn advance(
+        &mut self,
+        chunks: &horizon_client::fast_hash::FxHashMap<(i32, i32), Arc<Chunk>>,
+        air: u32,
+    ) {
+        let width = 2 * self.radius + 1;
+        let count = (width * width) as usize;
+        if self.entries.len() == count {
+            return;
+        }
+        let _span = horizon_client::spans::guard("window_preview");
+        let start = std::time::Instant::now();
+        for i in self.entries.len()..count.min(self.entries.len() + 128) {
+            let x = self.center.0 + i as i32 / width - self.radius;
+            let z = self.center.1 + i as i32 % width - self.radius;
+            self.entries.push(
+                chunks
+                    .get(&(x, z))
+                    .map(|c| (Arc::downgrade(c), self.shift.prepare(c, air))),
+            );
+            if i % 8 == 7 && start.elapsed() >= std::time::Duration::from_micros(160) {
+                break;
+            }
+        }
+    }
+
+    fn take(&mut self, delta: i32, chunk: &Arc<Chunk>) -> Option<PreparedColumn> {
+        if self.shift.section_offset * 16 != delta {
+            return None;
+        }
+        let x = chunk.x - self.center.0 + self.radius;
+        let z = chunk.z - self.center.1 + self.radius;
+        let width = 2 * self.radius + 1;
+        if !(0..width).contains(&x) || !(0..width).contains(&z) {
+            return None;
+        }
+        let (source, prepared) = self.entries.get_mut((x * width + z) as usize)?.take()?;
+        (source.as_ptr() == Arc::as_ptr(chunk)).then_some(prepared)
+    }
+}
+
+impl Drop for Preview {
+    fn drop(&mut self) {
+        // A reversal can retire thousands of unused snapshots together.
+        if self.entries.iter().flatten().take(64).count() == 64 {
+            let entries = std::mem::take(&mut self.entries);
+            let len = entries.len();
+            horizon_client::chunk::free_columns(entries, len);
+        }
+    }
+}
+
 struct WindowShift {
     section_offset: i32,
     unseen: Arc<Section>,
@@ -732,6 +884,12 @@ impl WindowShift {
             }),
             sky: Arc::new(SkyFrame::new(Box::new([]), i32::MAX, [None; 256])),
         }
+    }
+
+    fn prepare(&self, chunk: &Chunk, air: u32) -> PreparedColumn {
+        let chunk = Arc::new(self.translate(chunk));
+        let occupied = occupied_sections(&chunk, air);
+        PreparedColumn { chunk, occupied }
     }
 
     fn translate(&self, chunk: &Chunk) -> Chunk {
@@ -850,6 +1008,39 @@ mod tests {
             assert!(wait_for_window(&mut missing, false));
         }
         assert!(!wait_for_window(&mut missing, false));
+    }
+
+    #[test]
+    fn maxless_prepared_overlap_follows_only_the_confirmed_source_and_direction() {
+        let layout = horizon_client_lib::maxless::SHAPE.column();
+        for step in [-STRIDE, STRIDE] {
+            let key = (-3, 1);
+            let mut old = Chunk::with_layout(key.0, key.1, layout);
+            old.set(8, 128, 3, 4);
+            let mut columns = horizon_client::fast_hash::FxHashMap::default();
+            columns.insert(key, Arc::new(old));
+            let prepare = |columns: &_| {
+                let mut p = Preview::new(step, key, 2);
+                while p.entries.len() < 25 {
+                    p.advance(columns, 0);
+                }
+                p
+            };
+            let mut p = prepare(&columns);
+            let source = &columns[&key];
+            assert!(p.take(-step, source).is_none());
+            let fresh = p.take(step, source).unwrap();
+            assert!(p.take(step, source).is_none());
+            assert_eq!(fresh.chunk.get(8, 128 - step, 3), 4);
+            let sy = fresh.chunk.section_index(128 - step).unwrap();
+            assert_eq!(fresh.occupied, SectionMask::single(sy));
+            let mut before_edit = prepare(&columns);
+            Arc::make_mut(columns.get_mut(&key).unwrap()).set(8, 128, 3, 7);
+            assert!(before_edit.take(step, &columns[&key]).is_none());
+            let mut before_packet = prepare(&columns);
+            columns.insert(key, Arc::new(Chunk::with_layout(key.0, key.1, layout)));
+            assert!(before_packet.take(step, &columns[&key]).is_none());
+        }
     }
 
     #[test]

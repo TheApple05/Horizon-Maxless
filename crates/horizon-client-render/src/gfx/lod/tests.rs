@@ -171,8 +171,15 @@ fn maxless_vertical_meshes_at_shared_xz_keep_independent_visibility_and_retireme
     };
     lods.insert(tile, whole_tile(1, Some(shown)));
     for (dy, slot) in [(-640, 2), (640, 3)] {
-        lods.vertical
-            .insert(DrawKey { tile, dy }, whole_tile(slot, Some(shown)));
+        lods.vertical.insert(
+            DrawKey {
+                tile,
+                dy,
+                incoming: false,
+                section: false,
+            },
+            whole_tile(slot, Some(shown)),
+        );
     }
     assert_eq!(lods.draw_tiles().count(), 3);
     assert_eq!(lods.iter().count(), 1);
@@ -186,7 +193,15 @@ fn maxless_vertical_meshes_at_shared_xz_keep_independent_visibility_and_retireme
             &mut visible,
         );
         assert_eq!(visible.len(), 1);
-        assert_eq!(visible[0].key, DrawKey { tile, dy });
+        assert_eq!(
+            visible[0].key,
+            DrawKey {
+                tile,
+                dy,
+                incoming: false,
+                section: false
+            }
+        );
         assert_eq!(visible[0].origin, [0.0; 3]);
         assert_eq!(lods[&visible[0].key].cull_slot, slot);
     }
@@ -325,7 +340,11 @@ fn cell_walk_matches_individual_mesh_tests_through_replacement_and_removal() {
         let mut expected = Vec::new();
         for (&k, tile) in lods.iter() {
             let origin = DVec3::from(k.origin().map(f64::from)) - camera;
-            let Some(distance) = tile.bounds.visible(origin, &view) else {
+            let bounds = match &tile.previous {
+                Some(old) => old.bounds,
+                None => tile.bounds,
+            };
+            let Some(distance) = bounds.visible(origin, &view) else {
                 continue;
             };
             let fade = match tile.dying {
@@ -352,17 +371,56 @@ fn cell_walk_matches_individual_mesh_tests_through_replacement_and_removal() {
         assert_eq!(got, expected);
         actual.into_iter().map(|v| v.key.tile).collect::<Vec<_>>()
     };
-    // Exactly touching the replacement; then only the stand-in touches:
-    // the broad phase must not change the original leaf decision.
+    // First both touch, then only the mesh that is actually drawn.
     let slice = |x| Frustum::boxed(Vec3::new(x, 90.0, 0.0), Vec3::new(x + 1.0, 92.0, 1.0));
     assert_eq!(check(&lods, DVec3::ZERO, slice(16.0)), [edge]);
-    assert!(check(&lods, DVec3::ZERO, slice(17.0)).is_empty());
+    assert_eq!(check(&lods, DVec3::ZERO, slice(17.0)), [edge]);
     let view = Frustum::boxed(Vec3::splat(-100.0), Vec3::splat(100.0));
     for x in [-260.0, -128.25, 0.5, 147.0] {
         check(&lods, DVec3::new(x, 0.0, -64.0), view);
     }
     lods.remove(&edge);
     assert!(check(&lods, DVec3::ZERO, slice(16.0)).is_empty());
+}
+
+#[test]
+fn maxless_pitch_culls_the_drawn_island_until_the_new_mesh_is_published() {
+    let now = Instant::now();
+    let key = TileKey {
+        x: 0,
+        z: 0,
+        level: 0,
+    };
+    let mut tile = whole_tile(2, Some(now));
+    tile.bounds = Bounds {
+        min: Vec3::new(0., -152., 0.),
+        max: Vec3::new(16., -112., 16.),
+    };
+    tile.previous = Some(Box::new(StandIn {
+        mesh: 1,
+        bounds: Bounds {
+            min: Vec3::new(0., 320., 0.),
+            max: Vec3::new(16., 352., 16.),
+        },
+        since: Some(now),
+    }));
+    let mut lods = Tiles::default();
+    lods.insert(key, tile);
+    let visible = |lods: &Tiles<u32>, pitch| {
+        let view = Frustum {
+            planes: crate::gfx::frustum(
+                crate::gfx::world_projection(70., 16. / 9., 1536.)
+                    * crate::camera::view_matrix(0., pitch),
+            ),
+            warp: None,
+        };
+        let mut out = Vec::new();
+        lods.visible(DVec3::new(8., 128., 8.), &view, now + FADE, &mut out);
+        out.len()
+    };
+    assert_eq!((visible(&lods, -90.), visible(&lods, 90.)), (1, 0));
+    lods.get_mut(&key).unwrap().previous = None;
+    assert_eq!((visible(&lods, -90.), visible(&lods, 90.)), (0, 1));
 }
 
 fn snapshot(lods: &Tiles<u32>) -> FxHashMap<TileKey, MockTile> {

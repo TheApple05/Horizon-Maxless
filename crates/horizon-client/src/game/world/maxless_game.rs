@@ -1181,21 +1181,21 @@ impl Game<'_> {
         use maxless::terrain::Handoff;
         let capacity = self.world.chunks.len().min(Handoff::MAX_COLUMNS);
         let mut selected = Vec::with_capacity(capacity);
-        let mut seen = std::collections::HashSet::with_capacity(capacity);
+        let mut seen = std::collections::HashSet::new();
         'rings: for radius in 0..=Handoff::RADIUS {
             for &(cx, cz) in centers {
                 for dz in -radius..=radius {
-                    for dx in -radius..=radius {
-                        if dx.abs().max(dz.abs()) != radius {
-                            continue;
-                        }
+                    // Traverse each perimeter once. Only multiple players'
+                    // rings can ask for the same column twice.
+                    let step = if dz.abs() == radius { 1 } else { 2 * radius };
+                    for dx in (-radius..=radius).step_by(step as usize) {
                         let key = (cx + dx, cz + dz);
                         if let Some(chunk) = self.world.chunks.get(&key)
                             && chunk.lit
-                            && seen.insert(key)
+                            && (centers.len() == 1 || seen.insert(key))
                         {
                             selected.push(chunk);
-                            if selected.len() == Handoff::MAX_COLUMNS {
+                            if selected.len() == capacity {
                                 break 'rings;
                             }
                         }

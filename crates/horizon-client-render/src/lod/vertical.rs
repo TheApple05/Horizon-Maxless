@@ -109,6 +109,7 @@ struct View {
     at: [i32; 3],
     radius: i32,
     reduced: bool,
+    flight: bool,
 }
 
 impl View {
@@ -121,7 +122,19 @@ impl View {
             at,
             radius: distance.min(MAX_CHUNKS) as i32 * 16,
             reduced,
+            flight: false,
         }
+    }
+
+    /// A private flight can cross several slabs before the new view has
+    /// arrived. Fill a swept volume in both directions. Keep it fixed in
+    /// this frame so reversing, hovering and turning do not evict its edges.
+    fn flight(mut self, shape: LevelShape) -> Self {
+        if self.radius >= 256 && (shape.min_y..shape.max_y()).contains(&self.at[1]) {
+            self.at[1] = shape.min_y + shape.height / 2;
+            self.flight = true;
+        }
+        self
     }
 
     /// Minimum distance from this camera cell to an interval of blocks. The
@@ -140,9 +153,15 @@ impl View {
         for band in bands {
             let dy = band.dy;
             let range = &band.visible;
-            let yy = self
-                .gap(1, range.start + dy, range.end - range.start)
-                .pow(2);
+            let distance_y = self.gap(1, range.start + dy, range.end - range.start);
+            // Pre-render up to one window of travel, without increasing
+            // horizontal distance or touching a band outside the grant.
+            let lead = if self.flight {
+                i64::from(shape.height)
+            } else {
+                0
+            };
+            let yy = (distance_y - lead).max(0).pow(2);
             if yy >= rr {
                 continue;
             }
@@ -169,7 +188,7 @@ impl View {
                     let dd = xx + yy + self.gap(2, z * width, width).pow(2);
                     if dd < rr {
                         targets.push((
-                            dd,
+                            dd - yy + distance_y.pow(2),
                             Piece {
                                 key: TileKey { x, z, level },
                                 dy,
@@ -351,6 +370,7 @@ pub(super) struct Vertical {
     wanted: FxHashSet<Piece>,
     loaded: FxHashSet<Piece>,
     failed: FxHashSet<Piece>,
+    retry_at: Option<Instant>,
     queue: VecDeque<Piece>,
     pending: FxHashSet<Piece>,
 }
@@ -377,6 +397,7 @@ impl Vertical {
             wanted: FxHashSet::default(),
             loaded: FxHashSet::default(),
             failed: FxHashSet::default(),
+            retry_at: None,
             queue: VecDeque::new(),
             pending: FxHashSet::default(),
         }
@@ -398,6 +419,7 @@ impl Vertical {
             false
         });
         self.failed.clear();
+        self.retry_at = None;
         self.queue = plan
             .into_iter()
             .filter(|p| !self.pending.contains(p) && !self.loaded.contains(p))
@@ -411,6 +433,14 @@ impl Vertical {
         shader_pack: bool,
         loading: bool,
     ) -> bool {
+        // A flight plan can stay fixed for an entire climb. A transient
+        // read or upload failure must not permanently strand the handoff.
+        if self.retry_at.is_some_and(|when| Instant::now() >= when) && !loading {
+            // BandSamplers caches a failed reader for one plan.
+            self.plan = self.plan.wrapping_add(1);
+            self.queue.extend(self.failed.drain());
+            self.retry_at = None;
+        }
         if self.worker.is_none() {
             if self.queue.is_empty() || loading {
                 return true;
@@ -435,24 +465,29 @@ impl Vertical {
             if !self.wanted.contains(&piece) || !self.source.current() {
                 continue;
             }
-            if let Some(mesh) = mesh {
-                if !mesh.solid.is_empty() || !mesh.translucent.is_empty() {
-                    renderer.upload_vertical_lod(piece.key, piece.dy, &mesh);
-                }
+            if let Some(mesh) = mesh
+                && ((mesh.solid.is_empty() && mesh.translucent.is_empty())
+                    || renderer.try_upload_vertical_lod(piece.key, piece.dy, &mesh))
+            {
                 self.loaded.insert(piece);
             } else if plan != self.plan {
                 // This piece was pending when we replanned, so the new queue
                 // skipped it. Give it the same retry as other failed tiles.
                 self.queue.push_back(piece);
             } else {
-                // No guessed replacement for a failed read. A new plan
-                // retries the tile. Empty but valid grids count as loaded.
+                // Never guess coverage for a failed read or a rejected
+                // mesh. Empty but valid grids do count as loaded.
                 self.failed.insert(piece);
+                if self.view.is_some_and(|view| view.flight) {
+                    self.retry_at
+                        .get_or_insert_with(|| Instant::now() + Duration::from_secs(2));
+                }
             }
         }
         // A job stays pending through sampling, meshing AND the reply queue.
         // The bound holds even when the render thread stalls or turns away.
-        let limit = if renderer.lod_handoff().is_some() {
+        let limit = if self.view.is_some_and(|view| view.flight) || renderer.lod_handoff().is_some()
+        {
             HANDOFF_AHEAD
         } else {
             AHEAD
@@ -481,6 +516,7 @@ impl Vertical {
             self.wanted.clear();
             self.loaded.clear();
             self.failed.clear();
+            self.retry_at = None;
             self.pending.clear();
             self.queue.clear();
             renderer.clear_vertical_lods();
@@ -519,11 +555,15 @@ impl Lod {
             return;
         };
         if outer.source.current() {
-            outer.replan(View::new(camera, distance, self.reduced_detail), renderer);
-            // Fast back-to-back crossings can keep near terrain loading for
-            // the entire handoff. Let the one bounded worker fill the next
-            // bands while the previous private scene is still displayed.
-            let wait = self.near_loading && !(private && renderer.lod_handoff().is_some());
+            let mut view = View::new(camera, distance, self.reduced_detail);
+            if private {
+                view = view.flight(outer.shape);
+            }
+            outer.replan(view, renderer);
+            // Repeated crossings can keep near terrain loading for the
+            // whole flight. Start the single worker before the first one.
+            let wait = self.near_loading
+                && !(private && (!self.small || renderer.lod_handoff().is_some()));
             let ok = outer.advance(
                 renderer,
                 self.shared.looks.load(Ordering::Relaxed),
@@ -683,6 +723,44 @@ mod tests {
             }
         }
         assert_eq!(View::new(at, 64, false), View::new(at, u32::MAX, false));
+    }
+
+    #[test]
+    fn maxless_flight_prepares_both_directions_without_churning_at_altitude_edges() {
+        let bands = bands(SHAPE, |_| -192..448);
+        let mut largest = 0;
+        for (distance, reduced) in [
+            (16, false),
+            (32, false),
+            (33, false),
+            (64, false),
+            (32768, true),
+        ] {
+            for x in (0..256).step_by(64) {
+                for z in (0..256).step_by(64) {
+                    let view =
+                        |y: i32| View::new([x as f64, y as f64, z as f64], distance, reduced);
+                    let flight = view(128).flight(SHAPE);
+                    assert_eq!(flight, view(32).flight(SHAPE));
+                    assert_eq!(flight, view(223).flight(SHAPE));
+                    let plan = flight.plan(SHAPE, &bands);
+                    largest = largest.max(plan.len());
+                    let ready: FxHashSet<_> = plan.iter().copied().collect();
+                    assert_eq!(ready.len(), plan.len());
+                    for y in [32, 223, 32 - 512, 223 + 512] {
+                        assert!(
+                            view(y)
+                                .plan(SHAPE, &bands)
+                                .iter()
+                                .all(|p| ready.contains(p))
+                        );
+                    }
+                }
+            }
+        }
+        // The radius is monotone within each resolution regime. Testing
+        // the maximum at each resolution covers every camera-cell phase.
+        assert_eq!(largest, 630);
     }
 
     #[test]

@@ -7816,16 +7816,21 @@ impl Renderer {
     /// Whether the section at `key` has its mesh, for `lod_detail_columns`.
     fn set_detail(&mut self, key: SectionKey, meshed: bool) {
         let column = (key.0, key.2);
-        let mask = self
-            .detail_columns
-            .get(&column)
-            .copied()
-            .unwrap_or_default();
+        let mask = self.window_detail(column);
         let mut next = mask;
         if meshed {
             next.insert(key.1 as usize);
         } else {
             next.remove(key.1 as usize);
+        }
+        self.set_column_detail(column, mask, next);
+    }
+    fn set_column_detail(&mut self, column: (i32, i32), mask: SectionMask, next: SectionMask) {
+        if mask == next {
+            return;
+        }
+        if self.lod_handoff().is_some() {
+            self.replace_window_edges(column, next & !mask);
         }
         let complete = self.complete_column();
         if (mask == complete) != (next == complete) {
@@ -11107,10 +11112,10 @@ impl Renderer {
                 self.origins.push(section_instance(v.origin, 0, 1.0));
             }
             for v in &visible_lods {
-                self.origins.push(lod::instance(v.origin, v.fade));
+                self.origins.push(v.instance());
             }
             for v in &shadow_lods {
-                self.origins.push(lod::instance(v.origin, v.fade));
+                self.origins.push(v.instance());
             }
             for v in &shadow_visible {
                 self.origins.push(section_instance(v.origin, 0, 1.0));
@@ -11126,10 +11131,10 @@ impl Renderer {
                     .push(section_instance(v.origin, code, visibility(section)));
             }
             for v in &visible_lods {
-                self.origins.push(lod::instance(v.origin, v.fade));
+                self.origins.push(v.instance());
             }
             for v in &shadow_lods {
-                self.origins.push(lod::instance(v.origin, v.fade));
+                self.origins.push(v.instance());
             }
             for v in &shadow_visible {
                 self.origins.push(section_instance(
@@ -11397,7 +11402,7 @@ impl Renderer {
             };
             let instances = u32::from(first_phase);
             let mut indices = 0;
-            let parts = solid_parts(parts_split, pack_split, v.fade != 0, true);
+            let parts = solid_parts(parts_split, pack_split, v.fade != 0, !v.key.section);
             let mut runs = [(0, 0, 0); 2];
             for (run, &(group, part)) in runs.iter_mut().zip(parts) {
                 let start = draws.len();
@@ -11627,7 +11632,7 @@ impl Renderer {
                 let scheduled = (instance + count - self.translucency_cursor) % count < budget;
                 if (!s.sort.is_sorted() || scheduled)
                     && let Some(indices) = s.sort.update_lod(
-                        lod_eye.to_array(),
+                        v.key.eye(camera, lod_eye).to_array(),
                         v.key.origin(),
                         &mut self.translucent_sorter,
                     )
@@ -13029,11 +13034,11 @@ impl Renderer {
                             })
                             .chain(visible_lods.iter().filter_map(|v| {
                                 let id = lods[&v.key].drawn().flat_id?;
-                                Some((id, lod::instance(v.origin, v.fade)))
+                                Some((id, v.instance()))
                             }))
                             .chain(shadow_lods.iter().filter_map(|v| {
                                 let id = lods[&v.key].drawn().flat_id?;
-                                Some((id, lod::instance(v.origin, v.fade)))
+                                Some((id, v.instance()))
                             })),
                         |page| sorted.buffer(page).clone(),
                         self.own_timing.as_mut(),

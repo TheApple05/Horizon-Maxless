@@ -42,9 +42,10 @@ struct Entries {
 }
 
 impl Handoff {
-    /// A 12-chunk view plus two streaming rings. Players share the same
-    /// column and byte budgets, regardless of their configured view distance.
-    pub const RADIUS: i32 = 14;
+    /// Match the client's 32-chunk transfer plus its mesh halo. Sparse sky
+    /// can reuse the whole view. Dense columns still stop at the same 64 MiB
+    /// byte limit, nearest first, shared between all players.
+    pub const RADIUS: i32 = 33;
     pub const MAX_COLUMNS: usize = (2 * Self::RADIUS as usize + 1).pow(2);
 
     /// Number of columns admitted under both retention limits.
@@ -101,9 +102,10 @@ impl Handoff {
         let first = (-shift).max(0) as usize;
         let len = SLABS - source - first;
         let mut retained = 0;
-        let mut entries = HashMap::new();
+        let columns = columns.into_iter().take(Self::MAX_COLUMNS);
+        let mut entries = HashMap::with_capacity(columns.size_hint().0);
         let fixed = len * (size_of::<Section>() + 3 * size_of::<usize>());
-        for c in columns.into_iter().take(Self::MAX_COLUMNS) {
+        for c in columns {
             if fixed > MAX_BYTES - retained {
                 break;
             }

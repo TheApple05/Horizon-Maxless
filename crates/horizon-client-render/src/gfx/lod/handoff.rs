@@ -1,55 +1,99 @@
-//! Continue displaying exactly one confirmed far scene through a short
+//! Continue displaying exactly one confirmed far scene through a private
 //! vertical handoff. The new quadtree and the new donor map upload in
 //! the background, with their own cull slots. No CPU resampling or GPU
 //! vertex copies are needed to keep the previous scene on screen.
-use super::{DVec3, Duration, Instant, Renderer, Tiles};
-use crate::gfx::TerrainVertex;
+use super::{Bounds, DVec3, DrawKey, FxHashMap, Instant, Renderer, Tile, TileKey, Tiles, Vec3};
+use crate::gfx::{SectionGpu, SectionKey, SectionMask, TerrainVertex};
 
 // Include both the main mesh and any stand-in, packed or unpacked, in
 // the extra vertex allowance. Page slack and external indices are extra.
-const ARENA_BYTES: u64 = 128 * 1024 * 1024;
-const TILES: usize = 8192;
-const TIMEOUT: Duration = Duration::from_secs(6);
+const ARENA_BYTES: u64 = 256 * 1024 * 1024;
+const TILES: usize = 24576;
+// The adjacent workers populate two 640-block bands on each side. Leave
+// one stride of headroom at the leading edge. No scenes are nested.
+const MAX_SHIFT: u32 = 2 * 640 - 128;
+
+fn mesh_bytes(gpu: &SectionGpu) -> u64 {
+    let slots = gpu.solid_slots + u64::from(gpu.translucent) * 4;
+    slots * size_of::<TerrainVertex>() as u64
+}
+
+fn edge_key((x, _, z): SectionKey, y: i32, accumulated: i32, delta: i32) -> DrawKey {
+    // y belongs to the frame before the last step. A chain of steps
+    // always stores sections relative to the first retained frame.
+    DrawKey {
+        tile: TileKey { x, z, level: 0 },
+        dy: y + accumulated - delta,
+        incoming: false,
+        section: true,
+    }
+}
 
 pub(super) struct Retained<M> {
     pub(super) scene: Tiles<M>,
     center: (i32, i32),
     shift: i32,
-    since: Instant,
-    ready_since: Option<Instant>,
+    pub(super) transition: Option<Instant>,
     quads: u64,
     bytes: u64,
+    tiles: usize,
+    // Original section indices with near geometry, sparse by column.
+    edges: FxHashMap<(i32, i32), SectionMask>,
 }
 
 impl<M> Retained<M> {
-    fn valid(&self, center: (i32, i32), now: Instant) -> bool {
-        self.center.0.abs_diff(center.0) <= 1
-            && self.center.1.abs_diff(center.1) <= 1
-            && now.saturating_duration_since(self.since) < TIMEOUT
+    fn replaced_edges(
+        &mut self,
+        column: (i32, i32),
+        supplied: SectionMask,
+        count: usize,
+    ) -> SectionMask {
+        let Some(edges) = self.edges.get_mut(&column) else {
+            return SectionMask::default();
+        };
+        let mut replaced = SectionMask::default();
+        for original in edges.iter() {
+            let local = original as i32 - self.shift / 16;
+            if (0..count as i32).contains(&local) && supplied.contains(local as usize) {
+                replaced.insert(original);
+            }
+        }
+        *edges = *edges & !replaced;
+        if edges.is_empty() {
+            self.edges.remove(&column);
+        }
+        replaced
     }
 
-    // Replacement tiles fade in for FADE even after the last job lands.
-    // Wait for that fade out of sight, always subject to the total deadline.
+    fn valid(&self, center: (i32, i32)) -> bool {
+        self.center.0.abs_diff(center.0) <= 8 && self.center.1.abs_diff(center.1) <= 8
+    }
+
+    // Readiness starts an overlap, never a countdown to show an empty
+    // scene. Subsequent refinements of the new tree have their own fades.
     fn replaceable(&mut self, ready: bool, now: Instant) -> bool {
-        if !ready {
-            self.ready_since = None;
-            return false;
+        if ready {
+            self.transition.get_or_insert(now);
         }
-        now.saturating_duration_since(*self.ready_since.get_or_insert(now)) >= super::FADE
+        self.transition
+            .is_some_and(|t| now.saturating_duration_since(t) >= 2 * super::FADE)
     }
 
     fn follow(&mut self, delta: i32, center: (i32, i32), now: Instant) -> bool {
-        if !self.valid(center, now) {
+        // Once the incoming terrain is solid, promote that newer view
+        // on the next crossing instead of reverting to an older frame.
+        if !self.valid(center)
+            || self
+                .transition
+                .is_some_and(|t| now.saturating_duration_since(t) >= super::FADE)
+        {
             return false;
         }
         let shift = self.shift + delta;
-        // Three fast descents fit inside the original six-second deadline.
-        // The windows still overlap by two slabs. The adjacent bands cover the eye.
-        if shift.unsigned_abs() > 384 {
+        if shift.unsigned_abs() > MAX_SHIFT {
             return false;
         }
-        // Never renew the lifetime or attach a second old scene.
-        self.ready_since = None;
+        self.transition = None;
         self.shift = shift;
         true
     }
@@ -67,33 +111,35 @@ impl<M> Tiles<M> {
         }
     }
 
-    fn retain_scene(
-        &mut self,
-        shift: i32,
-        center: (i32, i32),
-        now: Instant,
-        quads: u64,
-        bytes: u64,
-    ) {
+    fn retain_scene(&mut self, shift: i32, center: (i32, i32), quads: u64, bytes: u64) {
         debug_assert!(self.retained.is_none());
         let scene = std::mem::take(self);
+        let tiles = scene.active_len();
         self.retained = Some(Box::new(Retained {
             scene,
             center,
             shift,
-            since: now,
-            ready_since: None,
+            transition: None,
             quads,
             bytes,
+            tiles,
+            edges: FxHashMap::default(),
         }));
     }
 }
 
 impl Renderer {
     fn free_far_scene(&mut self, scene: Tiles) {
+        let mut released = Vec::new();
         for tile in scene.into_tiles() {
             self.lod_cull_free.push(tile.cull_slot);
-            self.release_tile(tile);
+            released.push(*tile.mesh);
+            if let Some(previous) = tile.previous {
+                released.push(previous.mesh);
+            }
+        }
+        if !released.is_empty() {
+            self.release_meshes(released);
         }
     }
 
@@ -113,24 +159,97 @@ impl Renderer {
     fn far_scene_cost(&self) -> Option<(u64, u64)> {
         let mut bytes = 0u64;
         let mut quads = 0u64;
-        for (index, (_, tile)) in self.lods.active_tiles().enumerate() {
-            if index >= TILES {
-                return None;
-            }
+        if self.lods.active_len() > TILES {
+            return None;
+        }
+        for (_, tile) in self.lods.active_tiles() {
             let mesh = tile.drawn();
             if tile.shown.is_some() {
                 quads += u64::from(mesh.solid) + u64::from(mesh.translucent);
             }
             for gpu in std::iter::once(&*tile.mesh).chain(tile.previous.iter().map(|t| &t.mesh)) {
-                let slots = gpu.solid_slots + u64::from(gpu.translucent) * 4;
-                bytes =
-                    bytes.saturating_add(slots.saturating_mul(size_of::<TerrainVertex>() as u64));
+                bytes += mesh_bytes(gpu);
                 if bytes > ARENA_BYTES {
                     return None;
                 }
             }
         }
         (quads > 0).then_some((quads, bytes))
+    }
+
+    /// The outgoing primary tiles have holes for full-detail columns.
+    /// Keep their exposed end sections in the *same* GPU coordinate frame
+    /// until the new translated band can cover them. No vertex copy or
+    /// appearance in the new window's collision or occlusion data.
+    pub(in crate::gfx) fn hold_window_edge(
+        &mut self,
+        section: SectionKey,
+        delta: i32,
+        mesh: SectionGpu,
+        bounds: Option<[Vec3; 2]>,
+        released: &mut Vec<SectionGpu>,
+    ) {
+        let Some(old) = self.lods.retained.as_ref() else {
+            released.push(mesh);
+            return;
+        };
+        let key = edge_key(
+            section,
+            self.layout.section_y(section.1 as usize),
+            old.shift,
+            delta,
+        );
+        let bytes = mesh_bytes(&mesh);
+        let Some(index) = self.layout.section_index(key.dy) else {
+            released.push(mesh);
+            return;
+        };
+        if old.tiles >= TILES
+            || old.bytes + bytes > ARENA_BYTES
+            || old.scene.vertical.contains_key(&key)
+        {
+            released.push(mesh);
+            return;
+        }
+        let slot = self.allocate_lod_cull_slot();
+        let old = self.lods.retained.as_mut().unwrap();
+        old.bytes += bytes;
+        old.quads += u64::from(mesh.solid) + u64::from(mesh.translucent);
+        old.tiles += 1;
+        old.edges
+            .entry((section.0, section.2))
+            .or_default()
+            .insert(index);
+        let [min, max] = bounds.unwrap_or([Vec3::ZERO, Vec3::splat(16.)]);
+        old.scene.vertical.insert(
+            key,
+            Tile::vertical(mesh, Bounds { min, max }, slot, Instant::now()),
+        );
+    }
+
+    /// On a reversal, a held edge can come back into the near window.
+    /// Drop precisely the geometry replaced by an upload or confirmed air.
+    pub(in crate::gfx) fn replace_window_edges(
+        &mut self,
+        (x, z): (i32, i32),
+        supplied: SectionMask,
+    ) {
+        let Some(old) = self.lods.retained.as_mut() else {
+            return;
+        };
+        let replaced = old.replaced_edges((x, z), supplied, self.layout.sections());
+        for index in replaced.iter() {
+            let key = edge_key((x, index as i32, z), self.layout.section_y(index), 0, 0);
+            let old = self.lods.retained.as_mut().unwrap();
+            let Some(tile) = old.scene.vertical.remove(&key) else {
+                continue;
+            };
+            old.tiles -= 1;
+            old.bytes -= mesh_bytes(&tile.mesh);
+            old.quads -= u64::from(tile.mesh.solid) + u64::from(tile.mesh.translucent);
+            self.lod_cull_free.push(tile.cull_slot);
+            self.release_tile(tile);
+        }
     }
 
     /// Only a confirmed continuous solo shift has this authority. Jumps,
@@ -159,12 +278,12 @@ impl Renderer {
             self.clear_lods();
             return;
         };
-        self.lods.retain_scene(delta, center, now, quads, bytes);
+        self.lods.retain_scene(delta, center, quads, bytes);
         self.reset_lod_batches();
     }
 
-    /// Switch both terrain groups together. Expiry is independent of
-    /// successful sampling, so a permanently missing tile cannot pin memory.
+    /// Switch both terrain groups together. The spatial extent and memory
+    /// allowance stay bounded even if loading the new view is slow.
     pub fn present_lods(&mut self, camera: [f64; 3], ready: bool) {
         let Some(old) = &mut self.lods.retained else {
             return;
@@ -174,7 +293,7 @@ impl Renderer {
             (camera[0].floor() as i32) >> 4,
             (camera[2].floor() as i32) >> 4,
         );
-        if !old.valid(center, now)
+        if !old.valid(center)
             || old.replaceable(ready && self.lod_pending.is_none(), now)
             || self.capture_copies.is_some()
         {
@@ -185,7 +304,7 @@ impl Renderer {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Bounds, DrawKey, FADE, Frustum, Tile, TileKey, Vec3};
+    use super::super::{Duration, FADE, Frustum};
     use super::*;
 
     fn tile(id: u32, now: Instant) -> Tile<u32> {
@@ -212,7 +331,12 @@ mod tests {
     #[test]
     fn maxless_scene_handoff_preserves_camera_space_and_slot_identity() {
         let now = Instant::now();
-        let upper = DrawKey { tile: KEY, dy: 640 };
+        let upper = DrawKey {
+            tile: KEY,
+            dy: 640,
+            incoming: false,
+            section: false,
+        };
         let view = Frustum::boxed(Vec3::splat(-1200.), Vec3::splat(1200.));
         let observe = |lods: &Tiles<u32>, eye: f64| {
             let mut visible = Vec::new();
@@ -229,7 +353,7 @@ mod tests {
             lods.vertical.insert(upper, tile(2, now));
             let before = observe(&lods, 224.125);
             assert_eq!(before.len(), 2);
-            lods.retain_scene(dy, (0, 0), now, 2, 48);
+            lods.retain_scene(dy, (0, 0), 2, 48);
             // New and old may use every one of the same numeric keys.
             lods.insert(KEY, tile(3, now));
             lods.vertical.insert(upper, tile(4, now));
@@ -252,24 +376,128 @@ mod tests {
     }
 
     #[test]
-    fn maxless_rapid_shifts_never_nest_or_renew_the_retained_scene() {
+    fn maxless_reversal_only_retires_covered_sections_in_the_original_frame() {
+        let now = Instant::now();
+        for (direction, edge, nearby) in [(1, 8, 9), (-1, 31, 30)] {
+            let mut scene: Tiles<u32> = Tiles::default();
+            scene.retain_scene(direction * 256, (0, 0), 2, 48);
+            let old = scene.retained.as_mut().unwrap();
+            let column = (-1, 3);
+            old.edges.insert(
+                column,
+                SectionMask::single(edge) | SectionMask::single(nearby),
+            );
+            assert!(
+                old.replaced_edges(column, SectionMask::below(40), 40)
+                    .is_empty()
+            );
+            assert!(old.follow(-direction * 128, (0, 0), now));
+            let local = (edge as i32 - direction * 8) as usize;
+            let uploaded = SectionMask::single(local);
+            assert!(old.replaced_edges((0, 0), uploaded, 40).is_empty());
+            assert_eq!(
+                old.replaced_edges(column, uploaded, 40),
+                SectionMask::single(edge)
+            );
+            assert!(old.replaced_edges(column, uploaded, 40).is_empty());
+            assert_eq!(
+                old.replaced_edges(column, !uploaded, 40),
+                SectionMask::single(nearby)
+            );
+            assert!(old.edges.is_empty());
+        }
+    }
+
+    #[test]
+    fn maxless_held_column_fills_the_cutout_and_keeps_section_uvs_through_reversals() {
+        let time = Instant::now();
+        let mut scene = Tiles::default();
+        scene.insert(KEY, tile(1, time));
+        // An original Y=0 section leaves on the second climb. It must
+        // coexist with the primary tile with the same numerical address.
+        let edge = edge_key((0, 4, 0), -128, 256, 128);
+        assert_eq!(edge.dy, 0);
+        assert_ne!(edge, DrawKey::from(KEY));
+        scene.vertical.insert(edge, tile(2, time));
+        scene.retain_scene(256, (0, 0), 2, 48);
+        let view = Frustum::boxed(Vec3::splat(-1000.), Vec3::splat(1000.));
+        for shift in [256, 128, 0, -128] {
+            let eye = DVec3::new(4., 193.5 - f64::from(shift), 4.);
+            let mut visible = Vec::new();
+            scene.visible(eye, &view, time, &mut visible);
+            assert_eq!(visible.len(), 2);
+            for v in visible {
+                assert_eq!(v.origin, [-4., -193.5, -4.]);
+                let (slot, step) = if v.key.section {
+                    (2, crate::mesher::UV_STEPS)
+                } else {
+                    (1, crate::mesher::TILED_UV_STEPS)
+                };
+                assert_eq!(scene[&v.key].cull_slot, slot);
+                assert_eq!(v.instance()[3], 1.0 / step);
+            }
+            assert!(scene.retained.as_mut().unwrap().follow(-128, (0, 0), time));
+        }
+    }
+
+    #[test]
+    fn maxless_handoff_overlaps_solid_terrain_and_uses_each_water_origin() {
+        let start = Instant::now();
+        let mut lods = Tiles::default();
+        let above = DrawKey::checked(KEY, 640).unwrap();
+        lods.insert(KEY, tile(1, start));
+        lods.vertical.insert(above, tile(2, start));
+        lods.retain_scene(-128, (0, 0), 2, 48);
+        lods.insert(KEY, tile(3, start));
+        lods.vertical.insert(above, tile(4, start));
+        let old = lods.retained.as_mut().unwrap();
+        assert!(!old.replaceable(true, start));
+        let camera = DVec3::new(1.0, 193.75, -2.0);
+        let view = Frustum::boxed(Vec3::splat(-1200.), Vec3::splat(1200.));
+        for (time, outgoing_solid) in [(start + FADE / 2, true), (start + FADE * 3 / 2, false)] {
+            let mut visible = Vec::new();
+            lods.visible(camera, &view, time, &mut visible);
+            visible.sort_unstable_by_key(|v| lods[&v.key].cull_slot);
+            assert_eq!(visible.len(), 4);
+            let retained = lods.presentation(camera).1;
+            for (n, v) in visible.iter().enumerate() {
+                let slot = n as u32 + 1;
+                assert_eq!(lods.get_drawn_mut(&v.key).unwrap().cull_slot, slot);
+                assert_eq!(v.key.incoming, n >= 2);
+                assert_eq!(v.old, n < 2);
+                assert_eq!(v.fade == 0, (n < 2) == outgoing_solid);
+                let eye = v.key.eye(camera, retained);
+                assert_eq!(eye.y, if n < 2 { 65.75 } else { 193.75 });
+                assert_eq!(
+                    v.origin,
+                    (DVec3::from(v.key.origin().map(f64::from)) - eye)
+                        .as_vec3()
+                        .to_array()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn maxless_rapid_shifts_keep_one_bounded_scene_until_replacements_are_drawn() {
         let now = Instant::now();
         let mut lods = Tiles::default();
         lods.insert(KEY, tile(1, now));
-        lods.retain_scene(128, (2, 3), now, 1, 24);
+        lods.retain_scene(128, (2, 3), 1, 24);
         let old = lods.retained.as_mut().unwrap();
-        assert!(!old.replaceable(true, now));
-        assert!(!old.replaceable(false, now + FADE));
-        assert!(!old.replaceable(true, now + FADE));
-        assert!(old.replaceable(true, now + 2 * FADE));
-        assert!(old.follow(128, (3, 3), now + Duration::from_secs(2)));
-        assert!(!old.replaceable(true, now + Duration::from_secs(2)));
-        assert!(old.follow(128, (3, 3), now + Duration::from_secs(4)));
-        assert!(!old.follow(128, (3, 3), now + Duration::from_secs(5)));
-        assert!(!old.follow(-128, (4, 3), now + Duration::from_secs(5)));
-        assert_eq!(old.shift, 384);
-        assert!(old.follow(-128, (2, 3), now + Duration::from_secs(5)));
-        assert!(!old.follow(-128, (2, 3), now + TIMEOUT));
+        let late = now + Duration::from_secs(20);
+        assert!(!old.replaceable(false, late));
+        for _ in 1..MAX_SHIFT / 128 {
+            assert!(old.follow(128, (3, 3), late));
+        }
+        assert!(!old.follow(128, (3, 3), late));
+        assert!(!old.follow(-128, (12, 3), late));
+        assert_eq!(old.shift, MAX_SHIFT as i32);
+        assert!(old.follow(-128, (2, 3), late));
+        assert!(!old.replaceable(true, late));
+        assert!(!old.replaceable(false, late + FADE));
+        assert!(!old.follow(-128, (2, 3), late + FADE));
+        assert!(old.replaceable(true, late + 2 * FADE));
         assert!(old.scene.retained.is_none());
         lods.insert(KEY, tile(2, now));
         let mut slots: Vec<_> = lods.into_tiles().map(|tile| tile.cull_slot).collect();

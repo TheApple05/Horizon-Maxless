@@ -4040,6 +4040,19 @@ impl Lod {
     pub fn sampling(&self) -> bool {
         !self.pending.is_empty()
     }
+    /// A sampled leaf alone is not drawable. Each root must have a full
+    /// subtree or stand-in, and each selected mesh must have reached the
+    /// upload queue. The renderer checks that this queue has drained.
+    pub fn window_drawable(&self) -> bool {
+        !self.plan.roots.is_empty()
+            && self.meshed.len() == self.active.len()
+            && self.cutout_waiting.is_empty()
+            && self
+                .plan
+                .roots
+                .iter()
+                .all(|k| self.complete.get(k) == Some(&true))
+    }
     /// Whether tiles that left the selection are still waiting on replacement
     /// meshes (`removed_pending`) or ready to be drained (`removed`) before the
     /// renderer can drop them.

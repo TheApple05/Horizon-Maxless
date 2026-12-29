@@ -1,7 +1,7 @@
 //! Re-address already uploaded, section-relative geometry during a continuous
 //! vertical move. Only the resident table and its spatial indices move. Vertex
 //! arena ranges, flat draw ranges and translucent index buffers stay allocated.
-use super::{MeshFacts, Renderer, SectionKey};
+use super::{MeshFacts, Renderer, SectionKey, SectionMask};
 use crate::fast_hash::FxHashSet;
 
 /// Skip the end sections in both views: their outer face and lighting may
@@ -21,6 +21,23 @@ fn shifted(entries: &[([i32; 3], u32)], delta: i32) -> Vec<([i32; 3], u32)> {
 }
 
 impl Renderer {
+    /// Immediately after shift_columns only real, resident meshes have a
+    /// detail bit. No empty sections are transferred to the new addresses.
+    pub fn window_detail(&self, column: (i32, i32)) -> SectionMask {
+        self.detail_columns
+            .get(&column)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// Only for authoritative air that was also air in a provisional
+    /// column with no custom section geometry. No mesh needs uploading.
+    /// A stale mesh moved by shift_columns remains scheduled for removal.
+    pub fn confirm_window_air(&mut self, column: (i32, i32), air: SectionMask) {
+        let mask = self.window_detail(column);
+        self.set_column_detail(column, mask, mask | air);
+    }
+
     /// Padded air no longer counts as detail once the incoming band
     /// contains terrain. The next actual upload restores this bit.
     pub fn uncover_window_section(&mut self, key: SectionKey) {
@@ -49,36 +66,37 @@ impl Renderer {
             return;
         }
         let stride = delta / 16;
+        let _span = crate::spans::guard("window_shift_meshes");
         // Mod meshes and tint sources can depend on model data from
         // neighbouring columns, reloaded independently of section data.
         let stable_models = !crate::mesher::has_section_geometry()
             && !crate::mesher::has_custom_block_tint_sources();
-        let keys: Vec<_> = self
-            .sections
-            .iter()
-            .filter_map(|(old, section, bounds)| {
-                let column = (old.0, old.2);
-                if section.leaving.is_some()
-                    || !gone.contains(&column)
-                    || !retained.contains(&column)
-                {
-                    return None;
-                }
-                Some((old, destination(old, stride, count)?, bounds))
-            })
-            .collect();
-
         // Detach everything before re-inserting any key. An upward shift
         // often reuses the very same keys a lower slab previously occupied.
-        let mut moved = Vec::with_capacity(keys.len());
-        for (old, new, bounds) in keys {
-            let Some(mut section) = self.sections.remove(old) else {
+        let mut moved = Vec::with_capacity(self.sections.len());
+        let mut released = Vec::new();
+        for (old, mut section, bounds, marked) in self.sections.take_window() {
+            let column = (old.0, old.2);
+            if !gone.contains(&column) {
+                self.sections.insert_marked(old, section, bounds, marked);
                 continue;
-            };
+            }
+            if section.leaving.is_some() || !retained.contains(&column) {
+                released.push(section);
+                continue;
+            }
             if let (Some(gpu), Some(id)) = (&mut self.gpu_culling, section.gpu_id.take()) {
                 gpu.records.remove(id);
             }
             self.ray_mark(old);
+            let Some(new) = destination(old, stride, count) else {
+                if stable_models && !self.block_entities.contains_key(&old) {
+                    self.hold_window_edge(old, delta, section, bounds, &mut released);
+                } else {
+                    released.push(section);
+                }
+                continue;
+            };
             let entities = self
                 .block_entities
                 .get(&old)
@@ -100,6 +118,9 @@ impl Renderer {
             let visibility = self.occlusion.section_visibility(old);
             moved.push((new, section, bounds, entities, lights, visibility));
         }
+        if !released.is_empty() {
+            self.release_meshes(released);
+        }
         self.remove_columns(gone.iter().copied());
         for (key, section, bounds, entities, lights, visibility) in moved {
             let facts = MeshFacts {
@@ -113,7 +134,9 @@ impl Renderer {
             // distant terrain has no vanilla upload timestamp. Registering
             // a fresh upload would fade it in from fog again.
             self.set_mesh_facts(key, &facts);
-            self.release_section(key);
+            // The original column was detached as a unit. A translation
+            // maps distinct sections to distinct, currently empty keys.
+            debug_assert!(!self.sections.contains(key));
             if let Some(when) = section.uploaded {
                 self.section_uploaded.insert(key, when);
             }

@@ -432,15 +432,37 @@ pub(super) fn instance(origin: [f32; 3], fade: u32) -> [f32; 4] {
 pub(super) struct DrawKey {
     pub tile: TileKey,
     pub dy: i32,
+    /// Only set on the draw list while two coordinate frames overlap.
+    /// Both maps can contain exactly the same tile and donor offset.
+    incoming: bool,
+    /// A full-detail section that left the playable height range. Its
+    /// vertices and UVs still use the section layout, even at dy == 0.
+    pub(super) section: bool,
 }
 
 impl From<TileKey> for DrawKey {
     fn from(tile: TileKey) -> Self {
-        Self { tile, dy: 0 }
+        Self {
+            tile,
+            dy: 0,
+            incoming: false,
+            section: false,
+        }
     }
 }
 
 impl DrawKey {
+    pub(super) fn eye(self, camera: DVec3, retained: DVec3) -> DVec3 {
+        if self.incoming { camera } else { retained }
+    }
+
+    fn resident(self) -> Self {
+        Self {
+            incoming: false,
+            ..self
+        }
+    }
+
     pub fn origin(self) -> [i32; 3] {
         let [x, _, z] = self.tile.origin();
         [x, self.dy, z]
@@ -456,6 +478,16 @@ pub(super) struct Visible {
     /// after theirs (`Renderer::render`'s water tiers), so depth leaves it only
     /// where they have none yet.
     pub old: bool,
+}
+
+impl Visible {
+    pub(super) fn instance(&self) -> [f32; 4] {
+        if self.key.section {
+            super::section_instance(self.origin, self.fade, 1.0)
+        } else {
+            instance(self.origin, self.fade)
+        }
+    }
 }
 
 impl Tile {
@@ -481,6 +513,14 @@ impl Tile {
 }
 
 impl<M> Tile<M> {
+    /// The draw and the visibility test must select the same geometry.
+    /// A held island and its replacement can have disjoint height ranges.
+    fn drawn_bounds(&self) -> Bounds {
+        self.previous
+            .as_deref()
+            .map_or(self.bounds, |old| old.bounds)
+    }
+
     /// The box occlusion culling tests (`cull::Cull`), around its origin: its
     /// mesh's bounds grown by a block, while that mesh is the one drawn
     /// whole (no stand-in, no fade). A fading tile's dither moves its depth
@@ -506,10 +546,8 @@ impl<M> Tile<M> {
         if self.shown.is_none() && (!self.alone || self.dying.is_none()) {
             return None;
         }
-        // Keep the leaf test and distance on the replacement bounds, even
-        // while a previous mesh stands in. Only the cell includes both.
         let origin = DVec3::from(key.origin().map(f64::from)) - camera;
-        let distance = self.bounds.visible(origin, frustum)?;
+        let distance = self.drawn_bounds().visible(origin, frustum)?;
         let fade = match self.dying {
             Some(since) if self.alone => fade_out_code(since, key.tile.level, now),
             // Past FADE the code is always zero. Compare against one
@@ -540,12 +578,7 @@ impl<M> Tile<M> {
             _ => fade_code(self.shown, key.tile.level, now)?,
         };
         let origin = DVec3::from(key.origin().map(f64::from)) - camera;
-        // Cull the mesh drawn this frame: while a stand-in stands in, that
-        // is its mesh, whose bounds the replacement's may no longer meet.
-        let bounds = self
-            .previous
-            .as_deref()
-            .map_or(self.bounds, |stand_in| stand_in.bounds);
+        let bounds = self.drawn_bounds();
         if !bounds.shadow_hits(origin.as_vec3(), cull) {
             return None;
         }

@@ -48,7 +48,9 @@ impl Renderer {
         self.shrink_gate.mesh_arrived(Instant::now(), was_resident);
         let fading = match self.sections.find(key) {
             Some(old) => old.fading,
-            None if !self.lods.base_is_empty() => {
+            // A retained scene is still drawing behind this section while
+            // the next window starts up. Fading from fog here flashes sky.
+            None if !self.lods.base_is_empty() || self.lod_handoff().is_some() => {
                 let now = std::time::Instant::now();
                 self.newest_lod_fade = Some(now);
                 Some(now)

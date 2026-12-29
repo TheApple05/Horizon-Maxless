@@ -2110,23 +2110,29 @@ impl Streaming {
         self.light_snapshots.clear();
         self.light_log.clear();
     }
-    fn register_remote(&mut self, world: &mut World, chunk: Chunk) {
+    fn register_remote(&mut self, world: &mut World, chunk: Arc<Chunk>) {
         let key = (chunk.x, chunk.z);
         self.lighting.remove(&key);
         self.light_snapshots.remove(&key);
-        world.chunks.insert(key, Arc::new(chunk));
+        world.chunks.insert(key, chunk);
         self.lit.insert(key);
         self.generated_total += 1;
     }
 
     /// A provisional member of a whole-window transfer. Every neighbour
     /// is also installed in this batch, so mark each column exactly once.
-    pub fn insert_window_column(&mut self, world: &mut World, chunk: Chunk) {
+    pub fn insert_window_column(
+        &mut self,
+        world: &mut World,
+        chunk: Arc<Chunk>,
+        dirty: SectionMask,
+    ) {
         debug_assert!(chunk.partial_window);
         let key = (chunk.x, chunk.z);
         self.register_remote(world, chunk);
-        let mask = SectionMask::below(world.layout().sections());
-        world.dirty_sections.insert_column_mask(key, mask);
+        if !dirty.is_empty() {
+            world.dirty_sections.insert_column_mask(key, dirty);
+        }
     }
 
     /// Abandon work that could publish the placeholder after the real
@@ -2168,7 +2174,7 @@ impl Streaming {
     /// relit, and it and its neighbours remesh (`enableChunkLight`).
     pub fn insert_remote(&mut self, world: &mut World, chunk: Chunk) {
         let key = (chunk.x, chunk.z);
-        self.register_remote(world, chunk);
+        self.register_remote(world, Arc::new(chunk));
         let mask = SectionMask::below(world.layout().sections());
         for dz in -1..=1 {
             for dx in -1..=1 {
@@ -4995,15 +5001,19 @@ fn keep_unchanged_sections(
     new: &mut Chunk,
     cells: &mut crate::light::LightChanges,
 ) -> Resent {
-    let (mut a, mut b) = (Box::new([0u32; 4096]), Box::new([0u32; 4096]));
+    // A translated column often differs only in light. Allocate the two
+    // unpack buffers only on the first different block palette.
+    let mut scratch = None;
     let mut out = Resent::default();
     let (x, z) = (new.x, new.z);
     for s in 0..new.sections.len().min(old.sections.len()) {
         // (sections stored alike hold the same blocks: most of a column sent again, found without unpacking)
         let same = old.sections[s].blocks.same_storage(&new.sections[s].blocks) || {
-            old.sections[s].unpack(&mut a);
-            new.sections[s].unpack(&mut b);
-            let classes = crate::light::LightChanges::classes_differing(&a, &b);
+            let (a, b) =
+                scratch.get_or_insert_with(|| (Box::new([0u32; 4096]), Box::new([0u32; 4096])));
+            old.sections[s].unpack(a);
+            new.sections[s].unpack(b);
+            let classes = crate::light::LightChanges::classes_differing(a, b);
             if classes != 0 {
                 cells.add((x, s as i32, z), classes);
             }
@@ -5020,17 +5030,18 @@ fn keep_unchanged_sections(
             }
             continue;
         }
-        let biomes = new.sections[s].biomes.clone();
-        let changed = !same_values(&old.sections[s].biomes, &biomes);
-        let light = (!same_light(&old.sections[s].light, &new.sections[s].light))
-            .then(|| new.sections[s].light.clone());
-        new.sections[s] = old.sections[s].clone();
+        let changed = !same_values(&old.sections[s].biomes, &new.sections[s].biomes);
+        let light = !same_light(&old.sections[s].light, &new.sections[s].light);
+        // If either changed, the packet already owns the exact section
+        // we need. Copying the old Arc and immediately unsharing it can
+        // copy a whole packed block palette for a light-only update.
+        if !changed && !light {
+            new.sections[s] = old.sections[s].clone();
+        }
         if changed {
-            Arc::make_mut(&mut new.sections[s]).biomes = biomes;
             out.biomes.push(s);
         }
-        if let Some(light) = light {
-            Arc::make_mut(&mut new.sections[s]).light = light;
+        if light {
             out.light.push(s);
         }
     }
@@ -5055,18 +5066,16 @@ fn take_resent_column(
     let mut cells = crate::light::LightChanges::default();
     cells.keyed(world.layout());
     let kept = keep_unchanged_sections(old, &mut chunk, &mut cells);
-    if let Some(frame) = &chunk.sky_frame
-        && old.sky_frame.as_ref().is_none_or(|prev| {
+    let roof = chunk.sky_frame.as_ref().is_some_and(|frame| {
+        old.sky_frame.as_ref().is_none_or(|prev| {
             (0..256).any(|i| {
                 let (x, z) = (i & 15, i >> 4);
                 frame.above(x, z).is_some() != prev.above(x, z).is_some()
             })
         })
-    {
-        // A changed roof above the frame can affect the mesh's top
-        // padding even when the top section itself is completely opaque.
-        Streaming::light_updated(world, key.0, key.1, &[chunk.sections.len() - 1]);
-    }
+    });
+    // A changed roof affects the mesh's top padding, even if opaque.
+    let top = roof.then(|| chunk.sections.len() - 1);
     chunk.light_loaded = old.light_loaded;
     chunk.lit = true;
     world.chunks.insert(key, Arc::new(chunk));
@@ -5074,10 +5083,17 @@ fn take_resent_column(
     // A section with new biomes and the same blocks remeshes now (its tint), with its neighbours, whose tint
     // blends across the border: above and below too, as a block's tint can sample the biome quart of the
     // section next to it (`BiomeManager.getBiome`'s zoom reaches a quart beyond the block).
-    Streaming::light_updated(world, key.0, key.1, &kept.biomes);
-    // A section with the same blocks and new light takes the packet's light (vanilla's
-    // `handleLevelChunkWithLight` always applies it) and remeshes as a light update would.
-    Streaming::light_updated(world, key.0, key.1, &kept.light);
+    if old.partial_window && !crate::mesher::has_section_geometry() {
+        mark_window_neighbors(
+            world,
+            key,
+            kept.biomes.into_iter().chain(kept.light).chain(top),
+        );
+    } else {
+        Streaming::light_updated(world, key.0, key.1, top.as_slice());
+        Streaming::light_updated(world, key.0, key.1, &kept.biomes);
+        Streaming::light_updated(world, key.0, key.1, &kept.light);
+    }
     if !kept.blocks {
         return;
     }
@@ -5091,6 +5107,41 @@ fn take_resent_column(
     cells.dirty_sections(|section| {
         world.dirty_sections.insert(section);
     });
+}
+
+/// Replacing a whole band changes the light or biome of many consecutive
+/// sections. Apply the union of their halos once per column. Air has no
+/// geometry of its own but its neighbours still need the changed light.
+/// Existing work (including a stale mesh that needs clearing) stays dirty.
+fn mark_window_neighbors(
+    world: &mut World,
+    (x, z): (i32, i32),
+    changed: impl Iterator<Item = usize>,
+) {
+    let mut halo = SectionMask::EMPTY;
+    let count = world.layout().sections();
+    for sy in changed {
+        for y in sy.saturating_sub(1)..(sy + 2).min(count) {
+            halo.insert(y);
+        }
+    }
+    if halo.is_empty() {
+        return;
+    }
+    for dz in -1..=1 {
+        for dx in -1..=1 {
+            let column = (x + dx, z + dz);
+            if let Some(c) = world.chunks.get(&column) {
+                let mask: SectionMask = halo
+                    .iter()
+                    .filter(|&y| !c.sections[y].is_uniform(world.air.0))
+                    .collect();
+                if !mask.is_empty() {
+                    world.dirty_sections.insert_column_mask(column, mask);
+                }
+            }
+        }
+    }
 }
 
 /// Whether two sections' packed light (4,096 cells) holds the same values.
@@ -8285,6 +8336,35 @@ mod tests {
         chunk.lit = true;
         world.chunks.insert((2, -3), Arc::new(chunk.clone()));
         chunk
+    }
+
+    #[test]
+    fn maxless_authoritative_air_relights_its_neighbors_without_requeuing_empty_columns() {
+        let mut world = World::new(horizon_world::registry::BlockStateId(0), 0);
+        let mut partial = Chunk::empty(2, -3);
+        partial.partial_window = true;
+        partial.lit = true;
+        let mut packet = partial.clone();
+        packet.partial_window = false;
+        for s in 0..8 {
+            Arc::make_mut(&mut partial.sections[s]).light = crate::chunk::Light::Uniform(0);
+            Arc::make_mut(&mut packet.sections[s]).light = crate::chunk::Light::Uniform(0xF0);
+        }
+        let mut neighbor = Chunk::empty(3, -4);
+        neighbor.set(0, 64, 0, 1); // Above the changed light in section 7.
+        neighbor.set(0, 80, 0, 1); // One section farther, outside the halo.
+        world.chunks.insert((3, -4), Arc::new(neighbor));
+        world.dirty_sections.insert((2, 5, -3)); // Stale geometry must still be removed.
+        take_resent_column(&mut world, (2, -3), &partial, packet, false);
+        assert_eq!(world.chunks[&(2, -3)].sections[7].light.get(0), 0xf0);
+        assert_eq!(
+            world.dirty_sections.take_column(3, -4),
+            SectionMask::single(8)
+        );
+        assert_eq!(
+            world.dirty_sections.take_column(2, -3),
+            SectionMask::single(5)
+        );
     }
 
     /// A server's resent column uses the light in its packet, as vanilla's

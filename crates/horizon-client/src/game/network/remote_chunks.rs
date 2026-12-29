@@ -1237,8 +1237,11 @@ impl Game<'_> {
                 }
                 // This column may now close its far-terrain cutout. Resolve
                 // the air that the provisional batch deliberately skipped.
-                if !empty.is_empty() && !horizon_client::mesher::has_section_geometry() {
-                    self.world.dirty_sections.insert_column_mask((x, z), empty);
+                if !empty.is_empty()
+                    && !horizon_client::mesher::has_section_geometry()
+                    && let Some(renderer) = &mut self.renderer
+                {
+                    renderer.confirm_window_air((x, z), empty);
                 }
                 let keys = || incoming.iter().map(|sy| (x, sy as i32, z));
                 if !self.pending_uploads.is_empty() && !incoming.is_empty() {
