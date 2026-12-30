@@ -99,9 +99,10 @@ impl Renderer {
                         uploaded: &self.section_uploaded,
                         retiring: &self.lod_retiring,
                     };
-                    if let Some(end) = section.fade_end(old, inputs) {
-                        gpu.fades.push(end, new);
-                    }
+                    // A retiring section has no scheduled end. The move
+                    // clears that state, so recheck its flag on this frame.
+                    gpu.fades
+                        .push(section.fade_end(old, inputs).unwrap_or(now), new);
                 }
             }
             let entities = self.block_entities.get(&old);

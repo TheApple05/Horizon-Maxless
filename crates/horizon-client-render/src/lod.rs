@@ -2408,8 +2408,13 @@ impl Plan {
         for z in (camera[1] - range).div_euclid(size)..=(camera[1] + range).div_euclid(size) {
             for x in (camera[0] - range).div_euclid(size)..=(camera[0] + range).div_euclid(size) {
                 let key = TileKey { x, z, level };
-                result.roots.push(key);
                 result.visit(key, &mut visit);
+                // The bounding square can include an entire corner root
+                // outside the circle. It has no samples or completion entry
+                // and cannot participate in a replacement view.
+                if visit.nodes.contains(&key) {
+                    result.roots.push(key);
+                }
             }
         }
         result.nodes = Arc::new(visit.nodes);
@@ -8046,6 +8051,27 @@ mod tests {
                 "{cores} cores leaves nothing for the frame"
             );
         }
+    }
+
+    #[test]
+    fn maxless_finished_circular_view_can_replace_the_old_window() {
+        let mut lod = Lod::scheduler_for_test();
+        lod.plan = Plan::new([8, -1], 32, 32768);
+        // The opposite corner of the bounding square starts 741449 blocks
+        // away. All eight roots that touch the circle must still be present.
+        let empty = TileColumns::empty();
+        for &key in lod.plan.nodes.iter() {
+            if !lod.plan.split.contains(&key) {
+                lod.ready.insert(key, empty.clone());
+            }
+        }
+        lod.rebuild_selection();
+        lod.shown_version
+            .extend(lod.active.iter().map(|&key| (key, 1)));
+        assert!(lod.window_drawable(), "every planned leaf has arrived");
+        assert_eq!(lod.plan.roots.len(), 8);
+        lod.complete.remove(&lod.plan.roots[0]);
+        assert!(!lod.window_drawable(), "a real root is missing");
     }
 
     #[test]

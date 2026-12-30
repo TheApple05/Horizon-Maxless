@@ -190,7 +190,7 @@ impl<T> Resident<T> {
     pub(super) fn shift_window(
         &mut self,
         mut translate: impl FnMut(SectionKey, &T) -> Option<i32>,
-    ) -> impl Iterator<Item = (SectionKey, T, Option<[Vec3; 2]>)> + use<T> {
+    ) -> Vec<(SectionKey, T, Option<[Vec3; 2]>)> {
         self.flight.key = None;
         self.removals += 1;
         self.slots.clear();
@@ -263,6 +263,7 @@ impl<T> Resident<T> {
             .into_iter()
             .zip(leaving)
             .map(|((key, value), bounds)| (key, value, bounds))
+            .collect()
     }
     pub fn clear(&mut self) {
         self.flight.key = None;
