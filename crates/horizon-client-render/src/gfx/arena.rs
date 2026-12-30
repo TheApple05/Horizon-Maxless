@@ -1444,14 +1444,32 @@ mod tests {
             assert_eq!(records.page_sections(), [recorded], "split {split}");
             arena.close(0);
             let mut encoder = device.create_command_encoder(&Default::default());
-            let meshes = sections.iter_mut();
             let mut budget = u64::MAX;
+            // One copy slot even with an unlimited byte allowance. The
+            // next frame resumes on the same page, preserving both records.
+            assert!(super::super::off_page::move_off_page_with_meshlets(
+                &mut arena,
+                &mut encoder,
+                None,
+                Some(&mut records),
+                None,
+                sections.iter_mut(),
+                0,
+                Part::Section { split },
+                &mut budget,
+                1,
+            ));
+            assert_eq!(sections[0].page, 1);
+            assert_eq!(sections.last().unwrap().page, 0);
+            assert_eq!(records.page_sections(), [recorded - 1, 1]);
+            queue.submit([encoder.finish()]);
+            let mut encoder = device.create_command_encoder(&Default::default());
             assert!(move_off_page(
                 &mut arena,
                 &mut encoder,
                 None,
                 Some(&mut records),
-                meshes,
+                sections.iter_mut(),
                 0,
                 Part::Section { split },
                 &mut budget

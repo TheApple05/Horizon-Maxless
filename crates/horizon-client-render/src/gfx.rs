@@ -2300,6 +2300,9 @@ pub struct Renderer {
     depth: Option<wgpu::TextureView>,
     sections: resident::Resident<SectionGpu>,
     lods: lod::Tiles,
+    // Invisible, awaiting return of the previous window's arena ranges.
+    // The iterator owns the maps. Removing the view costs no tile walk.
+    lod_reclaim: Option<Box<dyn Iterator<Item = lod::Tile> + Send + Sync>>,
     islands: islands::Islands,
     /// Far tiles' occlusion culling slots (`lod::Tile::cull_slot`): those
     /// free, and the next never used.
@@ -5827,6 +5830,7 @@ impl Renderer {
             depth: Some(depth),
             sections: resident::Resident::default(),
             lods: lod::Tiles::default(),
+            lod_reclaim: None,
             islands: islands::Islands::new(frame_format, linear_light),
             lod_cull_free: Vec::new(),
             lod_cull_next: 0,
@@ -7183,6 +7187,13 @@ impl Renderer {
         let Some(page) = self.arena.closing() else {
             return budget;
         };
+        // A big Maxless view can fit thousands of tiny tile relocations
+        // into the byte allowance. Limit the number of encoded copies too.
+        let moves = if self.distant_islands().is_some() {
+            128
+        } else {
+            usize::MAX
+        };
         let encoder = self.section_copies.get_or_insert_with(|| {
             self.device
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -7212,6 +7223,7 @@ impl Renderer {
             page,
             part,
             &mut budget,
+            moves,
         ) {
             // The other pages have no room after all.
             arena.reopen();
@@ -7509,6 +7521,7 @@ impl Renderer {
         self.sections.shrink_to_fit();
         self.ray_clear();
         self.lods = lod::Tiles::default();
+        self.lod_reclaim = None;
         self.lod_cull_free.clear();
         self.lod_cull_next = 0;
         self.lod_cutout.clear();
@@ -10027,15 +10040,23 @@ impl Renderer {
             self.follow_translucent_layout();
             self.follow_packed_layout();
         }
+        if self.lod_reclaim.is_some() {
+            self.reclaim_lod_tiles(192);
+            laps.lap("r_lod_reclaim");
+        }
         let released = self.arena.trim();
         self.graveyard.add(released);
-        let left = self.compact_arena();
+        // A closing page must see all its live meshes. Finish returning
+        // retired ranges first, then move only the surviving geometry.
+        let left = self.lod_reclaim.is_none().then(|| self.compact_arena());
         if let Some(arena) = &mut self.translucent_arena {
             self.graveyard.add(arena.trim());
         }
         self.graveyard.add(self.sorted_indices.trim());
         arena::free_later(self.graveyard.advance());
-        self.shrink_translucent(left);
+        if let Some(left) = left {
+            self.shrink_translucent(left);
+        }
         if let Some(flat) = &mut self.flat {
             let translucent = self.translucent_arena.as_ref();
             flat.trim(|key| match key.checked_sub(flat::TRANSLUCENT_KEYS) {

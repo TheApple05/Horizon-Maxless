@@ -19,7 +19,16 @@ pub(super) fn move_off_page<'a>(
     budget: &mut u64,
 ) -> bool {
     move_off_page_with_meshlets(
-        arena, encoder, flat, records, None, meshes, page, part, budget,
+        arena,
+        encoder,
+        flat,
+        records,
+        None,
+        meshes,
+        page,
+        part,
+        budget,
+        usize::MAX,
     )
 }
 
@@ -34,12 +43,13 @@ pub(super) fn move_off_page_with_meshlets<'a>(
     page: u32,
     part: Part,
     budget: &mut u64,
+    max_ranges: usize,
 ) -> bool {
     debug_assert!(
         records.is_none() || matches!(part, Part::Section { .. }),
         "records follow the section arena's ranges"
     );
-    let mut moved = false;
+    let mut moved = 0;
     for s in meshes {
         // Nothing of a mesh here: split, one without solid quads (its (0, 0) is no
         // range of page 0); in the other arenas, one without translucent quads.
@@ -47,7 +57,7 @@ pub(super) fn move_off_page_with_meshlets<'a>(
             continue;
         };
         let bytes = vertices * arena.stride();
-        if moved && bytes > *budget {
+        if moved != 0 && bytes > *budget {
             break;
         }
         let Some(to) = arena.alloc_moved(vertices) else {
@@ -76,7 +86,10 @@ pub(super) fn move_off_page_with_meshlets<'a>(
             store.relocate_section(page, old_solid_base, to.0, s.solid_base());
         }
         *budget = budget.saturating_sub(bytes);
-        moved = true;
+        moved += 1;
+        if moved >= max_ranges {
+            break;
+        }
     }
     true
 }

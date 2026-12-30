@@ -161,8 +161,9 @@ fn column(l:vec4u, p:vec2i) -> u32 {
 fn material(voxel:u32, face:i32) -> vec3f {
     let shade=f32(voxel>>24u)*(1./185.);
     if(face<=0){
-        let dark=array<f32,3>(.55,.72,.89)[-face];
-        return vec3f(.459,.455,.443)*shade*dark;
+        // Same down, east/west and north/south shades as lod/mesh.rs.
+        let dark=array<f32,3>(.5,.6,.8)[-face];
+        return vec3f(.495*dark);
     }
     let skin=(voxel>>16u)&255u;
     let col = array<vec3f,13>(
@@ -203,7 +204,8 @@ fn fill(@builtin(global_invocation_id) id:vec3u) {
     if (offset>=0 && offset<g.rows && all(old>=vec2i(-HALF)) && all(old<vec2i(HALF))) {
         return;
     }
-    let p = cell*g.width + vec2i(g.width/2);
+    // The ordinary quadtree samples the block at each cell's origin.
+    let p = cell*g.width;
     generated[address(slice(g,i),cell)] = column(layers[i],p);
 }
 
@@ -211,13 +213,16 @@ fn fill(@builtin(global_invocation_id) id:vec3u) {
 // layer. Return the entry face and distance, or zero for an open sightline.
 fn trace(i:i32, layer:vec4u, d:vec3f, delta:f32, inv_y:f32, far:f32) -> vec4f {
     let end = (abs(delta)+REACH)*inv_y;
-    let tier = select(0, select(1,2,end>3850.), end>1800.);
+    // Match the square footprint of the terrain tiles. Leave 128 blocks
+    // for anchor drift, plus room for sub-block motion and rounding.
+    let extent = min(end,far)*max(abs(d.x),abs(d.z));
+    let tier = select(0, select(1,2,extent>=3966.), extent>=1918.);
     var g = grid(tier);
     let row = i - params.base.z;
     if (row < -g.rows/2 || row >= g.rows/2) {
         g = grid(select(2,1,row>=-9 && row<9));
     }
-    if (end>7900. || row < -g.rows/2 || row >= g.rows/2) {
+    if (extent>=8062. || row < -g.rows/2 || row >= g.rows/2) {
         // Beyond the resident grids use the same terrain at its projected
         // height. This route needs no pages or work queued by the camera.
         let t = abs(delta)*inv_y;
@@ -275,7 +280,10 @@ fn fog_factor(distance:f32, limits:vec2f) -> f32 {
 fn color(hit:vec4f, ray:vec3f, cylinder:f32) -> vec3f {
     let range = fog_factor(hit.a*cylinder, params.fog.zw);
     let environment = fog_factor(hit.a, params.fog.xy);
-    let haze = .94*(1.-exp(-max(0.,hit.a-650.)*.00053));
+    // The nearest belt also appears in the main quadtree. Keep its
+    // contrast when it changes owners, soften the distant horizon.
+    let veil = max(smoothstep(520.,1120.,abs(ray.y)*hit.a),smoothstep(4096.,8062.,hit.a));
+    let haze = .94*veil*(1.-exp(-max(0.,hit.a-650.)*.00053))*params.fog_color.a;
     let air = mix(params.fog_color.rgb, params.sky.rgb, .73*smoothstep(0.,.88,ray.y));
     let lit = hit.rgb * params.details.w;
     let distant = mix(lit,air,max(haze,range*params.fog_color.a));

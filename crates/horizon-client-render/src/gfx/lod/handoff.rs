@@ -129,23 +129,33 @@ impl<M> Tiles<M> {
 }
 
 impl Renderer {
-    fn free_far_scene(&mut self, scene: Tiles) {
-        let mut released = Vec::new();
-        for tile in scene.into_tiles() {
+    // Drop the view immediately, but do not walk a whole world's worth
+    // of maps, allocation records and vertex ranges on the handoff frame.
+    // No retired tile is drawable. Keep at most one batch, even on jumps.
+    fn retire_far_scene(&mut self, scene: Tiles) {
+        if !scene.is_empty() {
+            self.reclaim_lod_tiles(usize::MAX);
+            self.lod_reclaim = Some(Box::new(scene.into_tiles()));
+        }
+    }
+
+    pub(in crate::gfx) fn reclaim_lod_tiles(&mut self, limit: usize) {
+        let Some(mut tiles) = self.lod_reclaim.take() else {
+            return;
+        };
+        for _ in 0..limit {
+            let Some(tile) = tiles.next() else {
+                return;
+            };
             self.lod_cull_free.push(tile.cull_slot);
-            released.push(*tile.mesh);
-            if let Some(previous) = tile.previous {
-                released.push(previous.mesh);
-            }
+            self.release_tile(tile);
         }
-        if !released.is_empty() {
-            self.release_meshes(released);
-        }
+        self.lod_reclaim = Some(tiles);
     }
 
     pub fn release_lod_handoff(&mut self) {
         if let Some(old) = self.lods.retained.take() {
-            self.free_far_scene(old.scene);
+            self.retire_far_scene(old.scene);
         }
     }
 
@@ -268,12 +278,12 @@ impl Renderer {
         if let Some(mut previous) = self.lods.retained.take() {
             if previous.follow(delta, center, now) {
                 let partial = std::mem::take(&mut self.lods);
-                self.free_far_scene(partial);
+                self.retire_far_scene(partial);
                 self.lods.retained = Some(previous);
                 self.reset_lod_batches();
                 return;
             }
-            self.free_far_scene(previous.scene);
+            self.retire_far_scene(previous.scene);
         }
         let Some((quads, bytes)) = self.far_scene_cost() else {
             self.clear_lod_meshes();
