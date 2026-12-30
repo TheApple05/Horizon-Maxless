@@ -797,6 +797,14 @@ impl Records {
         self.add_to(page);
         self.mark(id);
     }
+    /// A vertical coordinate change moves the origin alone. Bounds,
+    /// facing thresholds, page, draw order and fade state stay the same.
+    pub(super) fn set_section_y(&mut self, id: u32, y: i32) {
+        let record = &mut self.records[id as usize];
+        debug_assert!(record.page().is_some());
+        record.key[1] = y;
+        self.mark(id);
+    }
     /// The section with `id` began to draw faded, or stopped (gfx.rs
     /// `SectionGpu::gpu_fading`): its record is `FADING` when `on`.
     pub fn set_fading(&mut self, id: u32, on: bool) {
@@ -2449,6 +2457,9 @@ mod tests {
         records.relocate(b, 5, 512);
         assert_eq!(records.page_sections(), [1, 0, 0, 0, 0, 1]);
         assert_eq!(records.at(b), Some(&Record::new((1, 0, 0), 5, 512, 2, 9)));
+        records.set_section_y(b, 8);
+        assert_eq!(records.at(b), Some(&Record::new((1, 8, 0), 5, 512, 2, 9)));
+        assert_eq!(records.page_sections(), [1, 0, 0, 0, 0, 1]);
         records.remove(a);
         assert_eq!((records.ids(), records.live(), records.at(a)), (2, 1, None));
         assert_eq!(records.insert(Record::new((2, 0, 0), 1, 0, 3, 11)), a);

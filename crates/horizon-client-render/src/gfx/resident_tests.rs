@@ -223,6 +223,55 @@ fn check(r: &Resident<u32>, model: &HashMap<SectionKey, (u32, bool)>) {
 }
 
 #[test]
+fn maxless_shift_keeps_bounds_marks_and_slots_through_reversal() {
+    let mut r = Resident::default();
+    let mut model = HashMap::new();
+    let bounds = |id: u32| Some([Vec3::splat((id % 9) as f32), Vec3::splat(16.)]);
+    // Interleave columns and cross two bitset word boundaries. Some
+    // columns disappear entirely, including the first and last ones.
+    for y in [1, 9, 17, 25, 33] {
+        for x in 0..=130 {
+            if x % 5 == 0 && y != 1 {
+                continue;
+            }
+            let key = (x, y, -3);
+            let id = (x * 40 + y) as u32;
+            let marked = id % 3 == 1;
+            r.insert_marked(key, id, bounds(id), marked);
+            model.insert(key, (id, marked));
+        }
+    }
+    for offset in [-8, 8, 8, -8, 40] {
+        let mut remaining = HashMap::new();
+        let mut lost = HashMap::new();
+        for ((x, y, z), value) in model {
+            if (1..39).contains(&(y + offset)) {
+                remaining.insert((x, y + offset, z), value);
+            } else {
+                lost.insert((x, y, z), value.0);
+            }
+        }
+        for (old, id, bbox) in
+            r.shift_window(|(_, y, _), _| (1..39).contains(&(y + offset)).then_some(y + offset))
+        {
+            assert_eq!(lost.remove(&old), Some(id));
+            assert_eq!(bbox, bounds(id));
+        }
+        assert!(lost.is_empty());
+        model = remaining;
+        check(&r, &model);
+        for (key, &id, bbox) in r.iter() {
+            assert_eq!(r.find(key), Some(&id));
+            assert_eq!(bbox, bounds(id));
+        }
+        // Exercise the moved column index and the reused end bit.
+        r.insert_marked((0, 20, -3), 71, None, true);
+        assert_eq!(r.remove((0, 20, -3)), Some(71));
+        check(&r, &model);
+    }
+}
+
+#[test]
 fn every_removal_changes_the_count_and_nothing_else_does() {
     let mut r = Resident::default();
     let start = r.removals();

@@ -1,7 +1,7 @@
 //! Re-address already uploaded, section-relative geometry during a continuous
 //! vertical move. Only the resident table and its spatial indices move. Vertex
 //! arena ranges, flat draw ranges and translucent index buffers stay allocated.
-use super::{MeshFacts, Renderer, SectionKey, SectionMask};
+use super::{FadeInputs, MeshFacts, Renderer, SectionKey, SectionMask};
 use crate::fast_hash::FxHashSet;
 
 /// Skip the end sections in both views: their outer face and lighting may
@@ -71,44 +71,45 @@ impl Renderer {
         // neighbouring columns, reloaded independently of section data.
         let stable_models = !crate::mesher::has_section_geometry()
             && !crate::mesher::has_custom_block_tint_sources();
-        // Detach everything before re-inserting any key. An upward shift
-        // often reuses the very same keys a lower slab previously occupied.
-        let mut moved = Vec::with_capacity(self.sections.len());
-        let mut released = Vec::new();
-        for (old, mut section, bounds, marked) in self.sections.take_window() {
+        // Keep the section and culling tables in place. Only the sparse
+        // position-dependent metadata needs temporary storage. The same
+        // numeric key can name two different meshes across this change.
+        let mut sections = std::mem::take(&mut self.sections);
+        let mut moved = Vec::with_capacity(sections.len());
+        let mut special = Vec::new();
+        let now = std::time::Instant::now();
+        let removed = sections.shift_window(|old, section| {
             let column = (old.0, old.2);
             if !gone.contains(&column) {
-                self.sections.insert_marked(old, section, bounds, marked);
-                continue;
-            }
-            if section.leaving.is_some() || !retained.contains(&column) {
-                released.push(section);
-                continue;
-            }
-            if let (Some(gpu), Some(id)) = (&mut self.gpu_culling, section.gpu_id.take()) {
-                gpu.records.remove(id);
+                return Some(old.1);
             }
             self.ray_mark(old);
-            let Some(new) = destination(old, stride, count) else {
-                if stable_models && !self.block_entities.contains_key(&old) {
-                    self.hold_window_edge(old, delta, section, bounds, &mut released);
-                } else {
-                    released.push(section);
+            if section.leaving.is_some() || !retained.contains(&column) {
+                return None;
+            }
+            let new = destination(old, stride, count)?;
+            if let (Some(gpu), Some(id)) = (&mut self.gpu_culling, section.gpu_id) {
+                gpu.records.set_section_y(id, new.1);
+                if section.gpu_fading
+                    && let Some(fade_ms) = gpu.fades.fade_ms
+                {
+                    let inputs = FadeInputs {
+                        now,
+                        fade_ms,
+                        uploaded: &self.section_uploaded,
+                        retiring: &self.lod_retiring,
+                    };
+                    if let Some(end) = section.fade_end(old, inputs) {
+                        gpu.fades.push(end, new);
+                    }
                 }
-                continue;
-            };
-            let entities = self
-                .block_entities
-                .get(&old)
-                .map_or_else(Vec::new, |v| shifted(v, delta));
-            let lights = self
-                .light_blocks
-                .get(&old)
-                .map_or_else(Vec::new, |v| shifted(v, delta));
+            }
+            let entities = self.block_entities.get(&old);
+            let lights = self.light_blocks.get(&old);
             // Only a successful, resident upload with a complete halo can
             // skip its rebuild. Model data is loaded anew from the server.
             if stable_models
-                && entities.is_empty()
+                && entities.is_none()
                 && self.upload_retries.is_empty()
                 && (-1..=1)
                     .all(|dx| (-1..=1).all(|dz| retained.contains(&(old.0 + dx, old.2 + dz))))
@@ -116,32 +117,56 @@ impl Renderer {
                 reusable(old, new);
             }
             let visibility = self.occlusion.section_visibility(old);
-            moved.push((new, section, bounds, entities, lights, visibility));
+            if entities.is_some() || lights.is_some() {
+                special.push((
+                    new,
+                    visibility,
+                    entities.map_or_else(Vec::new, |v| shifted(v, delta)),
+                    lights.map_or_else(Vec::new, |v| shifted(v, delta)),
+                ));
+            }
+            moved.push((new, visibility, section.uploaded));
+            Some(new.1)
+        });
+        let mut released = Vec::new();
+        for (old, mut section, bounds) in removed {
+            if stable_models
+                && section.leaving.is_none()
+                && retained.contains(&(old.0, old.2))
+                && !self.block_entities.contains_key(&old)
+            {
+                if let (Some(gpu), Some(id)) = (&mut self.gpu_culling, section.gpu_id.take()) {
+                    gpu.records.remove(id);
+                }
+                self.hold_window_edge(old, delta, section, bounds, &mut released);
+            } else {
+                released.push(section);
+            }
         }
         if !released.is_empty() {
             self.release_meshes(released);
         }
         self.remove_columns(gone.iter().copied());
-        for (key, section, bounds, entities, lights, visibility) in moved {
+        self.sections = sections;
+        for (key, visibility, uploaded) in moved {
+            self.ray_mark(key);
+            self.occlusion.set(key, visibility);
+            self.set_detail(key, true);
+            // Re-registering an accepted mesh as a fresh upload would
+            // fade it in from fog again.
+            if let Some(when) = uploaded {
+                self.section_uploaded.insert(key, when);
+            }
+        }
+        for (key, visibility, entities, lights) in special {
             let facts = MeshFacts {
                 visibility,
                 block_entities: &entities,
                 lights: &lights,
-                bounds,
+                bounds: None,
                 empty: false,
             };
-            // This mesh is already visible. A section that arrived over
-            // distant terrain has no vanilla upload timestamp. Registering
-            // a fresh upload would fade it in from fog again.
             self.set_mesh_facts(key, &facts);
-            // The original column was detached as a unit. A translation
-            // maps distinct sections to distinct, currently empty keys.
-            debug_assert!(!self.sections.contains(key));
-            if let Some(when) = section.uploaded {
-                self.section_uploaded.insert(key, when);
-            }
-            let fade = section.fading;
-            self.after_mesh(key, &facts, Some(section), fade);
         }
     }
 }

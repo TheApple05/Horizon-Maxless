@@ -181,20 +181,88 @@ impl<T> Resident<T> {
     pub fn insertions(&self) -> u64 {
         self.insertions
     }
-    /// Detach a complete coordinate frame in store order. Repeated
-    /// swap-removes have to repair a second column's slots on every move.
-    pub(super) fn take_window(
+    /// Move the vertical origin in one pass, keeping the dense storage,
+    /// column allocations and order of the survivors. Clear the key index
+    /// first because translated keys may overlap the old ones. The caller
+    /// supplies a one-to-one translation within each column, or None for a
+    /// departing section. Bounds are section-relative and marks travel with
+    /// the mesh.
+    pub(super) fn shift_window(
         &mut self,
-    ) -> impl Iterator<Item = (SectionKey, T, Option<[Vec3; 2]>, bool)> + use<T> {
-        let items = std::mem::take(&mut self.items);
-        let bounds = std::mem::take(&mut self.bounds);
-        let marks = std::mem::take(&mut self.marked);
-        self.clear();
-        items
+        mut translate: impl FnMut(SectionKey, &T) -> Option<i32>,
+    ) -> impl Iterator<Item = (SectionKey, T, Option<[Vec3; 2]>)> + use<T> {
+        self.flight.key = None;
+        self.removals += 1;
+        self.slots.clear();
+        let mut moved = Vec::with_capacity(self.items.len());
+        let mut leaving = Vec::new();
+        let mut kept = 0;
+        let removed: Vec<_> = self
+            .items
+            .extract_if(.., |(key, value)| {
+                let old = moved.len();
+                let Some(y) = translate(*key, value) else {
+                    moved.push(u32::MAX);
+                    leaving.push(self.bounds[old]);
+                    return true;
+                };
+                key.1 = y;
+                let previous = self.slots.insert(*key, kept as u32);
+                debug_assert!(previous.is_none());
+                moved.push(kept as u32);
+                self.bounds[kept] = self.bounds[old];
+                self.marked[kept] = self.marked[old];
+                kept += 1;
+                false
+            })
+            .collect();
+        self.insertions += kept as u64;
+        self.bounds.truncate(kept);
+        self.marked.truncate(kept);
+        self.column_marked_bits.fill(0);
+        let mut ci = 0;
+        while ci < self.columns.len() {
+            let col = &mut self.columns[ci];
+            let header = &mut self.column_headers[ci];
+            col.sections.retain_mut(|(y, slot)| {
+                *slot = moved[*slot as usize];
+                if *slot == u32::MAX {
+                    return false;
+                }
+                *y = self.items[*slot as usize].0.1;
+                true
+            });
+            if col.sections.is_empty() {
+                self.column_index.remove(&(header.x, header.z));
+                self.columns.swap_remove(ci);
+                self.column_headers.swap_remove(ci);
+                if let Some(h) = self.column_headers.get(ci) {
+                    self.column_index.insert((h.x, h.z), ci as u32);
+                }
+                continue;
+            }
+            (header.low, header.high) = col.bounds();
+            col.marked.clear();
+            col.section_bounds.clear();
+            col.marked_bounds.clear();
+            for &(y, slot) in &col.sections {
+                let bounds = resolve_bounds(self.bounds[slot as usize]);
+                col.section_bounds.push(bounds);
+                if self.marked[slot as usize] {
+                    col.marked.push((y, slot));
+                    col.marked_bounds.push(bounds);
+                }
+            }
+            if !col.marked.is_empty() {
+                self.set_column_marked_bit(ci, true);
+            }
+            ci += 1;
+        }
+        self.column_marked_bits.truncate(ci.div_ceil(64));
+        removed
             .into_iter()
-            .zip(bounds)
-            .zip(marks)
-            .map(|(((key, value), bounds), marked)| (key, value, bounds, marked))
+            .zip(leaving)
+            .map(|((key, value), bounds)| (key, value, bounds))
     }
     pub fn clear(&mut self) {
         self.flight.key = None;

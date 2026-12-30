@@ -887,6 +887,7 @@ pub(super) struct Preview {
     center: (i32, i32),
     radius: i32,
     entries: Vec<Option<(Weak<Chunk>, PreparedColumn)>>,
+    cursor: usize,
 }
 
 impl Preview {
@@ -896,6 +897,7 @@ impl Preview {
             center,
             radius,
             entries: Vec::with_capacity((2 * radius + 1).pow(2) as usize),
+            cursor: 0,
         }
     }
 
@@ -913,20 +915,31 @@ impl Preview {
     ) {
         let width = 2 * self.radius + 1;
         let count = (width * width) as usize;
-        if self.entries.len() == count {
-            return;
-        }
+        // Packets for the newly exposed band continue to arrive as the
+        // player approaches the *next* crossing. Keep revisiting the table
+        // so changed columns do not all translate on the crossing frame.
+        // Unchanged columns only need a pointer comparison.
         let _span = horizon_client::spans::guard("window_preview");
         let start = std::time::Instant::now();
-        for i in self.entries.len()..count.min(self.entries.len() + 128) {
+        let scan = if self.entries.len() == count {
+            512
+        } else {
+            128
+        };
+        for n in 0..count.min(scan) {
+            let i = self.cursor;
+            self.cursor = if i + 1 == count { 0 } else { i + 1 };
             let x = self.center.0 + i as i32 / width - self.radius;
             let z = self.center.1 + i as i32 % width - self.radius;
-            self.entries.push(
-                chunks
-                    .get(&(x, z))
-                    .map(|c| (Arc::downgrade(c), self.shift.prepare(c, air))),
-            );
-            if i % 8 == 7 && start.elapsed() >= std::time::Duration::from_micros(160) {
+            if i == self.entries.len() {
+                self.entries.push(None);
+            }
+            let slot = &mut self.entries[i];
+            let chunk = chunks.get(&(x, z));
+            if slot.as_ref().map(|(source, _)| source.as_ptr()) != chunk.map(Arc::as_ptr) {
+                *slot = chunk.map(|c| (Arc::downgrade(c), self.shift.prepare(c, air)));
+            }
+            if n % 8 == 7 && start.elapsed() >= std::time::Duration::from_micros(160) {
                 break;
             }
         }
@@ -1196,8 +1209,22 @@ mod tests {
             Arc::make_mut(columns.get_mut(&key).unwrap()).set(8, 128, 3, 7);
             assert!(before_edit.take(step, &columns[&key]).is_none());
             let mut before_packet = prepare(&columns);
+            let mut refreshing = prepare(&columns);
+            let mut departing = prepare(&columns);
             columns.insert(key, Arc::new(Chunk::with_layout(key.0, key.1, layout)));
             assert!(before_packet.take(step, &columns[&key]).is_none());
+            // The final packet replaced a provisional column after a
+            // complete sweep. An unchanged preview would miss this one.
+            for _ in 0..4 {
+                refreshing.advance(&columns, 0);
+            }
+            let new = refreshing.take(step, &columns[&key]).unwrap();
+            assert!(new.occupied.is_empty());
+            columns.clear();
+            for _ in 0..4 {
+                departing.advance(&columns, 0);
+            }
+            assert!(departing.entries.iter().all(Option::is_none));
         }
     }
 

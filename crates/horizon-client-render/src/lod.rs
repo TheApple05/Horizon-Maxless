@@ -3184,6 +3184,9 @@ pub struct Lod {
     cutout_pending: Option<Arc<FxHashSet<(i32, i32)>>>,
     /// Active tiles whose mesh must be accepted before the cutout publishes.
     cutout_waiting: FxHashSet<TileKey>,
+    /// At least one column needs its hole filled by the pending cutout.
+    /// Adding detail only covers more of the mesh already on screen.
+    cutout_opening: bool,
     /// Unsample final tiles, nearest first. Rebuilt when the view changes,
     /// not scanned every frame.
     wanted: std::collections::BinaryHeap<std::cmp::Reverse<Wanted>>,
@@ -3538,6 +3541,7 @@ impl Lod {
             cutout: None,
             cutout_pending: None,
             cutout_waiting: FxHashSet::default(),
+            cutout_opening: false,
             wanted: std::collections::BinaryHeap::new(),
             wanted_at: None,
             wanted_stale: true,
@@ -4040,13 +4044,15 @@ impl Lod {
     pub fn sampling(&self) -> bool {
         !self.pending.is_empty()
     }
-    /// A sampled leaf alone is not drawable. Each root must have a full
-    /// subtree or stand-in, and each selected mesh must have reached the
-    /// upload queue. The renderer checks that this queue has drained.
+    /// Each root must have a full subtree or stand-in and every selected
+    /// tile a mesh accepted for upload. Dirtying a neighbour during detail
+    /// refinement does not erase its existing mesh. Waiting for every such
+    /// remesh can pin the original scene across many consecutive crossings.
+    /// The renderer separately checks that the upload queue has drained.
     pub fn window_drawable(&self) -> bool {
         !self.plan.roots.is_empty()
-            && self.meshed.len() == self.active.len()
-            && self.cutout_waiting.is_empty()
+            && self.shown_version.len() == self.active.len()
+            && (!self.cutout_opening && self.retiring.is_empty() || self.cutout_waiting.is_empty())
             && self
                 .plan
                 .roots
@@ -4927,6 +4933,7 @@ impl Lod {
             .symmetric_difference(&covered)
             .copied()
             .collect();
+        self.cutout_opening |= changes.len() > added.len();
         self.covered = Arc::new(covered);
         self.covered_bounds = self.covered.iter().fold(None, |bounds, &(x, z)| {
             Some(match bounds {
@@ -4993,6 +5000,7 @@ impl Lod {
             return;
         }
         self.cutout = self.cutout_pending.take();
+        self.cutout_opening = false;
     }
     /// Releases tiles whose every overlapping replacement already has a mesh.
     /// Quadtree tiles are nested or disjoint, so blocking is an ancestor test:
@@ -8038,6 +8046,50 @@ mod tests {
                 "{cores} cores leaves nothing for the frame"
             );
         }
+    }
+
+    #[test]
+    fn maxless_drawable_window_accepts_refinement_but_waits_for_holes() {
+        let mut lod = Lod::scheduler_for_test();
+        let key = TileKey {
+            x: 0,
+            z: 0,
+            level: 0,
+        };
+        lod.plan.roots.push(key);
+        lod.active.insert(key);
+        lod.complete.insert(key, true);
+        lod.mark_mesh(key);
+        assert!(!lod.window_drawable(), "the first mesh is missing");
+        let revision = lod.mesh_version[&key];
+        lod.accept_mesh(
+            key,
+            revision,
+            SectionMesh::default(),
+            false,
+            &mut Vec::new(),
+        );
+        lod.mark_mesh(key);
+        lod.cover(Some([(1, 0)].into_iter().collect()));
+        assert!(lod.cutout_waiting.contains(&key));
+        assert!(lod.window_drawable(), "full detail covers more terrain");
+        lod.cover(Some(Default::default()));
+        assert!(!lod.window_drawable(), "detail is retiring");
+        lod.retiring.clear();
+        lod.leave_out();
+        assert!(!lod.window_drawable(), "the replacement is pending");
+        let revision = lod.mesh_version[&key];
+        lod.accept_mesh(
+            key,
+            revision,
+            SectionMesh::default(),
+            false,
+            &mut Vec::new(),
+        );
+        lod.publish_cutout_if_ready();
+        assert!(lod.window_drawable());
+        lod.complete.insert(key, false);
+        assert!(!lod.window_drawable(), "a root lost its stand-in");
     }
 
     /// Review point 3 on #4747: a result from a batch that is no longer the
