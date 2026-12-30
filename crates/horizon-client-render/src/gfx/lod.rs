@@ -478,6 +478,8 @@ pub(super) struct Visible {
     /// after theirs (`Renderer::render`'s water tiers), so depth leaves it only
     /// where they have none yet.
     pub old: bool,
+    /// Filled by the solid pass from the actual mesh, including stand-ins.
+    pub translucent: bool,
 }
 
 impl Visible {
@@ -561,6 +563,7 @@ impl<M> Tile<M> {
             origin: origin.as_vec3().to_array(),
             fade,
             old: self.dying.is_some() || self.previous.is_some(),
+            translucent: false,
         })
     }
 
@@ -588,6 +591,7 @@ impl<M> Tile<M> {
             origin: origin.as_vec3().to_array(),
             fade,
             old: self.dying.is_some() || self.previous.is_some(),
+            translucent: false,
         })
     }
 }

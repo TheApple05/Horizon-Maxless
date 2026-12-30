@@ -299,6 +299,7 @@ impl Game<'_> {
             stick: None,
         }
         .with_stick(stick, stick_keys);
+        let vertical_input = keys.jump != keys.shift;
         // On a server (not this game's own server thread), the stick moves as the keys it sets do
         // (`KeyboardInput.tick`: 8 directions, full speed). The server only hears those keys
         // (`ServerboundPlayerInputPacket`), and an anticheat that predicts from them pulls back
@@ -450,6 +451,24 @@ impl Game<'_> {
         // LocalPlayer.onUpdateAbilities: flight turned on or off (a double
         // jump, a spectator, landing) is sent to the server.
         let flying = player.flying;
+        // A held modifier (usually Shift) need not repeat. A long flight
+        // through Maxless windows is active play even with the mouse still.
+        // Count movement from a held control, never drift or a server hold.
+        if vertical_input
+            && keys.jump != keys.shift
+            && self.focused
+            && playing
+            && !riding
+            && flying
+            && player.position.y != before.2[1]
+            && self
+                .remote
+                .as_ref()
+                .is_some_and(|r| r.maxless_origin.is_some())
+            && !self.replay.playing()
+        {
+            self.last_input = std::time::Instant::now();
+        }
         // LocalPlayer.aiStep: a glide this client started is sent to the
         // server (ServerboundPlayerCommandPacket START_FALL_FLYING).
         let started_gliding = player.fall_flying && !was_gliding;

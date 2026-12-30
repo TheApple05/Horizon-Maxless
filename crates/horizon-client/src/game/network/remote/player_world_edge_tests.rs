@@ -52,6 +52,35 @@ fn spectator(game: &mut Game<'_>) {
 
 #[test]
 #[ignore = "daily"]
+fn maxless_held_flight_counts_as_input_but_coasting_does_not() {
+    with_client_game(|game| {
+        let _server = connect(game);
+        spectator(game);
+        game.receive_maxless_origin(JOIN).unwrap();
+        game.focused = true;
+        game.settings.max_fps = 120;
+        game.settings.inactivity_fps_limit = "afk".into();
+        let stale = std::time::Instant::now() - std::time::Duration::from_secs(65);
+        game.started = stale;
+        for (key, up) in [(KeyCode::ShiftLeft, false), (KeyCode::Space, true)] {
+            let at = Vec3::new(8.0, 100.0, 8.0);
+            game.last_input = stale;
+            game.keys.insert(key);
+            let end = tick_from(game, at, Vec3::ZERO);
+            assert!(if up { end.y > at.y } else { end.y < at.y });
+            assert_eq!(game.framerate_limit(), 120);
+
+            game.keys.remove(&key);
+            game.last_input = stale;
+            let end = tick_from(game, at, Vec3::new(0.0, -0.45, 0.0));
+            assert!(end.y < at.y);
+            assert_eq!(game.framerate_limit(), 30);
+        }
+    });
+}
+
+#[test]
+#[ignore = "daily"]
 fn maxless_descent_waits_for_position_through_a_long_frame_change() {
     use horizon_client::maxless::BigInt;
 

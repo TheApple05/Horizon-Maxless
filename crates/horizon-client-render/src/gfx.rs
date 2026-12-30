@@ -10931,7 +10931,9 @@ impl Renderer {
             visible.clear();
         } else if !self.lod_tracker.waiting_for_batch(&self.lods) {
             self.lods.visible(camera, &view, now, &mut visible_lods);
-            visible_lods.sort_unstable_by_key(|v| (v.distance, v.key));
+            visible_lods.sort_unstable_by(|a, b| {
+                a.distance.cmp(&b.distance).then_with(|| a.key.cmp(&b.key))
+            });
         }
         let mut shadow_visible = std::mem::take(&mut self.shadow_visible);
         shadow_visible.clear();
@@ -11412,11 +11414,12 @@ impl Renderer {
         }
         // Distant terrain tiles are occlusion tested as sections are, with their meshes'
         // bounds, but for those fading or with a stand-in (`lod::Tile::cull_bounds`).
-        for (i, v) in visible_lods.iter().enumerate() {
+        for (i, v) in visible_lods.iter_mut().enumerate() {
             let tile = &self.lods[&v.key];
             let s = tile.drawn();
+            v.translucent = s.sorted_indices.is_some();
             let index = visible.len() + i;
-            let tested = cull.as_ref().and(tile.cull_bounds(v.fade));
+            let tested = cull.as_ref().and_then(|_| tile.cull_bounds(v.fade));
             let slot = cull::TILE | tile.cull_slot;
             let first_phase = tested.is_none() || cull.as_ref().is_some_and(|c| c.first(slot));
             let (draws, pages) = if first_phase {
@@ -11626,6 +11629,11 @@ impl Renderer {
         let section_translucent = self.translucent_draws.len();
         let (_, lod_eye) = self.lods.presentation(camera);
         for (i, v) in visible_lods.iter().enumerate() {
+            // Skip a second table lookup for dry tiles, including both
+            // sets of islands during a change of vertical window.
+            if !v.translucent {
+                continue;
+            }
             let instance = visible.len() + i;
             let tile = self
                 .lods
