@@ -773,6 +773,7 @@ pub mod block_light;
 mod custom_sky;
 mod displace;
 mod frame_policy;
+mod islands;
 pub mod lightning;
 mod linear_blend;
 pub mod ray_lights;
@@ -2299,6 +2300,7 @@ pub struct Renderer {
     depth: Option<wgpu::TextureView>,
     sections: resident::Resident<SectionGpu>,
     lods: lod::Tiles,
+    islands: islands::Islands,
     /// Far tiles' occlusion culling slots (`lod::Tile::cull_slot`): those
     /// free, and the next never used.
     lod_cull_free: Vec<u32>,
@@ -5825,6 +5827,7 @@ impl Renderer {
             depth: Some(depth),
             sections: resident::Resident::default(),
             lods: lod::Tiles::default(),
+            islands: islands::Islands::new(frame_format, linear_light),
             lod_cull_free: Vec::new(),
             lod_cull_next: 0,
             lod_cutout: Default::default(),
@@ -13243,6 +13246,18 @@ impl Renderer {
         // The pack's program reads the vertices this frame's draws bind.
         let matching_layout = flat_frame == self.pack_terrain_flat;
         let pack_draws_terrain = pack_terrain && matching_layout;
+        let island_frame = if !frame.title
+            && !frame.underwater
+            && frame.world_warp.is_none()
+            && self.capture_copies.is_none()
+            && self.shader_pack_kind().is_none()
+            && views.views().len() == 1
+        {
+            self.islands
+                .prepare(&self.queue, &mut encoder, frame, jittered, fog_color, fog)
+        } else {
+            None
+        };
         // The shadow camera's lists, drawn by the pack's shadow programs.
         let pack_draws_shadow = shadow_view.is_some() && matching_layout;
         let pack_draws_sky = pack_post
@@ -14487,6 +14502,11 @@ impl Renderer {
                     pass.set_pipeline(&self.dark_disc_after_solid);
                     pass.draw(0..3, 0..1);
                 }
+            }
+            if island_frame.is_some() {
+                pass.stage(self.own_timing.as_mut(), "distant islands");
+                self.islands.draw(&mut pass);
+                pass.set_bind_group(0, &self.group, &[]);
             }
             // RenderLevelStageEvent.AfterOpaqueBlocks: after solid and cutout terrain, before
             // entities.
@@ -15868,6 +15888,7 @@ impl Renderer {
             started,
             laps,
             world: Some(DrawnWorld {
+                island_frame,
                 visible,
                 visible_lods,
                 shadow_lods,
@@ -16263,6 +16284,10 @@ impl Renderer {
 
     fn restore_drawn_world(&mut self, world: Option<DrawnWorld>) {
         if let Some(world) = world {
+            // Both the direct and threaded submit paths finish here.
+            if let Some(anchor) = world.island_frame {
+                self.islands.submitted(anchor);
+            }
             self.visible = world.visible;
             self.visible_lods = world.visible_lods;
             self.shadow_lods = world.shadow_lods;
@@ -16777,6 +16802,7 @@ struct PresentFrame<'frame, 'data> {
 }
 
 struct DrawnWorld {
+    island_frame: Option<islands::Anchor>,
     visible: Vec<resident::Visible>,
     visible_lods: Vec<lod::Visible>,
     shadow_lods: Vec<lod::Visible>,

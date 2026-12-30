@@ -264,6 +264,7 @@ impl Renderer {
             self.clear_lods();
             return;
         }
+        self.islands.shift(delta);
         if let Some(mut previous) = self.lods.retained.take() {
             if previous.follow(delta, center, now) {
                 let partial = std::mem::take(&mut self.lods);
@@ -275,7 +276,7 @@ impl Renderer {
             self.free_far_scene(previous.scene);
         }
         let Some((quads, bytes)) = self.far_scene_cost() else {
-            self.clear_lods();
+            self.clear_lod_meshes();
             return;
         };
         self.lods.retain_scene(delta, center, quads, bytes);

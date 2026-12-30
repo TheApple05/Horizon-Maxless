@@ -2329,6 +2329,12 @@ impl Game<'_> {
         let (target, sampled) = self.lod.as_ref().map_or((0, 0), |lod| lod.progress());
         status["lod"]["target_tiles"] = target.into();
         status["lod"]["sampled_target_tiles"] = sampled.into();
+        if let Some((rows, range, shift)) = self.renderer.as_ref().and_then(|r| r.distant_islands())
+        {
+            status["lod"]["distant_islands"] = json!({
+                "rows": rows, "distance": range, "origin_offset": shift,
+            });
+        }
         if let Some((quads, bytes)) = self
             .renderer
             .as_ref()
@@ -2336,6 +2342,11 @@ impl Game<'_> {
         {
             status["lod"]["carried_quads"] = quads.into();
             status["lod"]["carried_vertex_bytes"] = bytes.into();
+            status["lod"]["replacement_drawable"] = self
+                .lod
+                .as_ref()
+                .is_some_and(|lod| lod.window_drawable())
+                .into();
         }
         if let Some((target, ready, pending, failed)) =
             self.lod.as_ref().and_then(|lod| lod.vertical_progress())

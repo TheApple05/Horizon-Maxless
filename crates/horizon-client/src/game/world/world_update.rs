@@ -864,6 +864,11 @@ impl Game<'_> {
                 .as_ref()
                 .is_some_and(|s| s.published().is_none() && !s.has_split_players());
         if let Some(renderer) = self.renderer.as_mut() {
+            // A private request may still be in flight during publication
+            // or a split-screen join, even before a replacement Lod exists.
+            if !solo {
+                renderer.clear_distant_islands();
+            }
             let g = &self.settings.horizon;
             let budgeted = g.chunk_updates > 0 || g.upload_budget_kib > 0;
             // The meshes, once copied, are freed by a worker (`Streaming::free`).

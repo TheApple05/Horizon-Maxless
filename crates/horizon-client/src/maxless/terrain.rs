@@ -76,12 +76,23 @@ fn sky_phase(origin: &BigInt, spacing: i32) -> i32 {
 }
 
 fn sky_layers(seed: u64, origin: &BigInt, zero: i32, spacing: i32) -> Vec<SkyLayer> {
+    sky_range(seed, origin, zero, spacing, MIN, MAX)
+}
+
+fn sky_range(
+    seed: u64,
+    origin: &BigInt,
+    zero: i32,
+    spacing: i32,
+    bottom: i32,
+    top: i32,
+) -> Vec<SkyLayer> {
     let drift = (spacing / 16).min(24);
     let reach = ISLAND_REACH + drift;
     // Only nominal belts in this interval can displace geometry into view.
     // The first actual belt is at absolute FIRST_ISLAND.
-    let low = (MIN - reach).max(zero + FIRST_ISLAND);
-    let high = MAX + reach;
+    let low = (bottom - reach).max(zero + FIRST_ISLAND);
+    let high = top + reach;
     if low > high {
         return Vec::new();
     }
@@ -99,7 +110,7 @@ fn sky_layers(seed: u64, origin: &BigInt, zero: i32, spacing: i32) -> Vec<SkyLay
         .enumerate()
     {
         let datum = nominal + ((layer_seed >> 17) % (2 * drift + 1) as u64) as i32 - drift;
-        if datum + ISLAND_REACH >= MIN && datum - ISLAND_REACH <= MAX {
+        if datum + ISLAND_REACH >= bottom && datum - ISLAND_REACH <= top {
             layers.push(SkyLayer {
                 seed: layer_seed,
                 datum,
@@ -110,6 +121,41 @@ fn sky_layers(seed: u64, origin: &BigInt, zero: i32, spacing: i32) -> Vec<SkyLay
         nominal += spacing;
     }
     layers
+}
+
+/// Generator data for the distant, private view only. Keep global addresses
+/// here. The graphics side needs just local heights and the final hash of
+/// each row, including every limb of the absolute layer index.
+pub fn distant_islands(
+    seed: i64,
+    origin: &BigInt,
+    settings: &super::Settings,
+    chunks: u32,
+) -> crate::lod::IslandView {
+    let spacing = settings.spacing as i32;
+    let seed = terrain_seed(seed);
+    let bound = |y: &BigInt| {
+        super::local_bound(y, origin)
+            .unwrap_or(if y < origin { i32::MIN } else { i32::MAX })
+            .clamp(-100_000_000, 100_000_000)
+    };
+    let zero = bound(&BigInt::ZERO);
+    let ceiling = settings.ceiling.as_ref().map_or(i32::MAX, bound);
+    // The retained map has room for several origin changes on either end.
+    // Bound the hash work for extremely wide coordinates, too. Never round
+    // the address or truncate it to a machine-sized integer.
+    let limbs = origin.bits().div_ceil(64).max(1);
+    let extent = i64::from(chunks.min(crate::lod::MAX_CHUNKS)) * 16 + 2048;
+    let per_side = (8_388_608 / limbs).max(32);
+    let reach = extent.min(per_side as i64 * i64::from(spacing)) as i32;
+    let layers = sky_range(seed, origin, zero, spacing, -reach, reach.min(ceiling));
+    crate::lod::IslandView::new(
+        (zero.abs() <= reach + MAINLAND_REACH).then_some((zero + SEA, seed)),
+        spacing,
+        zero,
+        ceiling,
+        layers.into_iter().map(|l| (l.datum, l.seed, l.first)),
+    )
 }
 
 pub struct Terrain {

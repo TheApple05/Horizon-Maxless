@@ -681,6 +681,11 @@ impl Renderer {
     }
 
     pub fn clear_lods(&mut self) {
+        self.clear_distant_islands();
+        self.clear_lod_meshes();
+    }
+
+    fn clear_lod_meshes(&mut self) {
         if let Some(copies) = &mut self.capture_copies {
             copies.clear_tiles();
         }

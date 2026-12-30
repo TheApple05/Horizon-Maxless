@@ -29,7 +29,7 @@ use std::{
     },
     thread,
 };
-pub use vertical::VerticalSource;
+pub use vertical::{IslandView, VerticalSource};
 
 const CELLS: usize = 16;
 const MAX_SAVED: usize = 1024;

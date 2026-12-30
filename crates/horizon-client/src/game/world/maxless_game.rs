@@ -396,27 +396,40 @@ impl Game<'_> {
     fn adjacent_lod_source(&self, owner: Dim) -> Option<horizon_client::lod::VerticalSource> {
         let save = Arc::downgrade(&self.save_in(owner)?);
         let view = self.maxless_frame(owner)?;
-        let frame = view.clone();
+        let frame = Arc::new(view.clone());
+        let sky = frame.clone();
         let seed = self.level.seed;
         let assets = self.pack.assets.clone();
         let biomes = Arc::clone(self.world_biomes.as_ref().unwrap_or(self.res.biomes()));
-        Some(horizon_client::lod::VerticalSource::new(
-            &self.levels.maxless_view_scope,
-            maxless::SHAPE,
-            |dy| view.adjacent_visible(dy, self.maxless_origins().map(|(_, origin)| origin)),
-            move |dy, visible| {
-                let save = save.upgrade()?;
-                match save.adjacent_lod(&frame, seed, dy, visible, assets.clone(), biomes.clone()) {
-                    Ok(source) => Some(source),
-                    Err(e) => {
-                        log::warn!(
-                            "Maxless: could not open the adjacent terrain at offset {dy}: {e}"
-                        );
-                        None
+        Some(
+            horizon_client::lod::VerticalSource::new(
+                &self.levels.maxless_view_scope,
+                maxless::SHAPE,
+                |dy| view.adjacent_visible(dy, self.maxless_origins().map(|(_, origin)| origin)),
+                move |dy, visible| {
+                    let save = save.upgrade()?;
+                    match save.adjacent_lod(
+                        &frame,
+                        seed,
+                        dy,
+                        visible,
+                        assets.clone(),
+                        biomes.clone(),
+                    ) {
+                        Ok(source) => Some(source),
+                        Err(e) => {
+                            log::warn!(
+                                "Maxless: could not open the adjacent terrain at offset {dy}: {e}"
+                            );
+                            None
+                        }
                     }
-                }
-            },
-        ))
+                },
+            )
+            .with_islands(move |distance| {
+                maxless::terrain::distant_islands(seed, &sky.origin, &sky.settings, distance)
+            }),
+        )
     }
 
     /// Resolve server play, command and streaming against the same signed

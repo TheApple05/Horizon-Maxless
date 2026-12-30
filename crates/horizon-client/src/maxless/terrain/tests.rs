@@ -512,6 +512,33 @@ fn ruin_supports_survive_a_cut_through_the_foundation() {
 }
 
 #[test]
+fn maxless_distant_belts_are_the_same_ones_entering_the_local_window() {
+    let seed = terrain_seed(671233);
+    let high = BigInt::from(10).pow(118) - 128_i32;
+    for spacing in [128, 379, 512, 4096] {
+        for origin in [BigInt::ZERO, high.clone()] {
+            let zero = local(&BigInt::ZERO, &origin);
+            let rows = sky_range(seed, &origin, zero, spacing, -526336, 526336);
+            assert!(rows.windows(2).all(|w| w[0].datum < w[1].datum));
+            for delta in [-524288, -1408, -128, 0, 128, 1408, 524288] {
+                let shifted = &origin + delta;
+                let live = sky_layers(seed, &shifted, local(&BigInt::ZERO, &shifted), spacing);
+                let expected: Vec<_> = live.iter().map(|l| (l.seed, l.datum, l.first)).collect();
+                let visible: Vec<_> = rows
+                    .iter()
+                    .filter(|l| {
+                        l.datum - delta + ISLAND_REACH >= MIN
+                            && l.datum - delta - ISLAND_REACH <= MAX
+                    })
+                    .map(|l| (l.seed, l.datum - delta, l.first))
+                    .collect();
+                assert_eq!(visible, expected, "spacing {spacing}, travel {delta}");
+            }
+        }
+    }
+}
+
+#[test]
 fn sky_layer_filter_keeps_every_reachable_displaced_belt() {
     let remote = BigInt::from(1) << 207_usize;
     for spacing in [128, 379, 4096] {

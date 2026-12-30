@@ -22,6 +22,42 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Static natural terrain behind the meshes. The simulation sends only a
+/// signed local height and the same seed it uses to generate each belt.
+pub struct IslandView {
+    pub(crate) spacing: i32,
+    pub(crate) zero: i32,
+    pub(crate) ceiling: i32,
+    pub(crate) layers: Vec<[u32; 4]>,
+}
+
+impl IslandView {
+    pub fn new(
+        mainland: Option<(i32, u64)>,
+        spacing: i32,
+        zero: i32,
+        ceiling: i32,
+        layers: impl Iterator<Item = (i32, u64, bool)>,
+    ) -> Self {
+        let ground =
+            mainland.map(|(y, seed)| [seed as u32, (seed >> 32) as u32, y as u32, 1 << 17]);
+        let islands = layers.map(|(height, hash, first)| {
+            // Precompute both irregular 160-block placement offsets here.
+            // Hash words are little-endian, local heights stay signed.
+            let offsets =
+                (hash % 160) as u32 | (((hash >> 24) % 160) as u32) << 8 | u32::from(first) << 16;
+            [hash as u32, (hash >> 32) as u32, height as u32, offsets]
+        });
+        let layers = ground.into_iter().chain(islands).collect();
+        Self {
+            spacing,
+            zero,
+            ceiling,
+            layers,
+        }
+    }
+}
+
 /// The simulation grants a view of specific offsets until a change of writers.
 /// Readers and queued replies never keep that grant alive. Only the worker
 /// opens a band. Global heights stay out of the renderer and its cache keys.
@@ -30,6 +66,7 @@ pub struct VerticalSource {
     scope: Weak<()>,
     bands: Vec<Band>,
     open: Arc<OpenBand>,
+    islands: Option<Arc<dyn Fn(u32) -> IslandView + Send + Sync>>,
 }
 
 type OpenBand = dyn Fn(i32, Range<i32>) -> Option<Arc<dyn LodSource>> + Send + Sync;
@@ -75,7 +112,16 @@ impl VerticalSource {
             scope: Arc::downgrade(scope),
             bands: bands(shape, visible),
             open: Arc::new(open),
+            islands: None,
         }
+    }
+
+    pub fn with_islands(
+        mut self,
+        make: impl Fn(u32) -> IslandView + Send + Sync + 'static,
+    ) -> Self {
+        self.islands = Some(Arc::new(make));
+        self
     }
 
     fn current(&self) -> bool {
@@ -203,6 +249,11 @@ impl View {
     }
 }
 
+enum Job {
+    Tile(Request),
+    Islands(u32, Box<dyn FnOnce(IslandView) + Send>),
+}
+
 struct Request {
     piece: Piece,
     plan: u64,
@@ -242,7 +293,7 @@ impl BandSamplers {
 /// Retire the channel before joining. A worker is never more than one
 /// in-progress grid away from stopping, even after a large teleport.
 struct Worker {
-    jobs: Option<mpsc::SyncSender<Request>>,
+    jobs: Option<mpsc::SyncSender<Job>>,
     finished: mpsc::Receiver<ResultTile>,
     stop: Arc<AtomicBool>,
     handle: Option<thread::JoinHandle<()>>,
@@ -250,7 +301,8 @@ struct Worker {
 
 impl Worker {
     fn start(source: VerticalSource, context: Arc<WorkerContext>) -> std::io::Result<Self> {
-        let (tx, rx) = mpsc::sync_channel::<Request>(HANDOFF_AHEAD);
+        // At most one extra request for the distant, view-independent rows.
+        let (tx, rx) = mpsc::sync_channel::<Job>(HANDOFF_AHEAD + 1);
         let (done, finished) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
         let quit = stop.clone();
@@ -271,7 +323,18 @@ impl Worker {
                     .collect();
                 while !quit.load(Ordering::Acquire) {
                     let request = match rx.recv_timeout(horizon_threads::RELEASE_POLL) {
-                        Ok(job) => job,
+                        Ok(Job::Tile(job)) => job,
+                        Ok(Job::Islands(chunks, reply)) => {
+                            if source.current()
+                                && let Some(build) = &source.islands
+                            {
+                                let view = build(chunks);
+                                if source.current() {
+                                    reply(view);
+                                }
+                            }
+                            continue;
+                        }
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
                         Err(mpsc::RecvTimeoutError::Timeout) => {
                             horizon_threads::release_if_asked();
@@ -432,6 +495,7 @@ impl Vertical {
         looks: u8,
         shader_pack: bool,
         loading: bool,
+        distance: Option<u32>,
     ) -> bool {
         // A flight plan can stay fixed for an entire climb. A transient
         // read or upload failure must not permanently strand the handoff.
@@ -454,6 +518,17 @@ impl Vertical {
             };
         }
         let worker = self.worker.as_ref().unwrap();
+        if let Some(chunks) = distance
+            && let Some(task) = renderer.prepare_distant_islands(chunks)
+            && worker
+                .jobs
+                .as_ref()
+                .unwrap()
+                .try_send(Job::Islands(chunks, task))
+                .is_err()
+        {
+            return false;
+        }
         let start = Instant::now();
         while start.elapsed() < Duration::from_millis(1) {
             let ResultTile { piece, plan, mesh } = match worker.finished.try_recv() {
@@ -502,7 +577,13 @@ impl Vertical {
                 looks,
                 shader_pack,
             };
-            if worker.jobs.as_ref().unwrap().try_send(request).is_err() {
+            if worker
+                .jobs
+                .as_ref()
+                .unwrap()
+                .try_send(Job::Tile(request))
+                .is_err()
+            {
                 return false;
             }
             self.pending.insert(piece);
@@ -554,6 +635,10 @@ impl Lod {
         let Some(outer) = self.vertical.as_mut() else {
             return;
         };
+        let islands = private && distance > MAX_CHUNKS && outer.source.islands.is_some();
+        if !islands {
+            renderer.clear_distant_islands();
+        }
         if outer.source.current() {
             let mut view = View::new(camera, distance, self.reduced_detail);
             if private {
@@ -569,6 +654,7 @@ impl Lod {
                 self.shared.looks.load(Ordering::Relaxed),
                 self.shared.shader_pack.load(Ordering::Relaxed),
                 wait,
+                islands.then_some(distance),
             );
             if outer.source.current() {
                 if !ok {
