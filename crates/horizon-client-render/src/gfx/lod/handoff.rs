@@ -47,18 +47,34 @@ fn edge_key((x, _, z): SectionKey, y: i32, accumulated: i32, delta: i32) -> Draw
 
 pub(super) struct Retained<M> {
     pub(super) scene: Tiles<M>,
-    center: (i32, i32),
+    last_center: (i32, i32),
     shift: i32,
     pub(super) transition: Option<Instant>,
     quads: u64,
     bytes: u64,
     tiles: usize,
     budget: Budget,
+    // Sections that filled the original distant terrain's holes. Kept
+    // separate from the incoming tree's changing set of near columns.
+    openings: FxHashMap<(i32, i32), SectionMask>,
     // Original section indices with near geometry, sparse by column.
     edges: FxHashMap<(i32, i32), SectionMask>,
 }
 
 impl<M> Retained<M> {
+    fn open_sections(&self, column: (i32, i32), count: usize) -> SectionMask {
+        let mut mask = SectionMask::EMPTY;
+        if let Some(original) = self.openings.get(&column) {
+            for index in original.iter() {
+                let local = index as i32 - self.shift / 16;
+                if (0..count as i32).contains(&local) {
+                    mask.insert(local as usize);
+                }
+            }
+        }
+        mask
+    }
+
     fn replaced_edges(
         &mut self,
         column: (i32, i32),
@@ -82,8 +98,17 @@ impl<M> Retained<M> {
         replaced
     }
 
-    fn valid(&self, center: (i32, i32)) -> bool {
-        self.center.0.abs_diff(center.0) <= 8 && self.center.1.abs_diff(center.1) <= 8
+    // Detect a horizontal discontinuity between successive observations.
+    // A continuous diagonal flight can travel well over eight chunks while
+    // the incoming mainland still has gaps. Keep the original world-space
+    // tile addresses and update only the last position we saw.
+    fn observe(&mut self, center: (i32, i32)) -> bool {
+        let (x, z) = self.last_center;
+        if x.abs_diff(center.0) > 8 || z.abs_diff(center.1) > 8 {
+            return false;
+        }
+        self.last_center = center;
+        true
     }
 
     // Readiness starts an overlap, never a countdown to show an empty
@@ -99,7 +124,7 @@ impl<M> Retained<M> {
     fn follow(&mut self, delta: i32, center: (i32, i32), now: Instant) -> bool {
         // Once the incoming terrain is solid, promote that newer view
         // on the next crossing instead of reverting to an older frame.
-        if !self.valid(center)
+        if !self.observe(center)
             || self
                 .transition
                 .is_some_and(|t| now.saturating_duration_since(t) >= super::FADE)
@@ -117,6 +142,23 @@ impl<M> Retained<M> {
 }
 
 impl<M> Tiles<M> {
+    pub(in crate::gfx) fn retained_opening(&self, column: (i32, i32)) -> bool {
+        self.retained
+            .as_ref()
+            .is_some_and(|old| old.openings.contains_key(&column))
+    }
+
+    /// The old address is from just before this step. The retained
+    /// scene has already advanced by delta.
+    pub(in crate::gfx) fn required_edge(&self, (x, sy, z): SectionKey, delta: i32) -> bool {
+        self.retained.as_ref().is_some_and(|old| {
+            let original = sy + (old.shift - delta) / 16;
+            old.openings
+                .get(&(x, z))
+                .is_some_and(|mask| mask.contains(original as usize))
+        })
+    }
+
     /// The eye in the previous frame is local_y + (new_origin - old_origin).
     /// This changes neither the visible mesh coordinates nor the global eye.
     pub(in crate::gfx) fn presentation(&self, mut camera: DVec3) -> (&Self, DVec3) {
@@ -141,13 +183,14 @@ impl<M> Tiles<M> {
         let tiles = scene.active_len();
         self.retained = Some(Box::new(Retained {
             scene,
-            center,
+            last_center: center,
             shift,
             transition: None,
             quads,
             bytes,
             tiles,
             budget,
+            openings: FxHashMap::default(),
             edges: FxHashMap::default(),
         }));
     }
@@ -235,6 +278,65 @@ impl Renderer {
         }
     }
 
+    // Keep track of the cutout which is actually on screen, including its
+    // full direction-independent reachability before a horizontal move can
+    // put the trailing edge outside the current graph.
+    fn remember_openings(&mut self) {
+        let Some(old) = self.lods.retained.as_mut() else {
+            return;
+        };
+        let count = self.layout.sections();
+        let reach = self.occlusion.reach().filter(|_| self.window_culling);
+        old.openings.reserve(self.lod_cutout.len());
+        for &(x, z) in &self.lod_cutout {
+            let mut visible = SectionMask::below(count);
+            if let Some(g) = reach
+                && g.from_x.abs_diff(x) <= g.radius as u32
+                && g.from_z.abs_diff(z) <= g.radius as u32
+            {
+                for y in 0..count {
+                    if !self.occlusion.contains((x, y as i32, z)) {
+                        visible.remove(y);
+                    }
+                }
+            }
+            old.openings.insert((x, z), visible);
+        }
+    }
+
+    /// A diagonal flight can unload the trailing columns while the
+    /// original scene still needs them. Move just their exposed sections
+    /// to the same store as those leaving through an end of the window.
+    pub(in crate::gfx) fn hold_departing_column(&mut self, column: (i32, i32)) {
+        let Some(old) = self.lods.retained.as_ref() else {
+            return;
+        };
+        let wanted = old.open_sections(column, self.layout.sections());
+        if wanted.is_empty()
+            || crate::mesher::has_section_geometry()
+            || crate::mesher::has_custom_block_tint_sources()
+            || self.capture_copies.is_some()
+        {
+            return;
+        }
+        let now = Instant::now();
+        let mut released = std::mem::take(&mut self.window_reclaim);
+        for y in wanted.iter() {
+            let key = (column.0, y as i32, column.1);
+            if self.block_entities.contains_key(&key) {
+                continue;
+            }
+            let Some((mut mesh, bounds)) = self.sections.detach(key) else {
+                continue;
+            };
+            if let (Some(gpu), Some(id)) = (&mut self.gpu_culling, mesh.gpu_id.take()) {
+                gpu.records.remove(id);
+            }
+            self.hold_window_edge(key, 0, mesh, bounds, now, &mut released);
+        }
+        self.window_reclaim = released;
+    }
+
     /// The outgoing primary tiles have holes for full-detail columns.
     /// Keep their exposed end sections in the *same* GPU coordinate frame
     /// until the new translated band can cover them. No vertex copy or
@@ -243,10 +345,10 @@ impl Renderer {
         &mut self,
         section: SectionKey,
         delta: i32,
-        mesh: SectionGpu,
+        mesh: Box<SectionGpu>,
         bounds: Option<[Vec3; 2]>,
         now: Instant,
-        released: &mut Vec<SectionGpu>,
+        released: &mut Vec<Box<SectionGpu>>,
     ) {
         let Some(old) = self.lods.retained.as_ref() else {
             released.push(mesh);
@@ -280,9 +382,10 @@ impl Renderer {
             .or_default()
             .insert(index);
         let [min, max] = bounds.unwrap_or([Vec3::ZERO, Vec3::splat(16.)]);
-        old.scene
-            .vertical
-            .insert(key, Tile::vertical(mesh, Bounds { min, max }, slot, now));
+        old.scene.vertical.insert(
+            key,
+            Tile::vertical_resident(mesh, Bounds { min, max }, slot, now),
+        );
     }
 
     /// On a reversal, a held edge can come back into the near window.
@@ -339,6 +442,7 @@ impl Renderer {
             return;
         };
         self.lods.retain_scene(delta, center, quads, bytes, budget);
+        self.remember_openings();
         self.reset_lod_batches();
     }
 
@@ -353,7 +457,7 @@ impl Renderer {
             (camera[0].floor() as i32) >> 4,
             (camera[2].floor() as i32) >> 4,
         );
-        if !old.valid(center)
+        if !old.observe(center)
             || old.replaceable(ready && self.lod_pending.is_none(), now)
             || self.capture_copies.is_some()
         {
@@ -536,6 +640,51 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn maxless_trailing_cutout_tracks_original_heights_through_reversals() {
+        let mut scene = Tiles::<u32>::default();
+        scene.retain_scene(128, (0, 0), 2, 48, CONSERVATIVE);
+        let old = scene.retained.as_mut().unwrap();
+        let column = (-32, 3);
+        old.openings.insert(
+            column,
+            SectionMask::single(3) | SectionMask::single(14) | SectionMask::single(39),
+        );
+        assert_eq!(
+            old.open_sections(column, 40).iter().collect::<Vec<_>>(),
+            [6, 31]
+        );
+        assert!(old.open_sections((-31, 3), 40).is_empty());
+        assert!(old.follow(-128, (1, 1), Instant::now()));
+        assert!(old.follow(-128, (2, 2), Instant::now()));
+        assert_eq!(
+            old.open_sections(column, 40).iter().collect::<Vec<_>>(),
+            [11, 22]
+        );
+    }
+
+    #[test]
+    fn maxless_continuous_diagonal_keeps_the_original_scene_until_covered() {
+        let now = Instant::now();
+        let mut lods = Tiles::default();
+        lods.insert(KEY, tile(1, now));
+        lods.retain_scene(128, (0, 0), 1, 24, CONSERVATIVE);
+        let old = lods.retained.as_mut().unwrap();
+        for i in 1..=32 {
+            let at = now + Duration::from_millis(i as u64 * 500);
+            assert!(old.observe((i, -i)));
+            assert!(!old.replaceable(false, at));
+            if i % 8 == 0 {
+                assert!(old.follow(128, (i, -i), at));
+            }
+        }
+        assert!(!old.observe((41, -32)));
+        assert!(!old.observe((32, -41)));
+        assert_eq!(old.shift, 640);
+        assert_eq!(old.scene.active_len(), 1);
+        assert_eq!(old.last_center, (32, -32));
     }
 
     #[test]

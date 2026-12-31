@@ -482,6 +482,20 @@ pub fn upload_mesh_bytes(mesh: &SectionMesh) -> u64 {
     solid.saturating_add(translucent)
 }
 
+/// Accepted compile times and their new section addresses for one
+/// confirmed vertical move. Only real, unchanged meshes can skip a job.
+#[derive(Default)]
+pub struct WindowMeshes {
+    clean: crate::world::DirtySections,
+    clocks: Vec<((i32, i32, i32), u64)>,
+}
+
+impl WindowMeshes {
+    pub fn accepted(&self, (x, z): (i32, i32)) -> SectionMask {
+        self.clean.column(x, z)
+    }
+}
+
 /// Section meshes queued for budgeted or frame-paced GPU upload, stored in a
 /// hash map for `O(1)` dedup and membership checks and prioritized nearest
 /// first via a compact 16-byte min-heap rebuilt only when `(centre, cam_y)`
@@ -2143,28 +2157,46 @@ impl Streaming {
         world.dirty_sections.insert(key);
     }
 
-    /// Preserve only the accepted compile clock, never a pending job.
-    pub fn clean_window_mesh(&self, world: &World, key: (i32, i32, i32)) -> Option<u64> {
-        if world.dirty_sections.contains(&key)
-            || world.immediate_sections.contains(&key)
-            || self.is_meshing(key)
-            || self
-                .waiting
-                .get(&(key.0, key.2))
-                .is_some_and(|mask| mask.contains(key.1 as usize))
-        {
-            return None;
+    /// Apply the old dirty and waiting masks once per column, before
+    /// retirement clears them. Candidates use the original addresses.
+    pub fn keep_window_meshes(
+        &self,
+        world: &World,
+        pending: &PendingUploads,
+        (x, z): (i32, i32),
+        candidates: SectionMask,
+        stride: i32,
+        saved: &mut WindowMeshes,
+    ) {
+        let blocked = world.dirty_sections.column(x, z)
+            | world.immediate_sections.column(x, z)
+            | self.waiting.get(&(x, z)).copied().unwrap_or_default();
+        let mut clean = SectionMask::EMPTY;
+        for sy in (candidates & !blocked).iter() {
+            let old = (x, sy as i32, z);
+            if (!self.meshing.is_empty() && self.is_meshing(old))
+                || (!pending.is_empty() && pending.contains(&old))
+            {
+                continue;
+            }
+            if let Some(seq) = self.compile_start(old) {
+                let y = sy as i32 - stride;
+                clean.insert(y as usize);
+                saved.clocks.push(((x, y, z), seq));
+            }
         }
-        self.compile_start(key)
+        if !clean.is_empty() {
+            saved.clean.insert_column_mask((x, z), clean);
+        }
     }
 
     /// Empty, missing, dirty and boundary sections remain scheduled. The
     /// authoritative column can invalidate any retained section as usual.
-    pub fn restore_window_meshes(&mut self, world: &mut World, clean: Vec<((i32, i32, i32), u64)>) {
-        for (key, seq) in clean {
-            if !world.immediate_sections.contains(&key) {
-                world.dirty_sections.remove(key);
-                self.compile_started.insert(key, seq);
+    pub fn restore_window_meshes(&mut self, world: &World, saved: WindowMeshes) {
+        self.compile_started.extend(saved.clocks);
+        for ((x, z), immediate) in world.immediate_sections.columns() {
+            for y in immediate.iter() {
+                self.compile_started.remove(&(x, y as i32, z));
             }
         }
     }
@@ -9212,6 +9244,38 @@ pub(crate) mod reload_tests {
             part_tables: Default::default(),
         });
         (scratch, Streaming::new(Arc::new(NoopGen), context, 1))
+    }
+
+    #[test]
+    fn maxless_mesh_transfer_skips_only_accepted_meshes_in_the_overlap() {
+        let (_scratch, mut stream) = noop_streaming();
+        let mut world = World::new(horizon_world::registry::BlockStateId(0), 0);
+        let mut pending = PendingUploads::default();
+        let mut saved = WindowMeshes::default();
+        for y in 10..=16 {
+            stream.compile_started.insert((-2, y, 4), y as u64);
+        }
+        world.dirty_sections.insert((-2, 10, 4));
+        world.immediate_sections.insert((-2, 11, 4));
+        stream.waiting.insert((-2, 4), SectionMask::single(12));
+        stream.meshing.insert((-2, 13, 4), 42);
+        pending.meshes.insert((-2, 14, 4), SectionMesh::default());
+        stream.keep_window_meshes(
+            &world,
+            &pending,
+            (-2, 4),
+            SectionMask::below(18).from(10),
+            8,
+            &mut saved,
+        );
+        let ready = saved.accepted((-2, 4));
+        assert_eq!(ready.iter().collect::<Vec<_>>(), [7, 8]);
+        stream.compile_started.clear();
+        world.immediate_sections.clear();
+        world.immediate_sections.insert((-2, 7, 4));
+        stream.restore_window_meshes(&world, saved);
+        assert_eq!(stream.compile_started.len(), 1);
+        assert_eq!(stream.compile_start((-2, 8, 4)), Some(16));
     }
 
     #[test]

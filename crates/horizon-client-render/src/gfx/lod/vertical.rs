@@ -28,8 +28,17 @@ impl DrawKey {
 
 impl<M> Tile<M> {
     pub(super) fn vertical(mesh: M, bounds: Bounds, cull_slot: u32, now: Instant) -> Self {
+        Self::vertical_resident(Box::new(mesh), bounds, cull_slot, now)
+    }
+
+    pub(super) fn vertical_resident(
+        mesh: Box<M>,
+        bounds: Bounds,
+        cull_slot: u32,
+        now: Instant,
+    ) -> Self {
         Self {
-            mesh: Box::new(mesh),
+            mesh,
             bounds,
             // No base tile or full-detail section can stand in for this
             // height. Show it immediately without waiting for their batch.

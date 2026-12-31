@@ -24,7 +24,7 @@ impl Renderer {
     pub(super) fn reclaim_window_sections(&mut self, limit: usize) {
         for _ in 0..limit.min(self.window_reclaim.len()) {
             let mesh = self.window_reclaim.pop().unwrap();
-            self.release_mesh(mesh);
+            self.release_mesh(*mesh);
         }
     }
 
@@ -59,7 +59,7 @@ impl Renderer {
         gone: &FxHashSet<(i32, i32)>,
         retained: &FxHashSet<(i32, i32)>,
         delta: i32,
-        mut reusable: impl FnMut(SectionKey, SectionKey),
+        mut reusable: impl FnMut((i32, i32), SectionMask),
     ) {
         // Scene capture requires CPU copies with the original key layout.
         // A capture or an unaligned delta takes the ordinary rebuild path.
@@ -120,15 +120,12 @@ impl Renderer {
             let lights = self.light_blocks.get(&old);
             // Only a successful, resident upload with a complete halo can
             // skip its rebuild. Model data is loaded anew from the server.
-            let (detail, halo) = columns.entry(column).or_insert_with(|| {
-                let halo = accept_meshes
-                    && (-1..=1)
-                        .all(|dx| (-1..=1).all(|dz| retained.contains(&(old.0 + dx, old.2 + dz))));
-                (SectionMask::default(), halo)
-            });
+            let (detail, candidates) = columns
+                .entry(column)
+                .or_insert((SectionMask::EMPTY, SectionMask::EMPTY));
             detail.insert(new.1 as usize);
-            if *halo && entities.is_none() {
-                reusable(old, new);
+            if entities.is_none() {
+                candidates.insert(old.1 as usize);
             }
             let visibility = self.occlusion.section_visibility(old);
             if entities.is_some() || lights.is_some() {
@@ -143,13 +140,23 @@ impl Renderer {
             Some(new.1)
         });
         drop(translate);
+        if accept_meshes {
+            let _clocks = crate::spans::guard("window_compile_clocks");
+            for (&(x, z), &(_, candidates)) in &columns {
+                if !candidates.is_empty()
+                    && (-1..=1).all(|dx| (-1..=1).all(|dz| retained.contains(&(x + dx, z + dz))))
+                {
+                    reusable((x, z), candidates);
+                }
+            }
+        }
         let edges = crate::spans::guard("window_outgoing_edges");
         self.reserve_window_edges(removed.len(), retained.len());
-        // Treat the previous frame's full, direction-independent visibility
-        // graph as the source of the outgoing edge. In particular, do not
-        // turn sealed caves into thousands of new visible far tiles. If
-        // the graph or eye is stale, keep the geometry conservatively.
-        let eye = self.window_eye.take();
+        // Match the last near walk, without a frustum test. The graph can
+        // still be valid after the eye entered a new section. Demanding an
+        // exact eye match at that boundary exposes every sealed cave until
+        // the whole mainland reloads. With no graph, contains keeps all.
+        let culling = std::mem::take(&mut self.window_culling);
         let mut released = std::mem::take(&mut self.window_reclaim);
         released.reserve(removed.len());
         for ((old, mut section), bounds) in removed {
@@ -158,9 +165,10 @@ impl Renderer {
             }
             if stable_models
                 && section.leaving.is_none()
-                && retained.contains(&(old.0, old.2))
                 && !self.block_entities.contains_key(&old)
-                && eye.and_then(|from| self.occlusion.visible_for_camera(old, from)) != Some(false)
+                && (((!culling || self.occlusion.contains(old))
+                    && retained.contains(&(old.0, old.2)))
+                    || self.lods.required_edge(old, delta))
             {
                 self.hold_window_edge(old, delta, section, bounds, now, &mut released);
             } else {
@@ -172,7 +180,7 @@ impl Renderer {
         if self.lod_handoff().is_some() && released.len() <= 65_536 {
             self.window_reclaim = released;
         } else if !released.is_empty() {
-            self.release_meshes(released);
+            self.release_meshes(released.into_iter().map(|mesh| *mesh).collect());
         }
         drop(edges);
         crate::spans::time("window_remove_columns", || {

@@ -197,7 +197,7 @@ fn check(r: &Resident<u32>, model: &HashMap<SectionKey, (u32, bool)>) {
         for (&(y, slot), &resolved) in column.sections.iter().zip(&column.section_bounds) {
             let (key, value) = &r.items[slot as usize];
             assert_eq!(*key, (header.x, y, header.z));
-            assert_eq!(model[key], (*value, r.marked[slot as usize]));
+            assert_eq!(model[key], (**value, r.marked[slot as usize]));
             assert_eq!(resolved, resolve_bounds(r.bounds[slot as usize]));
             seen += 1;
         }
@@ -254,8 +254,8 @@ fn maxless_shift_keeps_bounds_marks_and_slots_through_reversal() {
         for ((old, id), bbox) in
             r.shift_window(|(_, y, _), _| (1..39).contains(&(y + offset)).then_some(y + offset))
         {
-            assert_eq!(lost.remove(&old), Some(id));
-            assert_eq!(bbox, bounds(id));
+            assert_eq!(lost.remove(&old), Some(*id));
+            assert_eq!(bbox, bounds(*id));
         }
         assert!(lost.is_empty());
         model = remaining;

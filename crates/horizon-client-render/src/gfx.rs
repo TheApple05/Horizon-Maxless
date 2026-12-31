@@ -2305,9 +2305,10 @@ pub struct Renderer {
     lod_reclaim: Option<Box<dyn Iterator<Item = lod::Tile> + Send + Sync>>,
     /// Unreachable outgoing sections still own arena ranges. Drain them
     /// between frames just like retired far tiles, before compaction.
-    window_reclaim: Vec<SectionGpu>,
+    #[allow(clippy::vec_box)] // The resident store passes on its existing allocations.
+    window_reclaim: Vec<Box<SectionGpu>>,
     /// Only cull an outgoing section with a graph used by the last view.
-    window_eye: Option<SectionKey>,
+    window_culling: bool,
     islands: islands::Islands,
     /// Far tiles' occlusion culling slots (`lod::Tile::cull_slot`): those
     /// free, and the next never used.
@@ -5837,7 +5838,7 @@ impl Renderer {
             lods: lod::Tiles::default(),
             lod_reclaim: None,
             window_reclaim: Vec::new(),
-            window_eye: None,
+            window_culling: false,
             islands: islands::Islands::new(frame_format, linear_light),
             lod_cull_free: Vec::new(),
             lod_cull_next: 0,
@@ -7530,7 +7531,7 @@ impl Renderer {
         self.lods = lod::Tiles::default();
         self.lod_reclaim = None;
         self.window_reclaim = Vec::new();
-        self.window_eye = None;
+        self.window_culling = false;
         self.lod_cull_free.clear();
         self.lod_cull_next = 0;
         self.lod_cutout.clear();
@@ -7924,6 +7925,7 @@ impl Renderer {
         // took 10 ms of one frame. Far terrain fades the sections out instead.
         let keys = columns.len() * self.layout.sections();
         if self.lods.base_is_empty()
+            && (self.sections.len() == 0 || self.lod_handoff().is_none())
             && self.lod_cutout.is_empty()
             && keys >= self.sections.len().max(BULK_REMOVAL_KEYS)
         {
@@ -7933,6 +7935,9 @@ impl Renderer {
         let mut released = Vec::new();
         let mut block_entities = false;
         for (x, z) in columns {
+            if self.sections.len() != 0 && self.lods.retained_opening((x, z)) {
+                self.hold_departing_column((x, z));
+            }
             if self.detail_columns.remove(&(x, z)) == Some(self.complete_column()) {
                 self.detail_revision += 1;
             }
@@ -10751,14 +10756,7 @@ impl Renderer {
             .zip(eye)
             .map(|(plane, eye)| 2.0 * (plane - frame.camera.y as f32) - eye.y);
         let culling = !frame.title && frame.cave_culling;
-        self.window_eye =
-            (culling && self.external.is_none() && self.pack_post.is_none()).then(|| {
-                (
-                    camera.x.floor() as i32 >> 4,
-                    (camera.y.floor() as i32 - self.layout.min_y()) >> 4,
-                    camera.z.floor() as i32 >> 4,
-                )
-            });
+        self.window_culling = culling && self.external.is_none() && self.pack_post.is_none();
         if culling {
             crate::spans::time("occlusion", || {
                 self.start_occlusion(camera, frame.detail_distance)
@@ -10893,6 +10891,8 @@ impl Renderer {
         self.gpu_frame = gpu_frame;
         let reachable = &self.occlusion;
         let cutout = &self.lod_cutout;
+        let lods = &self.lods;
+        let holding_lods = self.lod_handoff().is_some();
         // Sections fading out (`leave_section`) are past the render distance:
         // drawn there until they have, or they popped out at once.
         self.lod_leaving_scratch.clear();
@@ -10909,6 +10909,7 @@ impl Renderer {
                 && mirror.is_none()
                 && view.warp.is_none()
                 && cutout.is_empty()
+                && !holding_lods
                 && leaving.is_empty()
             {
                 let generation = reachable.reach().filter(|_| culling).map(|g| g.generation);
@@ -10932,6 +10933,7 @@ impl Renderer {
                 |k| !culling || reachable.contains(k),
                 |x, z| {
                     (!cutout.is_empty() && cutout.contains(&(x, z)))
+                        || lods.retained_opening((x, z))
                         || (!leaving.is_empty() && leaving.contains(&(x, z)))
                 },
                 gpu_frame,

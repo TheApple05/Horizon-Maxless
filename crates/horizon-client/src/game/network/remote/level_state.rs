@@ -405,13 +405,21 @@ impl Game<'_> {
         if let Some(renderer) = self.renderer.as_mut() {
             match shift {
                 Some(transfer) => {
-                    renderer.shift_columns(gone, transfer.columns, transfer.dy, |old, new| {
-                        if !self.pending_uploads.contains(&old)
-                            && let Some(seq) = self.streaming.clean_window_mesh(&self.world, old)
-                        {
-                            transfer.clean.push((new, seq));
-                        }
-                    });
+                    renderer.shift_columns(
+                        gone,
+                        transfer.columns,
+                        transfer.dy,
+                        |column, candidates| {
+                            self.streaming.keep_window_meshes(
+                                &self.world,
+                                &self.pending_uploads,
+                                column,
+                                candidates,
+                                transfer.dy / 16,
+                                transfer.clean,
+                            );
+                        },
+                    );
                 }
                 None => renderer.remove_columns(gone.iter().copied()),
             }

@@ -464,7 +464,7 @@ impl Game<'_> {
         // overlap as a rebase. Jumps have no stride and cannot reach this path.
         let shift = reuse.filter(|_| !self.replay.playing());
         self.reset_lod(shift.map(|dy| (dy, center)));
-        let mut clean = Vec::new();
+        let mut clean = horizon_client::streaming::WindowMeshes::default();
         if let Some(dy) = reuse {
             let retained = overlap.iter().map(|c| (c.chunk.x, c.chunk.z)).collect();
             let mut gone = self.world.chunks.keys().copied().collect();
@@ -560,10 +560,12 @@ impl Game<'_> {
         let defer_air = !horizon_client::mesher::has_section_geometry();
         let install = horizon_client::spans::guard("window_install");
         for PreparedColumn { chunk, occupied } in overlap {
+            let mut floor = SectionMask::EMPTY;
             if (chunk.x, chunk.z) == center {
                 // Remesh the floor in the same frame as the coordinate change.
                 for block_y in [y.floor() as i32, (y - 1.0).floor() as i32] {
                     if let Some(sy) = chunk.section_index(block_y) {
+                        floor.insert(sy);
                         self.world
                             .immediate_sections
                             .insert((chunk.x, sy as i32, chunk.z));
@@ -583,10 +585,11 @@ impl Game<'_> {
             } else {
                 SectionMask::below(chunk.sections.len())
             };
+            let dirty = dirty & (!clean.accepted(column) | floor);
             self.streaming
                 .insert_window_column(&mut self.world, chunk, dirty);
         }
-        self.streaming.restore_window_meshes(&mut self.world, clean);
+        self.streaming.restore_window_meshes(&self.world, clean);
         drop(install);
         if !self.world.immediate_sections.is_empty()
             && let Some(renderer) = self.renderer.as_mut()
@@ -689,11 +692,12 @@ impl Game<'_> {
         if remote
             .maxless_preview
             .as_ref()
-            .is_none_or(|p| !p.covers(dy, center, radius))
+            .is_none_or(|p| !p.compatible(dy, radius))
         {
             remote.maxless_preview = Some(Box::new(Preview::new(dy, center, radius)));
         }
         let preview = remote.maxless_preview.as_mut().unwrap();
+        preview.center = center;
         preview.advance(&self.world.chunks, self.world.air.0);
     }
 
@@ -823,7 +827,7 @@ fn continued_step(
 pub(super) struct MeshTransfer<'a> {
     pub dy: i32,
     pub columns: &'a horizon_client::fast_hash::FxHashSet<(i32, i32)>,
-    pub clean: &'a mut Vec<((i32, i32, i32), u64)>,
+    pub clean: &'a mut horizon_client::streaming::WindowMeshes,
 }
 
 /// A hold can straddle a simulation tick even if the disk transaction
@@ -913,11 +917,8 @@ impl Preview {
         }
     }
 
-    fn covers(&self, delta: i32, center: (i32, i32), radius: i32) -> bool {
-        self.shift.section_offset * 16 == delta
-            && self.radius == radius
-            && self.center.0.abs_diff(center.0) <= 2
-            && self.center.1.abs_diff(center.1) <= 2
+    fn compatible(&self, delta: i32, radius: i32) -> bool {
+        self.shift.section_offset * 16 == delta && self.radius == radius
     }
 
     fn advance(
@@ -927,6 +928,12 @@ impl Preview {
     ) {
         let width = 2 * self.radius + 1;
         let count = (width * width) as usize;
+        // Index the ring by world coordinates. On a diagonal move only
+        // the incoming strips change owners, even when crossing zero.
+        let left = self.center.0 - self.radius;
+        let top = self.center.1 - self.radius;
+        let start_x = left.rem_euclid(width);
+        let start_z = top.rem_euclid(width);
         // Packets for the newly exposed band continue to arrive as the
         // player approaches the *next* crossing. Keep revisiting the table
         // so changed columns do not all translate on the crossing frame.
@@ -941,8 +948,8 @@ impl Preview {
         for n in 0..count.min(scan) {
             let i = self.cursor;
             self.cursor = if i + 1 == count { 0 } else { i + 1 };
-            let x = self.center.0 + i as i32 / width - self.radius;
-            let z = self.center.1 + i as i32 % width - self.radius;
+            let x = left + (i as i32 / width - start_x).rem_euclid(width);
+            let z = top + (i as i32 % width - start_z).rem_euclid(width);
             if i == self.entries.len() {
                 self.entries.push(None);
             }
@@ -961,12 +968,12 @@ impl Preview {
         if self.shift.section_offset * 16 != delta {
             return None;
         }
-        let x = chunk.x - self.center.0 + self.radius;
-        let z = chunk.z - self.center.1 + self.radius;
         let width = 2 * self.radius + 1;
-        if !(0..width).contains(&x) || !(0..width).contains(&z) {
-            return None;
-        }
+        let x = chunk.x.rem_euclid(width);
+        let z = chunk.z.rem_euclid(width);
+        // The server may confirm a different centre before a complete
+        // sweep. A slot left over from the old strip must never substitute
+        // for a new column with the same remainder.
         let (source, prepared) = self.entries.get_mut((x * width + z) as usize)?.take()?;
         (source.as_ptr() == Arc::as_ptr(chunk)).then_some(prepared)
     }
@@ -1266,6 +1273,29 @@ mod tests {
             }
             assert!(departing.entries.iter().all(Option::is_none));
         }
+    }
+
+    #[test]
+    fn maxless_diagonal_preview_preserves_overlap_and_rejects_wrapped_columns() {
+        let mut columns = horizon_client::fast_hash::FxHashMap::default();
+        let layout = horizon_client_lib::maxless::SHAPE.column();
+        for (x, z) in [(-2, 2), (0, 0), (3, -3)] {
+            columns.insert((x, z), Arc::new(Chunk::with_layout(x, z, layout)));
+        }
+        let mut p = Preview::new(STRIDE, (0, 0), 2);
+        while p.entries.len() < 25 {
+            p.advance(&columns, 0);
+        }
+        let shared = Arc::clone(&p.entries[0].as_ref().unwrap().1.chunk);
+        p.center = (2, -2);
+        assert!(p.take(STRIDE, &columns[&(3, -3)]).is_none());
+        for _ in 0..4 {
+            p.advance(&columns, 0);
+        }
+        let same = p.take(STRIDE, &columns[&(0, 0)]).unwrap();
+        assert!(Arc::ptr_eq(&same.chunk, &shared));
+        let arrived = p.take(STRIDE, &columns[&(3, -3)]).unwrap();
+        assert_eq!((arrived.chunk.x, arrived.chunk.z), (3, -3));
     }
 
     #[test]

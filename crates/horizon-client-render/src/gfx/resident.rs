@@ -8,7 +8,7 @@ use crate::streaming::in_view_distance;
 use glam::{DVec3, Vec3};
 
 type Departing<T> =
-    std::iter::Zip<std::vec::IntoIter<(SectionKey, T)>, std::vec::IntoIter<Option<[Vec3; 2]>>>;
+    std::iter::Zip<std::vec::IntoIter<(SectionKey, Box<T>)>, std::vec::IntoIter<Option<[Vec3; 2]>>>;
 
 /// Hot column culling metadata, packed 4 per 64-byte cache line so `walk` rejects
 /// out-of-range and out-of-frustum columns without touching per-column section lists.
@@ -54,7 +54,10 @@ impl Column {
 pub struct Resident<T> {
     /// The minimum Y of section index 0 (the level's column).
     min_y: i32,
-    items: Vec<(SectionKey, T)>,
+    // A mesh is several cache lines. Keep it at a stable address when
+    // shifting, compacting or moving it to a retained far tile. Only the
+    // small key and ownership handle travel across the whole window.
+    items: Vec<(SectionKey, Box<T>)>,
     bounds: Vec<Option<[Vec3; 2]>>,
     /// Per slot, whether the section is marked: within the render distance,
     /// `walk` lists only those when `marked_only_near`.
@@ -104,7 +107,8 @@ impl<T> Resident<T> {
         use std::mem::size_of;
         self.flight.candidates.capacity() * size_of::<Visible>()
             + self.flight.edges.capacity() * size_of::<u32>()
-            + self.items.capacity() * size_of::<(SectionKey, T)>()
+            + self.items.capacity() * size_of::<(SectionKey, Box<T>)>()
+            + self.items.len() * size_of::<T>()
             + self.bounds.capacity() * size_of::<Option<[Vec3; 2]>>()
             + self.marked.capacity() * size_of::<bool>()
             + self.slots.capacity() * (size_of::<(SectionKey, u32)>() + 1)
@@ -126,20 +130,20 @@ impl<T> Resident<T> {
         self.slots.contains_key(&key)
     }
     pub fn values(&self) -> impl Iterator<Item = &T> {
-        self.items.iter().map(|(_, v)| v)
+        self.items.iter().map(|(_, v)| v.as_ref())
     }
     pub fn values_mut(&mut self) -> impl Iterator<Item = &mut T> {
-        self.items.iter_mut().map(|(_, v)| v)
+        self.items.iter_mut().map(|(_, v)| v.as_mut())
     }
     /// Every section's key, value and bounds.
     pub fn iter(&self) -> impl Iterator<Item = (SectionKey, &T, Option<[Vec3; 2]>)> {
         let items = self.items.iter().zip(&self.bounds);
-        items.map(|((key, value), bounds)| (*key, value, *bounds))
+        items.map(|((key, value), bounds)| (*key, value.as_ref(), *bounds))
     }
     /// Every section's key, value and bounds.
     pub fn iter_mut(&mut self) -> impl Iterator<Item = (SectionKey, &mut T, Option<[Vec3; 2]>)> {
         let items = self.items.iter_mut().zip(&self.bounds);
-        items.map(|((key, value), bounds)| (*key, value, *bounds))
+        items.map(|((key, value), bounds)| (*key, value.as_mut(), *bounds))
     }
     /// Whether the section at `key` is marked (`insert_marked`).
     #[cfg(any(test, debug_assertions))]
@@ -200,9 +204,7 @@ impl<T> Resident<T> {
         let mut moved = Vec::with_capacity(self.items.len());
         let mut leaving = Vec::with_capacity(self.items.len());
         let mut kept = 0;
-        // A mainland stride can detach tens of thousands of large GPU
-        // records. Give them one allocation and stream the zipped bounds
-        // to the caller instead of copying every record a second time.
+        // Stream the detached handles and parallel bounds to the caller.
         let mut removed = Vec::with_capacity(self.items.len());
         removed.extend(self.items.extract_if(.., |(key, value)| {
             let old = moved.len();
@@ -335,7 +337,7 @@ impl<T> Resident<T> {
         self.insertions += 1;
         let resolved = resolve_bounds(bounds);
         if let Some(&slot) = self.slots.get(&key) {
-            self.items[slot as usize].1 = value;
+            *self.items[slot as usize].1 = value;
             self.bounds[slot as usize] = bounds;
             let c = self.column_index[&(key.0, key.2)] as usize;
             let col = &mut self.columns[c];
@@ -359,6 +361,16 @@ impl<T> Resident<T> {
             }
             return;
         }
+        self.insert_new(key, Box::new(value), bounds, marked);
+    }
+    fn insert_new(
+        &mut self,
+        key: SectionKey,
+        value: Box<T>,
+        bounds: Option<[Vec3; 2]>,
+        marked: bool,
+    ) {
+        let resolved = resolve_bounds(bounds);
         let slot = self.items.len() as u32;
         self.items.push((key, value));
         self.bounds.push(bounds);
@@ -454,7 +466,7 @@ impl<T> Resident<T> {
             self.column_index.clear();
             return std::mem::take(&mut self.items)
                 .into_iter()
-                .map(|(_, value)| value)
+                .map(|(_, value)| *value)
                 .collect();
         }
         let items = std::mem::take(&mut self.items);
@@ -468,14 +480,20 @@ impl<T> Resident<T> {
         let mut removed = Vec::new();
         for (((key, value), bounds), marked) in items.into_iter().zip(bounds).zip(marked) {
             if gone.contains(&(key.0, key.2)) {
-                removed.push(value);
+                removed.push(*value);
             } else {
-                self.insert_marked(key, value, bounds, marked);
+                self.insertions += 1;
+                self.insert_new(key, value, bounds, marked);
             }
         }
         removed
     }
     pub fn remove(&mut self, key: SectionKey) -> Option<T> {
+        self.detach(key).map(|(value, _)| *value)
+    }
+    /// Transfer ownership to a retained scene without copying or
+    /// reallocating the mesh. Bounds travel with the same slot.
+    pub(super) fn detach(&mut self, key: SectionKey) -> Option<(Box<T>, Option<[Vec3; 2]>)> {
         let slot = self.slots.remove(&key)?;
         self.flight.key = None;
         self.removals += 1;
@@ -508,7 +526,7 @@ impl<T> Resident<T> {
                 header.high = hi;
             }
         }
-        let _ = self.bounds.swap_remove(slot as usize);
+        let bounds = self.bounds.swap_remove(slot as usize);
         let _ = self.marked.swap_remove(slot as usize);
         let (_, value) = self.items.swap_remove(slot as usize);
         // The last item now sits in `slot`: point its key and column, and its
@@ -532,7 +550,7 @@ impl<T> Resident<T> {
                 entry.1 = slot;
             }
         }
-        Some(value)
+        Some((value, bounds))
     }
 }
 
