@@ -995,8 +995,9 @@ mod cloud_heal_tests {
     fn maxless_happy_ghast_heals_in_the_same_cloud_after_a_shift() {
         let dim = cloudy(0.8);
         let clear = cloudy(0.0);
-        // Global Y 376 is the next deck above the one at 120.
-        for (origin, deck) in [(0, 120), (128, -8), (144, -24), (128, 248), (256, 120)] {
+        // The camera and mobs see one cloud layer at global Y 120.
+        // Repeating weather bands do not add a cloud at global Y 376.
+        for (origin, deck) in [(0, 120), (128, -8), (144, -24), (256, -136)] {
             let ran = with_built_test_world(
                 &[],
                 |world, _| {
@@ -1013,6 +1014,10 @@ mod cloud_heal_tests {
                     }
                     assert!(!w.in_clouds(y + 4.25, 4.0));
                     assert!(!w.in_clouds(y - 4.25, 4.0));
+                    let mut above = hurt_ghast(types, y + 256.0);
+                    assert!(!w.in_clouds(y + 256.0, 4.0));
+                    assert_eq!(health_after(&mut above, &w, 20), 4.0);
+                    assert_eq!(health_after(&mut above, &w, 600), 5.0);
                     w.dimension_type = clear;
                     assert!(!w.in_clouds(y, 4.0));
                 },
