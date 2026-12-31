@@ -690,6 +690,7 @@ impl Renderer {
     }
 
     fn clear_lod_meshes(&mut self) {
+        self.reclaim_window_sections(usize::MAX);
         self.reclaim_lod_tiles(usize::MAX);
         if let Some(copies) = &mut self.capture_copies {
             copies.clear_tiles();

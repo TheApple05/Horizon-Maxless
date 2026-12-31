@@ -350,6 +350,11 @@ impl Arena {
     pub fn span(vertices: u64) -> u64 {
         vertices.max(1).next_multiple_of(GRAIN)
     }
+    /// Release pressure on local memory when a terrain page has already
+    /// overflowed into system RAM. A recovered arena can grow again.
+    pub(super) fn using_host_memory(&self) -> bool {
+        self.spilled && self.pages.iter().flatten().any(|page| page.host)
+    }
     /// Bytes of every page's buffer.
     pub fn bytes(&self) -> u64 {
         self.pages

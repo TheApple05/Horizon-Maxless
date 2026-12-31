@@ -364,11 +364,10 @@ impl Game<'_> {
                     entity.previous = position;
                 } else if self.world.vertical_window
                     && self.camera_type.is_first_person()
-                    && let Some([from, to]) =
-                        self.window_camera([entity.previous[1], entity.position[1]])
+                    && let Some([from, to]) = self.window_camera([entity.previous, entity.position])
                 {
-                    entity.previous[1] = from;
-                    entity.position[1] = to;
+                    entity.previous = from;
+                    entity.position = to;
                 }
                 (
                     entity,

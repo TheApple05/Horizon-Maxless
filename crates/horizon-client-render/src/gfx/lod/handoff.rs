@@ -7,8 +7,24 @@ use crate::gfx::{SectionGpu, SectionKey, SectionMask, TerrainVertex};
 
 // Include both the main mesh and any stand-in, packed or unpacked, in
 // the extra vertex allowance. Page slack and external indices are extra.
-const ARENA_BYTES: u64 = 256 * 1024 * 1024;
-const TILES: usize = 24576;
+// The mainland alone can have 550 MiB of already resident far geometry
+// before any of the outgoing near sections. Two consecutive strides can
+// move another 700 MiB into the same scene. These are retention limits,
+// never a reservation or an allocation of another copy of the vertices.
+#[derive(Clone, Copy)]
+struct Budget {
+    bytes: u64,
+    tiles: usize,
+}
+
+const CONSERVATIVE: Budget = Budget {
+    bytes: 256 << 20,
+    tiles: 24_576,
+};
+const DEVICE_LOCAL: Budget = Budget {
+    bytes: 1536 << 20,
+    tiles: 65_536,
+};
 // The adjacent workers populate two 640-block bands on each side. Leave
 // one stride of headroom at the leading edge. No scenes are nested.
 const MAX_SHIFT: u32 = 2 * 640 - 128;
@@ -37,6 +53,7 @@ pub(super) struct Retained<M> {
     quads: u64,
     bytes: u64,
     tiles: usize,
+    budget: Budget,
     // Original section indices with near geometry, sparse by column.
     edges: FxHashMap<(i32, i32), SectionMask>,
 }
@@ -111,7 +128,14 @@ impl<M> Tiles<M> {
         }
     }
 
-    fn retain_scene(&mut self, shift: i32, center: (i32, i32), quads: u64, bytes: u64) {
+    fn retain_scene(
+        &mut self,
+        shift: i32,
+        center: (i32, i32),
+        quads: u64,
+        bytes: u64,
+        budget: Budget,
+    ) {
         debug_assert!(self.retained.is_none());
         let scene = std::mem::take(self);
         let tiles = scene.active_len();
@@ -123,6 +147,7 @@ impl<M> Tiles<M> {
             quads,
             bytes,
             tiles,
+            budget,
             edges: FxHashMap::default(),
         }));
     }
@@ -166,10 +191,25 @@ impl Renderer {
             .map(|scene| (scene.quads, scene.bytes))
     }
 
-    fn far_scene_cost(&self) -> Option<(u64, u64)> {
+    fn handoff_budget(&self) -> Budget {
+        if self.info.device_type == wgpu::DeviceType::DiscreteGpu
+            && self.info.backend != wgpu::Backend::Gl
+            && !self.arena.using_host_memory()
+            && !self
+                .translucent_arena
+                .as_ref()
+                .is_some_and(|a| a.using_host_memory())
+        {
+            DEVICE_LOCAL
+        } else {
+            CONSERVATIVE
+        }
+    }
+
+    fn far_scene_cost(&self, budget: Budget) -> Option<(u64, u64)> {
         let mut bytes = 0u64;
         let mut quads = 0u64;
-        if self.lods.active_len() > TILES {
+        if self.lods.active_len() > budget.tiles {
             return None;
         }
         for (_, tile) in self.lods.active_tiles() {
@@ -179,12 +219,20 @@ impl Renderer {
             }
             for gpu in std::iter::once(&*tile.mesh).chain(tile.previous.iter().map(|t| &t.mesh)) {
                 bytes += mesh_bytes(gpu);
-                if bytes > ARENA_BYTES {
+                if bytes > budget.bytes {
                     return None;
                 }
             }
         }
         (quads > 0).then_some((quads, bytes))
+    }
+
+    pub(in crate::gfx) fn reserve_window_edges(&mut self, sections: usize, columns: usize) {
+        if let Some(old) = &mut self.lods.retained {
+            let extra = sections.min(old.budget.tiles.saturating_sub(old.tiles));
+            old.scene.vertical.reserve(extra);
+            old.edges.reserve(columns.min(extra));
+        }
     }
 
     /// The outgoing primary tiles have holes for full-detail columns.
@@ -197,6 +245,7 @@ impl Renderer {
         delta: i32,
         mesh: SectionGpu,
         bounds: Option<[Vec3; 2]>,
+        now: Instant,
         released: &mut Vec<SectionGpu>,
     ) {
         let Some(old) = self.lods.retained.as_ref() else {
@@ -214,8 +263,8 @@ impl Renderer {
             released.push(mesh);
             return;
         };
-        if old.tiles >= TILES
-            || old.bytes + bytes > ARENA_BYTES
+        if old.tiles >= old.budget.tiles
+            || old.bytes + bytes > old.budget.bytes
             || old.scene.vertical.contains_key(&key)
         {
             released.push(mesh);
@@ -231,10 +280,9 @@ impl Renderer {
             .or_default()
             .insert(index);
         let [min, max] = bounds.unwrap_or([Vec3::ZERO, Vec3::splat(16.)]);
-        old.scene.vertical.insert(
-            key,
-            Tile::vertical(mesh, Bounds { min, max }, slot, Instant::now()),
-        );
+        old.scene
+            .vertical
+            .insert(key, Tile::vertical(mesh, Bounds { min, max }, slot, now));
     }
 
     /// On a reversal, a held edge can come back into the near window.
@@ -285,11 +333,12 @@ impl Renderer {
             }
             self.retire_far_scene(previous.scene);
         }
-        let Some((quads, bytes)) = self.far_scene_cost() else {
+        let budget = self.handoff_budget();
+        let Some((quads, bytes)) = self.far_scene_cost(budget) else {
             self.clear_lod_meshes();
             return;
         };
-        self.lods.retain_scene(delta, center, quads, bytes);
+        self.lods.retain_scene(delta, center, quads, bytes, budget);
         self.reset_lod_batches();
     }
 
@@ -364,7 +413,7 @@ mod tests {
             lods.vertical.insert(upper, tile(2, now));
             let before = observe(&lods, 224.125);
             assert_eq!(before.len(), 2);
-            lods.retain_scene(dy, (0, 0), 2, 48);
+            lods.retain_scene(dy, (0, 0), 2, 48, CONSERVATIVE);
             // New and old may use every one of the same numeric keys.
             lods.insert(KEY, tile(3, now));
             lods.vertical.insert(upper, tile(4, now));
@@ -391,7 +440,7 @@ mod tests {
         let now = Instant::now();
         for (direction, edge, nearby) in [(1, 8, 9), (-1, 31, 30)] {
             let mut scene: Tiles<u32> = Tiles::default();
-            scene.retain_scene(direction * 256, (0, 0), 2, 48);
+            scene.retain_scene(direction * 256, (0, 0), 2, 48, CONSERVATIVE);
             let old = scene.retained.as_mut().unwrap();
             let column = (-1, 3);
             old.edges.insert(
@@ -430,7 +479,7 @@ mod tests {
         assert_eq!(edge.dy, 0);
         assert_ne!(edge, DrawKey::from(KEY));
         scene.vertical.insert(edge, tile(2, time));
-        scene.retain_scene(256, (0, 0), 2, 48);
+        scene.retain_scene(256, (0, 0), 2, 48, CONSERVATIVE);
         let view = Frustum::boxed(Vec3::splat(-1000.), Vec3::splat(1000.));
         for shift in [256, 128, 0, -128] {
             let eye = DVec3::new(4., 193.5 - f64::from(shift), 4.);
@@ -458,7 +507,7 @@ mod tests {
         let above = DrawKey::checked(KEY, 640).unwrap();
         lods.insert(KEY, tile(1, start));
         lods.vertical.insert(above, tile(2, start));
-        lods.retain_scene(-128, (0, 0), 2, 48);
+        lods.retain_scene(-128, (0, 0), 2, 48, CONSERVATIVE);
         lods.insert(KEY, tile(3, start));
         lods.vertical.insert(above, tile(4, start));
         let old = lods.retained.as_mut().unwrap();
@@ -494,7 +543,7 @@ mod tests {
         let now = Instant::now();
         let mut lods = Tiles::default();
         lods.insert(KEY, tile(1, now));
-        lods.retain_scene(128, (2, 3), 1, 24);
+        lods.retain_scene(128, (2, 3), 1, 24, CONSERVATIVE);
         let old = lods.retained.as_mut().unwrap();
         let late = now + Duration::from_secs(20);
         assert!(!old.replaceable(false, late));

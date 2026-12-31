@@ -2,7 +2,7 @@
 //! vertical move. Only the resident table and its spatial indices move. Vertex
 //! arena ranges, flat draw ranges and translucent index buffers stay allocated.
 use super::{FadeInputs, MeshFacts, Renderer, SectionKey, SectionMask};
-use crate::fast_hash::FxHashSet;
+use crate::fast_hash::{FxHashMap, FxHashSet};
 
 /// Skip the end sections in both views: their outer face and lighting may
 /// have been computed against missing neighbors. Every retained section has
@@ -21,6 +21,13 @@ fn shifted(entries: &[([i32; 3], u32)], delta: i32) -> Vec<([i32; 3], u32)> {
 }
 
 impl Renderer {
+    pub(super) fn reclaim_window_sections(&mut self, limit: usize) {
+        for _ in 0..limit.min(self.window_reclaim.len()) {
+            let mesh = self.window_reclaim.pop().unwrap();
+            self.release_mesh(mesh);
+        }
+    }
+
     /// Immediately after shift_columns only real, resident meshes have a
     /// detail bit. No empty sections are transferred to the new addresses.
     pub fn window_detail(&self, column: (i32, i32)) -> SectionMask {
@@ -76,8 +83,12 @@ impl Renderer {
         // numeric key can name two different meshes across this change.
         let mut sections = std::mem::take(&mut self.sections);
         let mut moved = Vec::with_capacity(sections.len());
+        let mut columns = FxHashMap::default();
+        columns.reserve(retained.len());
+        let accept_meshes = stable_models && self.upload_retries.is_empty();
         let mut special = Vec::new();
         let now = std::time::Instant::now();
+        let translate = crate::spans::guard("window_translate_resident");
         let removed = sections.shift_window(|old, section| {
             let column = (old.0, old.2);
             if !gone.contains(&column) {
@@ -109,12 +120,14 @@ impl Renderer {
             let lights = self.light_blocks.get(&old);
             // Only a successful, resident upload with a complete halo can
             // skip its rebuild. Model data is loaded anew from the server.
-            if stable_models
-                && entities.is_none()
-                && self.upload_retries.is_empty()
-                && (-1..=1)
-                    .all(|dx| (-1..=1).all(|dz| retained.contains(&(old.0 + dx, old.2 + dz))))
-            {
+            let (detail, halo) = columns.entry(column).or_insert_with(|| {
+                let halo = accept_meshes
+                    && (-1..=1)
+                        .all(|dx| (-1..=1).all(|dz| retained.contains(&(old.0 + dx, old.2 + dz))));
+                (SectionMask::default(), halo)
+            });
+            detail.insert(new.1 as usize);
+            if *halo && entities.is_none() {
                 reusable(old, new);
             }
             let visibility = self.occlusion.section_visibility(old);
@@ -129,30 +142,51 @@ impl Renderer {
             moved.push((new, visibility, section.uploaded));
             Some(new.1)
         });
-        let mut released = Vec::new();
-        for (old, mut section, bounds) in removed {
+        drop(translate);
+        let edges = crate::spans::guard("window_outgoing_edges");
+        self.reserve_window_edges(removed.len(), retained.len());
+        // Treat the previous frame's full, direction-independent visibility
+        // graph as the source of the outgoing edge. In particular, do not
+        // turn sealed caves into thousands of new visible far tiles. If
+        // the graph or eye is stale, keep the geometry conservatively.
+        let eye = self.window_eye.take();
+        let mut released = std::mem::take(&mut self.window_reclaim);
+        released.reserve(removed.len());
+        for ((old, mut section), bounds) in removed {
+            if let (Some(gpu), Some(id)) = (&mut self.gpu_culling, section.gpu_id.take()) {
+                gpu.records.remove(id);
+            }
             if stable_models
                 && section.leaving.is_none()
                 && retained.contains(&(old.0, old.2))
                 && !self.block_entities.contains_key(&old)
+                && eye.and_then(|from| self.occlusion.visible_for_camera(old, from)) != Some(false)
             {
-                if let (Some(gpu), Some(id)) = (&mut self.gpu_culling, section.gpu_id.take()) {
-                    gpu.records.remove(id);
-                }
-                self.hold_window_edge(old, delta, section, bounds, &mut released);
+                self.hold_window_edge(old, delta, section, bounds, now, &mut released);
             } else {
                 released.push(section);
             }
         }
-        if !released.is_empty() {
+        // Cull records are gone, so the arena can now take the ranges
+        // back incrementally. Bound the queue even for repeated teleports.
+        if self.lod_handoff().is_some() && released.len() <= 65_536 {
+            self.window_reclaim = released;
+        } else if !released.is_empty() {
             self.release_meshes(released);
         }
-        self.remove_columns(gone.iter().copied());
+        drop(edges);
+        crate::spans::time("window_remove_columns", || {
+            self.remove_columns(gone.iter().copied())
+        });
         self.sections = sections;
+        let _restore = crate::spans::guard("window_restore_detail");
+        for (column, (detail, _)) in columns {
+            let current = self.window_detail(column);
+            self.set_column_detail(column, current, current | detail);
+        }
         for (key, visibility, uploaded) in moved {
             self.ray_mark(key);
             self.occlusion.set(key, visibility);
-            self.set_detail(key, true);
             // Re-registering an accepted mesh as a fresh upload would
             // fade it in from fog again.
             if let Some(when) = uploaded {

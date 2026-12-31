@@ -251,7 +251,7 @@ fn maxless_shift_keeps_bounds_marks_and_slots_through_reversal() {
                 lost.insert((x, y, z), value.0);
             }
         }
-        for (old, id, bbox) in
+        for ((old, id), bbox) in
             r.shift_window(|(_, y, _), _| (1..39).contains(&(y + offset)).then_some(y + offset))
         {
             assert_eq!(lost.remove(&old), Some(id));

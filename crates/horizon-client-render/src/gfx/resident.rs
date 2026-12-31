@@ -7,6 +7,9 @@ use crate::fast_hash::{FxHashMap, FxHashSet};
 use crate::streaming::in_view_distance;
 use glam::{DVec3, Vec3};
 
+type Departing<T> =
+    std::iter::Zip<std::vec::IntoIter<(SectionKey, T)>, std::vec::IntoIter<Option<[Vec3; 2]>>>;
+
 /// Hot column culling metadata, packed 4 per 64-byte cache line so `walk` rejects
 /// out-of-range and out-of-frustum columns without touching per-column section lists.
 #[derive(Clone, Copy)]
@@ -190,32 +193,33 @@ impl<T> Resident<T> {
     pub(super) fn shift_window(
         &mut self,
         mut translate: impl FnMut(SectionKey, &T) -> Option<i32>,
-    ) -> Vec<(SectionKey, T, Option<[Vec3; 2]>)> {
+    ) -> Departing<T> {
         self.flight.key = None;
         self.removals += 1;
         self.slots.clear();
         let mut moved = Vec::with_capacity(self.items.len());
-        let mut leaving = Vec::new();
+        let mut leaving = Vec::with_capacity(self.items.len());
         let mut kept = 0;
-        let removed: Vec<_> = self
-            .items
-            .extract_if(.., |(key, value)| {
-                let old = moved.len();
-                let Some(y) = translate(*key, value) else {
-                    moved.push(u32::MAX);
-                    leaving.push(self.bounds[old]);
-                    return true;
-                };
-                key.1 = y;
-                let previous = self.slots.insert(*key, kept as u32);
-                debug_assert!(previous.is_none());
-                moved.push(kept as u32);
-                self.bounds[kept] = self.bounds[old];
-                self.marked[kept] = self.marked[old];
-                kept += 1;
-                false
-            })
-            .collect();
+        // A mainland stride can detach tens of thousands of large GPU
+        // records. Give them one allocation and stream the zipped bounds
+        // to the caller instead of copying every record a second time.
+        let mut removed = Vec::with_capacity(self.items.len());
+        removed.extend(self.items.extract_if(.., |(key, value)| {
+            let old = moved.len();
+            let Some(y) = translate(*key, value) else {
+                moved.push(u32::MAX);
+                leaving.push(self.bounds[old]);
+                return true;
+            };
+            key.1 = y;
+            let previous = self.slots.insert(*key, kept as u32);
+            debug_assert!(previous.is_none());
+            moved.push(kept as u32);
+            self.bounds[kept] = self.bounds[old];
+            self.marked[kept] = self.marked[old];
+            kept += 1;
+            false
+        }));
         self.insertions += kept as u64;
         self.bounds.truncate(kept);
         self.marked.truncate(kept);
@@ -259,11 +263,7 @@ impl<T> Resident<T> {
             ci += 1;
         }
         self.column_marked_bits.truncate(ci.div_ceil(64));
-        removed
-            .into_iter()
-            .zip(leaving)
-            .map(|((key, value), bounds)| (key, value, bounds))
-            .collect()
+        removed.into_iter().zip(leaving)
     }
     pub fn clear(&mut self) {
         self.flight.key = None;

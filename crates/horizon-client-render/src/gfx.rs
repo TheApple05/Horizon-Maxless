@@ -2303,6 +2303,11 @@ pub struct Renderer {
     // Invisible, awaiting return of the previous window's arena ranges.
     // The iterator owns the maps. Removing the view costs no tile walk.
     lod_reclaim: Option<Box<dyn Iterator<Item = lod::Tile> + Send + Sync>>,
+    /// Unreachable outgoing sections still own arena ranges. Drain them
+    /// between frames just like retired far tiles, before compaction.
+    window_reclaim: Vec<SectionGpu>,
+    /// Only cull an outgoing section with a graph used by the last view.
+    window_eye: Option<SectionKey>,
     islands: islands::Islands,
     /// Far tiles' occlusion culling slots (`lod::Tile::cull_slot`): those
     /// free, and the next never used.
@@ -5831,6 +5836,8 @@ impl Renderer {
             sections: resident::Resident::default(),
             lods: lod::Tiles::default(),
             lod_reclaim: None,
+            window_reclaim: Vec::new(),
+            window_eye: None,
             islands: islands::Islands::new(frame_format, linear_light),
             lod_cull_free: Vec::new(),
             lod_cull_next: 0,
@@ -7522,6 +7529,8 @@ impl Renderer {
         self.ray_clear();
         self.lods = lod::Tiles::default();
         self.lod_reclaim = None;
+        self.window_reclaim = Vec::new();
+        self.window_eye = None;
         self.lod_cull_free.clear();
         self.lod_cull_next = 0;
         self.lod_cutout.clear();
@@ -10040,15 +10049,17 @@ impl Renderer {
             self.follow_translucent_layout();
             self.follow_packed_layout();
         }
-        if self.lod_reclaim.is_some() {
+        if self.lod_reclaim.is_some() || !self.window_reclaim.is_empty() {
             self.reclaim_lod_tiles(192);
+            self.reclaim_window_sections(256);
             laps.lap("r_lod_reclaim");
         }
         let released = self.arena.trim();
         self.graveyard.add(released);
         // A closing page must see all its live meshes. Finish returning
         // retired ranges first, then move only the surviving geometry.
-        let left = self.lod_reclaim.is_none().then(|| self.compact_arena());
+        let left = (self.lod_reclaim.is_none() && self.window_reclaim.is_empty())
+            .then(|| self.compact_arena());
         if let Some(arena) = &mut self.translucent_arena {
             self.graveyard.add(arena.trim());
         }
@@ -10740,6 +10751,14 @@ impl Renderer {
             .zip(eye)
             .map(|(plane, eye)| 2.0 * (plane - frame.camera.y as f32) - eye.y);
         let culling = !frame.title && frame.cave_culling;
+        self.window_eye =
+            (culling && self.external.is_none() && self.pack_post.is_none()).then(|| {
+                (
+                    camera.x.floor() as i32 >> 4,
+                    (camera.y.floor() as i32 - self.layout.min_y()) >> 4,
+                    camera.z.floor() as i32 >> 4,
+                )
+            });
         if culling {
             crate::spans::time("occlusion", || {
                 self.start_occlusion(camera, frame.detail_distance)
