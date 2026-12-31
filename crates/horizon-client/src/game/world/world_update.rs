@@ -117,8 +117,10 @@ impl Game<'_> {
     }
 
     pub(super) fn reset_lod(&mut self, shift: Option<(i32, (i32, i32))>) {
-        let had_lod = self.lod.is_some();
-        let defer = shift.is_some() && self.integrated.is_some();
+        let clear_caches = |g: &mut Game<'_>| {
+            g.save.clear_lod_caches();
+            g.levels.clear_lod_caches();
+        };
         let private = shift.filter(|_| {
             self.integrated
                 .as_ref()
@@ -145,15 +147,23 @@ impl Game<'_> {
         horizon_client::spans::time("lod_drop", || {
             // Shared views must release their GPU tiles immediately, but
             // the old sampler can finish reading away from the frame path.
-            if defer && let Some(old) = self.lod.take() {
-                self.lod_retirement.start(old);
-            } else {
-                // Rapid shifts reuse the same pending retirement. A reset,
-                // change of world or disabled view must drain it now.
-                if !defer {
-                    self.lod_retirement.finish();
+            if shift.is_some()
+                && let Some(server) = &self.integrated
+            {
+                // Rapid shifts share the same pending retirement. The
+                // cache flush precedes the next viewer request in the
+                // server queue, even when the last reader was delayed.
+                if let Some(old) = self.lod.take() {
+                    self.lod_retirement.start(old, server.poster(clear_caches));
                 }
-                self.lod = None;
+            } else {
+                self.lod_retirement.finish();
+                if let Some(old) = self.lod.take() {
+                    drop(old);
+                    if let Some(server) = &self.integrated {
+                        server.post(clear_caches);
+                    }
+                }
             }
         });
         self.lod_source_attempted = false;
@@ -168,12 +178,6 @@ impl Game<'_> {
             } else {
                 renderer.clear_lods();
             }
-        }
-        if had_lod && let Some(server) = &self.integrated {
-            server.post(|g| {
-                g.save.clear_lod_caches();
-                g.levels.clear_lod_caches();
-            });
         }
     }
     /// Clears far terrain for a world or dimension change, arming the next

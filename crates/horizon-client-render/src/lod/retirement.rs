@@ -11,21 +11,23 @@ pub struct Retirement {
 
 struct Worker {
     pending: bool,
-    jobs: mpsc::SyncSender<Lod>,
+    jobs: mpsc::SyncSender<Cleanup>,
     released: mpsc::Receiver<()>,
     owner: thread::JoinHandle<()>,
 }
 
+type Cleanup = Box<dyn FnOnce() + Send>;
+
 impl Worker {
     fn spawn() -> std::io::Result<Self> {
-        let (jobs, take) = mpsc::sync_channel::<Lod>(1);
+        let (jobs, take) = mpsc::sync_channel::<Cleanup>(1);
         let (done, released) = mpsc::sync_channel(1);
         let owner = thread::Builder::new()
             .name("Far terrain cleanup".into())
             .spawn(move || {
                 horizon_threads::far_terrain_current();
-                while let Ok(old) = take.recv() {
-                    drop(old);
+                while let Ok(cleanup) = take.recv() {
+                    cleanup();
                     if done.send(()).is_err() {
                         break;
                     }
@@ -45,11 +47,18 @@ impl Retirement {
         self.worker.as_ref().is_some_and(|w| w.pending)
     }
 
-    pub fn start(&mut self, mut old: Lod) {
+    /// Post cache invalidation after the last sampler exits and before
+    /// acknowledging the handoff. A late answer could repopulate a cache
+    /// keyed only by column after the world moved to another height.
+    pub fn start(&mut self, mut old: Lod, released: impl FnOnce() + Send + 'static) {
         if self.pending() {
             self.finish();
         }
         old.stop_workers();
+        let cleanup: Cleanup = Box::new(move || {
+            drop(old);
+            released();
+        });
         let worker = match &mut self.worker {
             Some(worker) => worker,
             None => match Worker::spawn() {
@@ -57,15 +66,20 @@ impl Retirement {
                 // No thread was created. Retire synchronously on failure.
                 Err(error) => {
                     log::warn!("Could not defer far terrain cleanup: {error}");
+                    cleanup();
                     return;
                 }
             },
         };
         // No new sampler can have started until the previous acknowledgement.
-        // The single slot must therefore be empty. A failure drops old here.
-        worker.pending = worker.jobs.try_send(old).is_ok();
-        if !worker.pending {
-            self.finish();
+        // The single slot must therefore be empty. Keep the ordering even
+        // if the cleanup thread has gone away.
+        match worker.jobs.try_send(cleanup) {
+            Ok(()) => worker.pending = true,
+            Err(mpsc::TrySendError::Full(run) | mpsc::TrySendError::Disconnected(run)) => {
+                self.finish();
+                run();
+            }
         }
     }
 
@@ -116,7 +130,7 @@ mod tests {
         for _ in 0..12 {
             let old = Lod::scheduler_for_test();
             let shared = Arc::downgrade(&old.shared);
-            slot.start(old);
+            slot.start(old, || {});
             let thread_id = slot.worker.as_ref().unwrap().owner.thread().id();
             assert_eq!(*owner.get_or_insert(thread_id), thread_id);
             let now = std::time::Instant::now();
@@ -145,7 +159,11 @@ mod tests {
             }));
             let mut slot = Retirement::default();
             assert!(slot.ready());
-            slot.start(old);
+            let (posted, cleared) = mpsc::channel();
+            let reader = shared.clone();
+            slot.start(old, move || {
+                posted.send(reader.upgrade().is_none()).unwrap()
+            });
             assert!(shared.upgrade().unwrap().stop.load(Ordering::Relaxed));
             let mut admitted = Vec::new();
             for origin in (128..=12_800).step_by(128) {
@@ -155,6 +173,7 @@ mod tests {
             }
             assert!(admitted.is_empty());
             assert!(slot.pending());
+            assert_eq!(cleared.try_recv(), Err(mpsc::TryRecvError::Empty));
             release.send(()).unwrap();
             if shutdown {
                 drop(slot);
@@ -166,6 +185,7 @@ mod tests {
                 }
                 assert!(!slot.pending());
             }
+            assert_eq!(cleared.try_recv(), Ok(true));
             assert!(shared.upgrade().is_none());
         }
     }
