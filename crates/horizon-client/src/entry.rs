@@ -39,6 +39,11 @@ pub fn prepare() -> Startup {
     let Some(options) = options else {
         std::process::exit(0);
     };
+    // A vertical flight meshes both height windows alongside the server.
+    // Budget the automatic pools together before the first one starts.
+    if options.maxless.is_some() {
+        horizon_threads::prefer_physical_cores();
+    }
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     let capture = horizon_mod_package::holder::acquire(&launch);
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]

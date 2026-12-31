@@ -2672,6 +2672,7 @@ dependencies = [
  "horizon-threads",
  "horizon-world",
  "image-webp",
+ "indexmap",
  "log",
  "lz4_flex",
  "miniz_oxide 0.8.9",

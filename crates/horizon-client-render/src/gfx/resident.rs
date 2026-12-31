@@ -7,8 +7,17 @@ use crate::fast_hash::{FxHashMap, FxHashSet};
 use crate::streaming::in_view_distance;
 use glam::{DVec3, Vec3};
 
-type Departing<T> =
-    std::iter::Zip<std::vec::IntoIter<(SectionKey, Box<T>)>, std::vec::IntoIter<Option<[Vec3; 2]>>>;
+type Departing<T> = std::iter::Zip<
+    std::vec::IntoIter<(SectionKey, Box<T>)>,
+    std::vec::IntoIter<(Option<[Vec3; 2]>, bool)>,
+>;
+
+#[derive(Clone, Copy)]
+pub(super) enum WindowStep {
+    Move(i32),
+    Hold,
+    Release,
+}
 
 /// Hot column culling metadata, packed 4 per 64-byte cache line so `walk` rejects
 /// out-of-range and out-of-frustum columns without touching per-column section lists.
@@ -188,16 +197,22 @@ impl<T> Resident<T> {
     pub fn insertions(&self) -> u64 {
         self.insertions
     }
+    /// Make one decision per column while every slot still refers to the
+    /// old window. The lists are (section index, slot) in arbitrary order.
+    pub(super) fn window_columns(&self) -> impl Iterator<Item = ((i32, i32), &[(i32, u32)])> {
+        self.column_headers
+            .iter()
+            .zip(&self.columns)
+            .map(|(h, c)| ((h.x, h.z), c.sections.as_slice()))
+    }
+
     /// Move the vertical origin in one pass, keeping the dense storage,
     /// column allocations and order of the survivors. Clear the key index
     /// first because translated keys may overlap the old ones. The caller
-    /// supplies a one-to-one translation within each column, or None for a
-    /// departing section. Bounds are section-relative and marks travel with
-    /// the mesh.
-    pub(super) fn shift_window(
-        &mut self,
-        mut translate: impl FnMut(SectionKey, &T) -> Option<i32>,
-    ) -> Departing<T> {
+    /// supplies a one-to-one translation or a handoff decision for each
+    /// slot. Bounds are section-relative and marks travel with the mesh.
+    pub(super) fn shift_window(&mut self, steps: &[WindowStep]) -> Departing<T> {
+        assert_eq!(self.items.len(), steps.len());
         self.flight.key = None;
         self.removals += 1;
         self.slots.clear();
@@ -206,11 +221,11 @@ impl<T> Resident<T> {
         let mut kept = 0;
         // Stream the detached handles and parallel bounds to the caller.
         let mut removed = Vec::with_capacity(self.items.len());
-        removed.extend(self.items.extract_if(.., |(key, value)| {
+        removed.extend(self.items.extract_if(.., |(key, _)| {
             let old = moved.len();
-            let Some(y) = translate(*key, value) else {
+            let WindowStep::Move(y) = steps[old] else {
                 moved.push(u32::MAX);
-                leaving.push(self.bounds[old]);
+                leaving.push((self.bounds[old], matches!(steps[old], WindowStep::Hold)));
                 return true;
             };
             key.1 = y;
@@ -818,16 +833,32 @@ fn distance_bucket(bits: u64) -> usize {
 
 #[inline]
 fn sort_visible(out: &mut [Visible]) {
+    sort_front_to_back(out, |v| v.distance, |v| v.key);
+}
+
+/// The section list and the far list both sort by squared distance
+/// encoded as positive f64 bits, then their stable world address.
+#[inline]
+pub(super) fn sort_front_to_back<T, K: Ord>(
+    out: &mut [T],
+    distance: impl Fn(&T) -> u64,
+    key: impl Fn(&T) -> K,
+) {
     if out.len() <= 1 {
         return;
     }
+    let compare = |a: &T, b: &T| {
+        distance(a)
+            .cmp(&distance(b))
+            .then_with(|| key(a).cmp(&key(b)))
+    };
     if out.len() < 256 || out.len() > u32::MAX as usize {
-        out.sort_unstable_by(|a, b| a.distance.cmp(&b.distance).then_with(|| a.key.cmp(&b.key)));
+        out.sort_unstable_by(compare);
         return;
     }
     let mut ends = [0u32; SORT_BUCKETS];
     for v in &*out {
-        ends[distance_bucket(v.distance)] += 1;
+        ends[distance_bucket(distance(v))] += 1;
     }
     let mut offsets = [0u32; SORT_BUCKETS];
     let mut sum = 0u32;
@@ -841,7 +872,7 @@ fn sort_visible(out: &mut [Visible]) {
         let end = ends[b];
         while offsets[b] < end {
             let cur = offsets[b] as usize;
-            let target = distance_bucket(out[cur].distance);
+            let target = distance_bucket(distance(&out[cur]));
             if target == b {
                 offsets[b] = (cur + 1) as u32;
             } else {
@@ -855,9 +886,7 @@ fn sort_visible(out: &mut [Visible]) {
     for &end in &ends {
         let end = end as usize;
         if end - start > 1 {
-            out[start..end].sort_unstable_by(|a, b| {
-                a.distance.cmp(&b.distance).then_with(|| a.key.cmp(&b.key))
-            });
+            out[start..end].sort_unstable_by(compare);
         }
         start = end;
     }

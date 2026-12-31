@@ -43,7 +43,9 @@ pub(in crate::gfx) struct Tiles<M = SectionGpu> {
     fine: FxHashMap<Coord, Cell<M>>,
     /// The bounded set of donor tiles has no overlap with the active
     /// height range. It shares neither cells nor the column fade tracker.
-    pub(super) vertical: FxHashMap<DrawKey, Tile<M>>,
+    /// A retained opening can add thousands of sections. Their dense
+    /// indices live only from visibility through drawing this frame.
+    pub(super) vertical: indexmap::IndexMap<DrawKey, Tile<M>, crate::fast_hash::FxBuild>,
     /// One immutable preceding scene can stand in while this frame is
     /// populating. Its own map never has another retained scene.
     pub(super) retained: Option<Box<super::handoff::Retained<M>>>,
@@ -129,6 +131,25 @@ impl<M> Tiles<M> {
         } else {
             self.vertical.get(&key.resident())
         }
+    }
+
+    /// No upload or removal happens between these two passes. Compaction
+    /// updates the mesh in place, so always read its current arena base.
+    #[inline]
+    pub(in crate::gfx) fn visible_tile(&self, v: &Visible) -> &Tile<M> {
+        if v.vertical_slot == u16::MAX {
+            return &self[&v.key];
+        }
+        let scene = match &self.retained {
+            Some(old) if !v.key.incoming => &old.scene,
+            _ => self,
+        };
+        let (key, tile) = scene
+            .vertical
+            .get_index(usize::from(v.vertical_slot))
+            .expect("visible vertical tile");
+        debug_assert_eq!(*key, v.key.resident());
+        tile
     }
 
     pub(in crate::gfx) fn get_drawn_mut(&mut self, key: &DrawKey) -> Option<&mut Tile<M>> {
@@ -223,7 +244,8 @@ impl<M> Tiles<M> {
                 .sum::<usize>();
         capacity * (size_of::<TileKey>() + size_of::<Tile<M>>() + 1)
             + self.fine.capacity() * (size_of::<Coord>() + size_of::<Cell<M>>() + 1)
-            + self.vertical.capacity() * (size_of::<DrawKey>() + size_of::<Tile<M>>() + 1)
+            + self.vertical.capacity()
+                * (size_of::<DrawKey>() + size_of::<Tile<M>>() + 2 * size_of::<usize>() + 1)
             + self
                 .retained
                 .as_ref()
@@ -281,8 +303,9 @@ impl<M> Tiles<M> {
         }
         // The cell broad phase assumes y=0. Test each translated mesh at
         // its own origin, even directly above or below full-detail terrain.
-        for (&key, tile) in &self.vertical {
-            if let Some(v) = tile.visible(key, camera, view, now, whole) {
+        for (index, (&key, tile)) in self.vertical.iter().enumerate() {
+            if let Some(mut v) = tile.visible(key, camera, view, now, whole) {
+                v.vertical_slot = u16::try_from(index).unwrap_or(u16::MAX);
                 out.push(v);
             }
         }

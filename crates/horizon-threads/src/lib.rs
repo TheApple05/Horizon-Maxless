@@ -51,10 +51,26 @@ use std::sync::{
 /// Each pool keeps its own share of the count (the streaming pool all but one,
 /// far decoration a third of it).
 pub fn worker_count() -> usize {
+    worker_budget(false)
+}
+
+/// Before any pools start, size their shared budget for simultaneous
+/// CPU-intensive pipelines. An explicit worker count still takes priority.
+/// Once the process starts using a budget it cannot change.
+pub fn prefer_physical_cores() {
+    worker_budget(true);
+}
+
+fn worker_budget(physical: bool) -> usize {
     static COUNT: OnceLock<usize> = OnceLock::new();
     *COUNT.get_or_init(|| {
-        parse_worker_count(std::env::var("HORIZON_WORKER_THREADS").ok())
-            .unwrap_or_else(|| available_parallelism().map_or(1, |n| n.get()))
+        parse_worker_count(std::env::var("HORIZON_WORKER_THREADS").ok()).unwrap_or_else(|| {
+            let available = available_parallelism().map_or(1, |n| n.get());
+            if physical && let Some(cores) = physical_core_count() {
+                return available.min(usize::from(cores));
+            }
+            available
+        })
     })
 }
 

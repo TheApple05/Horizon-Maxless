@@ -194,6 +194,8 @@ This view approximates the natural mainland and the shapes, colors and underside
 
 ### Traveling between windows
 
+On Windows, the `--maxless` client sizes its automatic worker pools from the smaller of the available logical processor count and the physical core count. Meshing, sampling and the integrated server run together on a flight. An explicit `HORIZON_WORKER_THREADS` value still overrides the default. The distance, geometry and resolution settings are independent of this budget.
+
 The adjacent planner covers the open ball of radius min(LOD Distance, 64) × 16 around the camera. It rounds outward to cover a 64 × 32 × 64 camera cell. The two nearest bands on either side include every point in that ball outside the active window. A third band starts at least 1,280 blocks away. The horizontal grids repeat every 256 blocks. For the ordinary plan, the [planner tests](../crates/horizon-client-render/src/lod/vertical.rs) check the 20 vertical cells and all horizontal phases at the largest radius of each resolution. The maximum is **502** target tiles.
 
 In a private world with at least 16 chunks of LOD distance, the planner prepares the two adjacent bands on either side for an extra 640 blocks of vertical travel. It uses a fixed vertical center so that climbing, turning and reversing keep the same targets. The largest plan has **630** tiles. Clipping a band can only reduce the set. Both counts exclude the horizontal quadtree, temporary meshes and any previous scene. The worker normally admits four pending jobs and can admit 16 in private flight, including replies awaiting upload. The upload loop checks a 1 ms budget between tiles. Open space beneath a floating island exposes gaps in neighboring columns so the mesher cannot fill them with pillars.

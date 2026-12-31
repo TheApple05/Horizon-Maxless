@@ -471,6 +471,9 @@ impl DrawKey {
 
 pub(super) struct Visible {
     pub key: DrawKey,
+    /// Dense index for this frame's vertical pass. Other draws use the
+    /// ordinary coordinate lookup, including any index beyond this range.
+    vertical_slot: u16,
     pub distance: u64,
     pub origin: [f32; 3],
     pub fade: u32,
@@ -559,6 +562,7 @@ impl<M> Tile<M> {
         };
         Some(Visible {
             key,
+            vertical_slot: u16::MAX,
             distance,
             origin: origin.as_vec3().to_array(),
             fade,
@@ -587,6 +591,7 @@ impl<M> Tile<M> {
         }
         Some(Visible {
             key,
+            vertical_slot: u16::MAX,
             distance: 0,
             origin: origin.as_vec3().to_array(),
             fade,

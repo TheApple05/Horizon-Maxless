@@ -10951,9 +10951,11 @@ impl Renderer {
         if frame.title {
             visible.clear();
         } else if !self.lod_tracker.waiting_for_batch(&self.lods) {
-            self.lods.visible(camera, &view, now, &mut visible_lods);
-            visible_lods.sort_unstable_by(|a, b| {
-                a.distance.cmp(&b.distance).then_with(|| a.key.cmp(&b.key))
+            crate::spans::time("lod_visibility", || {
+                self.lods.visible(camera, &view, now, &mut visible_lods)
+            });
+            crate::spans::time("lod_order", || {
+                resident::sort_front_to_back(&mut visible_lods, |v| v.distance, |v| v.key)
             });
         }
         let mut shadow_visible = std::mem::take(&mut self.shadow_visible);
@@ -11435,8 +11437,9 @@ impl Renderer {
         }
         // Distant terrain tiles are occlusion tested as sections are, with their meshes'
         // bounds, but for those fading or with a stand-in (`lod::Tile::cull_bounds`).
+        let lod_draws = crate::spans::guard("lod_draw_groups");
         for (i, v) in visible_lods.iter_mut().enumerate() {
-            let tile = &self.lods[&v.key];
+            let tile = self.lods.visible_tile(v);
             let s = tile.drawn();
             v.translucent = s.sorted_indices.is_some();
             let index = visible.len() + i;
@@ -11497,6 +11500,8 @@ impl Renderer {
             }
         }
         // Phase 2's draws are tested where grouping left them.
+        drop(lod_draws);
+        let group_order = crate::spans::guard("terrain_run_order");
         let runs = self
             .phase2_runs
             .regroup(&mut self.phase2_draws, &mut self.phase2_pages, 0);
@@ -11507,6 +11512,7 @@ impl Renderer {
         }
         self.solid_runs
             .regroup(&mut self.draws, &mut self.draw_pages, 0);
+        drop(group_order);
         let phase1_draws = self.draws.len() as u32;
         // Draws `[..opaque_end]` hold opaque quads, `[cutout_start..phase1_draws]` cutout ones.
         let (opaque_end, cutout_start) = if parts_split {

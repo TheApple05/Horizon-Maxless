@@ -48,6 +48,7 @@ cpal = { version = "0.16", optional = true }
 chrono = { version = "0.4.42", default-features = false, features = ["clock", "std"] }
 flate2 = { version = "1.1.10", default-features = false, features = ["zlib-rs", "runtime_detection"] }
 glam = "0.30"
+indexmap = "2"
 log = "0.4"
 miniz_oxide = "0.8"
 naga = { version = "31.0.1", features = ["wgsl-in", "glsl-in", "hlsl-out"] }

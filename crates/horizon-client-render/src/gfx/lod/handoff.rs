@@ -402,7 +402,7 @@ impl Renderer {
         for index in replaced.iter() {
             let key = edge_key((x, index as i32, z), self.layout.section_y(index), 0, 0);
             let old = self.lods.retained.as_mut().unwrap();
-            let Some(tile) = old.scene.vertical.remove(&key) else {
+            let Some(tile) = old.scene.vertical.swap_remove(&key) else {
                 continue;
             };
             old.tiles -= 1;
@@ -626,6 +626,7 @@ mod tests {
             let retained = lods.presentation(camera).1;
             for (n, v) in visible.iter().enumerate() {
                 let slot = n as u32 + 1;
+                assert_eq!(lods.visible_tile(v).cull_slot, slot);
                 assert_eq!(lods.get_drawn_mut(&v.key).unwrap().cull_slot, slot);
                 assert_eq!(v.key.incoming, n >= 2);
                 assert_eq!(v.old, n < 2);

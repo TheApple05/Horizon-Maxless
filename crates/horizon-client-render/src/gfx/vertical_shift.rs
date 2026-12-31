@@ -1,8 +1,9 @@
 //! Re-address already uploaded, section-relative geometry during a continuous
 //! vertical move. Only the resident table and its spatial indices move. Vertex
 //! arena ranges, flat draw ranges and translucent index buffers stay allocated.
+use super::resident::WindowStep;
 use super::{FadeInputs, MeshFacts, Renderer, SectionKey, SectionMask};
-use crate::fast_hash::{FxHashMap, FxHashSet};
+use crate::fast_hash::FxHashSet;
 
 /// Skip the end sections in both views: their outer face and lighting may
 /// have been computed against missing neighbors. Every retained section has
@@ -83,66 +84,95 @@ impl Renderer {
         // numeric key can name two different meshes across this change.
         let mut sections = std::mem::take(&mut self.sections);
         let mut moved = Vec::with_capacity(sections.len());
-        let mut columns = FxHashMap::default();
-        columns.reserve(retained.len());
+        let mut columns = Vec::with_capacity(retained.len());
         let accept_meshes = stable_models && self.upload_retries.is_empty();
         let mut special = Vec::new();
         let now = std::time::Instant::now();
         let translate = crate::spans::guard("window_translate_resident");
-        let removed = sections.shift_window(|old, section| {
-            let column = (old.0, old.2);
+        let mut steps = vec![WindowStep::Release; sections.len()];
+        let mut held = 0;
+        let culling = std::mem::take(&mut self.window_culling);
+        let keep_edges = stable_models && self.lod_handoff().is_some();
+        let planning = crate::spans::guard("window_plan_slots");
+        for (column @ (x, z), slots) in sections.window_columns() {
             if !gone.contains(&column) {
-                return Some(old.1);
-            }
-            self.ray_mark(old);
-            if section.leaving.is_some() || !retained.contains(&column) {
-                return None;
-            }
-            let new = destination(old, stride, count)?;
-            if let (Some(gpu), Some(id)) = (&mut self.gpu_culling, section.gpu_id) {
-                gpu.records.set_section_y(id, new.1);
-                if section.gpu_fading
-                    && let Some(fade_ms) = gpu.fades.fade_ms
-                {
-                    let inputs = FadeInputs {
-                        now,
-                        fade_ms,
-                        uploaded: &self.section_uploaded,
-                        retiring: &self.lod_retiring,
-                    };
-                    // A retiring section has no scheduled end. The move
-                    // clears that state, so recheck its flag on this frame.
-                    gpu.fades
-                        .push(section.fade_end(old, inputs).unwrap_or(now), new);
+                for &(sy, slot) in slots {
+                    steps[slot as usize] = WindowStep::Move(sy);
                 }
+                continue;
             }
-            let entities = self.block_entities.get(&old);
-            let lights = self.light_blocks.get(&old);
-            // Only a successful, resident upload with a complete halo can
-            // skip its rebuild. Model data is loaded anew from the server.
-            let (detail, candidates) = columns
-                .entry(column)
-                .or_insert((SectionMask::EMPTY, SectionMask::EMPTY));
-            detail.insert(new.1 as usize);
-            if entities.is_none() {
-                candidates.insert(old.1 as usize);
+            let inside = retained.contains(&column);
+            let mut detail = SectionMask::EMPTY;
+            let mut candidates = SectionMask::EMPTY;
+            for &(sy, slot) in slots {
+                let old = (x, sy, z);
+                self.ray_mark(old);
+                let section = sections.get(slot);
+                if section.leaving.is_some() {
+                    continue;
+                }
+                let next = destination(old, stride, count).filter(|_| inside);
+                let Some(new) = next else {
+                    // The graph may still be valid after the eye enters a
+                    // new section. Keep its full reach in every direction,
+                    // plus the original openings while flying diagonally.
+                    if keep_edges
+                        && !self.block_entities.contains_key(&old)
+                        && ((inside && (!culling || self.occlusion.contains(old)))
+                            || self.lods.required_edge(old, delta))
+                    {
+                        steps[slot as usize] = WindowStep::Hold;
+                        held += 1;
+                    }
+                    continue;
+                };
+                steps[slot as usize] = WindowStep::Move(new.1);
+                if let (Some(gpu), Some(id)) = (&mut self.gpu_culling, section.gpu_id) {
+                    gpu.records.set_section_y(id, new.1);
+                    if section.gpu_fading
+                        && let Some(fade_ms) = gpu.fades.fade_ms
+                    {
+                        let inputs = FadeInputs {
+                            now,
+                            fade_ms,
+                            uploaded: &self.section_uploaded,
+                            retiring: &self.lod_retiring,
+                        };
+                        // A retiring section has no scheduled end. The move
+                        // clears that state, so recheck its flag on this frame.
+                        gpu.fades
+                            .push(section.fade_end(old, inputs).unwrap_or(now), new);
+                    }
+                }
+                let entities = self.block_entities.get(&old);
+                let lights = self.light_blocks.get(&old);
+                // Only a successful, resident upload with a complete halo can
+                // skip its rebuild. Model data is loaded anew from the server.
+                detail.insert(new.1 as usize);
+                if entities.is_none() {
+                    candidates.insert(old.1 as usize);
+                }
+                let visibility = self.occlusion.section_visibility(old);
+                if entities.is_some() || lights.is_some() {
+                    special.push((
+                        new,
+                        visibility,
+                        entities.map_or_else(Vec::new, |v| shifted(v, delta)),
+                        lights.map_or_else(Vec::new, |v| shifted(v, delta)),
+                    ));
+                }
+                moved.push((new, visibility, section.uploaded));
             }
-            let visibility = self.occlusion.section_visibility(old);
-            if entities.is_some() || lights.is_some() {
-                special.push((
-                    new,
-                    visibility,
-                    entities.map_or_else(Vec::new, |v| shifted(v, delta)),
-                    lights.map_or_else(Vec::new, |v| shifted(v, delta)),
-                ));
+            if !detail.is_empty() {
+                columns.push((column, detail, candidates));
             }
-            moved.push((new, visibility, section.uploaded));
-            Some(new.1)
-        });
+        }
+        drop(planning);
+        let removed = sections.shift_window(&steps);
         drop(translate);
         if accept_meshes {
             let _clocks = crate::spans::guard("window_compile_clocks");
-            for (&(x, z), &(_, candidates)) in &columns {
+            for &((x, z), _, candidates) in &columns {
                 if !candidates.is_empty()
                     && (-1..=1).all(|dx| (-1..=1).all(|dz| retained.contains(&(x + dx, z + dz))))
                 {
@@ -151,25 +181,14 @@ impl Renderer {
             }
         }
         let edges = crate::spans::guard("window_outgoing_edges");
-        self.reserve_window_edges(removed.len(), retained.len());
-        // Match the last near walk, without a frustum test. The graph can
-        // still be valid after the eye entered a new section. Demanding an
-        // exact eye match at that boundary exposes every sealed cave until
-        // the whole mainland reloads. With no graph, contains keeps all.
-        let culling = std::mem::take(&mut self.window_culling);
+        self.reserve_window_edges(held, retained.len());
         let mut released = std::mem::take(&mut self.window_reclaim);
         released.reserve(removed.len());
-        for ((old, mut section), bounds) in removed {
+        for ((old, mut section), (bounds, hold)) in removed {
             if let (Some(gpu), Some(id)) = (&mut self.gpu_culling, section.gpu_id.take()) {
                 gpu.records.remove(id);
             }
-            if stable_models
-                && section.leaving.is_none()
-                && !self.block_entities.contains_key(&old)
-                && (((!culling || self.occlusion.contains(old))
-                    && retained.contains(&(old.0, old.2)))
-                    || self.lods.required_edge(old, delta))
-            {
+            if hold {
                 self.hold_window_edge(old, delta, section, bounds, now, &mut released);
             } else {
                 released.push(section);
@@ -188,7 +207,7 @@ impl Renderer {
         });
         self.sections = sections;
         let _restore = crate::spans::guard("window_restore_detail");
-        for (column, (detail, _)) in columns {
+        for (column, detail, _) in columns {
             let current = self.window_detail(column);
             self.set_column_detail(column, current, current | detail);
         }

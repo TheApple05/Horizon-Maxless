@@ -251,9 +251,21 @@ fn maxless_shift_keeps_bounds_marks_and_slots_through_reversal() {
                 lost.insert((x, y, z), value.0);
             }
         }
-        for ((old, id), bbox) in
-            r.shift_window(|(_, y, _), _| (1..39).contains(&(y + offset)).then_some(y + offset))
-        {
+        let mut steps = vec![WindowStep::Release; r.len()];
+        for ((x, _), column) in r.window_columns() {
+            for &(y, slot) in column {
+                let next = y + offset;
+                steps[slot as usize] = if (1..39).contains(&next) {
+                    WindowStep::Move(next)
+                } else if x % 2 == 0 {
+                    WindowStep::Hold
+                } else {
+                    WindowStep::Release
+                };
+            }
+        }
+        for ((old, id), (bbox, hold)) in r.shift_window(&steps) {
+            assert_eq!(hold, old.0 % 2 == 0);
             assert_eq!(lost.remove(&old), Some(*id));
             assert_eq!(bbox, bounds(*id));
         }

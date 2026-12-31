@@ -93,7 +93,7 @@ impl Renderer {
     }
 
     fn release_vertical_lod(&mut self, draw: DrawKey) {
-        if let Some(tile) = self.lods.vertical.remove(&draw) {
+        if let Some(tile) = self.lods.vertical.swap_remove(&draw) {
             self.lod_cull_free.push(tile.cull_slot);
             self.release_tile(tile);
             if let Some(copies) = &mut self.capture_copies {
@@ -241,7 +241,13 @@ mod tests {
         assert_eq!(tiles.values_mut().count(), 5);
         let key = DrawKey::vertical(COLUMN, -640).unwrap();
         *tiles.get_drawn_mut(&key).unwrap().mesh = 12;
-        assert_eq!(*tiles.vertical.remove(&key).unwrap().mesh, 12);
+        assert_eq!(*tiles.vertical.swap_remove(&key).unwrap().mesh, 12);
+        visible.clear();
+        tiles.visible(DVec3::ZERO, &view, now, &mut visible);
+        assert_eq!(visible.len(), 3);
+        for v in &visible {
+            assert_eq!(tiles.visible_tile(v).cull_slot, tiles[&v.key].cull_slot);
+        }
         assert_eq!(*tiles[&DrawKey::from(COLUMN)].mesh, 0);
         assert_eq!(*tiles.remove(&COLUMN).unwrap().mesh, 0);
         let mut released: Vec<_> = tiles.into_tiles().map(|tile| tile.cull_slot).collect();

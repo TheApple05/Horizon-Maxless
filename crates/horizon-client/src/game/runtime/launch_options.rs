@@ -19,7 +19,7 @@ pub(crate) struct Options {
     pub(super) developer_single_player: bool,
     pub(super) creative: bool,
     pub(super) test_terrain: bool,
-    pub(super) maxless: Option<horizon_client::maxless::Settings>,
+    pub(crate) maxless: Option<horizon_client::maxless::Settings>,
     /// `--pregen`: enable the command even when the saved Extras switch is off.
     pub(super) pregen: bool,
     /// `--warm-cache`: load what a start loads, write its cache files and quit.
