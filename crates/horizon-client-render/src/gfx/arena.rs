@@ -203,6 +203,9 @@ pub struct Arena {
     /// Tests: GPU-local pages fail as if video memory were full.
     #[cfg(test)]
     video_memory_full: bool,
+    /// Tests: reject both local and host growth while keeping live pages writable.
+    #[cfg(test)]
+    pub(super) block_growth: bool,
     /// Tests: look buffers of more slots than this fail as if there were no memory for them.
     #[cfg(test)]
     look_memory: Option<u64>,
@@ -304,6 +307,8 @@ impl Arena {
             #[cfg(test)]
             video_memory_full: false,
             #[cfg(test)]
+            block_growth: false,
+            #[cfg(test)]
             look_memory: None,
         }
     }
@@ -317,6 +322,10 @@ impl Arena {
         capacity: u64,
         spill: bool,
     ) -> Option<(wgpu::Buffer, bool)> {
+        #[cfg(test)]
+        if self.block_growth {
+            return None;
+        }
         let usage = self.usage | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC;
         let (label, bytes) = ("Section buffer arena", capacity * self.stride);
         #[cfg(test)]
@@ -666,6 +675,51 @@ impl Arena {
         self.pages[index] = Some(page);
         Some((index as u32, start))
     }
+    /// Ensure the replacement fits once its old range is released. The old
+    /// allocation stays live until the other arenas have room too. No allocation
+    /// or compaction may intervene before the replacement.
+    pub(super) fn prepare_replacement(
+        &mut self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        vertices: u64,
+        old: Option<(u32, u64, u64)>,
+    ) -> bool {
+        if vertices == 0 {
+            return true;
+        }
+        let len = Self::span(vertices);
+        if len > self.page_limit {
+            return false;
+        }
+        if let Some((page, start, count)) = old
+            && self.closing != Some(page)
+        {
+            let span = Self::span(count).min(self.page_limit);
+            if len <= span {
+                return true;
+            }
+            let page = self.pages[page as usize].as_ref().expect("live arena page");
+            let ranges = &page.free.ranges;
+            let before = ranges
+                .range(..start)
+                .next_back()
+                .filter(|&(&at, &length)| at + length == start)
+                .map_or(0, |(_, &length)| length);
+            let after = ranges.get(&(start + span)).copied().unwrap_or(0);
+            if len <= before + span + after {
+                return true;
+            }
+        }
+        // Allow space elsewhere, including a new or grown page. Releasing this
+        // probe leaves a usable range because trimming happens after the batch.
+        let Some((page, start)) = self.alloc(device, encoder, vertices) else {
+            return false;
+        };
+        self.release(page, start, vertices);
+        true
+    }
+
     /// A range of `vertices` in a page that exists already and is not being
     /// emptied: never grows the arena.
     pub fn alloc_existing(&mut self, vertices: u64) -> Option<(u32, u64)> {

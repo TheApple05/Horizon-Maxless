@@ -541,8 +541,7 @@ impl Vertical {
                 continue;
             }
             if let Some(mesh) = mesh
-                && ((mesh.solid.is_empty() && mesh.translucent.is_empty())
-                    || renderer.try_upload_vertical_lod(piece.key, piece.dy, &mesh))
+                && renderer.try_upload_vertical_lod(piece.key, piece.dy, &mesh)
             {
                 self.loaded.insert(piece);
             } else if plan != self.plan {

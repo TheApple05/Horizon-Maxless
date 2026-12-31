@@ -69,7 +69,9 @@ impl Renderer {
         let Some(draw) = DrawKey::vertical(key, dy) else {
             return false;
         };
-        let Some(bounds) = Bounds::mesh(mesh) else {
+        let bounds =
+            Bounds::mesh(mesh).filter(|_| mesh.solid.len() >= 4 || mesh.translucent.len() >= 4);
+        let Some(bounds) = bounds else {
             if mesh.solid.is_empty() && mesh.translucent.is_empty() {
                 self.release_vertical_lod(draw);
                 return true;
@@ -78,14 +80,27 @@ impl Renderer {
         };
         let now = Instant::now();
         self.shrink_gate.wait(now, super::super::SHRINK_SETTLE);
-        let Some(gpu) = self.upload_mesh(mesh, crate::mesher::TILED_UV_STEPS as u16) else {
-            return false;
+        let uv_steps = crate::mesher::TILED_UV_STEPS as u16;
+        let (gpu, slot) = if let Some(old) = self.lods.vertical.swap_remove(&draw) {
+            if !self.prepare_replacement(&old.mesh, mesh) {
+                self.lods.vertical.insert(draw, old);
+                return false;
+            }
+            let slot = old.cull_slot;
+            self.release_tile(old);
+            let gpu = self
+                .upload_mesh(mesh, uv_steps)
+                .expect("prepared vertical LOD replacement");
+            (gpu, slot)
+        } else {
+            let Some(gpu) = self.upload_mesh(mesh, uv_steps) else {
+                return false;
+            };
+            (gpu, self.allocate_lod_cull_slot())
         };
-        self.release_vertical_lod(draw);
         if let Some(copies) = &mut self.capture_copies {
             copies.tile(draw, mesh);
         }
-        let slot = self.allocate_lod_cull_slot();
         self.lods
             .vertical
             .insert(draw, Tile::vertical(gpu, bounds, slot, now));

@@ -14,6 +14,8 @@ use std::{
 
 mod cells;
 mod handoff;
+#[cfg(all(test, any(target_os = "linux", target_os = "windows")))]
+mod pressure;
 mod vertical;
 pub(super) use cells::Tiles;
 
@@ -614,11 +616,34 @@ impl Renderer {
     /// its old mesh stands in while they fade in. A new one waits for the rest of its job
     /// (`upload_lods`), then fades in.
     pub fn upload_lod(&mut self, key: TileKey, mesh: &SectionMesh, keep: bool) {
-        if let Some(copies) = &mut self.capture_copies {
-            copies.tile(key.into(), mesh);
+        self.try_upload_lod(key, mesh, keep);
+    }
+
+    fn try_upload_lod(&mut self, key: TileKey, mesh: &SectionMesh, keep: bool) -> bool {
+        let bounds =
+            Bounds::mesh(mesh).filter(|_| mesh.solid.len() >= 4 || mesh.translucent.len() >= 4);
+        let old = self.lods.remove(&key);
+        let mut uploaded = None;
+        if bounds.is_some() {
+            let ready = match &old {
+                // These cases return the current mesh's ranges before writing the replacement.
+                Some(tile) if !keep || tile.previous.is_some() || tile.dying.is_some() => {
+                    self.prepare_replacement(&tile.mesh, mesh)
+                }
+                _ => {
+                    uploaded = self.upload_mesh(mesh, crate::mesher::TILED_UV_STEPS as u16);
+                    uploaded.is_some()
+                }
+            };
+            if !ready {
+                if let Some(tile) = old {
+                    self.lods.insert(key, tile);
+                }
+                return false;
+            }
         }
-        let old_slot = self.lods.get(&key).map(|tile| tile.cull_slot);
-        let (shown, previous) = match self.lods.remove(&key) {
+        let old_slot = old.as_ref().map(|tile| tile.cull_slot);
+        let (shown, previous) = match old {
             Some(old) if old.dying.is_none() => match old.previous {
                 Some(previous) => {
                     self.release_mesh(*old.mesh);
@@ -643,8 +668,15 @@ impl Renderer {
             }
             None => (None, None),
         };
-        match Bounds::mesh(mesh).zip(self.upload_mesh(mesh, crate::mesher::TILED_UV_STEPS as u16)) {
-            Some((bounds, mesh)) => {
+        if let Some(copies) = &mut self.capture_copies {
+            copies.tile(key.into(), mesh);
+        }
+        match bounds {
+            Some(bounds) => {
+                let mesh = uploaded.unwrap_or_else(|| {
+                    self.upload_mesh(mesh, crate::mesher::TILED_UV_STEPS as u16)
+                        .expect("prepared LOD replacement")
+                });
                 let cull_slot = old_slot.unwrap_or_else(|| self.allocate_lod_cull_slot());
                 self.lod_tracker
                     .record_uploaded(key, shown.is_some(), previous.is_some());
@@ -669,6 +701,7 @@ impl Renderer {
                 self.lod_cull_free.extend(old_slot);
             }
         }
+        true
     }
 
     fn release_tile(&mut self, tile: Tile) {
@@ -808,7 +841,13 @@ impl Renderer {
             let keep = mesh.keep
                 || around_new.contains(&key)
                 || taken.overlaps(key, pending.cutout.as_ref(), &self.lod_cutout);
-            self.upload_lod(key, &mesh, keep);
+            if !self.try_upload_lod(key, &mesh, keep) {
+                // Leave the removals and cutout unpublished. Other tiles get a turn first.
+                let pending = self.lod_pending.as_mut().expect("pending tiles");
+                pending.meshes.insert(key, mesh);
+                pending.order.push_back(key);
+                return;
+            }
             if start.elapsed() >= budget {
                 return;
             }
