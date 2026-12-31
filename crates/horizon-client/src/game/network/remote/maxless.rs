@@ -831,8 +831,8 @@ pub(super) struct MeshTransfer<'a> {
 }
 
 /// A hold can straddle a simulation tick even if the disk transaction
-/// itself finishes in 15 ms. Build up at most one tick of travel over
-/// the preceding second. The same fraction applies to all three axes, so a
+/// itself finishes in 15 ms. Build up at most one tick of travel during
+/// the approach. The same fraction applies to all three axes, so a
 /// diagonal follows the path the player took. A hold consumes it only once.
 #[derive(Clone, Copy)]
 pub(super) struct FlightCamera {
@@ -851,12 +851,20 @@ impl FlightCamera {
         let prior = last.filter(|c| c.logical[1] == a);
         let start = prior.map_or(a, |c| c.visible[1]);
         let delay = prior.map_or(0.0, |c| c.delay);
-        let approaching = (d[1] < -0.25 && b[1] < 112.0) || (d[1] > 0.25 && b[1] > 144.0);
+        let gap = if d[1] < 0.0 {
+            b[1] - 32.0
+        } else {
+            224.0 - b[1]
+        };
         let reversed = (0..3).map(|i| (a[i] - start[i]) * d[i]).sum::<f64>() < 0.0;
         let delay = if distance_sq == 0.0 || reversed {
             0.0
-        } else if approaching {
-            (delay + 0.05).min(1.0)
+        } else if d[1].abs() > 0.25 && gap < 80.0 {
+            // Usually spread the interval over a second. Starting next
+            // to the boundary can leave only a few ticks. Share the
+            // unfilled part between them, with a cap on any one step.
+            let steps = 1.0 + (gap / d[1].abs()).ceil().max(0.0);
+            (delay + ((1.0 - delay) / steps).clamp(0.05, 0.15)).min(1.0)
         } else {
             (delay - 0.05).max(0.0)
         };
@@ -1085,6 +1093,43 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn maxless_short_diagonal_approach_keeps_accelerating_through_the_hold() {
+        // First eight spectator ticks from rest seven blocks from the
+        // boundary, then a hold while the server replaces the window.
+        for sign in [1.0, -1.0] {
+            let start = if sign > 0.0 { 217.0 } else { 39.0 };
+            let mut a = [0.5, start, 0.5];
+            let mut last = None;
+            let mut speed = 0.0;
+            for (y, side) in [
+                (0.600, 0.1414),
+                (1.560, 0.4115),
+                (2.736, 0.7988),
+                (4.042, 1.2926),
+                (5.425, 1.8833),
+                (6.855, 2.5624),
+                (8.313, 3.3217),
+                (9.788, 4.1541),
+                (9.788, 4.1541),
+            ] {
+                let b = [0.5 - side, start + sign * y, 0.5 + side];
+                let next = FlightCamera::step(last, [a, b]).unwrap();
+                let [from, to] = next.visible;
+                assert_eq!(from, last.map_or(a, |prev| prev.visible[1]));
+                let moved = (0..3)
+                    .map(|i| (to[i] - from[i]).powi(2))
+                    .sum::<f64>()
+                    .sqrt();
+                assert!(moved >= speed && moved - speed < 0.61);
+                speed = moved;
+                a = b;
+                last = Some(next);
+            }
+            assert_eq!(last.unwrap().visible[1], a);
         }
     }
 
