@@ -226,11 +226,12 @@ impl View {
                 continue;
             }
             // Four blocks is the widest grid the canopy sampler can draw.
-            // Don't shed every tree when the mainland leaves the simulation.
-            // The next band is another 640 blocks away, so step down once.
+            // A boundary can split the canopy from the ground beneath it.
+            // Keep both sides on the same world-aligned grid even when the
+            // surface is entirely in the second band.
             let second = dy.abs() == 2 * shape.height;
             let level = if self.flight && !self.reduced && band.surface {
-                if second { 3 } else { 2 }
+                2
             } else if second || self.reduced {
                 4
             } else if self.radius > 512 {
@@ -889,8 +890,8 @@ mod tests {
                             .map(|p| p.key.level)
                             .collect();
                         let expected = match band.dy * direction {
-                            640 => 2,
-                            1280 | -640 => 3,
+                            640 | 1280 => 2,
+                            -640 => 3,
                             -1280 => 4,
                             _ => unreachable!(),
                         };
@@ -900,11 +901,34 @@ mod tests {
                 }
             }
         }
-        assert_eq!(largest, 1471);
+        assert_eq!(largest, 2112);
         let source =
             VerticalSource::new(&scope, SHAPE, |_| -192..448, |_, _| None).with_surface(-192..448);
         let full = View::new([0., 223., 0.], 64, false).flight(SHAPE);
         assert_eq!(full.plan(SHAPE, &source.bands), full.plan(SHAPE, &ordinary));
+        // A further stride can put the whole forest in the outer band.
+        // Follow one real column through the crossing, including negative X.
+        let tree = |origin: i32| {
+            let source = VerticalSource::new(&scope, SHAPE, |_| -192..448, |_, _| None)
+                .with_surface(-origin..201 - origin);
+            full.plan(SHAPE, &source.bands)
+                .into_iter()
+                .find(|p| {
+                    let [x, _, z] = p.key.origin();
+                    let w = p.key.size();
+                    (x..x + w).contains(&-3)
+                        && (z..z + w).contains(&17)
+                        && (-192..448).contains(&(90 - origin - p.dy))
+                })
+                .unwrap()
+        };
+        let a = tree(896);
+        let b = tree(1024);
+        let c = tree(1152);
+        assert_eq!([a.dy, b.dy, c.dy], [-640, -1280, -1280]);
+        assert_eq!(a.key.level, 2);
+        assert_eq!(a.key, b.key);
+        assert_eq!(a.key, c.key);
     }
 
     #[test]

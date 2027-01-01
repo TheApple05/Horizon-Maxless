@@ -53,9 +53,40 @@ fn noise(seed:vec2u, p:vec2i, period: i32) -> f32 {
     let bot = mix(unit(hash64(a ^ d)),unit(hash64(b ^ d)),t.x);
     return 2. * mix(top,bot,t.y) - 1.;
 }
+// The four-block backing grid also sees through to the mainland beyond
+// the last saved band. Use canopy.rs's nine-block tree cells, including
+// their negative coordinates. Test the crown's footprint at this
+// resolution. This is a top surface, not a second mesh for the trunk.
+fn treetop(seed: vec2u, p: vec2i, rate: u32, spruce: bool, birch: bool) -> u32 {
+    let a = p-vec2i(1);
+    let b = p+vec2i(4);
+    let first = (a-((a>>vec2u(31u))&vec2i(8)))/9;
+    let last = (b-((b>>vec2u(31u))&vec2i(8)))/9;
+    var tallest = 0u;
+    for (var z=first.y; z<=last.y; z++) {
+        for (var x=first.x; x<=last.x; x++) {
+            let h = hash64((seed ^ vec2u(3803,0)) ^ abscissa(x) ^ ordinate(z));
+            // Remainders of h, h>>12 and h>>24. Reduce the high word
+            // first. 2^32 and 2^20 are both 4 mod 9, 2^8 is 56 mod 100.
+            let chance = ((h.x>>24u) + (h.y%100u)*56u)%100u;
+            if (chance>=rate) { continue; }
+            let high9 = (h.y%9u)*4u;
+            let tree = vec2i(x,z)*9 + vec2i(i32((h.x%9u+high9)%9u),
+                                             i32(((h.x>>12u)+high9)%9u));
+            if (any(tree<a) || any(tree>b) || all(abs(tree)<vec2i(8))) { continue; }
+            // A cell with a trunk or at least eight projected leaves.
+            let covered = min(tree+vec2i(3),p+vec2i(4))-max(tree-vec2i(2),p);
+            if (covered.x*covered.y < 8) { continue; }
+            let kind = (h.x%6u + (h.y%6u)*4u)%6u;
+            let height = select(4u,5u,birch || kind==0u) + kind%3u;
+            tallest = max(tallest,select(height,5u+(h.x&3u),spruce));
+        }
+    }
+    return tallest;
+}
 // The first row of a view that reaches sea level is the mainland.
 // Use the same continental field, cuts and surface palette as land.rs.
-fn continent(seed: vec2u, p: vec2i) -> u32 {
+fn continent(seed: vec2u, p: vec2i, crowns: bool) -> u32 {
     let coast = noise(seed ^ vec2u(11,0), p, 290);
     let hills = noise(seed ^ vec2u(23,0), p, 81);
     let crags = noise(seed ^ vec2u(37,0), p, 29);
@@ -80,10 +111,21 @@ fn continent(seed: vec2u, p: vec2i) -> u32 {
         skin = 10u;
     } else if (top >= 115. && ridge > .82) {
         skin = 9u;
-    } else if (climate < -.38 && crags > .32) {
-        skin = 2u;
-    } else if (climate > .18) {
-        skin = 4u;
+    } else {
+        let spruce = climate < -.38;
+        let birch = hills > .37 && climate > -.05;
+        let forest = birch || climate > .18;
+        skin = select(6u,4u,forest);
+        if (spruce && crags > .32) { skin = 2u; }
+        if (crowns) {
+            let sparse = select(8u,11u,top>85. || hills>.09);
+            let rate = select(select(sparse,83u,forest),72u,spruce);
+            let crown_height = treetop(seed,p,rate,spruce,birch);
+            if (crown_height!=0u) {
+                let tint = select(13u,14u,spruce);
+                return ((u32(top+66.)+crown_height)<<8u) | (tint<<16u) | (185u<<24u);
+            }
+        }
     }
     let shade = u32(176. + clamp(top-62.,-25.,35.) + crags*13.);
     return (u32(max(62.,top) + 66.) << 8u) | (skin << 16u) | (shade << 24u);
@@ -92,7 +134,7 @@ fn continent(seed: vec2u, p: vec2i) -> u32 {
 // Natural island footprint, crown, arch lip and keel at the cell center.
 fn column(l:vec4u, p:vec2i) -> u32 {
     let seed = l.xy;
-    if ((l.w & 131072u) != 0u) { return continent(seed, p); }
+    if ((l.w & 131072u) != 0u) { return continent(seed, p, false); }
     let shift = vec2i(i32(l.w & 255u), i32((l.w >> 8u) & 255u));
     let warp = vec2i(vec2f(42. * noise(seed ^ vec2u(197,0), p, 213),
                      46. * noise(seed ^ vec2u(271,0), p, 181)));
@@ -166,11 +208,12 @@ fn material(voxel:u32, face:i32) -> vec3f {
         return vec3f(.495*dark);
     }
     let skin=(voxel>>16u)&255u;
-    let col = array<vec3f,13>(
+    let col = array<vec3f,15>(
         vec3f(.34,.49,.24),vec3f(.34,.49,.24),vec3f(.35,.23,.12),
         vec3f(.33,.46,.205),vec3f(.281,.416,.16),vec3f(.281,.416,.16),
         vec3f(.33,.46,.205),vec3f(.33,.46,.205),vec3f(.33,.46,.205),
-        vec3f(.474,.467,.452),vec3f(.88),vec3f(.16,.34,.66),vec3f(.85,.81,.59))[skin];
+        vec3f(.474,.467,.452),vec3f(.88),vec3f(.16,.34,.66),vec3f(.85,.81,.59),
+        vec3f(.176,.296,.084),vec3f(.159,.251,.15))[skin];
     return col*shade;
 }
 // Three nested, world-aligned grids. Each 512 by 512 slice holds one
@@ -211,7 +254,7 @@ fn fill(@builtin(global_invocation_id) id:vec3u) {
             let old = cell - params.previous.xy/4;
             if (params.previous.z>=0 && params.previous.z<=14 &&
                 all(old>=vec2i(-SIDE)) && all(old<vec2i(SIDE))) { return; }
-            generated[ground_address(cell)] = continent(layers[0].xy,cell*4);
+            generated[ground_address(cell)] = continent(layers[0].xy,cell*4,true);
         }
         return;
     }
