@@ -255,7 +255,7 @@ fn carried_key(key: DrawKey, frame: i32) -> Option<DrawKey> {
 
 // The surface can change a donor's grid from 16 or 8 blocks to 4.
 // A partial set of children never counts, even at negative coordinates.
-fn covered_tile(key: DrawKey, drawn: &impl Fn(DrawKey) -> bool) -> bool {
+fn covered_tile(key: DrawKey, drawn: &mut impl FnMut(DrawKey) -> bool) -> bool {
     drawn(key)
         || ((3..=4).contains(&key.tile.level)
             && key
@@ -273,7 +273,7 @@ fn covered_bands(
     frame: i32,
     min_y: i32,
     height: i32,
-    drawn: impl Fn(DrawKey) -> bool,
+    mut drawn: impl FnMut(DrawKey) -> bool,
 ) -> bool {
     let origin = i64::from(key.dy) - i64::from(frame) - i64::from(min_y);
     let lo = origin + bounds.min.y.floor() as i64;
@@ -286,7 +286,7 @@ fn covered_bands(
     }
     (first..=last).all(|band| {
         DrawKey::checked(key.tile, (band * h) as i32)
-            .is_some_and(|candidate| covered_tile(candidate, &drawn))
+            .is_some_and(|candidate| covered_tile(candidate, &mut drawn))
     })
 }
 
@@ -413,6 +413,7 @@ impl<M> Tiles<M> {
         layout: crate::chunk::ColumnLayout,
         eye_y: f64,
         sea: i32,
+        now: Instant,
     ) {
         let Some(old) = &self.retained else { return };
         let Some(y) = sea.checked_add(old.shift) else {
@@ -425,8 +426,8 @@ impl<M> Tiles<M> {
         let top = f64::from(layout.max_y());
         // Walk one screen-space rank per 2.5 blocks over 160 blocks.
         // The same rank covers the cutout, water and solids below it.
-        let steps = |roof: f64| ((eye - roof - 1024.) * (64. / 160.)) as u32;
-        let ground = steps(top);
+        let steps = |gap: f64| (((gap - 1024.) * (64. / 160.)) as u32).min(64);
+        let ground = steps(eye - top);
         if ground == 0 {
             return;
         }
@@ -436,10 +437,59 @@ impl<M> Tiles<M> {
                 return true;
             }
             let fade = if key.dy > 0 && !key.section {
-                // A carried band may straddle the top. Never remove
-                // its nearer half on the strength of the farther one.
-                let high = f64::from(key.dy) + f64::from(self.visible_tile(v).drawn_bounds().max.y);
-                steps(high.max(top))
+                // A carried mesh can hold the ground and several higher
+                // islands. The ground is backed, but every part above it
+                // still needs a full receiver in the moving view.
+                let mut bounds = self.visible_tile(v).drawn_bounds();
+                let high = f64::from(key.dy) + f64::from(bounds.max.y);
+                let gap = eye - high;
+                if high <= top || steps(gap) >= 64 {
+                    ground
+                } else {
+                    // islands.wgsl fades by max(horizontal radius, height).
+                    // Use the nearest point of the box, never its center.
+                    // Even the nearest possible datum must be at least 240
+                    // blocks away, including the 120-block trace interval.
+                    let mut backed = steps(gap);
+                    if gap >= 240. + 120. {
+                        let origin = Vec3::from_array(v.origin);
+                        let near = (origin + bounds.min)
+                            .max(-(origin + bounds.max))
+                            .max(Vec3::ZERO);
+                        let radius = (near.x * near.x + near.z * near.z).sqrt();
+                        backed = backed.max(steps(f64::from(radius)));
+                    }
+                    if backed < ground && old.previewing {
+                        bounds.min.y = bounds.min.y.max((layout.max_y() - key.dy) as f32);
+                        let mut overlap = ground;
+                        if covered_bands(
+                            key,
+                            bounds,
+                            old.shift,
+                            layout.min_y(),
+                            layout.height(),
+                            |candidate| {
+                                let Some(since) =
+                                    self.adjacent_since(old, candidate.tile, candidate.dy)
+                                else {
+                                    return false;
+                                };
+                                let leave = since + super::FADE;
+                                if now < leave {
+                                    return false;
+                                }
+                                // The last child to fill in controls the fade of
+                                // the whole donor. Never snap to a coarser grid.
+                                overlap =
+                                    overlap.min(super::fade_out_code(leave, 0, now) - super::HELD);
+                                true
+                            },
+                        ) {
+                            backed = backed.max(overlap);
+                        }
+                    }
+                    backed.min(ground)
+                }
             } else {
                 ground
             };
@@ -461,19 +511,20 @@ impl<M> Tiles<M> {
     // caves below the live view. In that case require the new adjacent
     // band to cover the rest of its footprint too. Donor grid widths
     // are 4, 8 or 16 chunks and align exactly, including west of zero.
-    fn adjacent_drawn(&self, old: &Retained<M>, mut tile: TileKey, dy: i32, now: Instant) -> bool {
+    fn adjacent_since(&self, old: &Retained<M>, mut tile: TileKey, dy: i32) -> Option<Instant> {
         while tile.level <= 4 {
-            let Some(key) = DrawKey::checked(tile, dy) else {
-                return false;
-            };
+            let key = DrawKey::checked(tile, dy)?;
             if let Some(other) = self.vertical.get(&key) {
-                let whole = |at: Instant| now.saturating_duration_since(at) >= super::FADE;
-                return (old.preview(key) || old.transition.is_some_and(whole))
-                    && other.shown.is_some_and(whole);
+                let shown = other.shown?;
+                return Some(if old.preview(key) {
+                    shown
+                } else {
+                    shown.max(old.transition?)
+                });
             }
             tile = tile.parent();
         }
-        false
+        None
     }
 
     /// A donor can move *into* the live volume during a long approach.
@@ -547,9 +598,11 @@ impl<M> Tiles<M> {
             if hi <= 0 || lo >= height || hi < lo {
                 return true;
             }
-            if (lo < 0 && !self.adjacent_drawn(old, key.tile, -height, now))
-                || (hi > height && !self.adjacent_drawn(old, key.tile, height, now))
-            {
+            let whole = |dy| {
+                self.adjacent_since(old, key.tile, dy)
+                    .is_some_and(|s| now.saturating_duration_since(s) >= super::FADE)
+            };
+            if (lo < 0 && !whole(-height)) || (hi > height && !whole(height)) {
                 return true;
             }
             let first = (lo - i32::from(hi == lo)).max(0) as usize / 16;
@@ -975,7 +1028,7 @@ mod tests {
             let mut visible = vec![];
             let camera = DVec3::Y * (height - 1408.);
             lods.visible(camera, &view, now, &mut visible);
-            lods.backed_mainland(&mut visible, layout, camera.y, sea - 1408);
+            lods.backed_mainland(&mut visible, layout, camera.y, sea - 1408, now);
             let mut ranks: Vec<_> = visible
                 .iter()
                 .map(|v| {
@@ -994,6 +1047,53 @@ mod tests {
         assert_eq!(draw(1644., 62), [(4, 0), (5, 0)]);
         assert_eq!(draw(1644., -2048), complete);
         assert_eq!(draw(1456., 62), complete);
+    }
+
+    #[test]
+    fn maxless_diagonal_tail_yields_to_radius_or_both_receivers_and_returns_when_reversing() {
+        let now = Instant::now();
+        let layout = crate::chunk::ColumnLayout::new(-192, 640).unwrap();
+        let view = Frustum::boxed(Vec3::splat(-4000.), Vec3::splat(4000.));
+        let mut lods = Tiles::default();
+        let tile_key = TileKey {
+            x: 10,
+            z: 0,
+            level: 2,
+        };
+        // An older four-block mesh spans 192..832 and crosses the new
+        // boundary at 704. Its upper part now has an eight-block receiver.
+        let key = carried_key(DrawKey::checked(tile_key, -640).unwrap(), 1024).unwrap();
+        let mut donor = tile(1, now);
+        donor.bounds = Bounds {
+            min: Vec3::new(0., -192., 0.),
+            max: Vec3::new(64., 448., 64.),
+        };
+        lods.vertical.insert(key, donor);
+        lods.retain_scene(1536, (0, 0), 1, 128, CONSERVATIVE);
+        lods.retained.as_mut().unwrap().previewing = true;
+        let drawn = |lods: &Tiles<u32>, x, z, at| {
+            let camera = DVec3::new(x, 1654. - 1536., z);
+            let mut visible = vec![];
+            lods.visible(camera, &view, at, &mut visible);
+            lods.backed_mainland(&mut visible, layout, camera.y, 62 - 1536, at);
+            visible.iter().find(|v| v.key == key).map(|v| v.fade)
+        };
+        // Nearest corner, not the center. Individual axes still lie
+        // inside the radius on the last diagonal.
+        assert_eq!(drawn(&lods, -354., 0., now), Some(0));
+        assert!(drawn(&lods, -464., 0., now).unwrap() > 0);
+        assert_eq!(drawn(&lods, -220., -860., now), None);
+        assert_eq!(drawn(&lods, 640., 0., now), Some(0));
+        let lower = DrawKey::checked(tile_key, -1280).unwrap();
+        let upper = DrawKey::checked(tile_key.parent(), -640).unwrap();
+        lods.vertical.insert(lower, tile(2, now));
+        assert_eq!(drawn(&lods, 640., 0., now + 3 * FADE), Some(0));
+        lods.vertical.insert(upper, tile(3, now + FADE));
+        assert_eq!(drawn(&lods, 640., 0., now + FADE), Some(0));
+        assert!(drawn(&lods, 640., 0., now + 2 * FADE).unwrap() > 0);
+        assert_eq!(drawn(&lods, 640., 0., now + 3 * FADE), None);
+        lods.vertical.swap_remove(&lower);
+        assert_eq!(drawn(&lods, 640., 0., now + 3 * FADE), Some(0));
     }
 
     #[test]

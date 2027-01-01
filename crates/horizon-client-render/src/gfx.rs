@@ -11028,7 +11028,7 @@ impl Renderer {
                 lods.visible(camera, &view, now, &mut visible_lods);
                 if holding_lods {
                     if let Some(sea) = mainland {
-                        lods.backed_mainland(&mut visible_lods, layout, camera.y, sea);
+                        lods.backed_mainland(&mut visible_lods, layout, camera.y, sea, now);
                     }
                     lods.exclude_resolved(&mut visible_lods, detail, layout, camera, radius, now);
                 }
