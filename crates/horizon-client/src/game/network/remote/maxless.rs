@@ -447,6 +447,7 @@ impl Game<'_> {
                 body.position,
                 Vec3::new(x, y, z),
                 dy,
+                remote.maxless_camera,
                 remote.maxless_steps.iter().copied(),
             )
         } else {
@@ -807,17 +808,20 @@ fn continued_step(
     current: Vec3,
     target: Vec3,
     dy: i32,
+    camera: Option<FlightCamera>,
     mut recent: impl Iterator<Item = Vec3>,
 ) -> Option<(Vec3, Vec3)> {
     let shifted = |v: Vec3| Vec3::new(v.x, horizon_client::maxless::translated_y(v.y, -dy), v.z);
     let (a, b) = (shifted(previous), shifted(current));
     let distance = |p: Vec3, q: Vec3| Vec3::new(p.x - q.x, p.y - q.y, p.z - q.z).length_squared();
-    // Reject corrections, large jumps and non-finite samples. Four blocks
-    // covers a tick at the ordinary terminal falling speed.
+    // Four blocks covers terminal falling speed. Only extend that for
+    // the exact step already seen by the private flight camera.
+    let same_flight =
+        camera.is_some_and(|c| c.logical == [previous.components(), current.components()]);
     // The target may be several client ticks behind after durable disk I/O.
     // Keep at most six blocks of already simulated displacement and leave
     // headroom for the next tick. Never advance past an unmatched correction.
-    (distance(a, b) <= 16.0
+    ((distance(a, b) <= 16.0 || same_flight)
         && distance(b, target) <= 36.0
         && (distance(a, target) < 1e-12
             || distance(b, target) < 1e-12
@@ -848,7 +852,12 @@ impl FlightCamera {
     fn step(last: Option<Self>, [a, b]: [[f64; 3]; 2]) -> Option<Self> {
         let d = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
         let distance_sq = d.iter().map(|v| v * v).sum::<f64>();
-        if !distance_sq.is_finite() || distance_sq > 16.0 {
+        // Maximum spectator scroll gives 0.2 speed. Sprint doubles the
+        // horizontal acceleration (0.4 / (1 - 0.91)), while vertical
+        // motion reaches 0.6 / (1 - 0.6). Allow float roundoff on each
+        // axis without accepting faster vertical corrections.
+        let sprint = d[1].abs() <= 1.501 && d[0] * d[0] + d[2] * d[2] <= 4.45 * 4.45;
+        if !distance_sq.is_finite() || (distance_sq > 16.0 && !sprint) {
             return None;
         }
         let prior = last.filter(|c| c.logical[1] == a);
@@ -1100,6 +1109,54 @@ mod tests {
     }
 
     #[test]
+    fn maxless_sprinting_diagonal_preserves_the_path_for_both_crossings() {
+        for dy in [-128, 128] {
+            let sign = f64::from(dy).signum();
+            // Maximum scroll, Ctrl+W+D and Space or Shift. These are
+            // the terminal per-axis distances recorded in the native game.
+            let at = |tick: i32| {
+                let i = f64::from(tick);
+                Vec3::new(
+                    0.5 - i * 3.142697,
+                    128.0 + sign * 1.50000006 * i,
+                    0.5 + i * 3.142697,
+                )
+            };
+            let mut last = None;
+            for i in 0..64 {
+                let pair = [at(i).components(), at(i + 1).components()];
+                last = FlightCamera::step(last, pair);
+            }
+            let a = at(63);
+            let b = at(64);
+            let target = Vec3::new(b.x, b.y - f64::from(dy), b.z);
+            let check = |camera, pos| continued_step(a, b, pos, dy, camera, std::iter::empty());
+            let (previous, current) = check(last, target).unwrap();
+            assert_eq!(current, target);
+            assert!(
+                last.unwrap()
+                    .translated(dy, [previous.components(), current.components()])
+                    .is_some()
+            );
+            assert!(check(None, target).is_none());
+            assert!(check(last, Vec3::new(target.x + 0.01, target.y, target.z)).is_none());
+            let held = FlightCamera::step(last, [b.components(); 2]).unwrap();
+            assert!(check(Some(held), target).is_none());
+            assert_eq!(held.visible[1], b.components());
+            for (start, expected) in held.visible[0].iter().zip(a.components()) {
+                assert!((start - expected).abs() < 1e-10);
+            }
+            assert!(FlightCamera::step(Some(held), [b.components(); 2]).is_none());
+        }
+        for step in [[4.46, 1.5, 0.0], [3.14, 1.6, 3.14], [0.0, 4.01, 0.0]] {
+            assert!(
+                FlightCamera::step(None, [[0., 220., 0.], [step[0], 220. + step[1], step[2]]])
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
     fn maxless_short_diagonal_approach_keeps_accelerating_through_the_hold() {
         // First eight spectator ticks from rest seven blocks from the
         // boundary, then a hold while the server replaces the window.
@@ -1222,7 +1279,8 @@ mod tests {
         let previous = Vec3::new(0.5, 32.0, 0.5);
         let current = Vec3::new(0.5, 32.0_f64.next_down(), 0.5);
         let target = Vec3::new(0.5, 160.0_f64.next_down(), 0.5);
-        let (a, b) = continued_step(previous, current, target, -128, std::iter::empty()).unwrap();
+        let (a, b) =
+            continued_step(previous, current, target, -128, None, std::iter::empty()).unwrap();
         assert_eq!(a.y, 160.0);
         assert_eq!(b, target);
     }
@@ -1236,7 +1294,7 @@ mod tests {
         let saved = Vec3::new(0.5, 32.0, 0.5);
         let during_io = Vec3::new(0.5, 160.0, 0.5);
         assert_eq!(
-            continued_step(before, after, during_io, -128, [saved].into_iter()),
+            continued_step(before, after, during_io, -128, None, [saved].into_iter()),
             Some((to, predicted))
         );
         let distant = Vec3::new(0.5, 50.0, 0.5);
@@ -1246,11 +1304,12 @@ mod tests {
                 after,
                 Vec3::new(0.5, 178.0, 0.5),
                 -128,
+                None,
                 [distant].into_iter()
             )
             .is_none()
         );
-        let continued_step = |a, b, c, dy| continued_step(a, b, c, dy, std::iter::empty());
+        let continued_step = |a, b, c, dy| continued_step(a, b, c, dy, None, std::iter::empty());
         assert_eq!(
             continued_step(before, after, to, -128),
             Some((to, predicted))
