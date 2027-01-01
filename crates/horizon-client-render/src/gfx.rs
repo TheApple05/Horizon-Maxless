@@ -10950,6 +10950,21 @@ impl Renderer {
             }
         }
         self.gpu_frame = gpu_frame;
+        // The retained mainland can hand pixels to the natural background
+        // only if this very command buffer will draw it at full range.
+        let island_frame = if !frame.title
+            && !frame.underwater
+            && frame.world_warp.is_none()
+            && self.capture_copies.is_none()
+            && self.shader_pack_kind().is_none()
+            && views.views().len() == 1
+        {
+            self.islands
+                .prepare(&self.queue, &mut encoder, frame, jittered, fog_color, fog)
+        } else {
+            None
+        };
+        let mainland = island_frame.and_then(|_| self.islands.mainland(frame.distance, camera.y));
         let reachable = &self.occlusion;
         let cutout = &self.lod_cutout;
         let lods = &self.lods;
@@ -11012,6 +11027,9 @@ impl Renderer {
             crate::spans::time("lod_visibility", || {
                 lods.visible(camera, &view, now, &mut visible_lods);
                 if holding_lods {
+                    if let Some(sea) = mainland {
+                        lods.backed_mainland(&mut visible_lods, layout, camera.y, sea);
+                    }
                     lods.exclude_resolved(&mut visible_lods, detail, layout, camera, radius, now);
                 }
             });
@@ -13421,18 +13439,6 @@ impl Renderer {
         // The pack's program reads the vertices this frame's draws bind.
         let matching_layout = flat_frame == self.pack_terrain_flat;
         let pack_draws_terrain = pack_terrain && matching_layout;
-        let island_frame = if !frame.title
-            && !frame.underwater
-            && frame.world_warp.is_none()
-            && self.capture_copies.is_none()
-            && self.shader_pack_kind().is_none()
-            && views.views().len() == 1
-        {
-            self.islands
-                .prepare(&self.queue, &mut encoder, frame, jittered, fog_color, fog)
-        } else {
-            None
-        };
         // The shadow camera's lists, drawn by the pack's shadow programs.
         let pack_draws_shadow = shadow_view.is_some() && matching_layout;
         let pack_draws_sky = pack_post

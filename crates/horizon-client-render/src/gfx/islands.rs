@@ -236,6 +236,24 @@ impl Islands {
         }
     }
 
+    /// Return the actual sea row in the *current* coordinate system.
+    /// A table still in flight, a shorter range, a missing row or the
+    /// translucent fringe of islands.wgsl cannot stand in for terrain.
+    pub(super) fn mainland(&self, range: f32, eye_y: f64) -> Option<i32> {
+        let view = self.view.as_ref()?;
+        let row = view.data.layers.first()?;
+        let sea = (row[2] as i32).checked_sub(view.shift)?;
+        let reach = f64::from(view.chunks) * 16.;
+        let height = eye_y - f64::from(sea);
+        // Even at the top of the 120-block trace interval the shader
+        // must reach full opacity (1016). Also cover its bottom at nadir.
+        (row[3] & (1 << 17) != 0
+            && reach >= f64::from(range)
+            && height >= 1016. + 120.
+            && height + 120. <= reach)
+            .then_some(sea)
+    }
+
     pub(super) fn prepare(
         &self,
         queue: &wgpu::Queue,

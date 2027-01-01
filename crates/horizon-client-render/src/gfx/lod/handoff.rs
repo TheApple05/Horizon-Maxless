@@ -135,8 +135,7 @@ impl Retained<SectionGpu> {
         let mut donors = std::mem::take(&mut self.donors);
         donors.retain(|&key| {
             let tile = &self.scene.vertical[&key];
-            let replacement = covering_band(key, tile.bounds, frame, min_y, height);
-            let covered = replacement.is_some_and(|candidate| {
+            let covered = covered_bands(key, tile.bounds, frame, min_y, height, |candidate| {
                 self.preview_at(candidate, frame)
                     && arriving.get(&candidate).is_some_and(|t| {
                         t.shown
@@ -254,24 +253,41 @@ fn carried_key(key: DrawKey, frame: i32) -> Option<DrawKey> {
     })
 }
 
-// A band boundary can cut through a single island. Don't remove a whole
-// tile for a replacement on just one side of the cut.
-fn covering_band(
+// The surface can change a donor's grid from 16 or 8 blocks to 4.
+// A partial set of children never counts, even at negative coordinates.
+fn covered_tile(key: DrawKey, drawn: &impl Fn(DrawKey) -> bool) -> bool {
+    drawn(key)
+        || ((3..=4).contains(&key.tile.level)
+            && key
+                .tile
+                .children()
+                .into_iter()
+                .all(|tile| covered_tile(DrawKey { tile, ..key }, drawn)))
+}
+
+// A boundary can cut through a single island. Require every band
+// intersected by the mesh, including both sides of a flat cut face.
+fn covered_bands(
     key: DrawKey,
     bounds: Bounds,
     frame: i32,
     min_y: i32,
     height: i32,
-) -> Option<DrawKey> {
+    drawn: impl Fn(DrawKey) -> bool,
+) -> bool {
     let origin = i64::from(key.dy) - i64::from(frame) - i64::from(min_y);
     let lo = origin + bounds.min.y.floor() as i64;
     let hi = origin + bounds.max.y.ceil() as i64;
     let h = i64::from(height);
-    let dy = lo.div_euclid(h) * h;
-    if dy == 0 || hi > dy + h {
-        return None;
+    let first = (lo - i64::from(lo == hi)).div_euclid(h);
+    let last = (hi - i64::from(lo != hi)).div_euclid(h);
+    if hi < lo || first < -2 || last > 2 || (first <= 0 && last >= 0) {
+        return false;
     }
-    DrawKey::checked(key.tile, dy.try_into().ok()?)
+    (first..=last).all(|band| {
+        DrawKey::checked(key.tile, (band * h) as i32)
+            .is_some_and(|candidate| covered_tile(candidate, &drawn))
+    })
 }
 
 impl<M> Retained<M> {
@@ -386,6 +402,61 @@ impl<M> Retained<M> {
 }
 
 impl<M> Tiles<M> {
+    /// An ascending camera can outlive the entire original simulation
+    /// volume. With the natural mainland already drawn behind it, move
+    /// the handoff with the eye instead of waiting for the last distant
+    /// quadtree job. Keep all handles for a reversal. The real columns,
+    /// new donors and every mesh within the 64-chunk near halo stay put.
+    pub(in crate::gfx) fn backed_mainland(
+        &self,
+        visible: &mut Vec<Visible>,
+        layout: crate::chunk::ColumnLayout,
+        eye_y: f64,
+        sea: i32,
+    ) {
+        let Some(old) = &self.retained else { return };
+        let Some(y) = sea.checked_add(old.shift) else {
+            return;
+        };
+        if !(layout.min_y()..layout.max_y()).contains(&y) {
+            return;
+        }
+        let eye = eye_y + f64::from(old.shift);
+        let top = f64::from(layout.max_y());
+        // Walk one screen-space rank per 2.5 blocks over 160 blocks.
+        // The same rank covers the cutout, water and solids below it.
+        let steps = |roof: f64| ((eye - roof - 1024.) * (64. / 160.)) as u32;
+        let ground = steps(top);
+        if ground == 0 {
+            return;
+        }
+        visible.retain_mut(|v| {
+            let key = v.key;
+            if key.incoming {
+                return true;
+            }
+            let fade = if key.dy > 0 && !key.section {
+                // A carried band may straddle the top. Never remove
+                // its nearer half on the strength of the farther one.
+                let high = f64::from(key.dy) + f64::from(self.visible_tile(v).drawn_bounds().max.y);
+                steps(high.max(top))
+            } else {
+                ground
+            };
+            if fade >= 64 {
+                return false;
+            }
+            if fade > 0 {
+                v.old = true;
+                let code = 1 + u32::from(super::window_level(key)) * 129 + 64 + fade;
+                // A completed tree can already be further through its
+                // timed fade. Do not bring those pixels back.
+                v.fade = v.fade.max(code);
+            }
+            true
+        });
+    }
+
     // A mainland tile can include both a slice through an island and
     // caves below the live view. In that case require the new adjacent
     // band to cover the rest of its footprint too. Donor grid widths
@@ -423,7 +494,35 @@ impl<M> Tiles<M> {
         let center = crate::gfx::resident::camera_column(camera);
         visible.retain(|v| {
             let key = v.key;
-            if key.section || key.incoming || key.dy.abs_diff(old.shift) >= layout.height() as u32 {
+            if key.section || key.incoming {
+                return true;
+            }
+            let gap = key.dy.abs_diff(old.shift);
+            let height = layout.height();
+            if key.carried && gap < 3 * height as u32 && !self.vertical.is_empty() {
+                // The camera can spend seconds straddling the cut before
+                // carry_donors runs again. Stop drawing a superseded copy
+                // as soon as the exact replacement set is opaque.
+                let bounds = self.visible_tile(v).drawn_bounds();
+                if covered_bands(
+                    key,
+                    bounds,
+                    old.shift,
+                    layout.min_y(),
+                    height,
+                    |candidate| {
+                        old.preview(candidate)
+                            && self.vertical.get(&candidate).is_some_and(|tile| {
+                                tile.shown.is_some_and(|s| {
+                                    now.saturating_duration_since(s) >= super::FADE
+                                })
+                            })
+                    },
+                ) {
+                    return false;
+                }
+            }
+            if gap >= height as u32 {
                 return true;
             }
             let [x, _, z] = key.tile.origin();
@@ -445,7 +544,6 @@ impl<M> Tiles<M> {
             let offset = key.dy - old.shift - layout.min_y();
             let lo = offset + bounds.min.y.floor() as i32;
             let hi = offset + bounds.max.y.ceil() as i32;
-            let height = layout.height();
             if hi <= 0 || lo >= height || hi < lo {
                 return true;
             }
@@ -858,6 +956,47 @@ mod tests {
     };
 
     #[test]
+    fn maxless_covered_mainland_follows_the_eye_and_reappears_on_descent() {
+        let now = Instant::now();
+        let layout = crate::chunk::ColumnLayout::new(-192, 640).unwrap();
+        let view = Frustum::boxed(Vec3::splat(-4000.), Vec3::splat(4000.));
+        let mut lods = Tiles::default();
+        let above = DrawKey::checked(KEY, 640).unwrap();
+        let below = DrawKey::checked(KEY, -640).unwrap();
+        lods.insert(KEY, tile(1, now));
+        lods.vertical
+            .insert(edge_key((0, 0, 0), 64, 128, 128), tile(2, now));
+        lods.vertical.insert(below, tile(3, now));
+        lods.vertical.insert(above, tile(4, now));
+        lods.retain_scene(1408, (0, 0), 4, 128, CONSERVATIVE);
+        lods.retained.as_mut().unwrap().previewing = true;
+        lods.vertical.insert(above, tile(5, now));
+        let draw = |height, sea| {
+            let mut visible = vec![];
+            let camera = DVec3::Y * (height - 1408.);
+            lods.visible(camera, &view, now, &mut visible);
+            lods.backed_mainland(&mut visible, layout, camera.y, sea - 1408);
+            let mut ranks: Vec<_> = visible
+                .iter()
+                .map(|v| {
+                    (
+                        lods.visible_tile(v).cull_slot,
+                        v.fade.saturating_sub(1) % 129,
+                    )
+                })
+                .collect();
+            ranks.sort_unstable();
+            ranks
+        };
+        let complete = [(1, 0), (2, 0), (3, 0), (4, 0), (5, 0)];
+        assert_eq!(draw(1472., 62), complete);
+        assert_eq!(draw(1552., 62), [(1, 96), (2, 96), (3, 96), (4, 0), (5, 0)]);
+        assert_eq!(draw(1644., 62), [(4, 0), (5, 0)]);
+        assert_eq!(draw(1644., -2048), complete);
+        assert_eq!(draw(1456., 62), complete);
+    }
+
+    #[test]
     fn maxless_donor_yields_only_to_the_complete_drawn_footprint_and_returns_on_reversal() {
         let now = Instant::now();
         let layout = crate::chunk::ColumnLayout::new(-192, 640).unwrap();
@@ -1015,20 +1154,35 @@ mod tests {
 
     #[test]
     fn maxless_straddling_an_incoming_band_keeps_both_halves() {
-        let key = carried_key(DrawKey::checked(KEY, -640).unwrap(), 640).unwrap();
+        let tile = TileKey {
+            level: 3,
+            x: -1,
+            z: -3,
+        };
+        let key = carried_key(DrawKey::checked(tile, -640).unwrap(), 640).unwrap();
         let at = |y| Bounds {
             min: Vec3::new(0., y, 0.),
             max: Vec3::new(16., y + 16., 16.),
         };
-        assert_eq!(
-            covering_band(key, at(-80.), 768, -192, 640),
-            DrawKey::checked(KEY, -1280)
-        );
-        assert_eq!(covering_band(key, at(-72.), 768, -192, 640), None);
-        assert_eq!(
-            covering_band(key, at(-64.), 768, -192, 640),
-            DrawKey::checked(KEY, -640)
-        );
+        let covered = |y, available: &[DrawKey]| {
+            covered_bands(key, at(y), 768, -192, 640, |k| available.contains(&k))
+        };
+        let bottom = DrawKey::checked(tile, -1280).unwrap();
+        let top = DrawKey::checked(tile, -640).unwrap();
+        assert!(covered(-80., &[bottom]));
+        assert!(covered(-64., &[top]));
+        assert!(!covered(-72., &[bottom]));
+        assert!(!covered(-72., &[top]));
+        assert!(covered(-72., &[top, bottom]));
+        let mut available = vec![top];
+        for x in -2..=-1 {
+            for z in -6..=-5 {
+                assert!(!covered(-72., &available));
+                available.push(DrawKey::checked(TileKey { x, z, level: 2 }, -1280).unwrap());
+            }
+        }
+        assert!(covered(-72., &available));
+        assert!(!covered(-72., &available[1..]));
     }
 
     #[test]

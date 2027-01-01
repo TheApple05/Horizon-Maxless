@@ -2292,7 +2292,7 @@ impl TileKey {
             level: self.level + 1,
         }
     }
-    fn children(self) -> [Self; 4] {
+    pub(crate) fn children(self) -> [Self; 4] {
         std::array::from_fn(|i| Self {
             x: self.x * 2 + (i & 1) as i32,
             z: self.z * 2 + (i >> 1) as i32,
