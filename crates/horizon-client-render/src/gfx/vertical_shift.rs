@@ -1,7 +1,7 @@
 //! Re-address already uploaded, section-relative geometry during a continuous
 //! vertical move. Only the resident table and its spatial indices move. Vertex
 //! arena ranges, flat draw ranges and translucent index buffers stay allocated.
-use super::resident::WindowStep;
+use super::resident::{WindowFacts, WindowStep};
 use super::{FadeInputs, MeshFacts, Renderer, SectionKey, SectionMask};
 use crate::fast_hash::FxHashSet;
 
@@ -22,6 +22,24 @@ fn shifted(entries: &[([i32; 3], u32)], delta: i32) -> Vec<([i32; 3], u32)> {
 }
 
 impl Renderer {
+    /// Share the cost of reading scattered mesh allocations across the
+    /// approach. Only the ordinary CPU path can transfer a slot without
+    /// revisiting its mesh. Special blocks and GPU records need live data.
+    pub fn prepare_window_meshes(&mut self) {
+        if self.gpu_culling.is_some() || self.capture_copies.is_some() {
+            return;
+        }
+        self.sections.prepare_window(768, |key, mesh| {
+            (mesh.leaving.is_none()
+                && !self.block_entities.contains_key(&key)
+                && !self.light_blocks.contains_key(&key))
+            .then(|| WindowFacts {
+                uploaded: mesh.uploaded,
+                visibility: self.occlusion.section_visibility(key),
+            })
+        });
+    }
+
     pub(super) fn reclaim_window_sections(&mut self, limit: usize) {
         for _ in 0..limit.min(self.window_reclaim.len()) {
             let mesh = self.window_reclaim.pop().unwrap();
@@ -107,8 +125,10 @@ impl Renderer {
             for &(sy, slot) in slots {
                 let old = (x, sy, z);
                 self.ray_mark(old);
-                let section = sections.get(slot);
-                if section.leaving.is_some() {
+                let prepared = sections
+                    .window_facts(slot)
+                    .filter(|_| self.gpu_culling.is_none());
+                if prepared.is_none() && sections.get(slot).leaving.is_some() {
                     continue;
                 }
                 let next = destination(old, stride, count).filter(|_| inside);
@@ -117,7 +137,7 @@ impl Renderer {
                     // new section. Keep its full reach in every direction,
                     // plus the original openings while flying diagonally.
                     if keep_edges
-                        && !self.block_entities.contains_key(&old)
+                        && (prepared.is_some() || !self.block_entities.contains_key(&old))
                         && ((inside && (!culling || self.occlusion.contains(old)))
                             || self.lods.required_edge(old, delta))
                     {
@@ -127,6 +147,13 @@ impl Renderer {
                     continue;
                 };
                 steps[slot as usize] = WindowStep::Move(new.1);
+                detail.insert(new.1 as usize);
+                if let Some(facts) = prepared {
+                    candidates.insert(old.1 as usize);
+                    moved.push((new, facts.visibility, facts.uploaded));
+                    continue;
+                }
+                let section = sections.get(slot);
                 if let (Some(gpu), Some(id)) = (&mut self.gpu_culling, section.gpu_id) {
                     gpu.records.set_section_y(id, new.1);
                     if section.gpu_fading
@@ -148,7 +175,6 @@ impl Renderer {
                 let lights = self.light_blocks.get(&old);
                 // Only a successful, resident upload with a complete halo can
                 // skip its rebuild. Model data is loaded anew from the server.
-                detail.insert(new.1 as usize);
                 if entities.is_none() {
                     candidates.insert(old.1 as usize);
                 }

@@ -223,6 +223,45 @@ fn check(r: &Resident<u32>, model: &HashMap<SectionKey, (u32, bool)>) {
 }
 
 #[test]
+fn maxless_prepared_facts_do_not_survive_an_edit_or_follow_an_unrelated_slot() {
+    let mut r = Resident::default();
+    let key = |y| (2, y, -1);
+    for y in 0..5 {
+        r.insert(key(y), y as u64);
+    }
+    let prepare = |_: SectionKey, &id: &u64| {
+        Some(WindowFacts {
+            uploaded: None,
+            visibility: id,
+        })
+    };
+    let known = |r: &Resident<u64>, y| r.window_facts(r.slots[&key(y)]).map(|v| v.visibility);
+    r.prepare_window(3, prepare);
+    assert_eq!(known(&r, 1), Some(1));
+    assert_eq!(known(&r, 4), None);
+    r.remove(key(1)); // The unprepared last slot takes the place of 1.
+    assert_eq!(known(&r, 4), None);
+    r.insert(key(0), 42);
+    assert_eq!(known(&r, 0), None);
+    assert_eq!(known(&r, 2), Some(2));
+    r.prepare_window(5, prepare);
+    r.prepare_window(5, prepare);
+    r.remove(key(2)); // This time the replacement was prepared too.
+    assert_eq!(known(&r, 3), Some(3));
+    assert_eq!(known(&r, 0), Some(42));
+    *r.find_mut(key(3)).unwrap() = 10;
+    assert_eq!(known(&r, 3), None);
+    let steps = r
+        .items
+        .iter()
+        .map(|((_, y, _), _)| WindowStep::Move(y + 8))
+        .collect::<Vec<_>>();
+    assert_eq!(r.shift_window(&steps).count(), 0);
+    assert_eq!(known(&r, 8), None);
+    assert_eq!(r.find(key(11)), Some(&10));
+}
+
+#[test]
 fn maxless_shift_keeps_bounds_marks_and_slots_through_reversal() {
     let mut r = Resident::default();
     let mut model = HashMap::new();

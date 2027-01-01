@@ -699,6 +699,9 @@ impl Game<'_> {
         let preview = remote.maxless_preview.as_mut().unwrap();
         preview.center = center;
         preview.advance(&self.world.chunks, self.world.air.0);
+        if let Some(renderer) = &mut self.renderer {
+            horizon_client::spans::time("window_mesh_preview", || renderer.prepare_window_meshes());
+        }
     }
 
     /// Keep the collision scene around the player during an overlapping rebase.

@@ -19,6 +19,15 @@ pub(super) enum WindowStep {
     Release,
 }
 
+/// Immutable facts for an ordinary, non-retiring mesh. Only a Maxless
+/// approach fills these. A replacement or a change to its lifetime
+/// invalidates the slot. Facing and reachability are decided at the crossing.
+#[derive(Clone, Copy)]
+pub(super) struct WindowFacts {
+    pub uploaded: Option<std::time::Instant>,
+    pub visibility: u64,
+}
+
 /// Hot column culling metadata, packed 4 per 64-byte cache line so `walk` rejects
 /// out-of-range and out-of-frustum columns without touching per-column section lists.
 #[derive(Clone, Copy)]
@@ -82,6 +91,8 @@ pub struct Resident<T> {
     /// (the ray scene) sees from it whether any went.
     removals: u64,
     flight: Flight,
+    window: Vec<Option<WindowFacts>>,
+    window_cursor: usize,
     /// Sections added or replaced so far: the same for a new mesh in a resident slot.
     insertions: u64,
 }
@@ -100,6 +111,8 @@ impl<T> Default for Resident<T> {
             column_index: FxHashMap::default(),
             removals: 0,
             flight: Flight::default(),
+            window: Vec::new(),
+            window_cursor: 0,
             insertions: 0,
         }
     }
@@ -115,6 +128,7 @@ impl<T> Resident<T> {
     pub fn heap_bytes(&self) -> usize {
         use std::mem::size_of;
         self.flight.candidates.capacity() * size_of::<Visible>()
+            + self.window.capacity() * size_of::<Option<WindowFacts>>()
             + self.flight.edges.capacity() * size_of::<u32>()
             + self.items.capacity() * size_of::<(SectionKey, Box<T>)>()
             + self.items.len() * size_of::<T>()
@@ -167,6 +181,11 @@ impl<T> Resident<T> {
     }
     pub fn find_mut(&mut self, key: SectionKey) -> Option<&mut T> {
         let slot = *self.slots.get(&key)?;
+        // Removal of a column can start a fade and clear its upload
+        // timestamp even when the GPU allocation stays in place.
+        if let Some(value) = self.window.get_mut(slot as usize) {
+            *value = None;
+        }
         Some(self.get_mut(slot))
     }
     /// The section in `slot` (`Visible::slot`).
@@ -197,6 +216,39 @@ impl<T> Resident<T> {
     pub fn insertions(&self) -> u64 {
         self.insertions
     }
+
+    /// Walk a bounded part of the dense resident table. The individual
+    /// slots stay usable across additions, swaps, and changes of direction.
+    pub(super) fn prepare_window(
+        &mut self,
+        limit: usize,
+        mut prepare: impl FnMut(SectionKey, &T) -> Option<WindowFacts>,
+    ) {
+        if self.window_cursor >= self.items.len() {
+            self.window_cursor = 0;
+        }
+        let end = self
+            .items
+            .len()
+            .min(self.window_cursor.saturating_add(limit));
+        if end > self.window.len() {
+            self.window.reserve(self.items.len() - self.window.len());
+            self.window.resize(end, None);
+        }
+        for (item, saved) in self.items[self.window_cursor..end]
+            .iter()
+            .zip(&mut self.window[self.window_cursor..end])
+        {
+            if saved.is_none() {
+                *saved = prepare(item.0, &item.1);
+            }
+        }
+        self.window_cursor = end;
+    }
+
+    pub(super) fn window_facts(&self, slot: u32) -> Option<WindowFacts> {
+        self.window.get(slot as usize).copied().flatten()
+    }
     /// Make one decision per column while every slot still refers to the
     /// old window. The lists are (section index, slot) in arbitrary order.
     pub(super) fn window_columns(&self) -> impl Iterator<Item = ((i32, i32), &[(i32, u32)])> {
@@ -213,6 +265,8 @@ impl<T> Resident<T> {
     /// slot. Bounds are section-relative and marks travel with the mesh.
     pub(super) fn shift_window(&mut self, steps: &[WindowStep]) -> Departing<T> {
         assert_eq!(self.items.len(), steps.len());
+        self.window.clear();
+        self.window_cursor = 0;
         self.flight.key = None;
         self.removals += 1;
         self.slots.clear();
@@ -284,6 +338,8 @@ impl<T> Resident<T> {
     }
     pub fn clear(&mut self) {
         self.flight.key = None;
+        self.window.clear();
+        self.window_cursor = 0;
         self.removals += 1;
         self.items.clear();
         self.bounds.clear();
@@ -299,6 +355,8 @@ impl<T> Resident<T> {
     /// holding the peak view's room otherwise, counted by `heap_bytes`.
     pub fn shrink_to_fit(&mut self) {
         self.flight = Flight::default();
+        self.window = Vec::new();
+        self.window_cursor = 0;
         self.items.shrink_to_fit();
         self.bounds.shrink_to_fit();
         self.marked.shrink_to_fit();
@@ -352,6 +410,9 @@ impl<T> Resident<T> {
         self.insertions += 1;
         let resolved = resolve_bounds(bounds);
         if let Some(&slot) = self.slots.get(&key) {
+            if let Some(saved) = self.window.get_mut(slot as usize) {
+                *saved = None;
+            }
             *self.items[slot as usize].1 = value;
             self.bounds[slot as usize] = bounds;
             let c = self.column_index[&(key.0, key.2)] as usize;
@@ -465,6 +526,8 @@ impl<T> Resident<T> {
     /// up for each.
     pub fn remove_columns(&mut self, gone: &FxHashSet<(i32, i32)>) -> Vec<T> {
         self.flight.key = None;
+        self.window.clear();
+        self.window_cursor = 0;
         self.removals += 1;
         // Every column (a far teleport): emptied, without a lookup per section.
         if self
@@ -510,6 +573,11 @@ impl<T> Resident<T> {
     /// reallocating the mesh. Bounds travel with the same slot.
     pub(super) fn detach(&mut self, key: SectionKey) -> Option<(Box<T>, Option<[Vec3; 2]>)> {
         let slot = self.slots.remove(&key)?;
+        if self.window.len() == self.items.len() {
+            self.window.swap_remove(slot as usize);
+        } else if let Some(saved) = self.window.get_mut(slot as usize) {
+            *saved = None;
+        }
         self.flight.key = None;
         self.removals += 1;
         self.mark_slot(slot, false);
