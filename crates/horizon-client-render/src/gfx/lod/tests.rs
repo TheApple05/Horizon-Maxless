@@ -177,6 +177,7 @@ fn maxless_vertical_meshes_at_shared_xz_keep_independent_visibility_and_retireme
                 dy,
                 incoming: false,
                 section: false,
+                carried: false,
             },
             whole_tile(slot, Some(shown)),
         );
@@ -199,7 +200,8 @@ fn maxless_vertical_meshes_at_shared_xz_keep_independent_visibility_and_retireme
                 tile,
                 dy,
                 incoming: false,
-                section: false
+                section: false,
+                carried: false,
             }
         );
         assert_eq!(visible[0].origin, [0.0; 3]);

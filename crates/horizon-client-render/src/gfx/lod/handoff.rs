@@ -42,11 +42,13 @@ fn edge_key((x, _, z): SectionKey, y: i32, accumulated: i32, delta: i32) -> Draw
         dy: y + accumulated - delta,
         incoming: false,
         section: true,
+        carried: false,
     }
 }
 
 pub(super) struct Retained<M> {
     pub(super) scene: Tiles<M>,
+    first_center: (i32, i32),
     last_center: (i32, i32),
     shift: i32,
     pub(super) transition: Option<Instant>,
@@ -62,6 +64,10 @@ pub(super) struct Retained<M> {
     // The original vertical tiles followed by sections from the cutout.
     // Only a prefix may be ready. Its order follows scene.vertical exactly.
     draws: Vec<WindowDraw>,
+    // Independent of the root tree. Only these supplementary donors roll
+    // forward with the camera. Never evict an original tile for one.
+    pub(super) previewing: bool,
+    donors: Vec<DrawKey>,
 }
 
 /// The solid pass doesn't need the rest of SectionGpu (including its
@@ -95,6 +101,76 @@ impl WindowDraw {
 }
 
 impl Retained<SectionGpu> {
+    // The incoming tree is still incomplete at the next crossing. Transfer
+    // visible donor handles without a readback, vertex copy or fresh upload.
+    // Retire superseded handles along with the unused part of that tree.
+    fn carry_donors(
+        &mut self,
+        partial: &mut Tiles,
+        delta: i32,
+        min_y: i32,
+        height: i32,
+        now: Instant,
+    ) {
+        if !self.previewing {
+            let (x, z) = self.first_center;
+            self.previewing = self.shift.unsigned_abs() >= height as u32 / 2
+                || x.abs_diff(self.last_center.0)
+                    .max(z.abs_diff(self.last_center.1))
+                    >= 8;
+            return;
+        }
+
+        let frame = self.shift - delta;
+        let arriving = std::mem::take(&mut partial.vertical);
+        let mut donors = std::mem::take(&mut self.donors);
+        donors.retain(|&key| {
+            let tile = &self.scene.vertical[&key];
+            let replacement = covering_band(key, tile.bounds, frame, min_y, height);
+            let covered = replacement.is_some_and(|candidate| {
+                self.preview_at(candidate, frame)
+                    && arriving.get(&candidate).is_some_and(|t| {
+                        t.shown
+                            .is_some_and(|s| now.saturating_duration_since(s) >= super::FADE)
+                    })
+            });
+            if !covered
+                && key.dy.abs_diff(frame) <= (4 * height) as u32
+                && distance(key.tile, self.last_center) <= 1536
+            {
+                return true;
+            }
+            let old = self.remove_edge(&key).unwrap();
+            self.tiles -= 1;
+            self.bytes -= mesh_bytes(&old.mesh);
+            self.quads -= u64::from(old.mesh.solid) + u64::from(old.mesh.translucent);
+            partial.vertical.insert(key, old);
+            false
+        });
+
+        for (draw, tile) in arriving {
+            let Some(key) = carried_key(draw, frame).filter(|_| self.preview_at(draw, frame))
+            else {
+                partial.vertical.insert(draw, tile);
+                continue;
+            };
+            let bytes = mesh_bytes(&tile.mesh);
+            if self.tiles >= self.budget.tiles
+                || self.bytes + bytes > self.budget.bytes
+                || self.scene.vertical.contains_key(&key)
+            {
+                partial.vertical.insert(draw, tile);
+                continue;
+            }
+            self.tiles += 1;
+            self.bytes += bytes;
+            self.quads += u64::from(tile.mesh.solid) + u64::from(tile.mesh.translucent);
+            self.scene.vertical.insert(key, tile);
+            donors.push(key);
+        }
+        self.donors = donors;
+    }
+
     fn remove_edge(&mut self, key: &DrawKey) -> Option<Tile> {
         let (index, _, tile) = self.scene.vertical.swap_remove_full(key)?;
         if self.draws.len() > self.scene.vertical.len() {
@@ -151,9 +227,59 @@ impl Tiles {
     }
 }
 
+// A tile's centre relative to a chunk centre. Work in i64 so that a
+// camera near the map edge cannot wrap a distant tile into the near field.
+fn distance(tile: TileKey, center: (i32, i32)) -> u64 {
+    let axis = |x, c| {
+        ((i64::from(x) * 2 + 1) * i64::from(tile.size()) / 2 - (i64::from(c) * 16 + 8))
+            .unsigned_abs()
+    };
+    axis(tile.x, center.0).max(axis(tile.z, center.1))
+}
+
+fn carried_key(key: DrawKey, frame: i32) -> Option<DrawKey> {
+    Some(DrawKey {
+        dy: key.dy.checked_add(frame)?,
+        carried: true,
+        ..key
+    })
+}
+
+// A band boundary can cut through a single island. Don't remove a whole
+// tile for a replacement on just one side of the cut.
+fn covering_band(
+    key: DrawKey,
+    bounds: Bounds,
+    frame: i32,
+    min_y: i32,
+    height: i32,
+) -> Option<DrawKey> {
+    let origin = i64::from(key.dy) - i64::from(frame) - i64::from(min_y);
+    let lo = origin + bounds.min.y.floor() as i64;
+    let hi = origin + bounds.max.y.ceil() as i64;
+    let h = i64::from(height);
+    let dy = lo.div_euclid(h) * h;
+    if dy == 0 || hi > dy + h {
+        return None;
+    }
+    DrawKey::checked(key.tile, dy.try_into().ok()?)
+}
+
 impl<M> Retained<M> {
+    pub(super) fn preview(&self, key: DrawKey) -> bool {
+        self.previewing && self.preview_at(key, self.shift)
+    }
+
+    fn preview_at(&self, key: DrawKey, frame: i32) -> bool {
+        // Preserve the original high-detail core. Show the moving ring
+        // beyond it and any band past the original two-window reach.
+        (i64::from(frame) + i64::from(key.dy)).unsigned_abs() > 1280
+            || distance(key.tile, self.first_center) > 512
+    }
+
     pub(super) fn draw_bytes(&self) -> usize {
         self.draws.capacity() * size_of::<WindowDraw>()
+            + self.donors.capacity() * size_of::<DrawKey>()
     }
 
     fn open_sections(&self, column: (i32, i32), count: usize) -> SectionMask {
@@ -302,6 +428,7 @@ impl<M> Tiles<M> {
         let tiles = scene.active_len();
         self.retained = Some(Box::new(Retained {
             scene,
+            first_center: center,
             last_center: center,
             shift,
             transition: None,
@@ -312,6 +439,8 @@ impl<M> Tiles<M> {
             openings: FxHashMap::default(),
             edges: FxHashMap::default(),
             draws: Vec::new(),
+            previewing: false,
+            donors: Vec::new(),
         }));
     }
 }
@@ -543,7 +672,14 @@ impl Renderer {
         self.islands.shift(delta);
         if let Some(mut previous) = self.lods.retained.take() {
             if previous.follow(delta, center, now) {
-                let partial = std::mem::take(&mut self.lods);
+                let mut partial = std::mem::take(&mut self.lods);
+                previous.carry_donors(
+                    &mut partial,
+                    delta,
+                    self.layout.min_y(),
+                    self.layout.sections() as i32 * 16,
+                    now,
+                );
                 self.retire_far_scene(partial);
                 self.lods.retained = Some(previous);
                 self.reset_lod_batches();
@@ -606,6 +742,96 @@ mod tests {
         z: 0,
         level: 0,
     };
+
+    #[test]
+    fn maxless_moving_donors_stay_visible_across_zero_and_wait_for_whole_replacements() {
+        let now = Instant::now();
+        let view = Frustum::boxed(Vec3::splat(-4000.), Vec3::splat(4000.));
+        let far = TileKey {
+            x: 10,
+            level: 2,
+            ..KEY
+        };
+        let donor = DrawKey::checked(far, -640).unwrap();
+        let bounds = Bounds {
+            min: Vec3::ZERO,
+            max: Vec3::splat(16.),
+        };
+        let gpu =
+            |slot, at| Tile::vertical(crate::gfx::tests::section(2, 0, None), bounds, slot, at);
+        let mut lods = Tiles::default();
+        lods.insert(far, gpu(1, now));
+        lods.retain_scene(640, (0, 0), 2, 128, CONSERVATIVE);
+        lods.retained.as_mut().unwrap().previewing = true;
+        lods.vertical.insert(donor, gpu(2, now));
+        let inspect = |lods: &Tiles, y: f64, at| {
+            let mut visible = vec![];
+            lods.visible(DVec3::new(640., y, 0.), &view, at, &mut visible);
+            let mut result = visible
+                .iter()
+                .map(|v| {
+                    let tile = lods.visible_tile(v);
+                    assert_eq!(lods[&v.key].cull_slot, tile.cull_slot);
+                    (tile.cull_slot, v.origin, v.distance, v.fade)
+                })
+                .collect::<Vec<_>>();
+            result.sort_unstable_by_key(|v| v.0);
+            result
+        };
+        let before = inspect(&lods, 128., now);
+        assert_eq!(before.len(), 2);
+        let shift = |lods: &mut Tiles, delta, at| {
+            let mut old = lods.retained.take().unwrap();
+            assert!(old.follow(delta, (0, 0), at));
+            let mut partial = std::mem::take(lods);
+            old.carry_donors(&mut partial, delta, -192, 640, at);
+            lods.retained = Some(old);
+            partial
+        };
+        assert!(shift(&mut lods, 128, now).is_empty());
+        lods.prepare_window_draws(16);
+        assert_eq!(inspect(&lods, 0., now), before);
+        let rebased = carried_key(donor, 640).unwrap();
+        assert_eq!(rebased.dy, 0);
+        assert_eq!(lods.get_drawn_mut(&rebased).unwrap().cull_slot, 2);
+        assert_eq!(lods.get(&far).unwrap().cull_slot, 1);
+        let mut next = gpu(3, now);
+        next.shown = Some(now);
+        next.bounds.min.y -= 128.;
+        next.bounds.max.y -= 128.;
+        lods.vertical.insert(donor, next);
+        assert!(shift(&mut lods, -128, now).is_empty());
+        assert!(inspect(&lods, 128., now).iter().any(|v| v.0 == 2));
+        lods.vertical.insert(donor, gpu(4, now));
+        let retired = shift(&mut lods, 128, now + FADE);
+        assert_eq!(retired.active_len(), 2);
+        assert_eq!(
+            inspect(&lods, 0., now + FADE)
+                .iter()
+                .map(|v| v.0)
+                .collect::<Vec<_>>(),
+            [1, 4]
+        );
+        assert_eq!(lods.retained.as_ref().unwrap().donors.len(), 1);
+    }
+
+    #[test]
+    fn maxless_straddling_an_incoming_band_keeps_both_halves() {
+        let key = carried_key(DrawKey::checked(KEY, -640).unwrap(), 640).unwrap();
+        let at = |y| Bounds {
+            min: Vec3::new(0., y, 0.),
+            max: Vec3::new(16., y + 16., 16.),
+        };
+        assert_eq!(
+            covering_band(key, at(-80.), 768, -192, 640),
+            DrawKey::checked(KEY, -1280)
+        );
+        assert_eq!(covering_band(key, at(-72.), 768, -192, 640), None);
+        assert_eq!(
+            covering_band(key, at(-64.), 768, -192, 640),
+            DrawKey::checked(KEY, -640)
+        );
+    }
 
     #[test]
     fn maxless_window_draws_follow_reversals_compaction_and_the_live_water_mesh() {
@@ -673,6 +899,7 @@ mod tests {
             dy: 640,
             incoming: false,
             section: false,
+            carried: false,
         };
         let view = Frustum::boxed(Vec3::splat(-1200.), Vec3::splat(1200.));
         let observe = |lods: &Tiles<u32>, eye: f64| {

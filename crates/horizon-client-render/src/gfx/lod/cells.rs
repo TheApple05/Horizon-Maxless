@@ -126,7 +126,7 @@ impl<M> Tiles<M> {
         {
             return previous.scene.get_drawn(key);
         }
-        if key.dy == 0 && !key.section {
+        if key.dy == 0 && !key.section && !key.carried {
             self.get(&key.tile)
         } else {
             self.vertical.get(&key.resident())
@@ -173,7 +173,7 @@ impl<M> Tiles<M> {
         {
             return previous.scene.get_drawn_mut(key);
         }
-        if key.dy == 0 && !key.section {
+        if key.dy == 0 && !key.section && !key.carried {
             self.get_mut(&key.tile)
         } else {
             self.vertical.get_mut(&key.resident())
@@ -277,7 +277,12 @@ impl<M> Tiles<M> {
             let (scene, eye) = self.presentation(camera);
             let from = out.len();
             scene.visible_active(eye, view, now, out);
-            let Some(since) = old.transition else { return };
+            let Some(since) = old.transition else {
+                if old.previewing {
+                    self.visible_vertical(camera, view, now, out, |key| old.preview(key), true);
+                }
+                return;
+            };
             // The two passes overlap. Keep the outgoing terrain solid
             // until the incoming terrain has finished fading in. Dither
             // masks in different coordinate frames need not agree.
@@ -292,7 +297,7 @@ impl<M> Tiles<M> {
             self.visible_active(camera, view, now, out);
             for v in &mut out[to..] {
                 v.key.incoming = true;
-                if v.fade == 0 && now < leaving {
+                if v.fade == 0 && now < leaving && !(v.key.dy != 0 && old.preview(v.key)) {
                     v.fade = super::fade_code(Some(since), v.key.tile.level, now).unwrap();
                 }
             }
@@ -315,10 +320,26 @@ impl<M> Tiles<M> {
                 }
             }
         }
+        self.visible_vertical(camera, view, now, out, |_| true, false);
+    }
+
+    fn visible_vertical(
+        &self,
+        camera: DVec3,
+        view: &Frustum,
+        now: Instant,
+        out: &mut Vec<Visible>,
+        draw: impl Fn(DrawKey) -> bool,
+        incoming: bool,
+    ) {
+        let whole = now.checked_sub(super::FADE);
         // The cell broad phase assumes y=0. Test each translated mesh at
         // its own origin, even directly above or below full-detail terrain.
         for (index, (&key, tile)) in self.vertical.iter().enumerate() {
-            if let Some(mut v) = tile.visible(key, camera, view, now, whole) {
+            if draw(key)
+                && let Some(mut v) = tile.visible(key, camera, view, now, whole)
+            {
+                v.key.incoming = incoming;
                 v.vertical_slot = u16::try_from(index).unwrap_or(u16::MAX);
                 out.push(v);
             }

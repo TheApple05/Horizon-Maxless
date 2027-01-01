@@ -18,6 +18,7 @@ impl DrawKey {
             dy,
             incoming: false,
             section: false,
+            carried: false,
         })
     }
 
@@ -101,9 +102,15 @@ impl Renderer {
         if let Some(copies) = &mut self.capture_copies {
             copies.tile(draw, mesh);
         }
-        self.lods
-            .vertical
-            .insert(draw, Tile::vertical(gpu, bounds, slot, now));
+        let mut tile = Tile::vertical(gpu, bounds, slot, now);
+        if let Some(old) = &self.lods.retained
+            && old.preview(draw)
+        {
+            // The original view remains solid under this tile. Start its
+            // own fade now even if the next quadtree is still incomplete.
+            tile.shown = Some(now);
+        }
+        self.lods.vertical.insert(draw, tile);
         true
     }
 

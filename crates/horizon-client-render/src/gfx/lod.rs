@@ -440,6 +440,9 @@ pub(super) struct DrawKey {
     /// A full-detail section that left the playable height range. Its
     /// vertices and UVs still use the section layout, even at dy == 0.
     pub(super) section: bool,
+    /// A donor kept in the original frame after flying into a new band.
+    /// Its rebased height can be zero or coincide with an original donor.
+    carried: bool,
 }
 
 impl From<TileKey> for DrawKey {
@@ -449,6 +452,7 @@ impl From<TileKey> for DrawKey {
             dy: 0,
             incoming: false,
             section: false,
+            carried: false,
         }
     }
 }

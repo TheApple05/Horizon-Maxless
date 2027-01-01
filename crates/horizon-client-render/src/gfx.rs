@@ -10956,63 +10956,76 @@ impl Renderer {
         let leaving = &self.lod_leaving_scratch;
         let mut visible = std::mem::take(&mut self.visible);
         visible.clear();
-        crate::spans::time("visibility", || {
-            // The ordinary CPU walk can carry its candidates between frames. A mirror,
-            // world warp, far terrain or a marked-only GPU walk needs its own tests.
-            if !gpu_frame
-                && !frame.title
-                && mirror.is_none()
-                && view.warp.is_none()
-                && cutout.is_empty()
-                && !holding_lods
-                && leaving.is_empty()
-            {
-                let generation = reachable.reach().filter(|_| culling).map(|g| g.generation);
-                self.sections.walk_camera(
+        let mut near = || {
+            crate::spans::time("visibility", || {
+                // The ordinary CPU walk can carry its candidates between frames. A mirror,
+                // world warp, far terrain or a marked-only GPU walk needs its own tests.
+                if !gpu_frame
+                    && !frame.title
+                    && mirror.is_none()
+                    && view.warp.is_none()
+                    && cutout.is_empty()
+                    && !holding_lods
+                    && leaving.is_empty()
+                {
+                    let generation = reachable.reach().filter(|_| culling).map(|g| g.generation);
+                    self.sections.walk_camera(
+                        camera,
+                        radius,
+                        &view,
+                        generation,
+                        |k| !culling || reachable.contains(k),
+                        &mut visible,
+                    );
+                    return;
+                }
+                // GPU culling draws the solid quads of the near whole sections it has records of:
+                // within the render distance the walk lists only those with translucent quads,
+                // without a record or fading (`SectionGpu::listed`).
+                self.sections.walk(
                     camera,
                     radius,
-                    &view,
-                    generation,
+                    &Frusta(view, mirror),
                     |k| !culling || reachable.contains(k),
+                    |x, z| {
+                        (!cutout.is_empty() && cutout.contains(&(x, z)))
+                            || lods.retained_opening((x, z))
+                            || (!leaving.is_empty() && leaving.contains(&(x, z)))
+                    },
+                    gpu_frame,
                     &mut visible,
-                );
-                return;
+                )
+            })
+        };
+        let now = std::time::Instant::now();
+        let mut visible_lods = std::mem::take(&mut self.visible_lods);
+        visible_lods.clear();
+        let mut far = || {
+            crate::spans::time("lod_visibility", || {
+                lods.visible(camera, &view, now, &mut visible_lods)
+            });
+            crate::spans::time("lod_order", || {
+                resident::sort_front_to_back(&mut visible_lods, |v| v.distance, |v| v.key)
+            });
+        };
+        if frame.title || self.lod_tracker.waiting_for_batch(lods) {
+            near();
+            if frame.title {
+                visible.clear();
             }
-            // GPU culling draws the solid quads of the near whole sections it has records of:
-            // within the render distance the walk lists only those with translucent quads,
-            // without a record or fading (`SectionGpu::listed`).
-            self.sections.walk(
-                camera,
-                radius,
-                &Frusta(view, mirror),
-                |k| !culling || reachable.contains(k),
-                |x, z| {
-                    (!cutout.is_empty() && cutout.contains(&(x, z)))
-                        || lods.retained_opening((x, z))
-                        || (!leaving.is_empty() && leaving.contains(&(x, z)))
-                },
-                gpu_frame,
-                &mut visible,
-            )
-        });
+        } else if holding_lods {
+            // A retained mainland can have as many meshes as the near
+            // window. Both walks use the same immutable camera and cutout.
+            crate::spans::time("window_visibility", || crate::par::pair(true, far, near));
+        } else {
+            near();
+            far();
+        }
         #[cfg(debug_assertions)]
         assert!(
             !gpu_frame || self.occlusion.generation() == graph_given,
             "the walk reads the graph GPU culling was given"
         );
-        let now = std::time::Instant::now();
-        let mut visible_lods = std::mem::take(&mut self.visible_lods);
-        visible_lods.clear();
-        if frame.title {
-            visible.clear();
-        } else if !self.lod_tracker.waiting_for_batch(&self.lods) {
-            crate::spans::time("lod_visibility", || {
-                self.lods.visible(camera, &view, now, &mut visible_lods)
-            });
-            crate::spans::time("lod_order", || {
-                resident::sort_front_to_back(&mut visible_lods, |v| v.distance, |v| v.key)
-            });
-        }
         let mut shadow_visible = std::mem::take(&mut self.shadow_visible);
         shadow_visible.clear();
         let mut shadow_lods = std::mem::take(&mut self.shadow_lods);
