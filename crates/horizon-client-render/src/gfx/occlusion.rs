@@ -16,7 +16,7 @@
 //! GPU culling (gfx/gpu_culling.rs) answers as `contains` does from a copy of
 //! the graph (`Reach`): the cells it reached, kept as bits too, sent again
 //! whenever the generation moves, which it does whenever an answer may change.
-use super::SectionKey;
+use super::{SectionKey, SectionMask};
 use crate::fast_hash::{FxHashMap, FxHashSet};
 use crate::mesher::ALL_VISIBLE;
 use glam::DVec3;
@@ -1281,6 +1281,34 @@ impl Occlusion {
     #[inline]
     pub fn contains(&self, key: SectionKey) -> bool {
         self.graph.as_ref().is_none_or(|g| g.contains_bit(key))
+    }
+    /// The same reach as `contains`, in section order, for an entire column.
+    /// Outside the old search box a retained cutout must remain open even
+    /// though the current graph would cull it. With no graph all are visible.
+    pub(super) fn visible_column(
+        &self,
+        (x, z): (i32, i32),
+        count: usize,
+        outside: SectionMask,
+    ) -> SectionMask {
+        let Some(g) = &self.graph else {
+            return SectionMask::below(count);
+        };
+        let ux = x.wrapping_sub(g.origin_x) as u32;
+        let uz = z.wrapping_sub(g.origin_z) as u32;
+        if ux >= g.side || uz >= g.side {
+            return outside;
+        }
+        // Each search stores a floor sentinel at -1. The search can stop
+        // early at the first all-air band; match contains_bit above it too.
+        debug_assert_eq!(g.y0, -1);
+        let start = ((uz * g.side + ux) * g.height_u) as usize + 1;
+        let end = count.min(g.height as usize - 1);
+        let mut visible = SectionMask::from_bits(&g.bits, start, end);
+        if g.sky_reached && end < count {
+            visible |= SectionMask::below(count.min(g.sections as usize + 1)).from(end);
+        }
+        visible
     }
     /// Whether the current graph knows that `key` is visible from
     /// `camera_section`. Unknown is returned when the graph is absent, was

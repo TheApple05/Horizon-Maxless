@@ -111,6 +111,8 @@ impl Renderer {
         let mut held = 0;
         let culling = std::mem::take(&mut self.window_culling);
         let keep_edges = stable_models && self.lod_handoff().is_some();
+        let all = SectionMask::below(count as usize);
+        let tracing = self.ray_scene.is_some();
         let planning = crate::spans::guard("window_plan_slots");
         for (column @ (x, z), slots) in sections.window_columns() {
             if !gone.contains(&column) {
@@ -120,11 +122,28 @@ impl Renderer {
                 continue;
             }
             let inside = retained.contains(&column);
+            // Decide reach once for the entire column. Always include the
+            // original cutout, even after a diagonal move or a reversal.
+            let edges = if !keep_edges {
+                SectionMask::EMPTY
+            } else if inside && !culling {
+                all
+            } else {
+                let mut mask = self.lods.required_edges(column, count as usize, delta);
+                if inside {
+                    mask |=
+                        self.occlusion
+                            .visible_column(column, count as usize, SectionMask::EMPTY);
+                }
+                mask
+            };
             let mut detail = SectionMask::EMPTY;
             let mut candidates = SectionMask::EMPTY;
             for &(sy, slot) in slots {
                 let old = (x, sy, z);
-                self.ray_mark(old);
+                if tracing {
+                    self.ray_mark(old);
+                }
                 let prepared = sections
                     .window_facts(slot)
                     .filter(|_| self.gpu_culling.is_none());
@@ -136,10 +155,8 @@ impl Renderer {
                     // The graph may still be valid after the eye enters a
                     // new section. Keep its full reach in every direction,
                     // plus the original openings while flying diagonally.
-                    if keep_edges
+                    if edges.contains(sy as usize)
                         && (prepared.is_some() || !self.block_entities.contains_key(&old))
-                        && ((inside && (!culling || self.occlusion.contains(old)))
-                            || self.lods.required_edge(old, delta))
                     {
                         steps[slot as usize] = WindowStep::Hold;
                         held += 1;
@@ -238,7 +255,9 @@ impl Renderer {
             self.set_column_detail(column, current, current | detail);
         }
         for (key, visibility, uploaded) in moved {
-            self.ray_mark(key);
+            if tracing {
+                self.ray_mark(key);
+            }
             self.occlusion.set(key, visibility);
             // Re-registering an accepted mesh as a fresh upload would
             // fade it in from fog again.

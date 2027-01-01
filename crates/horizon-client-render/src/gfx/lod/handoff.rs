@@ -160,10 +160,17 @@ impl<M> Retained<M> {
     }
 
     fn open_sections(&self, column: (i32, i32), count: usize) -> SectionMask {
+        self.open_sections_at(column, count, self.shift)
+    }
+
+    fn open_sections_at(&self, column: (i32, i32), count: usize, shift: i32) -> SectionMask {
         let mut mask = SectionMask::EMPTY;
         if let Some(original) = self.openings.get(&column) {
+            if shift == 0 {
+                return *original & SectionMask::below(count);
+            }
             for index in original.iter() {
-                let local = index as i32 - self.shift / 16;
+                let local = index as i32 - shift / 16;
                 if (0..count as i32).contains(&local) {
                     mask.insert(local as usize);
                 }
@@ -247,12 +254,14 @@ impl<M> Tiles<M> {
 
     /// The old address is from just before this step. The retained
     /// scene has already advanced by delta.
-    pub(in crate::gfx) fn required_edge(&self, (x, sy, z): SectionKey, delta: i32) -> bool {
-        self.retained.as_ref().is_some_and(|old| {
-            let original = sy + (old.shift - delta) / 16;
-            old.openings
-                .get(&(x, z))
-                .is_some_and(|mask| mask.contains(original as usize))
+    pub(in crate::gfx) fn required_edges(
+        &self,
+        column: (i32, i32),
+        count: usize,
+        delta: i32,
+    ) -> SectionMask {
+        self.retained.as_ref().map_or(SectionMask::EMPTY, |old| {
+            old.open_sections_at(column, count, old.shift - delta)
         })
     }
 
@@ -384,21 +393,15 @@ impl Renderer {
             return;
         };
         let count = self.layout.sections();
-        let reach = self.occlusion.reach().filter(|_| self.window_culling);
+        let all = SectionMask::below(count);
         old.openings.reserve(self.lod_cutout.len());
-        for &(x, z) in &self.lod_cutout {
-            let mut visible = SectionMask::below(count);
-            if let Some(g) = reach
-                && g.from_x.abs_diff(x) <= g.radius as u32
-                && g.from_z.abs_diff(z) <= g.radius as u32
-            {
-                for y in 0..count {
-                    if !self.occlusion.contains((x, y as i32, z)) {
-                        visible.remove(y);
-                    }
-                }
-            }
-            old.openings.insert((x, z), visible);
+        for &column in &self.lod_cutout {
+            let visible = if self.window_culling {
+                self.occlusion.visible_column(column, count, all)
+            } else {
+                all
+            };
+            old.openings.insert(column, visible);
         }
     }
 
@@ -814,11 +817,26 @@ mod tests {
             [6, 31]
         );
         assert!(old.open_sections((-31, 3), 40).is_empty());
+        assert_eq!(old.open_sections_at(column, 40, 0), old.openings[&column]);
         assert!(old.follow(-128, (1, 1), Instant::now()));
         assert!(old.follow(-128, (2, 2), Instant::now()));
         assert_eq!(
             old.open_sections(column, 40).iter().collect::<Vec<_>>(),
             [11, 22]
+        );
+        assert_eq!(
+            scene
+                .required_edges(column, 40, -128)
+                .iter()
+                .collect::<Vec<_>>(),
+            [3, 14, 39]
+        );
+        assert_eq!(
+            scene
+                .required_edges(column, 40, 128)
+                .iter()
+                .collect::<Vec<_>>(),
+            [19, 30]
         );
     }
 

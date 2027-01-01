@@ -487,6 +487,9 @@ pub fn upload_mesh_bytes(mesh: &SectionMesh) -> u64 {
 #[derive(Default)]
 pub struct WindowMeshes {
     clean: crate::world::DirtySections,
+    // Captured once while the upload and worker queues are borrowed for
+    // this transfer. Neither queue is drained until all columns are visited.
+    busy: Option<crate::world::DirtySections>,
     clocks: Vec<((i32, i32, i32), u64)>,
 }
 
@@ -2168,17 +2171,23 @@ impl Streaming {
         stride: i32,
         saved: &mut WindowMeshes,
     ) {
+        // A few jobs in flight used to cause two more hash lookups for
+        // every one of the tens of thousands of resident sections.
+        let busy = saved.busy.get_or_insert_with(|| {
+            saved.clocks.reserve(self.compile_started.len().min(65_536));
+            let mut busy = crate::world::DirtySections::default();
+            for &section in self.meshing.keys().chain(pending.meshes.keys()) {
+                busy.insert(section);
+            }
+            busy
+        });
         let blocked = world.dirty_sections.column(x, z)
             | world.immediate_sections.column(x, z)
-            | self.waiting.get(&(x, z)).copied().unwrap_or_default();
+            | self.waiting.get(&(x, z)).copied().unwrap_or_default()
+            | busy.column(x, z);
         let mut clean = SectionMask::EMPTY;
         for sy in (candidates & !blocked).iter() {
             let old = (x, sy as i32, z);
-            if (!self.meshing.is_empty() && self.is_meshing(old))
-                || (!pending.is_empty() && pending.contains(&old))
-            {
-                continue;
-            }
             if let Some(seq) = self.compile_start(old) {
                 let y = sy as i32 - stride;
                 clean.insert(y as usize);

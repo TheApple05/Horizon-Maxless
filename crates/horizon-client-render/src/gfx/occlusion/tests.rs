@@ -42,6 +42,40 @@ fn open_space_reaches_the_whole_box() {
 }
 
 #[test]
+fn maxless_column_reach_agrees_with_single_cells_through_sky_and_walls() {
+    for height in [40, 63, 64, 65, 127, 254] {
+        let mut o = Occlusion::new(0, height);
+        let all = SectionMask::below(height as usize);
+        assert_eq!(
+            o.visible_column((-1, 1), height as usize, SectionMask::EMPTY),
+            all
+        );
+        for x in -4..=2 {
+            for z in -2..=4 {
+                o.set((x, 5, z), 0);
+            }
+        }
+        for camera in [3, 9, height - 1, height] {
+            o.settle(at((-1, camera, 1)), 3);
+            assert!(o.reach().is_some());
+            for x in -5..=3 {
+                for z in -3..=5 {
+                    let expected: SectionMask = (0..height as usize)
+                        .filter(|&y| o.contains((x, y as i32, z)))
+                        .collect();
+                    assert_eq!(
+                        o.visible_column((x, z), height as usize, SectionMask::EMPTY),
+                        expected,
+                        "column {x} {z} from {camera} of {height}"
+                    );
+                }
+            }
+            assert_eq!(o.visible_column((-5, 1), height as usize, all), all);
+        }
+    }
+}
+
+#[test]
 fn closed_neighbours_hide_what_is_behind_them() {
     let mut o = Occlusion::new(0, 4);
     for (dx, dy, dz) in STEPS {

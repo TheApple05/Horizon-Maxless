@@ -58,6 +58,35 @@ fn resolve_bounds(bounds: Option<[Vec3; 2]>) -> [Vec3; 2] {
 }
 
 impl Column {
+    /// Apply the dense slot translation to one draw list, preserving the
+    /// bounds already paired with each section. The marked list can be in
+    /// a different order and has its own parallel bounds.
+    fn remap(
+        sections: &mut Vec<(i32, u32)>,
+        bounds: &mut Vec<[Vec3; 2]>,
+        moved: &[(i32, u32)],
+    ) -> (i32, i32) {
+        debug_assert_eq!(sections.len(), bounds.len());
+        let (mut low, mut high) = (i32::MAX, i32::MIN);
+        let mut kept = 0;
+        for i in 0..sections.len() {
+            let (y, slot) = moved[sections[i].1 as usize];
+            if slot == u32::MAX {
+                continue;
+            }
+            low = low.min(y);
+            high = high.max(y);
+            sections[kept] = (y, slot);
+            if kept != i {
+                bounds[kept] = bounds[i];
+            }
+            kept += 1;
+        }
+        sections.truncate(kept);
+        bounds.truncate(kept);
+        (low, high)
+    }
+
     fn bounds(&self) -> (i32, i32) {
         let mut iter = self.sections.iter().map(|s| s.0);
         let Some(first) = iter.next() else {
@@ -278,14 +307,14 @@ impl<T> Resident<T> {
         removed.extend(self.items.extract_if(.., |(key, _)| {
             let old = moved.len();
             let WindowStep::Move(y) = steps[old] else {
-                moved.push(u32::MAX);
+                moved.push((0, u32::MAX));
                 leaving.push((self.bounds[old], matches!(steps[old], WindowStep::Hold)));
                 return true;
             };
             key.1 = y;
             let previous = self.slots.insert(*key, kept as u32);
             debug_assert!(previous.is_none());
-            moved.push(kept as u32);
+            moved.push((y, kept as u32));
             self.bounds[kept] = self.bounds[old];
             self.marked[kept] = self.marked[old];
             kept += 1;
@@ -299,14 +328,8 @@ impl<T> Resident<T> {
         while ci < self.columns.len() {
             let col = &mut self.columns[ci];
             let header = &mut self.column_headers[ci];
-            col.sections.retain_mut(|(y, slot)| {
-                *slot = moved[*slot as usize];
-                if *slot == u32::MAX {
-                    return false;
-                }
-                *y = self.items[*slot as usize].0.1;
-                true
-            });
+            (header.low, header.high) =
+                Column::remap(&mut col.sections, &mut col.section_bounds, &moved);
             if col.sections.is_empty() {
                 self.column_index.remove(&(header.x, header.z));
                 self.columns.swap_remove(ci);
@@ -316,18 +339,7 @@ impl<T> Resident<T> {
                 }
                 continue;
             }
-            (header.low, header.high) = col.bounds();
-            col.marked.clear();
-            col.section_bounds.clear();
-            col.marked_bounds.clear();
-            for &(y, slot) in &col.sections {
-                let bounds = resolve_bounds(self.bounds[slot as usize]);
-                col.section_bounds.push(bounds);
-                if self.marked[slot as usize] {
-                    col.marked.push((y, slot));
-                    col.marked_bounds.push(bounds);
-                }
-            }
+            Column::remap(&mut col.marked, &mut col.marked_bounds, &moved);
             if !col.marked.is_empty() {
                 self.set_column_marked_bit(ci, true);
             }

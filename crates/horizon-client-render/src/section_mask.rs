@@ -33,6 +33,23 @@ impl SectionMask {
         mask.insert(i);
         mask
     }
+    /// Read a contiguous range of bits, with bit `start` at section zero.
+    /// Columns in an occlusion graph can start partway through a word.
+    pub(crate) fn from_bits(bits: &[u32], start: usize, count: usize) -> Self {
+        debug_assert!(count <= Self::CAPACITY && start + count <= bits.len() * 32);
+        let offset = start % 32;
+        let mut words = [0u64; 4];
+        for (i, word) in words.iter_mut().take(count.div_ceil(64)).enumerate() {
+            let at = start / 32 + 2 * i;
+            let pair =
+                u64::from(bits[at]) | (u64::from(bits.get(at + 1).copied().unwrap_or(0)) << 32);
+            *word = pair >> offset;
+            if offset != 0 && count - i * 64 > 64 - offset {
+                *word |= u64::from(bits[at + 2]) << (64 - offset);
+            }
+        }
+        Self(words) & Self::below(count)
+    }
     #[inline]
     pub fn contains(&self, i: usize) -> bool {
         i < Self::CAPACITY && self.0[i >> 6] >> (i & 63) & 1 != 0

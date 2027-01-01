@@ -2516,6 +2516,14 @@ impl Plan {
     fn stands_in(&self, key: TileKey) -> bool {
         key.reach(self.camera) >= self.near
     }
+    /// Every selected tile belongs to this plan. Hand-built plans without
+    /// the level index still use the full depth.
+    fn top_level(&self) -> u8 {
+        self.by_level
+            .iter()
+            .rposition(|level| !level.is_empty())
+            .map_or(MAX_LEVEL, |level| level as u8)
+    }
     /// The coarse tile sampled to cover `leaf` while it loads: two levels
     /// up (16 times fewer tiles, each as cheap as a leaf to sample), one
     /// where that would reach the seam, none beside it.
@@ -2535,7 +2543,7 @@ impl Plan {
     /// if the column is outside the far plan (including under a split node
     /// whose child there is out of range).
     fn planned_leaf(&self, (x, z): (i32, i32)) -> Option<TileKey> {
-        (0..=MAX_LEVEL)
+        (0..=self.top_level())
             .map(|level| TileKey {
                 x: (x * 16).div_euclid(16 << level),
                 z: (z * 16).div_euclid(16 << level),
@@ -3676,7 +3684,8 @@ impl Lod {
         self.mark_mesh(key);
         // A fallback ancestor's mesh is clipped around this tile.
         let mut node = key;
-        while node.level < MAX_LEVEL {
+        let top = self.plan.top_level();
+        while node.level < top {
             node = node.parent();
             if self.active.contains(&node) {
                 self.mark_mesh(node);
@@ -3717,6 +3726,7 @@ impl Lod {
         let [kx, _, kz] = key.origin();
         let size = key.size();
         let mut node = key;
+        let top = self.plan.top_level();
         loop {
             let [nx, _, nz] = node.origin();
             let extent = node.size();
@@ -3732,7 +3742,7 @@ impl Lod {
             if kz + size == nz + extent {
                 self.mark_side_neighbors(node, 3, key);
             }
-            if node.level == MAX_LEVEL {
+            if node.level >= top {
                 break;
             }
             node = node.parent();
@@ -3870,7 +3880,7 @@ impl Lod {
     }
     pub fn invalidate_chunk(&mut self, x: i32, z: i32) {
         // The tiles touching the chunk: a few per level, not every active one.
-        for level in 0..=MAX_LEVEL {
+        for level in 0..=self.plan.top_level() {
             let size = 16 << level;
             for kz in (z * 16).div_euclid(size) - 1..=((z + 1) * 16).div_euclid(size) {
                 for kx in (x * 16).div_euclid(size) - 1..=((x + 1) * 16).div_euclid(size) {
@@ -5008,48 +5018,57 @@ impl Lod {
         self.cutout_opening = false;
     }
     /// Releases tiles whose every overlapping replacement already has a mesh.
-    /// Quadtree tiles are nested or disjoint, so blocking is an ancestor test:
-    /// O(pending + unm meshed active) tree walks, not pending x active.
+    /// Quadtree tiles are nested or disjoint. A flight can have thousands
+    /// of unmeshed tiles and only a handful of levels awaiting removal.
     fn release_removed(&mut self) {
         if self.removed_pending.is_empty() {
             return;
         }
+        // Only strict ancestors can be pending. Equal keys are still
+        // selected and are cancelled in the retain pass below.
+        let pending_levels = self
+            .removed_pending
+            .iter()
+            .fold(0u32, |mask, key| mask | (1 << key.level));
         let mut blocked = FxHashSet::default();
-        for &removed in &self.removed_pending {
-            let mut node = removed;
-            loop {
+        if pending_levels > 1 {
+            for &active in &self.unmeshed {
+                let mut levels = pending_levels >> (active.level + 1);
+                while levels != 0 {
+                    // A signed right shift rounds toward negative infinity,
+                    // exactly like repeated div_euclid(2) at negative x/z.
+                    let distance = levels.trailing_zeros() + 1;
+                    let node = TileKey {
+                        x: active.x >> distance,
+                        z: active.z >> distance,
+                        level: active.level + distance as u8,
+                    };
+                    if self.removed_pending.contains(&node) {
+                        blocked.insert(node);
+                    }
+                    levels &= levels - 1;
+                }
+            }
+        }
+        // An old tile can also be replaced by a coarser active ancestor.
+        let top = self.plan.top_level();
+        self.removed_pending.retain(|&key| {
+            if self.active.contains(&key) {
+                return false;
+            }
+            if blocked.contains(&key) {
+                return true;
+            }
+            let mut node = key;
+            while node.level < top {
+                node = node.parent();
                 if self.active.contains(&node) && !self.meshed.contains(&node) {
-                    blocked.insert(removed);
-                    break;
+                    return true;
                 }
-                if node.level >= MAX_LEVEL {
-                    break;
-                }
-                node = node.parent();
             }
-        }
-        for &active in &self.unmeshed {
-            let mut node = active;
-            loop {
-                if self.removed_pending.contains(&node) {
-                    blocked.insert(node);
-                }
-                if node.level >= MAX_LEVEL {
-                    break;
-                }
-                node = node.parent();
-            }
-        }
-        let pending: Vec<_> = self.removed_pending.iter().copied().collect();
-        for key in pending {
-            if self.active.contains(&key) || blocked.contains(&key) {
-                continue;
-            }
-            self.removed_pending.remove(&key);
             self.removed.push(key);
-        }
-        self.removed_pending
-            .retain(|key| !self.active.contains(key));
+            false
+        });
     }
     /// Queues every dirty active tile with a shared immutable snapshot. One
     /// batch used to clone all maps and serialize the whole view on one worker.
@@ -8880,6 +8899,48 @@ mod tests {
         lod.removed_pending.insert(gone);
         lod.release_removed();
         assert_eq!(lod.removed(), [gone]);
+    }
+
+    #[test]
+    fn diagonal_removal_keeps_all_overlapping_levels_at_negative_coordinates() {
+        let mut lod = Lod::scheduler_for_test();
+        let fine = TileKey {
+            x: -17,
+            z: -3,
+            level: 0,
+        };
+        let coarse = TileKey {
+            x: 1,
+            z: -1,
+            level: 3,
+        };
+        let mut last = fine;
+        while last.level < MAX_LEVEL {
+            last = last.parent();
+        }
+        let fallback = fine.parent().parent().parent().parent();
+        let old_detail = coarse.children()[1].children()[3];
+        let outside = TileKey { x: -1, ..fallback };
+        lod.plan.by_level[3].push(coarse);
+        lod.active.extend([fine, coarse]);
+        lod.unmeshed.extend([fine, coarse]);
+        lod.removed_pending
+            .extend([last, fallback, old_detail, fine, outside]);
+        lod.release_removed();
+        // Only the disjoint tile leaves. The reselected fine tile must
+        // never reach the renderer's removal list.
+        assert_eq!(lod.removed(), [outside]);
+        assert_eq!(lod.removed_pending.len(), 3);
+        lod.meshed.insert(coarse);
+        lod.release_removed();
+        assert_eq!(lod.removed(), [old_detail]);
+        lod.meshed.insert(fine);
+        lod.unmeshed.remove(&fine);
+        lod.release_removed();
+        let released = lod.removed();
+        assert_eq!(released.len(), 2);
+        assert!(released.contains(&last) && released.contains(&fallback));
+        assert!(!lod.has_pending_removals());
     }
 
     #[test]
