@@ -76,6 +76,7 @@ struct Band {
     dy: i32,
     visible: Range<i32>,
     cuts: mesh::CutPlanes,
+    surface: bool,
 }
 
 const BANDS: [i32; 4] = [-2, -1, 1, 2];
@@ -91,6 +92,7 @@ fn bands(shape: LevelShape, visible: impl Fn(i32) -> Range<i32>) -> Vec<Band> {
             }
             Some(Band {
                 dy,
+                surface: false,
                 cuts: mesh::CutPlanes {
                     bottom: (range.start != shape.min_y).then_some(range.start as i16),
                     top: (range.end != shape.max_y()).then_some(range.end as i16),
@@ -114,6 +116,18 @@ impl VerticalSource {
             open: Arc::new(open),
             islands: None,
         }
+    }
+
+    /// Mark the native surface before sampling. Keep the same resolution
+    /// across each band so moving sideways never exposes a missing child
+    /// or mismatched water edge while a finer mesh is still in flight.
+    pub fn with_surface(mut self, surface: Range<i32>) -> Self {
+        for band in &mut self.bands {
+            band.surface = !surface.is_empty()
+                && band.visible.start + band.dy < surface.end
+                && surface.start < band.visible.end + band.dy;
+        }
+        self
     }
 
     pub fn with_islands(
@@ -211,9 +225,13 @@ impl View {
             if yy >= rr {
                 continue;
             }
-            // At most sixteen tile widths across the diameter. The second
-            // layer is already at least a full slice away.
-            let level = if dy.abs() == 2 * shape.height || self.reduced {
+            // Four blocks is the widest grid the canopy sampler can draw.
+            // Don't shed every tree when the mainland leaves the simulation.
+            // The next band is another 640 blocks away, so step down once.
+            let second = dy.abs() == 2 * shape.height;
+            let level = if self.flight && !self.reduced && band.surface {
+                if second { 3 } else { 2 }
+            } else if second || self.reduced {
                 4
             } else if self.radius > 512 {
                 3
@@ -846,6 +864,47 @@ mod tests {
         // The radius is monotone within each resolution regime. Testing
         // the maximum at each resolution covers every camera-cell phase.
         assert_eq!(largest, 630);
+    }
+
+    #[test]
+    fn maxless_mainland_keeps_the_canopy_grid_above_and_below_the_window() {
+        let scope = Arc::new(());
+        let ordinary = bands(SHAPE, |_| -192..448);
+        let mut largest = 0;
+        // Straddle both donor bands on each side, including every horizontal
+        // camera-cell phase. A mainland is much narrower than the live window.
+        for (cut, direction) in [(-832, -1), (1088, 1)] {
+            let source = VerticalSource::new(&scope, SHAPE, |_| -192..448, |_, _| None)
+                .with_surface(cut - 64..cut + 137);
+            for x in (0..256).step_by(64) {
+                for z in (0..256).step_by(64) {
+                    let view = View::new([x as f64, 32., z as f64], 64, false);
+                    assert_eq!(view.plan(SHAPE, &source.bands), view.plan(SHAPE, &ordinary));
+                    let plan = view.flight(SHAPE).plan(SHAPE, &source.bands);
+                    largest = largest.max(plan.len());
+                    for band in &source.bands {
+                        let levels: FxHashSet<_> = plan
+                            .iter()
+                            .filter(|p| p.dy == band.dy)
+                            .map(|p| p.key.level)
+                            .collect();
+                        let expected = match band.dy * direction {
+                            640 => 2,
+                            1280 | -640 => 3,
+                            -1280 => 4,
+                            _ => unreachable!(),
+                        };
+                        assert_eq!(levels.len(), 1);
+                        assert!(levels.contains(&expected));
+                    }
+                }
+            }
+        }
+        assert_eq!(largest, 1471);
+        let source =
+            VerticalSource::new(&scope, SHAPE, |_| -192..448, |_, _| None).with_surface(-192..448);
+        let full = View::new([0., 223., 0.], 64, false).flight(SHAPE);
+        assert_eq!(full.plan(SHAPE, &source.bands), full.plan(SHAPE, &ordinary));
     }
 
     #[test]

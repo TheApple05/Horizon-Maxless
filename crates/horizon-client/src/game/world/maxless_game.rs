@@ -426,6 +426,7 @@ impl Game<'_> {
                     }
                 },
             )
+            .with_surface(maxless::terrain::mainland_surface(&sky.origin))
             .with_islands(move |distance| {
                 maxless::terrain::distant_islands(seed, &sky.origin, &sky.settings, distance)
             }),

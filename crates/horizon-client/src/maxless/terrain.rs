@@ -67,6 +67,13 @@ fn mainland_zero(origin: &BigInt) -> i32 {
         })
 }
 
+/// Bound the shoreline, relief and tree crowns in the same local coordinates
+/// as the adjoining read-only views, even at arbitrary-precision heights.
+pub(crate) fn mainland_surface(origin: &BigInt) -> std::ops::Range<i32> {
+    let zero = mainland_zero(origin);
+    zero..zero + MAINLAND_REACH + 1
+}
+
 fn sky_phase(origin: &BigInt, spacing: i32) -> i32 {
     if spacing.count_ones() == 1 {
         i32::from(low16(origin)) & (spacing - 1)
