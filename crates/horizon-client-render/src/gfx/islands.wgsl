@@ -187,17 +187,35 @@ fn grid(level:i32) -> Grid {
     return Grid(28,36,32);
 }
 fn slice(g:Grid, i:i32) -> i32 {
-    return g.first + (i + params.center.w) % g.rows;
+    return g.first + (i + g.rows + params.center.w) % g.rows;
 }
 fn address(slot:i32, cell:vec2i) -> i32 {
     return (slot * SIDE + (cell.y & 511)) * SIDE + (cell.x & 511);
+}
+// While the mainland is nearby, four rows of the widest grid lie below
+// the bottom of the world. Use those same pages for one 1024-square map
+// of the ground. World coordinates keep both axes stable across rebases.
+fn ground_address(cell:vec2i) -> i32 {
+    let quadrant = ((cell.x >> 9u) & 1) + 2*((cell.y >> 9u) & 1);
+    return address(slice(grid(2),quadrant-4),cell);
 }
 
 @compute @workgroup_size(8,8,1)
 fn fill(@builtin(global_invocation_id) id:vec3u) {
     let g = grid(select(0, select(1,2,id.z>=28u), id.z>=10u));
     let i = params.base.z + i32(id.z) - g.first - g.rows/2;
-    if (i<0 || i>=params.base.w) { return; }
+    if (i<0) {
+        if (id.z>=28u && i>=-4 && params.base.z<=14 && params.base.w>0 && (layers[0].w&131072u)!=0u) {
+            let q = i+4;
+            let cell = params.center.xy/4 + vec2i(id.xy) + vec2i(q&1,q>>1u)*SIDE - SIDE;
+            let old = cell - params.previous.xy/4;
+            if (params.previous.z>=0 && params.previous.z<=14 &&
+                all(old>=vec2i(-SIDE)) && all(old<vec2i(SIDE))) { return; }
+            generated[ground_address(cell)] = continent(layers[0].xy,cell*4);
+        }
+        return;
+    }
+    if (i>=params.base.w) { return; }
     let cell = params.center.xy/g.width + vec2i(id.xy) - HALF;
     let old = cell - params.previous.xy/g.width;
     let offset = i - params.previous.z + g.rows/2;
@@ -232,6 +250,8 @@ fn trace(i:i32, layer:vec4u, d:vec3f, delta:f32, inv_y:f32, far:f32) -> vec4f {
         if (v==0u) { return vec4f(0); }
         return vec4f(material(v,select(1,0,d.y>0)),t);
     }
+    let ground = tier==0 && i==0 && (layer.w&131072u)!=0u && params.base.z<=14;
+    if (ground) { g.width = 4; }
     let start = max((abs(delta)-REACH)*inv_y,0.);
     let limit = min(end,far);
     let offset = params.eye.xz+vec2f(params.base.xy-params.center.xy);
@@ -245,8 +265,10 @@ fn trace(i:i32, layer:vec4u, d:vec3f, delta:f32, inv_y:f32, far:f32) -> vec4f {
     var side = 0;
     let slot = slice(g,i);
     // The ray cannot traverse more than two sides of one square grid.
-    for (var n=0; n<SIDE*2 && t<=limit; n++) {
-        let voxel = samples[address(slot,cell)];
+    for (var n=0; n<select(SIDE*2,SIDE*4,ground) && t<=limit; n++) {
+        var addr = address(slot,cell);
+        if (ground) { addr = ground_address(cell); }
+        let voxel = samples[addr];
         let exit = min(edge.x,edge.y);
         if (voxel!=0u) {
             let lo = delta+f32(i32(voxel&255u)-128);
@@ -282,7 +304,7 @@ fn color(hit:vec4f, ray:vec3f, cylinder:f32) -> vec3f {
     let environment = fog_factor(hit.a, params.fog.xy);
     // The nearest belt also appears in the main quadtree. Keep its
     // contrast when it changes owners, soften the distant horizon.
-    let veil = max(smoothstep(520.,1120.,abs(ray.y)*hit.a),smoothstep(4096.,8062.,hit.a));
+    let veil = max(smoothstep(1700.,3400.,abs(ray.y)*hit.a),smoothstep(3584.,7168.,hit.a));
     let haze = .94*veil*(1.-exp(-max(0.,hit.a-650.)*.00053))*params.fog_color.a;
     let air = mix(params.fog_color.rgb, params.sky.rgb, .73*smoothstep(0.,.88,ray.y));
     let lit = hit.rgb * params.details.w;

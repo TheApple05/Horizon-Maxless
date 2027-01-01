@@ -309,7 +309,7 @@ fn ms_vis_cutout(
 @fragment fn fs_vis_mesh_cutout(in: VisMeshCutoutOut) -> @location(0) u32 {
     let dx = dpdx(in.local);
     let dy = dpdy(in.local);
-    if faded(in.fade, in.local, dx, dy) { discard; }
+    if faded(in.fade, in.local, dx, dy, in.clip.xy) { discard; }
     let alpha = sprite_at(in.uv, in.layer & 0x7fffu, dpdx(in.uv), dpdy(in.uv)).a * in.alpha;
     if alpha < 0.5 && (in.layer & 0x8000u) == 0u { discard; }
     return in.id;

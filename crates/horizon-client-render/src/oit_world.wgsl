@@ -3,6 +3,7 @@
 // The terrain's translucent layer, once per stage.
 fn oit_terrain_color(in: TerrainOut) -> vec4<f32> {
     var color = sprite(in.uv, in.layer & 0x7fffu) * in.color;
+    if in.fade >= WINDOW_FADE && window_hidden(in.fade, in.clip.xy) { discard; }
     color = mix(globals.fog_color * vec4(1.0, 1.0, 1.0, color.a), color, in.visibility);
     if color.a < OIT_ALPHA_CUTOUT { discard; }
     return color;
@@ -13,7 +14,9 @@ struct OitAlphaWire {
     @builtin(position) clip: vec4<f32>,
     // xy: unwrapped UV, z: lightmap alpha, w: chunk visibility.
     @location(0) uv_alpha_vis: vec4<f32>,
-    @location(1) @interpolate(flat) layer: u32,
+    // Low half is the sprite. Keep the fade in the unused high half so
+    // bounds, transmittance and colour cover exactly the same pixels.
+    @location(1) @interpolate(flat) layer_fade: u32,
 }
 fn oit_alpha_vertex(position: vec3<f32>, uv: vec2<f32>, layer: u32,
     light: vec2<u32>, origin: vec3<f32>, w: f32) -> OitAlphaWire {
@@ -31,7 +34,7 @@ fn oit_alpha_vertex(position: vec3<f32>, uv: vec2<f32>, layer: u32,
         visibility = mix(1.0, vis,
             clamp((length(pos) - CHUNK_FULLY_VISIBLE_RANGE) / CHUNK_FULLY_VISIBLE_RANGE, 0.0, 1.0));
     }
-    return OitAlphaWire(clip, vec4(uv, alpha, visibility), layer & 0x7fffu);
+    return OitAlphaWire(clip, vec4(uv, alpha, visibility), (layer & 0x7fffu) | (fade_code(w) << 16u));
 }
 @vertex fn vs_terrain_oit_alpha(
     @location(0) position: vec3<f32>, @location(1) uv: vec2<u32>,
@@ -49,7 +52,9 @@ fn oit_alpha_vertex(position: vec3<f32>, uv: vec2<f32>, layer: u32,
 }
 // Alpha-only path for stages 1 and 2, which never read RGB.
 fn oit_terrain_alpha(in: OitAlphaWire) -> f32 {
-    let raw_a = sprite(in.uv_alpha_vis.xy, in.layer).a * in.uv_alpha_vis.z;
+    let raw_a = sprite(in.uv_alpha_vis.xy, in.layer_fade & 0x7fffu).a * in.uv_alpha_vis.z;
+    let fade = in.layer_fade >> 16u;
+    if fade >= WINDOW_FADE && window_hidden(fade, in.clip.xy) { discard; }
     let alpha = mix(globals.fog_color.a * raw_a, raw_a, in.uv_alpha_vis.w);
     if alpha < OIT_ALPHA_CUTOUT { discard; }
     return alpha;

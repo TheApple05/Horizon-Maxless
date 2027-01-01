@@ -9,8 +9,13 @@ use glam::{DVec3, Vec3};
 
 type Departing<T> = std::iter::Zip<
     std::vec::IntoIter<(SectionKey, Box<T>)>,
-    std::vec::IntoIter<(Option<[Vec3; 2]>, bool)>,
+    std::vec::IntoIter<Option<WindowEdge>>,
 >;
+
+pub(super) struct WindowEdge {
+    pub bounds: Option<[Vec3; 2]>,
+    pub cost: Option<(u64, u64)>,
+}
 
 #[derive(Clone, Copy)]
 pub(super) enum WindowStep {
@@ -26,6 +31,9 @@ pub(super) enum WindowStep {
 pub(super) struct WindowFacts {
     pub uploaded: Option<std::time::Instant>,
     pub visibility: u64,
+    /// Vertex bytes and quad count. Sorting and page moves change
+    /// addresses, but only a replacement changes these counts.
+    pub cost: (u64, u64),
 }
 
 /// Hot column culling metadata, packed 4 per 64-byte cache line so `walk` rejects
@@ -307,7 +315,17 @@ impl<T> Resident<T> {
             let old = moved.len();
             let WindowStep::Move(y) = steps[old] else {
                 moved.push((0, u32::MAX));
-                leaving.push((self.bounds[old], matches!(steps[old], WindowStep::Hold)));
+                leaving.push(matches!(steps[old], WindowStep::Hold).then(|| {
+                    WindowEdge {
+                        bounds: self.bounds[old],
+                        cost: self
+                            .window
+                            .get(old)
+                            .copied()
+                            .flatten()
+                            .map(|facts| facts.cost),
+                    }
+                }));
                 return true;
             };
             key.1 = y;

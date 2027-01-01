@@ -283,14 +283,13 @@ impl<M> Tiles<M> {
                 }
                 return;
             };
-            // The two passes overlap. Keep the outgoing terrain solid
-            // until the incoming terrain has finished fading in. Dither
-            // masks in different coordinate frames need not agree.
+            // Overlap the two scenes. A pixel only leaves the old scene
+            // once the incoming one has had a full fade to cover it.
             let leaving = since + super::FADE;
             for v in &mut out[from..] {
                 v.old = true;
-                if now >= leaving && v.fade == 0 {
-                    v.fade = super::fade_out_code(leaving, v.key.tile.level, now);
+                if now >= leaving {
+                    v.fade = super::fade_out_code(leaving, super::window_level(v.key), now);
                 }
             }
             let to = out.len();
@@ -298,7 +297,8 @@ impl<M> Tiles<M> {
             for v in &mut out[to..] {
                 v.key.incoming = true;
                 if v.fade == 0 && now < leaving && !(v.key.dy != 0 && old.preview(v.key)) {
-                    v.fade = super::fade_code(Some(since), v.key.tile.level, now).unwrap();
+                    v.fade =
+                        super::fade_code(Some(since), super::window_level(v.key), now).unwrap();
                 }
             }
             return;

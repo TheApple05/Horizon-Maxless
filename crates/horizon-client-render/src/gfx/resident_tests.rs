@@ -233,6 +233,7 @@ fn maxless_prepared_facts_do_not_survive_an_edit_or_follow_an_unrelated_slot() {
         Some(WindowFacts {
             uploaded: None,
             visibility: id,
+            cost: (id * 64, id),
         })
     };
     let known = |r: &Resident<u64>, y| r.window_facts(r.slots[&key(y)]).map(|v| v.visibility);
@@ -267,7 +268,11 @@ fn maxless_prepared_facts_do_not_survive_an_edit_or_follow_an_unrelated_slot() {
         WindowStep::Move(3),
         WindowStep::Move(5),
     ];
-    assert_eq!(r.shift_window(&steps).count(), 1);
+    let mut departed = r.shift_window(&steps);
+    let ((old, mesh), edge) = departed.next().unwrap();
+    assert_eq!((old, *mesh), (key(8), 42));
+    assert_eq!(edge.unwrap().cost, Some((42 * 64, 42)));
+    assert!(departed.next().is_none());
     assert_eq!(known(&r, 4), Some(4));
     assert_eq!(known(&r, 3), None);
     assert_eq!(known(&r, 5), None);
@@ -316,10 +321,13 @@ fn maxless_shift_keeps_bounds_marks_and_slots_through_reversal() {
                 };
             }
         }
-        for ((old, id), (bbox, hold)) in r.shift_window(&steps) {
-            assert_eq!(hold, old.0 % 2 == 0);
+        for ((old, id), edge) in r.shift_window(&steps) {
+            assert_eq!(edge.is_some(), old.0 % 2 == 0);
             assert_eq!(lost.remove(&old), Some(*id));
-            assert_eq!(bbox, bounds(*id));
+            if let Some(edge) = edge {
+                assert_eq!(edge.bounds, bounds(*id));
+                assert_eq!(edge.cost, None);
+            }
         }
         assert!(lost.is_empty());
         model = remaining;

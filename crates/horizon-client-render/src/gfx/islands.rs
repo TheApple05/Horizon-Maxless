@@ -395,6 +395,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn maxless_ground_and_island_passes_validate_together() {
+        let source = wgsl_prefix::HDR_LIGHT.to_owned() + include_str!("islands.wgsl");
+        let module = naga::front::wgsl::parse_str(&source)
+            .unwrap_or_else(|error| panic!("{}", error.emit_to_string(&source)));
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        )
+        .validate(&module)
+        .unwrap();
+    }
+
+    #[test]
     fn maxless_camera_jitter_keeps_the_grid_but_travel_exposes_new_strips() {
         let start = Anchor::for_eye(8, -1, 23, None);
         for x in -128..=128 {

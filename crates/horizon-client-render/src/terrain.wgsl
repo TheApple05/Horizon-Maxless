@@ -281,8 +281,9 @@ fn from_wire(w: TerrainWire) -> TerrainOut {
 // its unit the power of two of a block nearest 1.5 pixels, so it stays on
 // the terrain as the camera moves. `dx` and `dy`: `local`'s screen
 // derivatives.
-fn faded(code: u32, local: vec3<f32>, dx: vec3<f32>, dy: vec3<f32>) -> bool {
+fn faded(code: u32, local: vec3<f32>, dx: vec3<f32>, dy: vec3<f32>, screen: vec2f) -> bool {
     if code == 0u { return false; }
+    if code >= WINDOW_FADE { return window_hidden(code, screen); }
     // Sixty-fourths of the fade: 1 to 63 fading in, 65 to 128 fading out.
     let step = (code - 1u) % 129u;
     let out = step >= 64u;
@@ -310,6 +311,19 @@ fn faded(code: u32, local: vec3<f32>, dx: vec3<f32>, dy: vec3<f32>) -> bool {
     let rows = select(0x6e4ca280u, 0x5d7f91b3u, p.y >= 2u);
     let bayer = (rows >> (((p.y & 1u) * 4u + p.x) * 4u)) & 0xfu;
     return (f32(bayer) + 0.5) / 16.0 >= shown;
+}
+// Whole altitude windows change over together. If the top surface is
+// discarded, discard its caves and water at the same pixel. An 8x8 Bayer
+// rank gives one pixel per step without a lookup table or a noise texture.
+const WINDOW_FADE = 1u + 23u * 129u;
+fn window_hidden(code: u32, screen: vec2f) -> bool {
+    let p = vec2u(screen);
+    let a = p.x ^ p.y;
+    let b = p.y;
+    let rank = ((a & 1u) << 5u) | ((b & 1u) << 4u) | ((a & 2u) << 2u) |
+                  ((b & 2u) << 1u) | ((a & 4u) >> 1u) | ((b & 4u) >> 2u);
+    let step = code - WINDOW_FADE;
+    return select(rank >= step, rank < (step - 64u), step >= 64u);
 }
 // A fading tile or section is drawn a hair toward the camera (depth is
 // reversed: nearer is larger), the newer the more, so it wins where it draws
@@ -392,7 +406,12 @@ fn instance_visibility(w: f32) -> f32 {
 }
 // A fading distant tile's dither code (gfx/lod.rs's `fade_code`), 0 when whole.
 fn fade_code(w: f32) -> u32 {
-    return u32(floor(max(-w, 0.0)));
+    let code = u32(floor(max(-w, 0.0)));
+    // Expand the reserved section level only. Level-one tiles have a 1/32 step.
+    if code > 129u && code <= 258u && fract(abs(w)) < 0.001 {
+        return code + 22u * 129u;
+    }
+    return code;
 }
 @vertex fn vs_terrain(
     @location(0) position: vec3<f32>, @location(1) uv: vec2<u32>,
@@ -828,7 +847,7 @@ struct SolidUncut {
 fn solid_uncut(in: TerrainOut) -> SolidUncut {
     let dx = dpdx(in.local);
     let dy = dpdy(in.local);
-    if faded(in.fade, in.local, dx, dy) { discard; }
+    if faded(in.fade, in.local, dx, dy, in.clip.xy) { discard; }
     let du = dpdx(in.uv);
     let dv = dpdy(in.uv);
     let texel = sprite_at(in.uv, in.layer & 0x7fffu, du, dv);
@@ -907,6 +926,7 @@ fn solid_finish_at(in: TerrainOut, texel: vec4<f32>, color: vec4<f32>, du: vec2<
 @fragment fn fs_translucent(wire: TerrainWire) -> @location(0) vec4<f32> {
     let in = from_wire(wire);
     let texel = sprite(in.uv, in.layer & 0x7fffu);
+    if in.fade >= WINDOW_FADE && window_hidden(in.fade, in.clip.xy) { discard; }
     var color = texel * in.color;
     color = mix(globals.fog_color * vec4(1.0, 1.0, 1.0, color.a), color, in.visibility);
     if color.a < 0.01 { discard; }

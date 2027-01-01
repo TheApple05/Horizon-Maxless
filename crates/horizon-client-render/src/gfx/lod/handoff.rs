@@ -5,7 +5,7 @@
 use super::{
     Bounds, DVec3, DrawKey, FxHashMap, Instant, Renderer, Tile, TileKey, Tiles, Vec3, Visible,
 };
-use crate::gfx::{SectionGpu, SectionKey, SectionMask, TerrainVertex};
+use crate::gfx::{SectionGpu, SectionKey, SectionMask, TerrainVertex, resident::WindowEdge};
 use crate::mesher::Sides;
 
 // Include both the main mesh and any stand-in, packed or unpacked, in
@@ -32,6 +32,15 @@ const DEVICE_LOCAL: Budget = Budget {
 fn mesh_bytes(gpu: &SectionGpu) -> u64 {
     let slots = gpu.solid_slots + u64::from(gpu.translucent) * 4;
     slots * size_of::<TerrainVertex>() as u64
+}
+
+impl SectionGpu {
+    pub(in crate::gfx) fn window_cost(&self) -> (u64, u64) {
+        (
+            mesh_bytes(self),
+            u64::from(self.solid) + u64::from(self.translucent),
+        )
+    }
 }
 
 fn edge_key((x, _, z): SectionKey, y: i32, accumulated: i32, delta: i32) -> DrawKey {
@@ -670,10 +679,13 @@ impl Renderer {
             let Some((mut mesh, bounds)) = self.sections.detach(key) else {
                 continue;
             };
-            if let (Some(gpu), Some(id)) = (&mut self.gpu_culling, mesh.gpu_id.take()) {
+            if let Some(gpu) = &mut self.gpu_culling
+                && let Some(id) = mesh.gpu_id.take()
+            {
                 gpu.records.remove(id);
             }
-            self.hold_window_edge(key, 0, mesh, bounds, now, &mut released);
+            let edge = WindowEdge { bounds, cost: None };
+            self.hold_window_edge(key, 0, mesh, edge, now, &mut released);
         }
         self.window_reclaim = released;
     }
@@ -687,7 +699,7 @@ impl Renderer {
         section: SectionKey,
         delta: i32,
         mesh: Box<SectionGpu>,
-        bounds: Option<[Vec3; 2]>,
+        edge: WindowEdge,
         now: Instant,
         released: &mut Vec<Box<SectionGpu>>,
     ) {
@@ -702,11 +714,11 @@ impl Renderer {
             old.shift,
             delta,
         );
-        let bytes = mesh_bytes(&mesh);
         let Some(index) = self.layout.section_index(key.dy) else {
             released.push(mesh);
             return;
         };
+        let (bytes, quads) = edge.cost.unwrap_or_else(|| mesh.window_cost());
         if old.tiles >= old.budget.tiles || old.bytes + bytes > old.budget.bytes {
             released.push(mesh);
             return;
@@ -719,13 +731,13 @@ impl Renderer {
             return;
         };
         old.bytes += bytes;
-        old.quads += u64::from(mesh.solid) + u64::from(mesh.translucent);
+        old.quads += quads;
         old.tiles += 1;
         old.edges
             .entry((section.0, section.2))
             .or_default()
             .insert(index);
-        let [min, max] = bounds.unwrap_or([Vec3::ZERO, Vec3::splat(16.)]);
+        let [min, max] = edge.bounds.unwrap_or([Vec3::ZERO, Vec3::splat(16.)]);
         entry.insert(Tile::vertical_resident(
             mesh,
             Bounds { min, max },
@@ -1188,6 +1200,20 @@ mod tests {
             }
             assert!(scene.retained.as_mut().unwrap().follow(-128, (0, 0), time));
         }
+        scene.retained.as_mut().unwrap().transition = Some(time);
+        let mut leaving = Vec::new();
+        scene.visible(DVec3::ZERO, &view, time + FADE * 2, &mut leaving);
+        assert_eq!(leaving.len(), 2);
+        for v in leaving {
+            let (level, step) = if v.key.section {
+                (1, crate::mesher::UV_STEPS)
+            } else {
+                (23, crate::mesher::TILED_UV_STEPS)
+            };
+            let packed = -v.instance()[3];
+            assert_eq!(packed.floor() as u32, 129 * level + 129);
+            assert_eq!(packed.fract(), 1.0 / step);
+        }
     }
 
     #[test]
@@ -1217,6 +1243,9 @@ mod tests {
                 assert_eq!(v.key.incoming, n >= 2);
                 assert_eq!(v.old, n < 2);
                 assert_eq!(v.fade == 0, (n < 2) == outgoing_solid);
+                if v.fade != 0 {
+                    assert_eq!((v.fade - 1) / 129, 23);
+                }
                 let eye = v.key.eye(camera, retained);
                 assert_eq!(eye.y, if n < 2 { 65.75 } else { 193.75 });
                 assert_eq!(

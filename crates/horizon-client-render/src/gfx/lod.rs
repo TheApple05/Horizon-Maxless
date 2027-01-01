@@ -347,6 +347,16 @@ struct StandIn<M> {
 /// How long a tile takes to fade in over the ones it replaces.
 pub(super) const FADE: Duration = Duration::from_millis(600);
 
+// An entire altitude window shares one screen-space mask, including water
+// and the surfaces behind the first hit (terrain.wgsl's window_hidden).
+// Sections normally use level 0. Use their spare level 1 to keep the
+// 1/32768 UV step exact in f32, and expand it in the vertex shader.
+const WINDOW_LEVEL: u8 = 23;
+const _: () = assert!(MAX_LEVEL < WINDOW_LEVEL);
+fn window_level(key: DrawKey) -> u8 {
+    if key.section { 1 } else { WINDOW_LEVEL }
+}
+
 /// A tile or section fading in: 0 drawn whole, else 1 + `level` * 129 +
 /// `shown`, `shown` 1 to 63 sixty-fourths of `FADE` (`fade_out_code`: 65 to
 /// 128, fading out). Chunk by chunk (columns of its own grid, wider for

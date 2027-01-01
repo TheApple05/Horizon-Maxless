@@ -30,13 +30,14 @@ impl Renderer {
             return;
         }
         self.prepare_window_edges();
-        self.sections.prepare_window(768, |key, mesh| {
+        self.sections.prepare_window(1024, |key, mesh| {
             (mesh.leaving.is_none()
                 && !self.block_entities.contains_key(&key)
                 && !self.light_blocks.contains_key(&key))
             .then(|| WindowFacts {
                 uploaded: mesh.uploaded,
                 visibility: self.occlusion.section_visibility(key),
+                cost: mesh.window_cost(),
             })
         });
     }
@@ -217,9 +218,21 @@ impl Renderer {
         // and the client carries over the completed jobs. No arena or
         // cull record is touched by the helper.
         let mut departing = None;
+        let mut uploaded = std::mem::take(&mut self.section_uploaded);
         crate::par::pair(
             steps.len() >= 8192,
-            || departing = Some(sections.shift_window(&steps)),
+            || {
+                departing = Some(sections.shift_window(&steps));
+                // Keep the original upload times. A new timestamp would
+                // fade the already visible overlap in again. Remove old
+                // addresses before inserting any translated keys.
+                uploaded.retain(|&(x, _, z), _| !gone.contains(&(x, z)));
+                for &(key, _, when) in &moved {
+                    if let Some(when) = when {
+                        uploaded.insert(key, when);
+                    }
+                }
+            },
             || {
                 if accept_meshes {
                     let _clocks = crate::spans::guard("window_compile_clocks");
@@ -237,18 +250,23 @@ impl Renderer {
                 });
             },
         );
+        self.section_uploaded = uploaded;
         let removed = departing.expect("the window remap finished");
         drop(translate);
         let edges = crate::spans::guard("window_outgoing_edges");
         self.reserve_window_edges(held, retained.len());
         let mut released = std::mem::take(&mut self.window_reclaim);
         released.reserve(removed.len());
-        for ((old, mut section), (bounds, hold)) in removed {
-            if let (Some(gpu), Some(id)) = (&mut self.gpu_culling, section.gpu_id.take()) {
+        for ((old, mut section), edge) in removed {
+            // A CPU-only crossing need not write to each boxed mesh.
+            // Turning GPU culling off already forgets all live records.
+            if let Some(gpu) = &mut self.gpu_culling
+                && let Some(id) = section.gpu_id.take()
+            {
                 gpu.records.remove(id);
             }
-            if hold {
-                self.hold_window_edge(old, delta, section, bounds, now, &mut released);
+            if let Some(edge) = edge {
+                self.hold_window_edge(old, delta, section, edge, now, &mut released);
             } else {
                 released.push(section);
             }
@@ -267,16 +285,11 @@ impl Renderer {
             let current = self.window_detail(column);
             self.set_column_detail(column, current, current | detail);
         }
-        for (key, visibility, uploaded) in moved {
+        for (key, visibility, _) in moved {
             if tracing {
                 self.ray_mark(key);
             }
             self.occlusion.set(key, visibility);
-            // Re-registering an accepted mesh as a fresh upload would
-            // fade it in from fog again.
-            if let Some(when) = uploaded {
-                self.section_uploaded.insert(key, when);
-            }
         }
         for (key, visibility, entities, lights) in special {
             let facts = MeshFacts {
