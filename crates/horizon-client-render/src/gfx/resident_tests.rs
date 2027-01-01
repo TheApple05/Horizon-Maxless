@@ -257,8 +257,21 @@ fn maxless_prepared_facts_do_not_survive_an_edit_or_follow_an_unrelated_slot() {
         .map(|((_, y, _), _)| WindowStep::Move(y + 8))
         .collect::<Vec<_>>();
     assert_eq!(r.shift_window(&steps).count(), 0);
-    assert_eq!(known(&r, 8), None);
+    assert_eq!(known(&r, 8), Some(42));
+    assert_eq!(known(&r, 11), None);
     assert_eq!(r.find(key(11)), Some(&10));
+    r.insert(key(13), 13);
+    let steps = [
+        WindowStep::Hold,
+        WindowStep::Move(4),
+        WindowStep::Move(3),
+        WindowStep::Move(5),
+    ];
+    assert_eq!(r.shift_window(&steps).count(), 1);
+    assert_eq!(known(&r, 4), Some(4));
+    assert_eq!(known(&r, 3), None);
+    assert_eq!(known(&r, 5), None);
+    assert_eq!(r.find(key(5)), Some(&13));
 }
 
 #[test]

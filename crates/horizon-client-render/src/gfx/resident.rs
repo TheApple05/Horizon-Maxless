@@ -294,7 +294,6 @@ impl<T> Resident<T> {
     /// slot. Bounds are section-relative and marks travel with the mesh.
     pub(super) fn shift_window(&mut self, steps: &[WindowStep]) -> Departing<T> {
         assert_eq!(self.items.len(), steps.len());
-        self.window.clear();
         self.window_cursor = 0;
         self.flight.key = None;
         self.removals += 1;
@@ -317,12 +316,23 @@ impl<T> Resident<T> {
             moved.push((y, kept as u32));
             self.bounds[kept] = self.bounds[old];
             self.marked[kept] = self.marked[old];
+            // The upload time and local face connectivity belong to the
+            // mesh. Preserve the prepared prefix, even when a reversal
+            // happens before the next preparation walk finishes.
+            if kept != old && kept < self.window.len() {
+                if old < self.window.len() {
+                    self.window[kept] = self.window[old];
+                } else {
+                    self.window.truncate(kept);
+                }
+            }
             kept += 1;
             false
         }));
         self.insertions += kept as u64;
         self.bounds.truncate(kept);
         self.marked.truncate(kept);
+        self.window.truncate(kept);
         self.column_marked_bits.fill(0);
         let mut ci = 0;
         while ci < self.columns.len() {

@@ -377,6 +377,61 @@ impl<M> Retained<M> {
 }
 
 impl<M> Tiles<M> {
+    /// A donor can move *into* the live volume during a long approach.
+    /// Its sampled surface (including the cut at the old window edge)
+    /// must not cover the actual blocks. Check the complete footprint of
+    /// the drawn mesh, including air, and leave the donor resident so a
+    /// reversal can immediately reveal it again.
+    pub(in crate::gfx) fn exclude_resolved(
+        &self,
+        visible: &mut Vec<Visible>,
+        detail: &FxHashMap<(i32, i32), SectionMask>,
+        layout: crate::chunk::ColumnLayout,
+        camera: DVec3,
+        radius: i32,
+    ) {
+        let Some(old) = &self.retained else { return };
+        let center = crate::gfx::resident::camera_column(camera);
+        visible.retain(|v| {
+            let key = v.key;
+            if key.section || key.incoming || key.dy.abs_diff(old.shift) >= layout.height() as u32 {
+                return true;
+            }
+            let [x, _, z] = key.tile.origin();
+            let (x, z) = (x >> 4, z >> 4);
+            let width = key.tile.size() >> 4;
+            let far = |a: i32, c: i32| {
+                let b = a + width - 1;
+                if a.abs_diff(c) > b.abs_diff(c) { a } else { b }
+            };
+            if !crate::streaming::in_view_distance(
+                center,
+                radius,
+                far(x, center.0),
+                far(z, center.1),
+            ) {
+                return true;
+            }
+            let bounds = self.visible_tile(v).drawn_bounds();
+            let offset = key.dy - old.shift - layout.min_y();
+            let lo = offset + bounds.min.y.floor() as i32;
+            let hi = offset + bounds.max.y.ceil() as i32;
+            if lo < 0 || hi > layout.height() || hi < lo {
+                return true;
+            }
+            let first = lo.saturating_sub(i32::from(hi == lo)).max(0) as usize / 16;
+            let required =
+                SectionMask::below((hi as usize).div_ceil(16).max(first + 1)).from(first);
+            (z..z + width).any(|cz| {
+                (x..x + width).any(|cx| {
+                    detail
+                        .get(&(cx, cz))
+                        .is_none_or(|mask| *mask & required != required)
+                })
+            })
+        });
+    }
+
     /// Only the overlapping part of the departing window can supply
     /// sections to holes in the original view. A reversal can reopen it.
     pub(in crate::gfx) fn carries_sections(&self, delta: i32, count: usize) -> bool {
@@ -742,6 +797,48 @@ mod tests {
         z: 0,
         level: 0,
     };
+
+    #[test]
+    fn maxless_donor_yields_only_to_the_complete_drawn_footprint_and_returns_on_reversal() {
+        let now = Instant::now();
+        let layout = crate::chunk::ColumnLayout::new(-192, 640).unwrap();
+        let view = Frustum::boxed(Vec3::splat(-4000.), Vec3::splat(4000.));
+        let mut lods = Tiles::default();
+        let donor = DrawKey::checked(
+            TileKey {
+                x: -1,
+                level: 1,
+                ..KEY
+            },
+            -640,
+        )
+        .unwrap();
+        let mut surface = tile(1, now);
+        surface.bounds.max.y = 17.;
+        lods.vertical.insert(donor, surface);
+        lods.retain_scene(-512, (0, 0), 1, 128, CONSERVATIVE);
+        // Y -128 to -111 touches rows 4 and 5 of the incoming view.
+        let mut detail = FxHashMap::default();
+        for x in -2..0 {
+            for z in 0..2 {
+                detail.insert((x, z), SectionMask::below(6).from(4));
+            }
+        }
+        let count = |lods: &Tiles<u32>, detail: &_, radius| {
+            let mut draws = vec![];
+            lods.visible(DVec3::ZERO, &view, now, &mut draws);
+            lods.exclude_resolved(&mut draws, detail, layout, DVec3::ZERO, radius);
+            draws.len()
+        };
+        assert_eq!(count(&lods, &detail, 1), 1);
+        assert_eq!(count(&lods, &detail, 32), 0);
+        detail.get_mut(&(-1, 1)).unwrap().remove(5);
+        assert_eq!(count(&lods, &detail, 32), 1);
+        detail.get_mut(&(-1, 1)).unwrap().insert(5);
+        assert_eq!(count(&lods, &detail, 32), 0);
+        assert!(lods.retained.as_mut().unwrap().follow(128, (0, 0), now));
+        assert_eq!(count(&lods, &detail, 32), 1);
+    }
 
     #[test]
     fn maxless_moving_donors_stay_visible_across_zero_and_wait_for_whole_replacements() {

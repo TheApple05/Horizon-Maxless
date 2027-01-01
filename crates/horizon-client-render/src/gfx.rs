@@ -11000,9 +11000,14 @@ impl Renderer {
         let now = std::time::Instant::now();
         let mut visible_lods = std::mem::take(&mut self.visible_lods);
         visible_lods.clear();
+        let detail = &self.detail_columns;
+        let layout = self.layout;
         let mut far = || {
             crate::spans::time("lod_visibility", || {
-                lods.visible(camera, &view, now, &mut visible_lods)
+                lods.visible(camera, &view, now, &mut visible_lods);
+                if holding_lods {
+                    lods.exclude_resolved(&mut visible_lods, detail, layout, camera, radius);
+                }
             });
             crate::spans::time("lod_order", || {
                 resident::sort_front_to_back(&mut visible_lods, |v| v.distance, |v| v.key)
