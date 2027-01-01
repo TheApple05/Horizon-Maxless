@@ -44,6 +44,9 @@ pub fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec
 /// Runs `run(k)` once for every `k` in `0..parts`, on a pool's threads and the calling one, and
 /// returns once every call has.
 pub type FrameRun = fn(usize, &(dyn Fn(usize) + Sync));
+/// The first job can move to a helper. The other stays on the render
+/// thread. Both must finish before the next frame can use the results.
+pub type FramePair = fn(&mut (dyn FnMut() + Send), &mut dyn FnMut());
 
 /// The pool a frame's loops are shared with: how this crate reaches the game's helper threads
 /// (`horizon_client::parallel::frame_lanes` and `frame_pool`, handed over by
@@ -54,6 +57,7 @@ pub struct FramePool {
     /// to share with, and the loop stays as it is.
     pub lanes: fn() -> usize,
     pub run: FrameRun,
+    pub pair: FramePair,
 }
 
 static FRAME_POOL: OnceLock<FramePool> = OnceLock::new();
@@ -62,6 +66,18 @@ static FRAME_POOL: OnceLock<FramePool> = OnceLock::new();
 /// that never does (a test, a tool), every frame loop runs on the calling thread.
 pub fn set_frame_pool(pool: FramePool) {
     let _ = FRAME_POOL.set(pool);
+}
+
+pub(crate) fn pair(share: bool, mut job: impl FnMut() + Send, mut local: impl FnMut()) {
+    if share
+        && let Some(pool) = frame_pool()
+        && (pool.lanes)() > 1
+    {
+        (pool.pair)(&mut job, &mut local);
+    } else {
+        job();
+        local();
+    }
 }
 
 #[cfg(not(test))]
@@ -97,7 +113,16 @@ pub(crate) fn with_test_pool<R>(pool: FramePool, f: impl FnOnce() -> R) -> R {
 pub(crate) const FOUR_THREADS: FramePool = FramePool {
     lanes: four_lanes,
     run: test_run,
+    pair: test_pair,
 };
+
+#[cfg(test)]
+fn test_pair(job: &mut (dyn FnMut() + Send), local: &mut dyn FnMut()) {
+    std::thread::scope(|s| {
+        s.spawn(job);
+        local();
+    });
+}
 
 #[cfg(test)]
 fn four_lanes() -> usize {
@@ -260,6 +285,7 @@ mod tests {
         const ONE_LANE: FramePool = FramePool {
             lanes: one_lane,
             run: test_run,
+            pair: test_pair,
         };
         let items: Vec<u32> = (0..500).collect();
         let run = |share: bool| {

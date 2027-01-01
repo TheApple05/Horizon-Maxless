@@ -493,6 +493,7 @@ pub fn hand_to_frames() {
     crate::par::set_frame_pool(crate::par::FramePool {
         lanes: frame_lanes,
         run: frame_pool,
+        pair: frame_pair,
     });
     follow_frames();
 }
@@ -540,6 +541,38 @@ pub fn frame_pool(parts: usize, run: &(dyn Fn(usize) + Sync)) {
     let lanes = frame_lanes();
     let pool = if lanes > 1 { try_pool() } else { None };
     run_parts_on(parts, lanes, pool, &PHASES, run);
+}
+
+/// Queue the detached section index under the same phase lock as frame
+/// loops. GPU operations and the game callbacks stay on the caller.
+fn frame_pair(job: &mut (dyn FnMut() + Send), local: &mut dyn FnMut()) {
+    let pool = if frame_lanes() > 1 { try_pool() } else { None };
+    pair_on(pool, &PHASES, job, local);
+}
+
+fn pair_on(
+    pool: Option<&rayon::ThreadPool>,
+    phases: &Mutex<usize>,
+    job: &mut (dyn FnMut() + Send),
+    local: &mut dyn FnMut(),
+) {
+    let Some(pool) = pool else {
+        job();
+        local();
+        return;
+    };
+    let queueing = phases.lock().unwrap_or_else(PoisonError::into_inner);
+    if *queueing > 0 {
+        drop(queueing);
+        job();
+        local();
+        return;
+    }
+    pool.in_place_scope(|s| {
+        s.spawn(move |_| job());
+        drop(queueing);
+        local();
+    });
 }
 
 /// [`frame_pool`] on `lanes` threads of `pool`, this one among them; in order on this one alone
@@ -892,6 +925,34 @@ mod tests {
             "no two chunks ran at once"
         );
         assert!(runs.iter().all(|r| r.load(Ordering::SeqCst) == 1));
+    }
+
+    #[test]
+    fn maxless_window_job_respects_tick_ownership_and_joins_before_drawing() {
+        let here = std::thread::current().id();
+        for (helpers, ticks, shared) in [
+            (None, 0, false),
+            (Some(pool()), 1, false),
+            (Some(pool()), 0, true),
+        ] {
+            let phases = Mutex::new(ticks);
+            let mut job_calls = Vec::new();
+            let mut local_calls = Vec::new();
+            pair_on(
+                helpers,
+                &phases,
+                &mut || {
+                    job_calls.push(std::thread::current().id());
+                },
+                &mut || {
+                    assert_eq!(*phases.try_lock().unwrap(), ticks);
+                    local_calls.push(std::thread::current().id());
+                },
+            );
+            assert_eq!(local_calls, [here]);
+            assert_eq!(job_calls.len(), 1);
+            assert_eq!(job_calls[0] != here, shared);
+        }
     }
 
     /// A frame's parts each run once, on more than one thread while there are lanes for them (one

@@ -211,18 +211,33 @@ impl Renderer {
             }
         }
         drop(planning);
-        let removed = sections.shift_window(&steps);
-        drop(translate);
-        if accept_meshes {
-            let _clocks = crate::spans::guard("window_compile_clocks");
-            for &((x, z), _, candidates) in &columns {
-                if !candidates.is_empty()
-                    && (-1..=1).all(|dx| (-1..=1).all(|dz| retained.contains(&(x + dx, z + dz))))
-                {
-                    reusable((x, z), candidates);
+        // Once planned, the detached table owns every mesh. Remap its
+        // dense slots while the render thread forgets the old addresses
+        // and the client carries over the completed jobs. No arena or
+        // cull record is touched by the helper.
+        let mut departing = None;
+        crate::par::pair(
+            steps.len() >= 8192,
+            || departing = Some(sections.shift_window(&steps)),
+            || {
+                if accept_meshes {
+                    let _clocks = crate::spans::guard("window_compile_clocks");
+                    for &((x, z), _, candidates) in &columns {
+                        if !candidates.is_empty()
+                            && (-1..=1)
+                                .all(|dx| (-1..=1).all(|dz| retained.contains(&(x + dx, z + dz))))
+                        {
+                            reusable((x, z), candidates);
+                        }
+                    }
                 }
-            }
-        }
+                crate::spans::time("window_remove_columns", || {
+                    self.remove_columns(gone.iter().copied())
+                });
+            },
+        );
+        let removed = departing.expect("the window remap finished");
+        drop(translate);
         let edges = crate::spans::guard("window_outgoing_edges");
         self.reserve_window_edges(held, retained.len());
         let mut released = std::mem::take(&mut self.window_reclaim);
@@ -245,9 +260,6 @@ impl Renderer {
             self.release_meshes(released.into_iter().map(|mesh| *mesh).collect());
         }
         drop(edges);
-        crate::spans::time("window_remove_columns", || {
-            self.remove_columns(gone.iter().copied())
-        });
         self.sections = sections;
         let _restore = crate::spans::guard("window_restore_detail");
         for (column, detail, _) in columns {

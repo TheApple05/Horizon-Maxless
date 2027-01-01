@@ -11511,28 +11511,43 @@ impl Renderer {
             };
             let instances = u32::from(first_phase);
             let mut indices = 0;
-            let parts = solid_parts(parts_split, pack_split, v.fade != 0, !v.key.section);
-            let mut runs = [(0, 0, 0); 2];
-            for (run, &(group, part)) in runs.iter_mut().zip(parts) {
+            let mut emit = |part| {
                 let start = draws.len();
                 facing_runs_from(sides, eye, mirror_low, v.origin, part, |first, quads| {
                     indices += quads * 6;
                     draws.push([quads * 6, instances, 0, base + first * 4, index as u32]);
                     pages.push((page, None));
                 });
-                *run = (group, start, draws.len() - start);
-            }
-            let runs = &runs[..parts.len()];
-            let (Some(bounds), Some(c)) = (tested, &mut cull) else {
-                for &(group, start, len) in runs {
-                    if group == 0 {
-                        opaque_draws += len;
-                    }
+                (start, draws.len() - start)
+            };
+            // Long flights can draw tens of thousands of retained tiles.
+            // As for near sections, avoid building and traversing two lists
+            // of parts for the usual single solid pass.
+            if !parts_split {
+                let (start, len) = emit(Quads::All);
+                if first_phase {
+                    opaque_draws += len;
                     self.solid_runs
-                        .push_in(group, v.distance, page, start, len, [0; 3]);
+                        .push_in(0, v.distance, page, start, len, [0; 3]);
+                    if let (Some(bounds), Some(c)) = (tested, &mut cull) {
+                        c.drawn(index, slot, indices, bounds);
+                    }
+                } else if let (Some(bounds), Some(c)) = (tested, &mut cull)
+                    && let Some(test) = c.deferred(index, slot, len, indices, bounds)
+                {
+                    phase2_opaque += len;
+                    self.phase2_runs
+                        .push_in(0, v.distance, page, start, len, [test, 0, 0]);
                 }
                 continue;
-            };
+            }
+            let parts = solid_parts(true, pack_split, v.fade != 0, !v.key.section);
+            let mut runs = [(0, 0, 0); 2];
+            for (run, &(group, part)) in runs.iter_mut().zip(parts) {
+                let (start, len) = emit(part);
+                *run = (group, start, len);
+            }
+            let runs = &runs[..parts.len()];
             if first_phase {
                 for &(group, start, len) in runs {
                     if group == 0 {
@@ -11541,8 +11556,10 @@ impl Renderer {
                     self.solid_runs
                         .push_in(group, v.distance, page, start, len, [0; 3]);
                 }
-                c.drawn(index, slot, indices, bounds);
-            } else {
+                if let (Some(bounds), Some(c)) = (tested, &mut cull) {
+                    c.drawn(index, slot, indices, bounds);
+                }
+            } else if let (Some(bounds), Some(c)) = (tested, &mut cull) {
                 let total: usize = runs.iter().map(|r| r.2).sum();
                 if let Some(test) = c.deferred(index, slot, total, indices, bounds) {
                     for &(group, start, len) in runs {
