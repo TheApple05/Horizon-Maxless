@@ -323,7 +323,8 @@ fn window_hidden(code: u32, screen: vec2f) -> bool {
     let rank = ((a & 1u) << 5u) | ((b & 1u) << 4u) | ((a & 2u) << 2u) |
                   ((b & 2u) << 1u) | ((a & 4u) >> 1u) | ((b & 4u) >> 2u);
     let step = code - WINDOW_FADE;
-    return select(rank >= step, rank < (step - 64u), step >= 64u);
+    if step >= 64u { return rank < step - 64u; }
+    return rank >= step;
 }
 // A fading tile or section is drawn a hair toward the camera (depth is
 // reversed: nearer is larger), the newer the more, so it wins where it draws
