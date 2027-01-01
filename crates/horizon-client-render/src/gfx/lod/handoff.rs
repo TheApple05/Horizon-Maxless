@@ -794,7 +794,8 @@ mod tests {
         let rebased = carried_key(donor, 640).unwrap();
         assert_eq!(rebased.dy, 0);
         assert_eq!(lods.get_drawn_mut(&rebased).unwrap().cull_slot, 2);
-        assert_eq!(lods.get(&far).unwrap().cull_slot, 1);
+        assert!(lods.get(&far).is_none());
+        assert_eq!(lods.get_drawn(&far.into()).unwrap().cull_slot, 1);
         let mut next = gpu(3, now);
         next.shown = Some(now);
         next.bounds.min.y -= 128.;
