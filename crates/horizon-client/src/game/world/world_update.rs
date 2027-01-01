@@ -873,6 +873,11 @@ impl Game<'_> {
             if !solo {
                 renderer.clear_distant_islands();
             }
+            // The previous terrain already covers a continuous flight.
+            // Do not spend a teleport's 6 ms upload allowance during the
+            // crossing. Explicit budgets and immediate floor uploads stay
+            // independent, and queued replacements still go nearest first.
+            let covered_flight = solo && renderer.lod_handoff().is_some();
             let g = &self.settings.horizon;
             let budgeted = g.chunk_updates > 0 || g.upload_budget_kib > 0;
             // The meshes, once copied, are freed by a worker (`Streaming::free`).
@@ -913,7 +918,10 @@ impl Game<'_> {
                 // frame's share (`UploadPace::budget`: a quarter of the recent frame
                 // time, more with a backlog, at most 2 ms; at least one goes): a burst
                 // of finished meshes spreads over frames, nearest first.
-                let auto = (!budgeted).then(|| self.upload_pace.budget(pending.len(), arriving));
+                let auto = (!budgeted).then(|| {
+                    self.upload_pace
+                        .budget(pending.len(), arriving && !covered_flight)
+                });
                 let started = Instant::now();
                 let upload_span = horizon_client::spans::guard("upload_queue");
                 while !pending.is_empty() {
@@ -983,8 +991,7 @@ impl Game<'_> {
                 // screen. A four-job queue cannot supply the next scene by
                 // the next crossing. Use the ordinary steady-state pool
                 // during private handoffs, retaining the small-machine hold.
-                let replacing =
-                    solo && renderer.lod_handoff().is_some() && horizon_threads::worker_count() > 4;
+                let replacing = covered_flight && horizon_threads::worker_count() > 4;
                 lod.set_near_loading(self.streaming.terrain_loading() && !replacing);
                 lod.set_reduced_detail(far_reduced);
                 // The covered columns change only with the complete ones and
