@@ -28,9 +28,6 @@ const DEVICE_LOCAL: Budget = Budget {
     bytes: 1536 << 20,
     tiles: 65_536,
 };
-// The adjacent workers populate two 640-block bands on each side. Leave
-// one stride of headroom at the leading edge. No scenes are nested.
-const MAX_SHIFT: u32 = 2 * 640 - 128;
 
 fn mesh_bytes(gpu: &SectionGpu) -> u64 {
     let slots = gpu.solid_slots + u64::from(gpu.translucent) * 4;
@@ -164,6 +161,9 @@ impl<M> Retained<M> {
     }
 
     fn open_sections_at(&self, column: (i32, i32), count: usize, shift: i32) -> SectionMask {
+        if shift.unsigned_abs() / 16 >= count as u32 {
+            return SectionMask::EMPTY;
+        }
         let mut mask = SectionMask::EMPTY;
         if let Some(original) = self.openings.get(&column) {
             if shift == 0 {
@@ -185,6 +185,9 @@ impl<M> Retained<M> {
         supplied: SectionMask,
         count: usize,
     ) -> SectionMask {
+        if self.shift.unsigned_abs() / 16 >= count as u32 {
+            return SectionMask::EMPTY;
+        }
         let Some(edges) = self.edges.get_mut(&column) else {
             return SectionMask::default();
         };
@@ -235,10 +238,12 @@ impl<M> Retained<M> {
         {
             return false;
         }
-        let shift = self.shift + delta;
-        if shift.unsigned_abs() > MAX_SHIFT {
+        // The original mainland stays visible from well outside the two
+        // adjacent bands. Its storage stays bounded by the original budget.
+        // Distance travelled says nothing about the next tree's readiness.
+        let Some(shift) = self.shift.checked_add(delta) else {
             return false;
-        }
+        };
         self.transition = None;
         self.shift = shift;
         true
@@ -246,6 +251,14 @@ impl<M> Retained<M> {
 }
 
 impl<M> Tiles<M> {
+    /// Only the overlapping part of the departing window can supply
+    /// sections to holes in the original view. A reversal can reopen it.
+    pub(in crate::gfx) fn carries_sections(&self, delta: i32, count: usize) -> bool {
+        self.retained
+            .as_ref()
+            .is_some_and(|old| old.shift.abs_diff(delta) / 16 < count as u32)
+    }
+
     pub(in crate::gfx) fn retained_opening(&self, column: (i32, i32)) -> bool {
         self.retained
             .as_ref()
@@ -451,10 +464,11 @@ impl Renderer {
         now: Instant,
         released: &mut Vec<Box<SectionGpu>>,
     ) {
-        let Some(old) = self.lods.retained.as_ref() else {
+        if !self.lods.carries_sections(delta, self.layout.sections()) {
             released.push(mesh);
             return;
-        };
+        }
+        let old = self.lods.retained.as_ref().unwrap();
         let key = edge_key(
             section,
             self.layout.section_y(section.1 as usize),
@@ -868,15 +882,24 @@ mod tests {
         let mut lods = Tiles::default();
         lods.insert(KEY, tile(1, now));
         lods.retain_scene(128, (2, 3), 1, 24, CONSERVATIVE);
-        let old = lods.retained.as_mut().unwrap();
         let late = now + Duration::from_secs(20);
-        assert!(!old.replaceable(false, late));
-        for _ in 1..MAX_SHIFT / 128 {
-            assert!(old.follow(128, (3, 3), late));
+        let eye = DVec3::new(32., 80., 48.);
+        for (delta, strides, expected) in [(128, 31, 4096), (-128, 64, -4096), (128, 32, 0)] {
+            for _ in 0..strides {
+                let old = lods.retained.as_mut().unwrap();
+                assert!(!old.replaceable(false, late));
+                let overlap = old.shift.unsigned_abs() < 640;
+                assert!(old.follow(delta, (3, 3), late));
+                assert_eq!(lods.carries_sections(delta, 40), overlap);
+            }
+            let (scene, camera) = lods.presentation(eye);
+            assert_eq!(camera, eye + DVec3::Y * f64::from(expected));
+            assert_eq!(scene.active_len(), 1);
+            assert!(scene.retained.is_none());
         }
-        assert!(!old.follow(128, (3, 3), late));
+        let old = lods.retained.as_mut().unwrap();
         assert!(!old.follow(-128, (12, 3), late));
-        assert_eq!(old.shift, MAX_SHIFT as i32);
+        assert_eq!(old.shift, 0);
         assert!(old.follow(-128, (2, 3), late));
         assert!(!old.replaceable(true, late));
         assert!(!old.replaceable(false, late + FADE));

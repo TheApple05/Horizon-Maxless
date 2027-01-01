@@ -110,7 +110,7 @@ impl Renderer {
         let mut steps = vec![WindowStep::Release; sections.len()];
         let mut held = 0;
         let culling = std::mem::take(&mut self.window_culling);
-        let keep_edges = stable_models && self.lod_handoff().is_some();
+        let keep_edges = stable_models && self.lods.carries_sections(delta, count as usize);
         let all = SectionMask::below(count as usize);
         let tracing = self.ray_scene.is_some();
         let planning = crate::spans::guard("window_plan_slots");
