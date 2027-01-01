@@ -284,8 +284,7 @@ mod tests {
         }
         const ONE_LANE: FramePool = FramePool {
             lanes: one_lane,
-            run: test_run,
-            pair: test_pair,
+            ..FOUR_THREADS
         };
         let items: Vec<u32> = (0..500).collect();
         let run = |share: bool| {
