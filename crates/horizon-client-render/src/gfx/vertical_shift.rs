@@ -29,6 +29,7 @@ impl Renderer {
         if self.gpu_culling.is_some() || self.capture_copies.is_some() {
             return;
         }
+        self.prepare_window_edges();
         self.sections.prepare_window(768, |key, mesh| {
             (mesh.leaving.is_none()
                 && !self.block_entities.contains_key(&key)

@@ -599,6 +599,24 @@ impl Renderer {
         (quads > 0).then_some((quads, bytes))
     }
 
+    /// Grow the dense table before the first crossing. It starts as the
+    /// active donor map and moves intact to the retained scene. Leave room
+    /// for additional donors so a late upload doesn't trigger another grow.
+    pub(in crate::gfx) fn prepare_window_edges(&mut self) {
+        if self.lods.retained.is_some() || self.sections.len() < 4096 || self.lods.is_empty() {
+            return;
+        }
+        let limit = self.handoff_budget().tiles;
+        let map = &mut self.lods.vertical;
+        let target = (self.sections.len() + map.len())
+            .min(limit)
+            .next_power_of_two()
+            .min(limit);
+        if map.capacity() < target {
+            map.reserve(target - map.len());
+        }
+    }
+
     pub(in crate::gfx) fn reserve_window_edges(&mut self, sections: usize, columns: usize) {
         if let Some(old) = &mut self.lods.retained {
             let extra = sections.min(old.budget.tiles.saturating_sub(old.tiles));
@@ -689,15 +707,17 @@ impl Renderer {
             released.push(mesh);
             return;
         };
-        if old.tiles >= old.budget.tiles
-            || old.bytes + bytes > old.budget.bytes
-            || old.scene.vertical.contains_key(&key)
-        {
+        if old.tiles >= old.budget.tiles || old.bytes + bytes > old.budget.bytes {
             released.push(mesh);
             return;
         }
         let slot = self.allocate_lod_cull_slot();
         let old = self.lods.retained.as_mut().unwrap();
+        let indexmap::map::Entry::Vacant(entry) = old.scene.vertical.entry(key) else {
+            self.lod_cull_free.push(slot);
+            released.push(mesh);
+            return;
+        };
         old.bytes += bytes;
         old.quads += u64::from(mesh.solid) + u64::from(mesh.translucent);
         old.tiles += 1;
@@ -706,10 +726,12 @@ impl Renderer {
             .or_default()
             .insert(index);
         let [min, max] = bounds.unwrap_or([Vec3::ZERO, Vec3::splat(16.)]);
-        old.scene.vertical.insert(
-            key,
-            Tile::vertical_resident(mesh, Bounds { min, max }, slot, now),
-        );
+        entry.insert(Tile::vertical_resident(
+            mesh,
+            Bounds { min, max },
+            slot,
+            now,
+        ));
     }
 
     /// On a reversal, a held edge can come back into the near window.
