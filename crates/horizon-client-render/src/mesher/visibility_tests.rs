@@ -261,6 +261,17 @@ fn winding_and_scattered_cavities_match_reference() {
 }
 
 #[test]
+fn section_visibility_counts_only_air_connected_to_a_face() {
+    let info = [info(false), info(true), info(false), info(true)];
+    let shell = |x: i32, y: i32, z: i32| [x, y, z].iter().any(|&v| v == 0 || v == 15);
+    assert_eq!(visibility(&fixture(shell), &info), 0);
+    // Only the two ends of the tunnel touch a face, through the same cavity.
+    let tunnel = fixture(|x, y, z| (y, z) != (8, 8) && shell(x, y, z));
+    let east_west = (1 << 28) | (1 << 29) | (1 << 34) | (1 << 35);
+    assert_eq!(visibility(&tunnel, &info), east_west);
+}
+
+#[test]
 fn visibility_preserves_every_face_pair() {
     let info = [info(false), info(true), info(false), info(true)];
     // Each subset of six arms is one connected cavity. Its exact flags are
