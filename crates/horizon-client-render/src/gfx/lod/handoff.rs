@@ -76,6 +76,9 @@ pub(super) struct Retained<M> {
     // Independent of the root tree. Only these supplementary donors roll
     // forward with the camera. Never evict an original tile for one.
     pub(super) previewing: bool,
+    // A second shift can arrive before the incoming preview is ready.
+    // Check the preceding preview in its own coordinates in that case.
+    carried_frame: Option<i32>,
     donors: Vec<DrawKey>,
 }
 
@@ -131,6 +134,7 @@ impl Retained<SectionGpu> {
         }
 
         let frame = self.shift - delta;
+        self.carried_frame = Some(frame);
         let arriving = std::mem::take(&mut partial.vertical);
         let mut donors = std::mem::take(&mut self.donors);
         donors.retain(|&key| {
@@ -139,7 +143,7 @@ impl Retained<SectionGpu> {
                 self.preview_at(candidate, frame)
                     && arriving.get(&candidate).is_some_and(|t| {
                         t.shown
-                            .is_some_and(|s| now.saturating_duration_since(s) >= super::FADE)
+                            .is_some_and(|s| now.saturating_duration_since(s) >= 2 * super::FADE)
                     })
             });
             if !covered
@@ -253,16 +257,74 @@ fn carried_key(key: DrawKey, frame: i32) -> Option<DrawKey> {
     })
 }
 
-// The surface can change a donor's grid from 16 or 8 blocks to 4.
-// A partial set of children never counts, even at negative coordinates.
+// The surface and the caves can be on different grids. A single
+// ancestor covers the entire footprint. In the opposite direction all
+// the children must be present, including west and north of zero.
+fn covered_grid(key: DrawKey, drawn: &mut impl FnMut(DrawKey) -> bool) -> bool {
+    let mut ancestor = key;
+    while ancestor.tile.level < 4 {
+        ancestor.tile = ancestor.tile.parent();
+        if drawn(ancestor) {
+            return true;
+        }
+    }
+    covered_tile(key, drawn)
+}
+
 fn covered_tile(key: DrawKey, drawn: &mut impl FnMut(DrawKey) -> bool) -> bool {
     drawn(key)
-        || ((3..=4).contains(&key.tile.level)
+        || ((3..=5).contains(&key.tile.level)
             && key
                 .tile
                 .children()
                 .into_iter()
                 .all(|tile| covered_tile(DrawKey { tile, ..key }, drawn)))
+}
+
+// Count only complete replacement sets. The last child to fill in
+// controls the fade, so neither water nor the ground under it snaps.
+fn replacement_fade(
+    key: DrawKey,
+    bounds: Bounds,
+    frame: i32,
+    layout: crate::chunk::ColumnLayout,
+    now: Instant,
+    since: impl Fn(DrawKey) -> Option<Instant>,
+) -> u32 {
+    let mut fade = 64;
+    let ready = covered_bands(
+        key,
+        bounds,
+        frame,
+        layout.min_y(),
+        layout.height(),
+        |next| {
+            let Some(start) = since(next) else {
+                return false;
+            };
+            let leave = start + super::FADE;
+            if now < leave {
+                return false;
+            }
+            fade = fade.min(super::fade_out_code(leave, 0, now) - super::HELD);
+            true
+        },
+    );
+    if ready { fade } else { 0 }
+}
+
+fn keep_fading(v: &mut Visible, fade: u32) -> bool {
+    if fade >= 64 {
+        return false;
+    }
+    if fade > 0 {
+        v.old = true;
+        let code = super::HELD + u32::from(super::window_level(v.key)) * 129 + fade;
+        // A completed tree can already be further through its timed
+        // fade. Do not bring those pixels back.
+        v.fade = v.fade.max(code);
+    }
+    true
 }
 
 // A boundary can cut through a single island. Require every band
@@ -286,7 +348,7 @@ fn covered_bands(
     }
     (first..=last).all(|band| {
         DrawKey::checked(key.tile, (band * h) as i32)
-            .is_some_and(|candidate| covered_tile(candidate, &mut drawn))
+            .is_some_and(|candidate| covered_grid(candidate, &mut drawn))
     })
 }
 
@@ -296,9 +358,11 @@ impl<M> Retained<M> {
     }
 
     fn preview_at(&self, key: DrawKey, frame: i32) -> bool {
-        // Preserve the original high-detail core. Show the moving ring
-        // beyond it and any band past the original two-window reach.
-        (i64::from(frame) + i64::from(key.dy)).unsigned_abs() > 1280
+        // Preserve the high-detail core while the two windows overlap.
+        // Once a full window away, even a straight climb or dive needs
+        // the moving preview directly above or below the original center.
+        frame.unsigned_abs() >= 640
+            || (i64::from(frame) + i64::from(key.dy)).unsigned_abs() > 1280
             || distance(key.tile, self.first_center) > 512
     }
 
@@ -461,49 +525,21 @@ impl<M> Tiles<M> {
                     }
                     if backed < ground && old.previewing {
                         bounds.min.y = bounds.min.y.max((layout.max_y() - key.dy) as f32);
-                        let mut overlap = ground;
-                        if covered_bands(
+                        backed = backed.max(replacement_fade(
                             key,
                             bounds,
                             old.shift,
-                            layout.min_y(),
-                            layout.height(),
-                            |candidate| {
-                                let Some(since) =
-                                    self.adjacent_since(old, candidate.tile, candidate.dy)
-                                else {
-                                    return false;
-                                };
-                                let leave = since + super::FADE;
-                                if now < leave {
-                                    return false;
-                                }
-                                // The last child to fill in controls the fade of
-                                // the whole donor. Never snap to a coarser grid.
-                                overlap =
-                                    overlap.min(super::fade_out_code(leave, 0, now) - super::HELD);
-                                true
-                            },
-                        ) {
-                            backed = backed.max(overlap);
-                        }
+                            layout,
+                            now,
+                            |next| self.adjacent_since(old, next),
+                        ));
                     }
                     backed.min(ground)
                 }
             } else {
                 ground
             };
-            if fade >= 64 {
-                return false;
-            }
-            if fade > 0 {
-                v.old = true;
-                let code = 1 + u32::from(super::window_level(key)) * 129 + 64 + fade;
-                // A completed tree can already be further through its
-                // timed fade. Do not bring those pixels back.
-                v.fade = v.fade.max(code);
-            }
-            true
+            keep_fading(v, fade)
         });
     }
 
@@ -511,20 +547,48 @@ impl<M> Tiles<M> {
     // caves below the live view. In that case require the new adjacent
     // band to cover the rest of its footprint too. Donor grid widths
     // are 4, 8 or 16 chunks and align exactly, including west of zero.
-    fn adjacent_since(&self, old: &Retained<M>, mut tile: TileKey, dy: i32) -> Option<Instant> {
-        while tile.level <= 4 {
-            let key = DrawKey::checked(tile, dy)?;
-            if let Some(other) = self.vertical.get(&key) {
-                let shown = other.shown?;
-                return Some(if old.preview(key) {
-                    shown
-                } else {
-                    shown.max(old.transition?)
-                });
-            }
-            tile = tile.parent();
+    fn adjacent_since(&self, old: &Retained<M>, key: DrawKey) -> Option<Instant> {
+        let shown = self.vertical.get(&key)?.shown?;
+        Some(if old.preview(key) {
+            shown
+        } else {
+            shown.max(old.transition?)
+        })
+    }
+
+    // The previous far scene can stay resident through many shifts. Once
+    // its entire 640-block volume has moved outside the live window, the
+    // same sky, shore and water can also appear on the new adjacent grid.
+    // Switch one complete footprint at a time. Newly carried tiles keep
+    // covering it across the next shift, even before the first new upload.
+    fn original_fade(
+        &self,
+        old: &Retained<M>,
+        tile: TileKey,
+        layout: crate::chunk::ColumnLayout,
+        now: Instant,
+    ) -> u32 {
+        let bounds = Bounds {
+            min: Vec3::Y * layout.min_y() as f32,
+            max: Vec3::Y * layout.max_y() as f32,
+        };
+        let current = replacement_fade(tile.into(), bounds, old.shift, layout, now, |next| {
+            self.adjacent_since(old, next)
+        });
+        if current == 64 {
+            return current;
         }
-        None
+        let Some(frame) = old.carried_frame else {
+            return current;
+        };
+        current.max(replacement_fade(
+            tile.into(),
+            bounds,
+            frame,
+            layout,
+            now,
+            |next| old.scene.vertical.get(&carried_key(next, frame)?)?.shown,
+        ))
     }
 
     /// A donor can move *into* the live volume during a long approach.
@@ -543,33 +607,43 @@ impl<M> Tiles<M> {
     ) {
         let Some(old) = &self.retained else { return };
         let center = crate::gfx::resident::camera_column(camera);
-        visible.retain(|v| {
+        let height = layout.height();
+        let outside = old.previewing
+            && old.shift.unsigned_abs() >= height as u32
+            && (old.shift.unsigned_abs() <= 2 * height as u32
+                || old
+                    .carried_frame
+                    .is_some_and(|frame| frame.unsigned_abs() <= 2 * height as u32));
+        let mut coverage = FxHashMap::default();
+        visible.retain_mut(|v| {
             let key = v.key;
-            if key.section || key.incoming {
+            if key.incoming {
+                return true;
+            }
+            if outside && !key.carried && (key.section || key.dy == 0) && key.tile.level <= 5 {
+                // Thousands of held sections can belong to a few hundred
+                // four-chunk footprints. Resolve each footprint only once.
+                let mut tile = key.tile;
+                while tile.level < 2 {
+                    tile = tile.parent();
+                }
+                let fade = *coverage
+                    .entry(tile)
+                    .or_insert_with(|| self.original_fade(old, tile, layout, now));
+                return keep_fading(v, fade);
+            }
+            if key.section {
                 return true;
             }
             let gap = key.dy.abs_diff(old.shift);
-            let height = layout.height();
             if key.carried && gap < 3 * height as u32 && !self.vertical.is_empty() {
-                // The camera can spend seconds straddling the cut before
-                // carry_donors runs again. Stop drawing a superseded copy
-                // as soon as the exact replacement set is opaque.
+                // A high-resolution mesh can include both the mainland
+                // and deep caves. The caves may now be on a coarser grid.
                 let bounds = self.visible_tile(v).drawn_bounds();
-                if covered_bands(
-                    key,
-                    bounds,
-                    old.shift,
-                    layout.min_y(),
-                    height,
-                    |candidate| {
-                        old.preview(candidate)
-                            && self.vertical.get(&candidate).is_some_and(|tile| {
-                                tile.shown.is_some_and(|s| {
-                                    now.saturating_duration_since(s) >= super::FADE
-                                })
-                            })
-                    },
-                ) {
+                let fade = replacement_fade(key, bounds, old.shift, layout, now, |next| {
+                    self.adjacent_since(old, next)
+                });
+                if !keep_fading(v, fade) {
                     return false;
                 }
             }
@@ -599,8 +673,12 @@ impl<M> Tiles<M> {
                 return true;
             }
             let whole = |dy| {
-                self.adjacent_since(old, key.tile, dy)
-                    .is_some_and(|s| now.saturating_duration_since(s) >= super::FADE)
+                DrawKey::checked(key.tile, dy).is_some_and(|adjacent| {
+                    covered_grid(adjacent, &mut |next| {
+                        self.adjacent_since(old, next)
+                            .is_some_and(|s| now.saturating_duration_since(s) >= super::FADE)
+                    })
+                })
             };
             if (lo < 0 && !whole(-height)) || (hi > height && !whole(height)) {
                 return true;
@@ -680,6 +758,7 @@ impl<M> Tiles<M> {
             edges: FxHashMap::default(),
             draws: Vec::new(),
             previewing: false,
+            carried_frame: None,
             donors: Vec::new(),
         }));
     }
@@ -1087,13 +1166,81 @@ mod tests {
         let lower = DrawKey::checked(tile_key, -1280).unwrap();
         let upper = DrawKey::checked(tile_key.parent(), -640).unwrap();
         lods.vertical.insert(lower, tile(2, now));
-        assert_eq!(drawn(&lods, 640., 0., now + 3 * FADE), Some(0));
-        lods.vertical.insert(upper, tile(3, now + FADE));
         assert_eq!(drawn(&lods, 640., 0., now + FADE), Some(0));
+        // The default fixture is already solid. Preview uploads start
+        // fading in at their actual arrival, like try_upload_vertical_lod.
+        let mut incoming = tile(3, now);
+        incoming.shown = Some(now + FADE);
+        lods.vertical.insert(upper, incoming);
+        assert_eq!(drawn(&lods, 640., 0., now + FADE), Some(0));
+        assert_eq!(drawn(&lods, 640., 0., now + FADE + FADE / 2), Some(0));
         assert!(drawn(&lods, 640., 0., now + 2 * FADE).unwrap() > 0);
         assert_eq!(drawn(&lods, 640., 0., now + 3 * FADE), None);
         lods.vertical.swap_remove(&lower);
         assert_eq!(drawn(&lods, 640., 0., now + 3 * FADE), Some(0));
+    }
+
+    #[test]
+    fn maxless_mainland_and_water_do_not_reappear_on_the_next_shift() {
+        let layout = crate::chunk::ColumnLayout::new(-192, 640).unwrap();
+        let view = Frustum::boxed(Vec3::splat(-4000.), Vec3::splat(4000.));
+        let now = Instant::now();
+        let at = now + FADE;
+        let whole = TileKey { level: 3, ..KEY };
+        let bounds = Bounds {
+            min: Vec3::ZERO,
+            max: Vec3::splat(16.),
+        };
+        let wet = |slot| Tile::vertical(crate::gfx::tests::section(2, 1, None), bounds, slot, now);
+        for direction in [-1, 1] {
+            let mut lods = Tiles::default();
+            lods.insert(whole, wet(1));
+            let edge = edge_key((4, 16, 4), 64, 128, 128);
+            lods.vertical.insert(edge, wet(2));
+            let frame = direction * 640;
+            lods.retain_scene(frame, (0, 0), 6, 128, CONSERVATIVE);
+            lods.retained.as_mut().unwrap().previewing = true;
+            let originals = |lods: &Tiles, time| {
+                let mut drawn = vec![];
+                lods.visible(DVec3::ZERO, &view, time, &mut drawn);
+                lods.exclude_resolved(
+                    &mut drawn,
+                    &FxHashMap::default(),
+                    layout,
+                    DVec3::ZERO,
+                    32,
+                    time,
+                );
+                assert!(drawn.iter().any(|v| v.key.incoming || v.key.carried));
+                drawn
+                    .iter()
+                    .filter(|v| !v.key.incoming && !v.key.carried)
+                    .count()
+            };
+            for (i, child) in whole.children().into_iter().enumerate() {
+                let next = DrawKey::checked(child, -frame).unwrap();
+                lods.vertical.insert(next, wet(3 + i as u32));
+                if i < 3 {
+                    assert_eq!(originals(&lods, at), 2);
+                }
+            }
+            assert_eq!(originals(&lods, at), 0);
+            let delta = 128 * direction;
+            let mut old = lods.retained.take().unwrap();
+            assert!(old.follow(delta, (0, 0), at));
+            let mut partial = std::mem::take(&mut lods);
+            old.carry_donors(&mut partial, delta, layout.min_y(), layout.height(), at);
+            assert!(partial.is_empty());
+            lods.retained = Some(old);
+            assert_eq!(originals(&lods, at), 0);
+            let last = DrawKey::checked(whole.children()[3], -frame).unwrap();
+            lods.retained
+                .as_mut()
+                .unwrap()
+                .remove_edge(&carried_key(last, frame).unwrap())
+                .unwrap();
+            assert_eq!(originals(&lods, at), 2);
+        }
     }
 
     #[test]
