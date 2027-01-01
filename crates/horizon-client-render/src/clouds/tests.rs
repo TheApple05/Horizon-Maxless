@@ -265,6 +265,36 @@ fn nearby_cells_keep_inward_faces_for_camera_inside_clouds() {
 }
 
 #[test]
+fn maxless_snapped_cloud_walls_cover_every_camera_cell_above_and_below() {
+    for z in -2..SUBCELLS as i32 + 2 {
+        for x in -2..SUBCELLS as i32 + 2 {
+            for (view, bottom) in [(ABOVE, -5.), (BELOW, 1.)] {
+                let mut required = 0;
+                for cz in 0..SUBCELLS as i32 {
+                    for cx in 0..SUBCELLS as i32 {
+                        required |= face_mask(x - cx, z - cz, bottom, [true; 4]) & 0x3c;
+                    }
+                }
+                let mut quads = Vec::new();
+                emit_deck_cell(&DECK_VIEWS, &mut quads, x as i16, z as i16, 0x3c);
+                let mut actual = 0;
+                for face in quads {
+                    if face.shape & (1 << (14 + view)) != 0 {
+                        continue;
+                    }
+                    for dir in 2..6 {
+                        if face.shape & 0x3fff == deck_shapes()[dir] {
+                            actual |= 1 << dir;
+                        }
+                    }
+                }
+                assert_eq!(actual, required, "view {view} cell {x} {z}");
+            }
+        }
+    }
+}
+
+#[test]
 fn maxless_clouds_keep_exact_classic_and_sector_face_order_across_decks() {
     use crate::mesher::Vertex;
 
@@ -444,17 +474,18 @@ fn optimized_prepare_matches_reference_for_pow2_and_non_pow2_textures() {
                 emit_flat_cell(&mut out, x0, z0, input.uv);
                 continue;
             }
-            let mask = face_mask(
-                dx - key.sub_x,
-                dz - key.sub_z,
-                bottom,
-                [
-                    !filled(cx, cz - 1),
-                    !filled(cx, cz + 1),
-                    !filled(cx - 1, cz),
-                    !filled(cx + 1, cz),
-                ],
-            );
+            let empty = [
+                !filled(cx, cz - 1),
+                !filled(cx, cz + 1),
+                !filled(cx - 1, cz),
+                !filled(cx + 1, cz),
+            ];
+            let mut mask = face_mask(dx - key.sub_x, dz - key.sub_z, bottom, empty);
+            if !(key.top && key.bottom) {
+                // The opposite corner supplies the remaining two directions.
+                let last = SUBCELLS as i32 - 1;
+                mask |= face_mask(dx - last, dz - last, bottom, empty) & 0x3c;
+            }
             for (d, inside) in faces(mask) {
                 let x1 = x0 + 12.0;
                 let z1 = z0 + 12.0;

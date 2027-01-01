@@ -187,6 +187,18 @@ struct MeshKey {
 // two exterior views, from the snapped origin, and 4 x 4 interior views,
 // from the camera's subcell. The texture determines which walls exist.
 const SUBCELLS: usize = SNAP_CELLS as usize;
+// Outside a layer the same mesh is drawn for every camera cell in a
+// snapped square. Include the union of their outward walls. This renderer
+// swaps the mesh at the snap, so there is no extra frame of drift.
+#[inline]
+fn wall_mask(x: i32, z: i32, inside: bool) -> u8 {
+    let last = if inside { 0 } else { SUBCELLS as i32 - 1 };
+    (u8::from(z > 0) << 2)
+        | (u8::from(z < last) << 3)
+        | (u8::from(x > 0) << 4)
+        | (u8::from(x < last) << 5)
+}
+
 const INSIDE: usize = SUBCELLS * SUBCELLS;
 const BELOW: usize = INSIDE;
 const ABOVE: usize = INSIDE + 1;
@@ -207,12 +219,10 @@ static DECK_VIEWS: std::sync::LazyLock<DeckViews> = std::sync::LazyLock::new(|| 
                     ABOVE => (0, 0, -5.0),
                     _ => (view % SUBCELLS, view / SUBCELLS, -1.0),
                 };
-                let faces = face_mask(
-                    x as i32 - 2 - sx as i32,
-                    z as i32 - 2 - sz as i32,
-                    bottom,
-                    [true; 4],
-                );
+                let dx = x as i32 - 2 - sx as i32;
+                let dz = z as i32 - 2 - sz as i32;
+                let faces = face_mask(dx, dz, bottom, [false; 4])
+                    | u16::from(wall_mask(dx, dz, view < INSIDE));
                 for (direction, mask) in visible.iter_mut().enumerate() {
                     if faces & (1 << direction) != 0 {
                         *mask |= 1 << view;
@@ -298,8 +308,9 @@ impl Input<'_> {
         } else {
             let top = bottom <= 0.0;
             let bottom_face = bottom + 4.0 >= 0.0;
-            // The inward faces of the 3x3 cells around the camera are only seen from inside the
-            // layer; outside it they are back-facing, so the mesh need not follow the camera there.
+            // Inside the layer, the camera cell selects both the nearby
+            // inward faces and the outward walls. Outside it wall_mask
+            // covers the entire snapped square.
             let (sub_x, sub_z) = if top && bottom_face {
                 (
                     (x / 12.0).floor() as i32 - cell_x as i32,
@@ -703,11 +714,7 @@ fn emit_fancy_cell(
         );
     }
     let [rel_x, rel_z] = rel;
-    let vis = (u8::from(rel_z > 0) << 2)
-        | (u8::from(rel_z < 0) << 3)
-        | (u8::from(rel_x > 0) << 4)
-        | (u8::from(rel_x < 0) << 5);
-    let sides = side_bits & vis;
+    let sides = side_bits & wall_mask(rel_x, rel_z, vert_mask == 3);
     if sides != 0 {
         if sides & (1 << 2) != 0 {
             push_quad(
