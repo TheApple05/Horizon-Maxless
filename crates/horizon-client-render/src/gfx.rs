@@ -317,6 +317,7 @@ mod terrain_model;
 pub(crate) mod test_gpu;
 mod vertical_shift;
 mod weather;
+mod window_solids;
 mod world_text;
 use cull::occlusion_culling_requested;
 use entity_batch::EntityBatch;
@@ -2360,6 +2361,7 @@ pub struct Renderer {
     /// Per-frame scratch, kept to avoid allocating every frame.
     visible: Vec<resident::Visible>,
     visible_lods: Vec<lod::Visible>,
+    window_solids: Vec<window_solids::Plan>,
     /// Far tiles the shadow camera's box sees, for the shadow pass's solid list.
     shadow_lods: Vec<lod::Visible>,
     /// The sections a shader pack's shadow camera sees (`external::ShadowView`).
@@ -5864,6 +5866,7 @@ impl Renderer {
             multi_draw_limit,
             visible: Vec::new(),
             visible_lods: Vec::new(),
+            window_solids: Vec::new(),
             shadow_lods: Vec::new(),
             shadow_visible: Vec::new(),
             translucent_draws: Vec::new(),
@@ -7552,6 +7555,8 @@ impl Renderer {
         self.visible.shrink_to_fit();
         self.visible_lods.clear();
         self.visible_lods.shrink_to_fit();
+        self.window_solids.clear();
+        self.window_solids.shrink_to_fit();
         self.shadow_lods.clear();
         self.shadow_lods.shrink_to_fit();
         self.shadow_visible.clear();
@@ -8129,6 +8134,7 @@ impl Renderer {
         self.shadow_runs.shrink_to_fit();
         self.visible.shrink_to_fit();
         self.visible_lods.shrink_to_fit();
+        self.window_solids.shrink_to_fit();
         self.shadow_lods.shrink_to_fit();
         self.shadow_visible.shrink_to_fit();
         self.translucent_draws.shrink_to_fit();
@@ -11390,13 +11396,37 @@ impl Renderer {
         // Listed sections whose solid quads the pass draws: it counts them among the
         // sections it kept.
         let mut gpu_solid = 0;
+        // The two lists are final for this frame. The helpers never
+        // write the culler, move a vertex or change an instance index.
+        // Keep separate parts and GPU-selected draws on the direct path.
+        let total = visible.len() + visible_lods.len();
+        if holding_lods && !parts_split && !mesh_frame && !gpu_frame && total >= 4096 {
+            let _stage = crate::spans::guard("window_solid_ranges");
+            let test = cull.is_some();
+            let sections = &self.sections;
+            let lods = &self.lods;
+            crate::par::stage_frame(&mut self.window_solids, total, |i| {
+                let (source, origin) = if i < visible.len() {
+                    let v = &visible[i];
+                    (
+                        window_solids::Source::section(sections.get(v.slot)),
+                        v.origin,
+                    )
+                } else {
+                    let v = &visible_lods[i - visible.len()];
+                    (window_solids::Source::tile(lods, v, test), v.origin)
+                };
+                window_solids::Plan::new(source, eye, mirror_low, origin)
+            });
+        } else {
+            self.window_solids.clear();
+        }
         if !mesh_frame {
             for (i, v) in visible.iter().enumerate() {
-                let s = self.sections.get(v.slot);
                 if gpu_frame
-                    && s.gpu_draws_solid(crate::streaming::in_view_distance(
-                        from, radius, v.key.0, v.key.2,
-                    ))
+                    && self.sections.get(v.slot).gpu_draws_solid(
+                        crate::streaming::in_view_distance(from, radius, v.key.0, v.key.2),
+                    )
                 {
                     gpu_solid += 1;
                     continue;
@@ -11411,24 +11441,22 @@ impl Renderer {
                 let mut indices = 0;
                 if !parts_split {
                     let start = draws.len();
-                    facing_runs_from(
-                        &s.sides,
-                        eye,
-                        mirror_low,
-                        v.origin,
-                        Quads::All,
-                        |first, quads| {
-                            indices += quads * 6;
-                            let base = s.solid_base() + first * 4;
-                            draws.push([quads * 6, instances, 0, base, i as u32]);
-                            pages.push((s.page, None));
-                        },
-                    );
+                    let (source, faces) =
+                        window_solids::Faces::select(self.window_solids.get(i), || {
+                            window_solids::Source::section(self.sections.get(v.slot))
+                        });
+                    let page = source.page;
+                    faces.emit(eye, mirror_low, v.origin, Quads::All, |first, quads| {
+                        indices += quads * 6;
+                        let base = source.base + first * 4;
+                        draws.push([quads * 6, instances, 0, base, i as u32]);
+                        pages.push((page, None));
+                    });
                     let len = draws.len() - start;
                     if first_phase {
                         opaque_draws += len;
                         self.solid_runs
-                            .push_in(0, v.distance, s.page, start, len, [0; 3]);
+                            .push_in(0, v.distance, page, start, len, [0; 3]);
                         if let Some(c) = &mut cull {
                             c.drawn(
                                 i,
@@ -11448,10 +11476,11 @@ impl Renderer {
                     {
                         phase2_opaque += len;
                         self.phase2_runs
-                            .push_in(0, v.distance, s.page, start, len, [test, 0, 0]);
+                            .push_in(0, v.distance, page, start, len, [test, 0, 0]);
                     }
                     continue;
                 }
+                let s = self.sections.get(v.slot);
                 let parts = parts(fade_code(s, &v.key) != 0);
                 // Each part's (group, first draw, draws).
                 let mut runs = [(0, 0, 0); 2];
@@ -11508,18 +11537,19 @@ impl Renderer {
         // bounds, but for those fading or with a stand-in (`lod::Tile::cull_bounds`).
         let lod_draws = crate::spans::guard("lod_draw_groups");
         for (i, v) in visible_lods.iter_mut().enumerate() {
-            let (sides, base, page, slot, tested) = if let Some(draw) = self.lods.window_draw(v) {
-                v.translucent = draw.translucent;
-                let tested = (cull.is_some() && v.fade == 0).then_some(draw.bounds);
-                (&draw.sides, draw.base, draw.page, draw.slot, tested)
-            } else {
-                let tile = self.lods.visible_tile(v);
-                let s = tile.drawn();
-                v.translucent = s.sorted_indices.is_some();
-                let tested = cull.as_ref().and_then(|_| tile.cull_bounds(v.fade));
-                (&s.sides, s.solid_base(), s.page, tile.cull_slot, tested)
-            };
             let index = visible.len() + i;
+            let (source, faces) =
+                window_solids::Faces::select(self.window_solids.get(index), || {
+                    window_solids::Source::tile(&self.lods, v, cull.is_some())
+                });
+            let window_solids::Source {
+                base,
+                page,
+                slot,
+                tested,
+                translucent,
+            } = source;
+            v.translucent = translucent;
             let slot = cull::TILE | slot;
             let first_phase = tested.is_none() || cull.as_ref().is_some_and(|c| c.first(slot));
             let (draws, pages) = if first_phase {
@@ -11531,7 +11561,7 @@ impl Renderer {
             let mut indices = 0;
             let mut emit = |part| {
                 let start = draws.len();
-                facing_runs_from(sides, eye, mirror_low, v.origin, part, |first, quads| {
+                faces.emit(eye, mirror_low, v.origin, part, |first, quads| {
                     indices += quads * 6;
                     draws.push([quads * 6, instances, 0, base + first * 4, index as u32]);
                     pages.push((page, None));

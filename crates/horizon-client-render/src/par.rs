@@ -187,6 +187,38 @@ fn frame_parts(lanes: usize, items: usize) -> usize {
     (lanes * 4).min(items)
 }
 
+/// One result per input in a frame's reusable buffer. Each part owns a
+/// disjoint slice until the pool joins. Leave no results on a serial
+/// frame: the caller can emit an item directly without staging it.
+pub(crate) fn stage_frame<T: Send + Default>(
+    out: &mut Vec<T>,
+    count: usize,
+    item: impl Fn(usize) -> T + Sync,
+) {
+    if count < 2 || serial_frame() {
+        out.clear();
+        return;
+    }
+    let Some((pool, lanes)) = frame_pool()
+        .map(|pool| (pool, (pool.lanes)()))
+        .filter(|(_, n)| *n > 1)
+    else {
+        out.clear();
+        return;
+    };
+    out.resize_with(count, T::default);
+    let size = count.div_ceil(frame_parts(lanes, count));
+    // FrameRun hands out indices, not mutable slices. Only one task
+    // ever takes each lock, once for a whole part.
+    let slices: Vec<_> = out.chunks_mut(size).map(Mutex::new).collect();
+    (pool.run)(slices.len(), &|k| {
+        let mut slice = slices[k].lock().unwrap_or_else(PoisonError::into_inner);
+        for (index, slot) in slice.iter_mut().enumerate() {
+            *slot = item(k * size + index);
+        }
+    });
+}
+
 /// [`extend_frame`]'s shared path: `items` cut into `parts` runs, each run's results kept apart
 /// until `run` ran them all, then copied into `out` in order, once.
 ///
