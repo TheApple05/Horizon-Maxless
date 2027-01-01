@@ -493,12 +493,6 @@ pub struct WindowMeshes {
     clocks: Vec<((i32, i32, i32), u64)>,
 }
 
-impl WindowMeshes {
-    pub fn accepted(&self, (x, z): (i32, i32)) -> SectionMask {
-        self.clean.column(x, z)
-    }
-}
-
 /// Section meshes queued for budgeted or frame-paced GPU upload, stored in a
 /// hash map for `O(1)` dedup and membership checks and prioritized nearest
 /// first via a compact 16-byte min-heap rebuilt only when `(centre, cam_y)`
@@ -2138,12 +2132,7 @@ impl Streaming {
 
     /// A provisional member of a whole-window transfer. Every neighbour
     /// is also installed in this batch, so mark each column exactly once.
-    pub fn insert_window_column(
-        &mut self,
-        world: &mut World,
-        chunk: Arc<Chunk>,
-        dirty: SectionMask,
-    ) {
+    fn insert_window_column(&mut self, world: &mut World, chunk: Arc<Chunk>, dirty: SectionMask) {
         debug_assert!(chunk.partial_window);
         let key = (chunk.x, chunk.z);
         self.register_remote(world, chunk);
@@ -2199,10 +2188,35 @@ impl Streaming {
         }
     }
 
-    /// Empty, missing, dirty and boundary sections remain scheduled. The
-    /// authoritative column can invalidate any retained section as usual.
-    pub fn restore_window_meshes(&mut self, world: &World, saved: WindowMeshes) {
-        self.compile_started.extend(saved.clocks);
+    /// Restore the accepted job clocks while the game installs provisional
+    /// columns. Only the clock table moves to a frame helper. No mesh job
+    /// can be accepted or dispatched until both sides of the transfer finish.
+    pub fn install_window(
+        &mut self,
+        world: &mut World,
+        saved: WindowMeshes,
+        columns: impl IntoIterator<Item = (Arc<Chunk>, SectionMask, SectionMask)>,
+    ) {
+        let WindowMeshes {
+            clean, mut clocks, ..
+        } = saved;
+        let mut started = std::mem::take(&mut self.compile_started);
+        let mut columns = columns.into_iter();
+        crate::par::pair(
+            clocks.len() >= 8192,
+            || started.extend(clocks.drain(..)),
+            || {
+                for (chunk, dirty, floor) in columns.by_ref() {
+                    let (x, z) = (chunk.x, chunk.z);
+                    for sy in floor.iter() {
+                        world.immediate_sections.insert((x, sy as i32, z));
+                    }
+                    let dirty = dirty & (!clean.column(x, z) | floor);
+                    self.insert_window_column(world, chunk, dirty);
+                }
+            },
+        );
+        self.compile_started = started;
         for ((x, z), immediate) in world.immediate_sections.columns() {
             for y in immediate.iter() {
                 self.compile_started.remove(&(x, y as i32, z));
@@ -9277,13 +9291,35 @@ pub(crate) mod reload_tests {
             8,
             &mut saved,
         );
-        let ready = saved.accepted((-2, 4));
+        let ready = saved.clean.column(-2, 4);
         assert_eq!(ready.iter().collect::<Vec<_>>(), [7, 8]);
         stream.compile_started.clear();
         world.immediate_sections.clear();
-        world.immediate_sections.insert((-2, 7, 4));
-        stream.restore_window_meshes(&world, saved);
-        assert_eq!(stream.compile_started.len(), 1);
+        world.dirty_sections.clear();
+        let mut chunk = Chunk::empty(-2, 4);
+        chunk.partial_window = true;
+        // A dense crossing also restores clocks on a helper. Give the
+        // floor one accepted section and leave its neighbor untouched.
+        saved
+            .clocks
+            .extend((0..8192).map(|i| ((i / 16, i % 16, 1), i as u64)));
+        let columns = [(
+            Arc::new(chunk),
+            SectionMask::below(9),
+            SectionMask::single(7),
+        )];
+        crate::par::with_test_pool(crate::par::FOUR_THREADS, || {
+            stream.install_window(&mut world, saved, columns);
+        });
+        assert!(world.chunks[&(-2, 4)].partial_window);
+        assert_eq!(
+            world.immediate_sections.column(-2, 4),
+            SectionMask::single(7)
+        );
+        assert_eq!(world.dirty_sections.column(-2, 4), SectionMask::below(8));
+        assert_eq!(stream.compile_started.len(), 8193);
+        assert_eq!(stream.compile_start((511, 15, 1)), Some(8191));
+        assert_eq!(stream.compile_start((-2, 7, 4)), None);
         assert_eq!(stream.compile_start((-2, 8, 4)), Some(16));
     }
 

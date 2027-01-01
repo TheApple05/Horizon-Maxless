@@ -409,6 +409,7 @@ impl Game<'_> {
                         gone,
                         transfer.columns,
                         transfer.dy,
+                        self.world.chunks.is_empty(),
                         |column, candidates| {
                             self.streaming.keep_window_meshes(
                                 &self.world,

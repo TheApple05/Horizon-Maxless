@@ -75,11 +75,13 @@ impl Renderer {
     /// Like remove_columns, retaining only the overlap for which the caller
     /// installs matching block snapshots in the same packet turn. The next
     /// server packet can replace any of these provisional meshes normally.
+    /// `whole_view` means the client has detached every old world column.
     pub fn shift_columns(
         &mut self,
         gone: &FxHashSet<(i32, i32)>,
         retained: &FxHashSet<(i32, i32)>,
         delta: i32,
+        whole_view: bool,
         mut reusable: impl FnMut((i32, i32), SectionMask),
     ) {
         // Scene capture requires CPU copies with the original key layout.
@@ -226,7 +228,13 @@ impl Renderer {
                 // Keep the original upload times. A new timestamp would
                 // fade the already visible overlap in again. Remove old
                 // addresses before inserting any translated keys.
-                uploaded.retain(|&(x, _, z), _| !gone.contains(&(x, z)));
+                if whole_view {
+                    // This includes timestamps for empty sections, often
+                    // over 100,000 old addresses for a 32-chunk view.
+                    uploaded.clear();
+                } else {
+                    uploaded.retain(|&(x, _, z), _| !gone.contains(&(x, z)));
+                }
                 for &(key, _, when) in &moved {
                     if let Some(when) = when {
                         uploaded.insert(key, when);

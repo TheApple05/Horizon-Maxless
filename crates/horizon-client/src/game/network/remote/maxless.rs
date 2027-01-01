@@ -560,37 +560,35 @@ impl Game<'_> {
         // Delay recording empty coverage until an authoritative packet.
         let defer_air = !horizon_client::mesher::has_section_geometry();
         let install = horizon_client::spans::guard("window_install");
-        for PreparedColumn { chunk, occupied } in overlap {
-            let mut floor = SectionMask::EMPTY;
-            if (chunk.x, chunk.z) == center {
-                // Remesh the floor in the same frame as the coordinate change.
-                for block_y in [y.floor() as i32, (y - 1.0).floor() as i32] {
-                    if let Some(sy) = chunk.section_index(block_y) {
-                        floor.insert(sy);
-                        self.world
-                            .immediate_sections
-                            .insert((chunk.x, sy as i32, chunk.z));
+        let columns = overlap
+            .into_iter()
+            .map(|PreparedColumn { chunk, occupied }| {
+                let mut floor = SectionMask::EMPTY;
+                if (chunk.x, chunk.z) == center {
+                    // Remesh the floor in the same frame as the coordinate change.
+                    for block_y in [y.floor() as i32, (y - 1.0).floor() as i32] {
+                        if let Some(sy) = chunk.section_index(block_y) {
+                            floor.insert(sy);
+                        }
                     }
                 }
-            }
-            let column = (chunk.x, chunk.z);
-            let dirty = if defer_air {
-                // Include recently emptied sections with a resident mesh.
-                // The transfer only restores bits for sections it moved.
-                let moved = self
-                    .renderer
-                    .as_ref()
-                    .map(|r| r.window_detail(column))
-                    .unwrap_or_default();
-                moved | occupied
-            } else {
-                SectionMask::below(chunk.sections.len())
-            };
-            let dirty = dirty & (!clean.accepted(column) | floor);
-            self.streaming
-                .insert_window_column(&mut self.world, chunk, dirty);
-        }
-        self.streaming.restore_window_meshes(&self.world, clean);
+                let column = (chunk.x, chunk.z);
+                let dirty = if defer_air {
+                    // Include recently emptied sections with a resident mesh.
+                    // The transfer only restores bits for sections it moved.
+                    let moved = self
+                        .renderer
+                        .as_ref()
+                        .map(|r| r.window_detail(column))
+                        .unwrap_or_default();
+                    moved | occupied
+                } else {
+                    SectionMask::below(chunk.sections.len())
+                };
+                (chunk, dirty, floor)
+            });
+        self.streaming
+            .install_window(&mut self.world, clean, columns);
         drop(install);
         if !self.world.immediate_sections.is_empty()
             && let Some(renderer) = self.renderer.as_mut()
