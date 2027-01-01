@@ -295,6 +295,101 @@ fn maxless_snapped_cloud_walls_cover_every_camera_cell_above_and_below() {
 }
 
 #[test]
+fn maxless_classic_clouds_follow_the_eye_without_uploading_the_outer_rings() {
+    let line = (
+        16,
+        16,
+        (0..256)
+            .map(|i| i % 16 == 8 && (8..=10).contains(&(i / 16)))
+            .collect(),
+    );
+    let mixed = (
+        16,
+        16,
+        (0..256).map(|i| (i * 7 + i / 16 * 3) % 5 < 3).collect(),
+    );
+    for texture in [line, mixed] {
+        let mut mesh = Mesh::default();
+        let mut input = Input {
+            texture: &texture,
+            uv: [0.5; 2],
+            camera: glam::DVec3::ZERO,
+            height: CLOUD_HEIGHT,
+            time: 0,
+            partial_tick: 0.,
+            range: 20,
+            fast: false,
+            color: [1.; 4],
+        };
+        let mut first = true;
+        for cz in 0..4 {
+            for cx in 0..4 {
+                let occupied = |x: i32, z: i32| {
+                    texture.2
+                        [((z + cz + 8).rem_euclid(16) * 16 + (x + cx + 8).rem_euclid(16)) as usize]
+                };
+                for dy in [-0.1, 0., 2., 4., 4.1, 6., -2.] {
+                    input.camera = glam::DVec3::new(
+                        102. + 12. * f64::from(cx),
+                        f64::from(CLOUD_HEIGHT) + dy,
+                        102. + 12. * f64::from(cz) - 3.96,
+                    );
+                    let (rebuilt, uniform) = mesh.prepare_decks(&input, Some(DeckOrder::Classic));
+                    assert_eq!(rebuilt, first);
+                    first = false;
+                    let old = mesh.deck_faces.clone();
+                    let changed = mesh.order_near_deck(&uniform, rebuilt);
+                    assert_eq!(mesh.order_near_deck(&uniform, false), 0);
+                    assert!(changed < old.len());
+                    assert_eq!(
+                        bytemuck::cast_slice::<_, u8>(&old[changed..]),
+                        bytemuck::cast_slice::<_, u8>(&mesh.deck_faces[changed..])
+                    );
+                    assert_eq!(mesh.quad_count() as usize, mesh.deck_faces.len());
+                    assert_eq!(mesh.tiles().len(), 1);
+                    let shown = mesh
+                        .deck_faces
+                        .iter()
+                        .filter(|f| (f.shape >> 14) & uniform.offset[3] as u32 == 0);
+                    if !(-0.5..=4.5).contains(&dy) {
+                        assert!(
+                            shown
+                                .into_iter()
+                                .all(|f| !deck_shapes()[6..].contains(&(f.shape & 0x3fff)))
+                        );
+                        continue;
+                    }
+                    // Build independently in camera coordinates from raw texture occupancy.
+                    let mut expected = vec![];
+                    for (x, z) in cells(8).take_while(|(x, z)| x.abs() + z.abs() <= 8) {
+                        if !occupied(x, z) {
+                            continue;
+                        }
+                        let empty = [
+                            !occupied(x, z - 1),
+                            !occupied(x, z + 1),
+                            !occupied(x - 1, z),
+                            !occupied(x + 1, z),
+                        ];
+                        for (dir, inward) in faces(face_mask(x, z, -dy as f32, empty)) {
+                            let shape = deck_shapes()[dir as usize + usize::from(inward) * 6];
+                            expected.push(([x + cx, z + cz], shape));
+                        }
+                    }
+                    let actual: Vec<_> = shown
+                        .map(|f| (f.cell.map(i32::from), f.shape & 0x3fff))
+                        .take_while(|([x, z], _)| (*x - cx).abs() + (*z - cz).abs() <= 8)
+                        .collect();
+                    assert_eq!(actual, expected, "cell {cx},{cz} height {dy}");
+                }
+            }
+        }
+        assert!(mesh.prepare_decks(&input, Some(DeckOrder::Sectors)).0);
+        assert_eq!(mesh.deck_faces.len(), mesh.quad_count() as usize * 2);
+    }
+}
+
+#[test]
 fn maxless_clouds_keep_exact_classic_and_sector_face_order_across_decks() {
     use crate::mesher::Vertex;
 
@@ -405,7 +500,7 @@ fn maxless_clouds_keep_exact_classic_and_sector_face_order_across_decks() {
                 input.camera.z = -2.0 + z as f64 * 12.0;
                 for dy in [-0.001, 0.0, 2.0, 4.0, 4.001, 127.0, -127.0] {
                     input.camera.y = f64::from(input.height) + dy;
-                    let (changed, actual) = decks.prepare_decks(&input, true);
+                    let (changed, actual) = decks.prepare_decks(&input, Some(DeckOrder::Sectors));
                     assert_eq!(changed, seen == 0);
                     let (_, expected) = reference.prepare(&input);
                     assert_eq!(actual.offset(), expected.offset());
@@ -431,7 +526,7 @@ fn maxless_clouds_keep_exact_classic_and_sector_face_order_across_decks() {
         // Another snap, including a wrapped texel on an odd-sized texture.
         input.camera.x -= 47.0;
         input.camera.z += 65.0;
-        let (_, shifted) = decks.prepare_decks(&input, true);
+        let (_, shifted) = decks.prepare_decks(&input, Some(DeckOrder::Sectors));
         reference.prepare(&input);
         check_compact_tiles(&decks, input.uv);
         for sectors in [false, true] {
@@ -445,7 +540,7 @@ fn maxless_clouds_keep_exact_classic_and_sector_face_order_across_decks() {
         assert!(decks.vertices.iter().all(|v| v.layer == 4));
         assert!(decks.deck_faces.is_empty());
         input.fast = true;
-        assert!(decks.prepare_decks(&input, true).0);
+        assert!(decks.prepare_decks(&input, Some(DeckOrder::Sectors)).0);
         input.camera.y += 256.0;
         let (changed, uniform) = decks.prepare(&input);
         assert!(!changed);

@@ -12412,11 +12412,18 @@ impl Renderer {
             let (rebuilt, uniform) = crate::spans::time("clouds", || {
                 // A pack owns its vertex program and expects untagged layers.
                 if self.repeated_clouds && !pack_post {
-                    self.cloud_mesh.prepare_decks(input, true)
+                    use crate::clouds::DeckOrder;
+                    let order = if oit_on {
+                        DeckOrder::Sectors
+                    } else {
+                        DeckOrder::Classic
+                    };
+                    self.cloud_mesh.prepare_decks(input, Some(order))
                 } else {
                     self.cloud_mesh.prepare(input)
                 }
             });
+            let near_faces = self.cloud_mesh.order_near_deck(&uniform, rebuilt);
             let quads = self.cloud_mesh.quad_count();
             if rebuilt && quads > 0 {
                 let compact = self.cloud_mesh.compact();
@@ -12478,6 +12485,13 @@ impl Renderer {
                         bytemuck::cast_slice(&self.cloud_mesh.tile_indices),
                     );
                 }
+            } else if near_faces > 0 {
+                self.uploads.buffer(
+                    &mut encoder,
+                    &self.cloud_buffer,
+                    0,
+                    bytemuck::cast_slice(&self.cloud_mesh.deck_faces[..near_faces]),
+                );
             }
             self.uploads.buffer(
                 &mut encoder,

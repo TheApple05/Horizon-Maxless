@@ -176,7 +176,7 @@ struct MeshKey {
     // The two vertical face tests include both surfaces at the boundaries.
     top: bool,
     bottom: bool,
-    repeated: bool,
+    deck: Option<DeckOrder>,
     // The camera's cell within the snapped origin's, for the 3x3 cells whose inward
     // faces are drawn. Only read while the camera is inside the layer.
     sub_x: i32,
@@ -234,8 +234,14 @@ static DECK_VIEWS: std::sync::LazyLock<DeckViews> = std::sync::LazyLock::new(|| 
     })
 });
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DeckOrder {
+    Classic,
+    Sectors,
+}
+
 impl MeshKey {
-    fn repeat(&mut self, uniform: &mut Uniform) {
+    fn repeat(&mut self, uniform: &mut Uniform, order: DeckOrder) {
         let view = if !self.top {
             BELOW
         } else if !self.bottom {
@@ -245,7 +251,7 @@ impl MeshKey {
         };
         // Exact integral float, including the largest one-hot selector.
         uniform.offset[3] = (1u32 << view) as f32;
-        self.repeated = true;
+        self.deck = Some(order);
         self.top = true;
         self.bottom = true;
         self.sub_x = 0;
@@ -329,7 +335,7 @@ impl Input<'_> {
             fast: self.fast,
             top,
             bottom: bottom_face,
-            repeated: false,
+            deck: None,
             sub_x,
             sub_z,
         };
@@ -610,8 +616,9 @@ pub(crate) struct Mesh {
     wrap_x: Vec<usize>,
     wrap_z: Vec<usize>,
     pub vertices: Vec<crate::mesher::Vertex>,
-    // Canonical face order followed by one stable sector-order copy.
+    // Only OIT needs the second, sector-ordered copy.
     pub deck_faces: Vec<DeckFace>,
+    near_cell: Option<[i16; 2]>,
     pub tile_indices: Vec<u32>,
     tiles: Vec<CloudTile>,
     quad_tile: Vec<u8>,
@@ -802,18 +809,83 @@ impl Mesh {
     }
 
     pub fn compact(&self) -> bool {
-        self.key.as_ref().is_some_and(|key| key.repeated)
+        self.key.as_ref().is_some_and(|key| key.deck.is_some())
     }
 
     pub fn quad_count(&self) -> u32 {
-        if self.compact() {
-            (self.deck_faces.len() / 2) as u32
-        } else {
-            (self.vertices.len() / 4) as u32
+        match self.key.as_ref().and_then(|k| k.deck) {
+            Some(DeckOrder::Classic) => self.deck_faces.len() as u32,
+            Some(DeckOrder::Sectors) => (self.deck_faces.len() / 2) as u32,
+            None => (self.vertices.len() / 4) as u32,
         }
     }
 
-    fn rebuild_tiles(&mut self, repeated: bool) {
+    /// Classic blends with depth writes. Follow the camera for the first
+    /// eight rings (Horizon #32879) without rebuilding the entire cloud
+    /// layer. The repeated mesh already contains all sixteen inside views.
+    /// Return the length of the changed prefix in instances.
+    pub fn order_near_deck(&mut self, uniform: &Uniform, rebuilt: bool) -> usize {
+        if self.key.as_ref().and_then(|k| k.deck) != Some(DeckOrder::Classic) {
+            return 0;
+        }
+        let [ox, bottom, oz, selector] = uniform.offset;
+        let view = (selector as u32).trailing_zeros() as usize;
+        let near = if view < INSIDE {
+            Some([(view % SUBCELLS) as i16, (view / SUBCELLS) as i16])
+        } else if (-4.5..=0.5).contains(&bottom) {
+            // Use the shader's floating-point offset just outside the slab.
+            Some([ox, oz].map(|v| ((-v / 12.) as i16).clamp(0, SUBCELLS as i16 - 1)))
+        } else {
+            None
+        };
+        if !rebuilt && self.near_cell == near {
+            return 0;
+        }
+        self.near_cell = near;
+        // The furthest camera cell is three cells away on each axis.
+        // Keep the affected prefix closed under every reordering.
+        const RING: i16 = 8;
+        const PREFIX: i16 = RING + 2 * (SUBCELLS as i16 - 1);
+        let end = self
+            .deck_faces
+            .partition_point(|f| f.cell[0].abs() + f.cell[1].abs() <= PREFIX);
+        let faces = &mut self.deck_faces[..end];
+        let [cx, cz] = near.unwrap_or([0, 0]);
+        // A stable sort preserves the winding order within each cell.
+        faces.sort_by_key(|f| {
+            let [x, z] = f.cell;
+            let d = (x - cx).abs() + (z - cz).abs();
+            if near.is_some() && d <= RING {
+                (0, d, x, z)
+            } else {
+                (1, x.abs() + z.abs(), x, z)
+            }
+        });
+        // The packed faces share their clip masks between decks. Outside,
+        // the near plane can still see a 3x3 set of inward faces for half
+        // a block. Select the actual cell, then hide all inward faces once
+        // clear. Only change the two exterior bits. Keep both cap tests.
+        const SHAPES: [u32; 12] = deck_shapes();
+        const OUTSIDE: u32 = 3 << (14 + INSIDE);
+        let hidden = 1u32 << (14 + cz as usize * SUBCELLS + cx as usize);
+        for f in &mut *faces {
+            let shape = f.shape & 0x3fff;
+            if shape == SHAPES[0] || shape == SHAPES[1] {
+                continue;
+            }
+            let [x, z] = f.cell;
+            let hide = if near.is_some() && (x - cx).abs() + (z - cz).abs() <= RING {
+                f.shape & hidden != 0
+            } else {
+                SHAPES[6..].contains(&shape)
+            };
+            f.shape = (f.shape & !OUTSIDE) | if hide { OUTSIDE } else { 0 };
+        }
+        end
+    }
+
+    fn rebuild_tiles(&mut self, key: &MeshKey) {
+        let repeated = key.deck.is_some();
         self.tiles.clear();
         self.tile_indices.clear();
         let quads = if repeated {
@@ -825,6 +897,25 @@ impl Mesh {
             self.tile_indices.shrink_to_fit();
             self.quad_tile.clear();
             self.quad_tile.shrink_to_fit();
+            return;
+        }
+        if key.deck == Some(DeckOrder::Classic) {
+            // Classic always submits the complete disc in blend order.
+            // A single conservative box suffices for rejecting the slab.
+            let r = key.radius as f32 * 12.;
+            self.tiles.push(CloudTile {
+                min_x: -r,
+                min_z: -r,
+                max_x: r + 12.,
+                max_z: r + 12.,
+                first_index: 0,
+                index_count: quads as u32 * 6,
+            });
+            self.quad_tile.clear();
+            self.quad_tile.shrink_to_fit();
+            if self.deck_faces.capacity() > (quads * 2).max(4096) {
+                self.deck_faces.shrink_to(quads + quads / 4);
+            }
             return;
         }
         let inv_tau = SECTOR_COUNT as f32 / std::f32::consts::TAU;
@@ -920,13 +1011,19 @@ impl Mesh {
     }
 
     pub fn prepare(&mut self, input: &Input<'_>) -> (bool, Uniform) {
-        self.prepare_decks(input, false)
+        self.prepare_decks(input, None)
     }
 
-    pub fn prepare_decks(&mut self, input: &Input<'_>, repeated: bool) -> (bool, Uniform) {
+    pub fn prepare_decks(
+        &mut self,
+        input: &Input<'_>,
+        order: Option<DeckOrder>,
+    ) -> (bool, Uniform) {
         let (mut key, mut uniform) = input.state();
-        if repeated && !key.fast {
-            key.repeat(&mut uniform);
+        if let Some(order) = order
+            && !key.fast
+        {
+            key.repeat(&mut uniform, order);
         }
         if self.key.as_ref() == Some(&key) {
             return (false, uniform);
@@ -937,7 +1034,7 @@ impl Mesh {
         let mask = self.mask.as_ref().expect("cloud mask built");
         self.vertices.clear();
         self.deck_faces.clear();
-        if key.repeated {
+        if key.deck.is_some() {
             self.vertices.shrink_to_fit();
             self.tile_indices.clear();
             self.tile_indices.shrink_to_fit();
@@ -947,7 +1044,7 @@ impl Mesh {
         if mask.filled_count == 0 {
             self.deck_faces.shrink_to_fit();
             self.vertices.shrink_to_fit();
-            self.rebuild_tiles(key.repeated);
+            self.rebuild_tiles(&key);
             self.key = Some(key);
             return (true, uniform);
         }
@@ -968,7 +1065,7 @@ impl Mesh {
 
         // Pre-size on cold builds using the texture's actual cloud fill ratio so
         // `vertices` avoids repeated doubling reallocations and 2x capacity overshoot.
-        if !key.repeated && self.vertices.capacity() == 0 {
+        if key.deck.is_none() && self.vertices.capacity() == 0 {
             let total = (mask.w as usize).saturating_mul(mask.h as usize).max(1);
             let est_filled =
                 (self.cells.len() as u64 * u64::from(mask.filled_count) / total as u64) as usize;
@@ -981,7 +1078,7 @@ impl Mesh {
                 .reserve((est_filled * verts_per_cell + est_filled * 2).max(256));
         }
 
-        if key.repeated {
+        if key.deck.is_some() {
             let table = &*DECK_VIEWS;
             mask.emit(
                 &key,
@@ -1034,7 +1131,7 @@ impl Mesh {
             }
         }
 
-        self.rebuild_tiles(key.repeated);
+        self.rebuild_tiles(&key);
         self.key = Some(key);
         (true, uniform)
     }
