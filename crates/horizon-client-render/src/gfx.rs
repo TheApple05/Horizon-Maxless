@@ -11006,7 +11006,7 @@ impl Renderer {
             crate::spans::time("lod_visibility", || {
                 lods.visible(camera, &view, now, &mut visible_lods);
                 if holding_lods {
-                    lods.exclude_resolved(&mut visible_lods, detail, layout, camera, radius);
+                    lods.exclude_resolved(&mut visible_lods, detail, layout, camera, radius, now);
                 }
             });
             crate::spans::time("lod_order", || {

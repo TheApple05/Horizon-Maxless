@@ -377,6 +377,25 @@ impl<M> Retained<M> {
 }
 
 impl<M> Tiles<M> {
+    // A mainland tile can include both a slice through an island and
+    // caves below the live view. In that case require the new adjacent
+    // band to cover the rest of its footprint too. Donor grid widths
+    // are 4, 8 or 16 chunks and align exactly, including west of zero.
+    fn adjacent_drawn(&self, old: &Retained<M>, mut tile: TileKey, dy: i32, now: Instant) -> bool {
+        while tile.level <= 4 {
+            let Some(key) = DrawKey::checked(tile, dy) else {
+                return false;
+            };
+            if let Some(other) = self.vertical.get(&key) {
+                let whole = |at: Instant| now.saturating_duration_since(at) >= super::FADE;
+                return (old.preview(key) || old.transition.is_some_and(whole))
+                    && other.shown.is_some_and(whole);
+            }
+            tile = tile.parent();
+        }
+        false
+    }
+
     /// A donor can move *into* the live volume during a long approach.
     /// Its sampled surface (including the cut at the old window edge)
     /// must not cover the actual blocks. Check the complete footprint of
@@ -389,6 +408,7 @@ impl<M> Tiles<M> {
         layout: crate::chunk::ColumnLayout,
         camera: DVec3,
         radius: i32,
+        now: Instant,
     ) {
         let Some(old) = &self.retained else { return };
         let center = crate::gfx::resident::camera_column(camera);
@@ -416,12 +436,17 @@ impl<M> Tiles<M> {
             let offset = key.dy - old.shift - layout.min_y();
             let lo = offset + bounds.min.y.floor() as i32;
             let hi = offset + bounds.max.y.ceil() as i32;
-            if lo < 0 || hi > layout.height() || hi < lo {
+            let height = layout.height();
+            if hi <= 0 || lo >= height || hi < lo {
                 return true;
             }
-            let first = lo.saturating_sub(i32::from(hi == lo)).max(0) as usize / 16;
-            let required =
-                SectionMask::below((hi as usize).div_ceil(16).max(first + 1)).from(first);
+            if (lo < 0 && !self.adjacent_drawn(old, key.tile, -height, now))
+                || (hi > height && !self.adjacent_drawn(old, key.tile, height, now))
+            {
+                return true;
+            }
+            let first = (lo - i32::from(hi == lo)).max(0) as usize / 16;
+            let required = SectionMask::below((hi.min(height) as usize).div_ceil(16)).from(first);
             (z..z + width).any(|cz| {
                 (x..x + width).any(|cx| {
                     detail
@@ -827,7 +852,7 @@ mod tests {
         let count = |lods: &Tiles<u32>, detail: &_, radius| {
             let mut draws = vec![];
             lods.visible(DVec3::ZERO, &view, now, &mut draws);
-            lods.exclude_resolved(&mut draws, detail, layout, DVec3::ZERO, radius);
+            lods.exclude_resolved(&mut draws, detail, layout, DVec3::ZERO, radius, now);
             draws.len()
         };
         assert_eq!(count(&lods, &detail, 1), 1);
@@ -838,6 +863,47 @@ mod tests {
         assert_eq!(count(&lods, &detail, 32), 0);
         assert!(lods.retained.as_mut().unwrap().follow(128, (0, 0), now));
         assert_eq!(count(&lods, &detail, 32), 1);
+    }
+
+    #[test]
+    fn maxless_cut_island_also_waits_for_the_caves_below_the_live_volume() {
+        let now = Instant::now();
+        let layout = crate::chunk::ColumnLayout::new(-192, 640).unwrap();
+        let view = Frustum::boxed(Vec3::splat(-4000.), Vec3::splat(4000.));
+        let mut lods = Tiles::default();
+        let footprint = TileKey {
+            x: -1,
+            level: 2,
+            ..KEY
+        };
+        let donor = DrawKey::checked(footprint, -640).unwrap();
+        let mut surface = tile(1, now);
+        surface.bounds.min.y = -192.;
+        surface.bounds.max.y = 448.;
+        lods.vertical.insert(donor, surface);
+        lods.retain_scene(-256, (90, 0), 1, 128, CONSERVATIVE);
+        lods.retained.as_mut().unwrap().previewing = true;
+        let mut detail = FxHashMap::default();
+        for x in -4..0 {
+            for z in 0..4 {
+                detail.insert((x, z), SectionMask::below(16));
+            }
+        }
+        let held = |lods: &Tiles<u32>, at| {
+            let mut draws = vec![];
+            lods.visible(DVec3::ZERO, &view, at, &mut draws);
+            lods.exclude_resolved(&mut draws, &detail, layout, DVec3::ZERO, 32, at);
+            draws.into_iter().any(|v| !v.key.incoming)
+        };
+        assert!(held(&lods, now));
+        let below = DrawKey::checked(footprint.parent(), -640).unwrap();
+        let mut caves = tile(2, now);
+        caves.shown = Some(now);
+        lods.vertical.insert(below, caves);
+        assert!(held(&lods, now));
+        assert!(!held(&lods, now + FADE));
+        lods.vertical.clear();
+        assert!(held(&lods, now + FADE));
     }
 
     #[test]
