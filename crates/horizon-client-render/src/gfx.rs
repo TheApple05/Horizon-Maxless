@@ -7287,6 +7287,9 @@ impl Renderer {
             // The other pages have no room after all.
             arena.reopen();
         }
+        if budget != COMPACT_BUDGET {
+            self.lods.refresh_window_page(page);
+        }
         // With every mesh moved off, the page stays closed so this frame's
         // uploads can't refill it: `trim` returns it and clears `closing`.
         budget
@@ -10124,6 +10127,7 @@ impl Renderer {
         if let Some(left) = left {
             self.shrink_translucent(left);
         }
+        self.lods.prepare_window_draws(768);
         if let Some(flat) = &mut self.flat {
             let translucent = self.translucent_arena.as_ref();
             flat.trim(|key| match key.checked_sub(flat::TRANSLUCENT_KEYS) {
@@ -11122,17 +11126,13 @@ impl Renderer {
                         }
                     }
                     for v in visible_lods.iter().chain(shadow_lods.iter()) {
-                        if let Some(tile) = self.lods.get_drawn(&v.key) {
-                            for &layer in &*tile.drawn().animated_layers {
-                                let layer = layer as usize;
-                                self.active_animated_layers[layer / u64::BITS as usize] |=
-                                    1_u64 << (layer % u64::BITS as usize);
-                            }
-                            for &layer in &*tile.mesh.animated_layers {
-                                let layer = layer as usize;
-                                self.active_animated_layers[layer / u64::BITS as usize] |=
-                                    1_u64 << (layer % u64::BITS as usize);
-                            }
+                        if self.lods.window_draw(v).is_some_and(|draw| !draw.animated) {
+                            continue;
+                        }
+                        for layer in self.lods.visible_tile(v).animated_layers() {
+                            let layer = layer as usize;
+                            self.active_animated_layers[layer / u64::BITS as usize] |=
+                                1_u64 << (layer % u64::BITS as usize);
                         }
                     }
                     // Visibility is collected before terrain draw commands are recorded,
@@ -11490,12 +11490,19 @@ impl Renderer {
         // bounds, but for those fading or with a stand-in (`lod::Tile::cull_bounds`).
         let lod_draws = crate::spans::guard("lod_draw_groups");
         for (i, v) in visible_lods.iter_mut().enumerate() {
-            let tile = self.lods.visible_tile(v);
-            let s = tile.drawn();
-            v.translucent = s.sorted_indices.is_some();
+            let (sides, base, page, slot, tested) = if let Some(draw) = self.lods.window_draw(v) {
+                v.translucent = draw.translucent;
+                let tested = (cull.is_some() && v.fade == 0).then_some(draw.bounds);
+                (&draw.sides, draw.base, draw.page, draw.slot, tested)
+            } else {
+                let tile = self.lods.visible_tile(v);
+                let s = tile.drawn();
+                v.translucent = s.sorted_indices.is_some();
+                let tested = cull.as_ref().and_then(|_| tile.cull_bounds(v.fade));
+                (&s.sides, s.solid_base(), s.page, tile.cull_slot, tested)
+            };
             let index = visible.len() + i;
-            let tested = cull.as_ref().and_then(|_| tile.cull_bounds(v.fade));
-            let slot = cull::TILE | tile.cull_slot;
+            let slot = cull::TILE | slot;
             let first_phase = tested.is_none() || cull.as_ref().is_some_and(|c| c.first(slot));
             let (draws, pages) = if first_phase {
                 (&mut self.draws, &mut self.draw_pages)
@@ -11508,11 +11515,10 @@ impl Renderer {
             let mut runs = [(0, 0, 0); 2];
             for (run, &(group, part)) in runs.iter_mut().zip(parts) {
                 let start = draws.len();
-                facing_runs_from(&s.sides, eye, mirror_low, v.origin, part, |first, quads| {
+                facing_runs_from(sides, eye, mirror_low, v.origin, part, |first, quads| {
                     indices += quads * 6;
-                    let base = s.solid_base() + first * 4;
-                    draws.push([quads * 6, instances, 0, base, index as u32]);
-                    pages.push((s.page, None));
+                    draws.push([quads * 6, instances, 0, base + first * 4, index as u32]);
+                    pages.push((page, None));
                 });
                 *run = (group, start, draws.len() - start);
             }
@@ -11523,7 +11529,7 @@ impl Renderer {
                         opaque_draws += len;
                     }
                     self.solid_runs
-                        .push_in(group, v.distance, s.page, start, len, [0; 3]);
+                        .push_in(group, v.distance, page, start, len, [0; 3]);
                 }
                 continue;
             };
@@ -11533,7 +11539,7 @@ impl Renderer {
                         opaque_draws += len;
                     }
                     self.solid_runs
-                        .push_in(group, v.distance, s.page, start, len, [0; 3]);
+                        .push_in(group, v.distance, page, start, len, [0; 3]);
                 }
                 c.drawn(index, slot, indices, bounds);
             } else {
@@ -11545,7 +11551,7 @@ impl Renderer {
                         }
                         let tag = [test, u32::from(group), 0];
                         self.phase2_runs
-                            .push_in(group, v.distance, s.page, start, len, tag);
+                            .push_in(group, v.distance, page, start, len, tag);
                     }
                 }
             }
@@ -11713,10 +11719,7 @@ impl Renderer {
                 continue;
             }
             let instance = visible.len() + i;
-            let tile = self
-                .lods
-                .get_drawn_mut(&v.key)
-                .expect("visible resident tile");
+            let tile = self.lods.visible_tile_mut(v);
             let s = tile.drawn_mut();
             if let Some((index_page, index_start)) = s.sorted_indices {
                 any_opaque_translucent |= s.has_opaque_translucent;

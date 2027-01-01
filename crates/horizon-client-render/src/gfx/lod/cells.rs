@@ -152,6 +152,21 @@ impl<M> Tiles<M> {
         tile
     }
 
+    /// The sorted-index updates use the same slots as the solid pass.
+    #[inline]
+    pub(in crate::gfx) fn visible_tile_mut(&mut self, v: &Visible) -> &mut Tile<M> {
+        if v.vertical_slot == u16::MAX {
+            return self.get_drawn_mut(&v.key).expect("visible tile");
+        }
+        let at = usize::from(v.vertical_slot);
+        if !v.key.incoming
+            && let Some(old) = &mut self.retained
+        {
+            return &mut old.scene.vertical[at];
+        }
+        &mut self.vertical[at]
+    }
+
     pub(in crate::gfx) fn get_drawn_mut(&mut self, key: &DrawKey) -> Option<&mut Tile<M>> {
         if !key.incoming
             && let Some(ref mut previous) = self.retained
@@ -246,10 +261,9 @@ impl<M> Tiles<M> {
             + self.fine.capacity() * (size_of::<Coord>() + size_of::<Cell<M>>() + 1)
             + self.vertical.capacity()
                 * (size_of::<DrawKey>() + size_of::<Tile<M>>() + 2 * size_of::<usize>() + 1)
-            + self
-                .retained
-                .as_ref()
-                .map_or(0, |old| size_of_val(&**old) + old.scene.heap_bytes())
+            + self.retained.as_ref().map_or(0, |old| {
+                size_of_val(&**old) + old.scene.heap_bytes() + old.draw_bytes()
+            })
     }
 
     pub(in crate::gfx) fn visible(

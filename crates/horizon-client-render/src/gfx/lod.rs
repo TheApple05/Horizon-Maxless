@@ -498,6 +498,19 @@ impl Visible {
 }
 
 impl Tile {
+    /// Both the donor and its replacement can need a sprite this tick.
+    pub fn animated_layers(&self) -> impl Iterator<Item = u16> + '_ {
+        self.mesh
+            .animated_layers
+            .iter()
+            .chain(
+                self.previous
+                    .iter()
+                    .flat_map(|old| old.mesh.animated_layers.iter()),
+            )
+            .copied()
+    }
+
     /// The mesh drawn this frame: the previous one while it stands in.
     pub fn drawn(&self) -> &SectionGpu {
         self.previous.as_deref().map_or(&self.mesh, |p| &p.mesh)

@@ -2,8 +2,11 @@
 //! vertical handoff. The new quadtree and the new donor map upload in
 //! the background, with their own cull slots. No CPU resampling or GPU
 //! vertex copies are needed to keep the previous scene on screen.
-use super::{Bounds, DVec3, DrawKey, FxHashMap, Instant, Renderer, Tile, TileKey, Tiles, Vec3};
+use super::{
+    Bounds, DVec3, DrawKey, FxHashMap, Instant, Renderer, Tile, TileKey, Tiles, Vec3, Visible,
+};
 use crate::gfx::{SectionGpu, SectionKey, SectionMask, TerrainVertex};
+use crate::mesher::Sides;
 
 // Include both the main mesh and any stand-in, packed or unpacked, in
 // the extra vertex allowance. Page slack and external indices are extra.
@@ -59,9 +62,103 @@ pub(super) struct Retained<M> {
     openings: FxHashMap<(i32, i32), SectionMask>,
     // Original section indices with near geometry, sparse by column.
     edges: FxHashMap<(i32, i32), SectionMask>,
+    // The original vertical tiles followed by sections from the cutout.
+    // Only a prefix may be ready. Its order follows scene.vertical exactly.
+    draws: Vec<WindowDraw>,
+}
+
+/// The solid pass doesn't need the rest of SectionGpu (including its
+/// translucent sort state). Keep the hot fields together for the immutable
+/// donors. Facing, depth tests, fade and draw order still use this frame's eye.
+pub(in crate::gfx) struct WindowDraw {
+    pub sides: Sides,
+    pub bounds: [[f32; 3]; 2],
+    pub page: u32,
+    pub base: u32,
+    pub slot: u32,
+    pub translucent: bool,
+    pub animated: bool,
+}
+
+impl WindowDraw {
+    fn new(tile: &Tile) -> Self {
+        let mesh = &tile.mesh;
+        Self {
+            sides: mesh.sides,
+            bounds: tile
+                .cull_bounds(0)
+                .expect("vertical tiles have no stand-in"),
+            page: mesh.page,
+            base: mesh.solid_base(),
+            slot: tile.cull_slot,
+            translucent: mesh.sorted_indices.is_some(),
+            animated: !mesh.animated_layers.is_empty(),
+        }
+    }
+}
+
+impl Retained<SectionGpu> {
+    fn remove_edge(&mut self, key: &DrawKey) -> Option<Tile> {
+        let (index, _, tile) = self.scene.vertical.swap_remove_full(key)?;
+        if self.draws.len() > self.scene.vertical.len() {
+            self.draws.swap_remove(index);
+        } else if index < self.draws.len() {
+            // An uncached tail moved into the prepared prefix.
+            self.draws[index] = WindowDraw::new(&self.scene.vertical[index]);
+        }
+        Some(tile)
+    }
+}
+
+impl Tiles {
+    /// A mainland crossing can expose tens of thousands of sections.
+    /// Spread preparation over the following frames, never a single burst.
+    pub(in crate::gfx) fn prepare_window_draws(&mut self, limit: usize) {
+        let Some(old) = &mut self.retained else {
+            return;
+        };
+        let slots = &old.scene.vertical;
+        let start = old.draws.len();
+        let end = slots.len().min(start.saturating_add(limit));
+        if end > start {
+            old.draws.reserve(slots.len() - start);
+            old.draws
+                .extend((start..end).map(|i| WindowDraw::new(&slots[i])));
+        }
+    }
+
+    /// All solid vertex relocations run before visibility. The index
+    /// arena and separate water arena never change a solid base.
+    pub(in crate::gfx) fn refresh_window_page(&mut self, page: u32) {
+        let Some(old) = &mut self.retained else {
+            return;
+        };
+        for (i, draw) in old.draws.iter_mut().enumerate() {
+            if draw.page == page {
+                let mesh = &old.scene.vertical[i].mesh;
+                draw.page = mesh.page;
+                draw.base = mesh.solid_base();
+            }
+        }
+    }
+
+    #[inline]
+    pub(in crate::gfx) fn window_draw(&self, v: &Visible) -> Option<&WindowDraw> {
+        if v.vertical_slot == u16::MAX || v.key.incoming {
+            return None;
+        }
+        let old = self.retained.as_ref()?;
+        let draw = old.draws.get(usize::from(v.vertical_slot))?;
+        debug_assert_eq!(draw.slot, self.visible_tile(v).cull_slot);
+        Some(draw)
+    }
 }
 
 impl<M> Retained<M> {
+    pub(super) fn draw_bytes(&self) -> usize {
+        self.draws.capacity() * size_of::<WindowDraw>()
+    }
+
     fn open_sections(&self, column: (i32, i32), count: usize) -> SectionMask {
         let mut mask = SectionMask::EMPTY;
         if let Some(original) = self.openings.get(&column) {
@@ -192,6 +289,7 @@ impl<M> Tiles<M> {
             budget,
             openings: FxHashMap::default(),
             edges: FxHashMap::default(),
+            draws: Vec::new(),
         }));
     }
 }
@@ -402,7 +500,7 @@ impl Renderer {
         for index in replaced.iter() {
             let key = edge_key((x, index as i32, z), self.layout.section_y(index), 0, 0);
             let old = self.lods.retained.as_mut().unwrap();
-            let Some(tile) = old.scene.vertical.swap_remove(&key) else {
+            let Some(tile) = old.remove_edge(&key) else {
                 continue;
             };
             old.tiles -= 1;
@@ -491,6 +589,64 @@ mod tests {
         z: 0,
         level: 0,
     };
+
+    #[test]
+    fn maxless_window_draws_follow_reversals_compaction_and_the_live_water_mesh() {
+        let now = Instant::now();
+        let mut tiles = Tiles::default();
+        let bounds = Bounds {
+            min: Vec3::ZERO,
+            max: Vec3::splat(16.),
+        };
+        let key = |y| edge_key((1, y, 2), y * 16, 0, 0);
+        for i in 0..4 {
+            let mut mesh = crate::gfx::tests::section(i + 2, 1, None);
+            mesh.page = 3;
+            mesh.start = u64::from(i) * 128;
+            mesh.packed = i == 3;
+            mesh.sorted_indices = Some((1, 72));
+            if i == 2 {
+                mesh.animated_layers = Box::new([17]);
+            }
+            tiles
+                .vertical
+                .insert(key(i as i32), Tile::vertical(mesh, bounds, i, now));
+        }
+        tiles.retain_scene(128, (0, 0), 20, 256, CONSERVATIVE);
+        tiles.prepare_window_draws(2);
+        // First replace an edge with a slot outside the cached prefix.
+        let old = tiles.retained.as_mut().unwrap();
+        old.remove_edge(&key(0)).unwrap();
+        assert_eq!(old.draws[0].slot, 3);
+        tiles.prepare_window_draws(2);
+        // Then remove an edge when the cache covers every slot.
+        let old = tiles.retained.as_mut().unwrap();
+        old.remove_edge(&key(1)).unwrap();
+        let relocated = &mut old.scene.vertical[&key(3)].mesh;
+        relocated.page = 8;
+        relocated.start = 256;
+        tiles.refresh_window_page(3);
+        let mut visible = vec![];
+        tiles.visible(
+            DVec3::ZERO,
+            &Frustum::boxed(Vec3::splat(-500.), Vec3::splat(500.)),
+            now,
+            &mut visible,
+        );
+        assert_eq!(visible.len(), 2);
+        for v in &visible {
+            let draw = tiles.window_draw(v).unwrap();
+            let expected = &tiles[&v.key];
+            assert_eq!(draw.base, expected.mesh.solid_base());
+            assert_eq!(draw.page, expected.mesh.page);
+            assert_eq!(draw.bounds, expected.cull_bounds(0).unwrap());
+            assert_eq!(draw.sides, expected.mesh.sides);
+            assert!(draw.translucent);
+            assert_eq!(draw.animated, expected.animated_layers().next().is_some());
+            tiles.visible_tile_mut(v).mesh.sorted_indices = Some((9, 80));
+            assert_eq!(tiles[&v.key].mesh.sorted_indices, Some((9, 80)));
+        }
+    }
 
     #[test]
     fn maxless_scene_handoff_preserves_camera_space_and_slot_identity() {
