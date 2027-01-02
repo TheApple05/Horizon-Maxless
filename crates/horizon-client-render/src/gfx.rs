@@ -7906,6 +7906,9 @@ impl Renderer {
         if meshed {
             next.insert(key.1 as usize);
         } else {
+            // A rejected upload or corrected air in the overlap invalidates
+            // the previous window's proof for this column as well.
+            self.lods.forget_previous_detail(&[column]);
             next.remove(key.1 as usize);
         }
         self.set_column_detail(column, mask, next);
@@ -7968,7 +7971,11 @@ impl Renderer {
         }
     }
     pub fn remove_columns(&mut self, columns: impl IntoIterator<Item = (i32, i32)>) {
-        let columns: Vec<(i32, i32)> = columns.into_iter().collect();
+        let columns: Vec<_> = columns.into_iter().collect();
+        self.lods.forget_previous_detail(&columns);
+        self.remove_column_meshes(columns);
+    }
+    fn remove_column_meshes(&mut self, columns: Vec<(i32, i32)>) {
         if let Some(copies) = &mut self.capture_copies {
             copies.remove_columns(&columns);
         }

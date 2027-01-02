@@ -70,6 +70,9 @@ pub(super) struct Retained<M> {
     openings: FxHashMap<(i32, i32), SectionMask>,
     // Original section indices with near geometry, sparse by column.
     edges: FxHashMap<(i32, i32), SectionMask>,
+    // A section outside the original height range can come back into
+    // the live window on reversal. Only index those now in that window.
+    returning: FxHashMap<(i32, i32), SectionMask>,
     // The original vertical tiles followed by sections from the cutout.
     // Only a prefix may be ready. Its order follows scene.vertical exactly.
     draws: Vec<WindowDraw>,
@@ -79,6 +82,9 @@ pub(super) struct Retained<M> {
     // A second shift can arrive before the incoming preview is ready.
     // Check the preceding preview in its own coordinates in that case.
     carried_frame: Option<i32>,
+    // A mixed donor can cross the new floor or ceiling. Keep the proof
+    // for the previous frame until the adjacent grid replaces it.
+    previous_detail: FxHashMap<(i32, i32), SectionMask>,
     donors: Vec<DrawKey>,
 }
 
@@ -138,10 +144,17 @@ impl Retained<SectionGpu> {
 
         let frame = self.shift - delta;
         self.carried_frame = Some(frame);
+        self.previous_detail.clear();
         let arriving = std::mem::take(&mut partial.vertical);
         let mut donors = std::mem::take(&mut self.donors);
+        self.returning.clear();
         donors.retain(|&key| {
-            let tile = &self.scene.vertical[&key];
+            // A live mesh or confirmed air can replace a returning section
+            // between steps, without searching the rolling list per upload.
+            let Some(tile) = self.scene.vertical.get(&key) else {
+                debug_assert!(key.section);
+                return false;
+            };
             let covered = receivers(key, tile.bounds, frame, min_y, height).is_some_and(|span| {
                 span.covered(|candidate| {
                     self.preview_at(candidate, frame)
@@ -156,6 +169,9 @@ impl Retained<SectionGpu> {
                 && key.dy.abs_diff(frame) <= (4 * height) as u32
                 && distance(key.tile, self.last_center) <= 1536
             {
+                if key.section {
+                    self.index_returning(key, min_y, height);
+                }
                 return true;
             }
             let old = self.remove_edge(&key).unwrap();
@@ -362,6 +378,28 @@ fn receivers(
 }
 
 impl<M> Retained<M> {
+    fn index_returning(&mut self, key: DrawKey, min_y: i32, height: i32) {
+        let y = i64::from(key.dy) - i64::from(self.shift) - i64::from(min_y);
+        if (0..i64::from(height)).contains(&y) {
+            self.returning
+                .entry((key.tile.x, key.tile.z))
+                .or_default()
+                .insert(y as usize / 16);
+        }
+    }
+
+    fn returned_edges(&mut self, column: (i32, i32), supplied: SectionMask) -> SectionMask {
+        let Some(held) = self.returning.get_mut(&column) else {
+            return SectionMask::EMPTY;
+        };
+        let replaced = *held & supplied;
+        *held = *held & !supplied;
+        if held.is_empty() {
+            self.returning.remove(&column);
+        }
+        replaced
+    }
+
     pub(super) fn preview(&self, key: DrawKey) -> bool {
         self.previewing && self.preview_at(key, self.shift)
     }
@@ -379,6 +417,8 @@ impl<M> Retained<M> {
     pub(super) fn draw_bytes(&self) -> usize {
         self.draws.capacity() * size_of::<WindowDraw>()
             + self.donors.capacity() * size_of::<DrawKey>()
+            + (self.returning.capacity() + self.previous_detail.capacity())
+                * (size_of::<((i32, i32), SectionMask)>() + 1)
     }
 
     fn open_sections(&self, column: (i32, i32), count: usize) -> SectionMask {
@@ -507,7 +547,7 @@ impl<M> Tiles<M> {
         }
         visible.retain_mut(|v| {
             let key = v.key;
-            if key.incoming {
+            if key.incoming || (key.section && key.carried) {
                 return true;
             }
             let fade = if key.dy > 0 && !key.section {
@@ -589,7 +629,9 @@ impl<M> Tiles<M> {
             if key.incoming {
                 return true;
             }
-            if preview && !key.carried && (key.section || key.dy == 0) && key.tile.level <= 5 {
+            if (key.section && key.carried)
+                || (preview && !key.carried && (key.section || key.dy == 0) && key.tile.level <= 5)
+            {
                 // A low shore can leave the active slab hundreds of blocks
                 // before an island above it. Only test the mesh actually
                 // drawn, including the section's offset in the old frame.
@@ -670,41 +712,92 @@ impl<M> Tiles<M> {
                 return true;
             }
             let bounds = self.visible_tile(v).drawn_bounds();
-            let offset = key.dy - old.shift - layout.min_y();
-            let lo = offset + bounds.min.y.floor() as i32;
-            let hi = offset + bounds.max.y.ceil() as i32;
-            if hi <= 0 || lo >= height || hi < lo {
-                return true;
-            }
-            let whole = |dy| {
-                DrawKey::checked(key.tile, dy).is_some_and(|adjacent| {
-                    covered_grid(adjacent, &mut |next| {
-                        self.adjacent_since(old, next)
-                            .is_some_and(|s| now.saturating_duration_since(s) >= super::FADE)
+            let resolved = |frame: i32, prior: bool| {
+                if key.dy.abs_diff(frame) >= height as u32 {
+                    return false;
+                }
+                let offset = key.dy - frame - layout.min_y();
+                let lo = offset + bounds.min.y.floor() as i32;
+                let hi = offset + bounds.max.y.ceil() as i32;
+                if hi <= 0 || lo >= height || hi < lo {
+                    return false;
+                }
+                let whole = |dy| {
+                    DrawKey::checked(key.tile, dy).is_some_and(|adjacent| {
+                        covered_grid(adjacent, &mut |next| {
+                            let since = if prior {
+                                carried_key(next, frame)
+                                    .and_then(|k| old.scene.vertical.get(&k))
+                                    .and_then(|t| t.shown)
+                            } else {
+                                self.adjacent_since(old, next)
+                            };
+                            since.is_some_and(|s| now.saturating_duration_since(s) >= super::FADE)
+                        })
+                    })
+                };
+                if (lo < 0 && !whole(-height)) || (hi > height && !whole(height)) {
+                    return false;
+                }
+                let first = (lo - i32::from(hi == lo)).max(0) as usize / 16;
+                let required =
+                    SectionMask::below((hi.min(height) as usize).div_ceil(16)).from(first);
+                let columns = if prior { &old.previous_detail } else { detail };
+                (z..z + width).all(|cz| {
+                    (x..x + width).all(|cx| {
+                        columns
+                            .get(&(cx, cz))
+                            .is_some_and(|mask| *mask & required == required)
                     })
                 })
             };
-            if (lo < 0 && !whole(-height)) || (hi > height && !whole(height)) {
-                return true;
-            }
-            let first = (lo - i32::from(hi == lo)).max(0) as usize / 16;
-            let required = SectionMask::below((hi.min(height) as usize).div_ceil(16)).from(first);
-            (z..z + width).any(|cz| {
-                (x..x + width).any(|cx| {
-                    detail
-                        .get(&(cx, cz))
-                        .is_none_or(|mask| *mask & required != required)
-                })
-            })
+            !resolved(old.shift, false)
+                && !old.carried_frame.is_some_and(|frame| resolved(frame, true))
         });
     }
 
-    /// Only the overlapping part of the departing window can supply
-    /// sections to holes in the original view. A reversal can reopen it.
+    pub(in crate::gfx) fn keep_previous_detail(
+        &mut self,
+        detail: &FxHashMap<(i32, i32), SectionMask>,
+        retained: &crate::fast_hash::FxHashSet<(i32, i32)>,
+    ) {
+        let Some(old) = self.retained.as_mut().filter(|r| r.carried_frame.is_some()) else {
+            return;
+        };
+        old.previous_detail.extend(
+            detail
+                .iter()
+                .filter_map(|(k, v)| retained.contains(k).then_some((*k, *v))),
+        );
+    }
+
+    pub(in crate::gfx) fn forget_previous_mesh(&mut self, (x, y, z): SectionKey) {
+        if let Some(old) = &mut self.retained
+            && let Some(mask) = old.previous_detail.get_mut(&(x, z))
+        {
+            mask.remove(y as usize);
+        }
+    }
+
+    pub(in crate::gfx) fn forget_previous_detail(&mut self, columns: &[(i32, i32)]) {
+        if let Some(old) = self
+            .retained
+            .as_mut()
+            .filter(|r| !r.previous_detail.is_empty())
+        {
+            for column in columns {
+                old.previous_detail.remove(column);
+            }
+        }
+    }
+
+    /// The original cutout needs its overlapping sections. Later in the
+    /// same flight, preserve the exposed rim of each subsequent window
+    /// while its own adjacent tiles are still coming in.
     pub(in crate::gfx) fn carries_sections(&self, delta: i32, count: usize) -> bool {
-        self.retained
-            .as_ref()
-            .is_some_and(|old| old.shift.abs_diff(delta) / 16 < count as u32)
+        self.retained.as_ref().is_some_and(|old| {
+            old.shift.abs_diff(delta) / 16 < count as u32 || (delta != 0 && old.previewing)
+        })
     }
 
     pub(in crate::gfx) fn retained_opening(&self, column: (i32, i32)) -> bool {
@@ -760,9 +853,11 @@ impl<M> Tiles<M> {
             budget,
             openings: FxHashMap::default(),
             edges: FxHashMap::default(),
+            returning: FxHashMap::default(),
             draws: Vec::new(),
             previewing: false,
             carried_frame: None,
+            previous_detail: FxHashMap::default(),
             donors: Vec::new(),
         }));
     }
@@ -936,41 +1031,39 @@ impl Renderer {
         edge: WindowEdge,
         now: Instant,
         released: &mut Vec<Box<SectionGpu>>,
-    ) {
+    ) -> bool {
         if !self.lods.carries_sections(delta, self.layout.sections()) {
             released.push(mesh);
-            return;
+            return false;
         }
         let old = self.lods.retained.as_ref().unwrap();
-        let key = edge_key(
-            section,
-            self.layout.section_y(section.1 as usize),
-            old.shift,
-            delta,
-        );
-        let Some(index) = self.layout.section_index(key.dy) else {
+        let y = self.layout.section_y(section.1 as usize);
+        let Some(height) = (old.shift - delta).checked_add(y) else {
             released.push(mesh);
-            return;
+            return false;
         };
+        let mut key = edge_key(section, height, 0, 0);
+        let index = self.layout.section_index(key.dy);
+        if index.is_none() && (!old.previewing || delta == 0) {
+            released.push(mesh);
+            return false;
+        }
+        key.carried = index.is_none();
         let (bytes, quads) = edge.cost.unwrap_or_else(|| mesh.window_cost());
         if old.tiles >= old.budget.tiles || old.bytes + bytes > old.budget.bytes {
             released.push(mesh);
-            return;
+            return false;
         }
         let slot = self.allocate_lod_cull_slot();
         let old = self.lods.retained.as_mut().unwrap();
         let indexmap::map::Entry::Vacant(entry) = old.scene.vertical.entry(key) else {
             self.lod_cull_free.push(slot);
             released.push(mesh);
-            return;
+            return true;
         };
         old.bytes += bytes;
         old.quads += quads;
         old.tiles += 1;
-        old.edges
-            .entry((section.0, section.2))
-            .or_default()
-            .insert(index);
         let [min, max] = edge.bounds.unwrap_or([Vec3::ZERO, Vec3::splat(16.)]);
         entry.insert(Tile::vertical_resident(
             mesh,
@@ -978,6 +1071,16 @@ impl Renderer {
             slot,
             now,
         ));
+        if let Some(index) = index {
+            old.edges
+                .entry((section.0, section.2))
+                .or_default()
+                .insert(index);
+        } else {
+            old.donors.push(key);
+            old.index_returning(key, self.layout.min_y(), self.layout.height());
+        }
+        true
     }
 
     /// On a reversal, a held edge can come back into the near window.
@@ -991,8 +1094,18 @@ impl Renderer {
             return;
         };
         let replaced = old.replaced_edges((x, z), supplied, self.layout.sections());
-        for index in replaced.iter() {
-            let key = edge_key((x, index as i32, z), self.layout.section_y(index), 0, 0);
+        let returning = old.returned_edges((x, z), supplied);
+        let shift = old.shift;
+        let original = replaced.iter().map(|index| (index, 0, false));
+        let live = returning.iter().map(|index| (index, shift, true));
+        for (index, offset, carried) in original.chain(live) {
+            let mut key = edge_key(
+                (x, index as i32, z),
+                self.layout.section_y(index),
+                offset,
+                0,
+            );
+            key.carried = carried;
             let old = self.lods.retained.as_mut().unwrap();
             let Some(tile) = old.remove_edge(&key) else {
                 continue;
@@ -1378,6 +1491,120 @@ mod tests {
         old.shift = 256;
         old.scene.get_mut(&parent).unwrap().previous = None;
         assert!(water(&lods, end));
+    }
+
+    #[test]
+    fn maxless_island_above_the_original_window_waits_for_its_grid_and_can_return() {
+        let now = Instant::now();
+        let layout = crate::chunk::ColumnLayout::new(-192, 640).unwrap();
+        let view = Frustum::boxed(Vec3::splat(-4000.), Vec3::splat(4000.));
+        let mut lods = Tiles::<u32>::default();
+        let mut rim = edge_key((-1, 2, 0), 736, 0, 0);
+        rim.carried = true;
+        lods.vertical.insert(rim, tile(1, now));
+        lods.retain_scene(1024, (0, 0), 1, 128, CONSERVATIVE);
+        lods.retained.as_mut().unwrap().previewing = true;
+        assert!(lods.carries_sections(128, 40));
+        let shown = |lods: &Tiles<u32>, at| {
+            let mut draws = vec![];
+            lods.visible(DVec3::ZERO, &view, at, &mut draws);
+            lods.exclude_resolved(
+                &mut draws,
+                &FxHashMap::default(),
+                layout,
+                DVec3::ZERO,
+                32,
+                at,
+            );
+            draws.into_iter().any(|v| v.key == rim)
+        };
+        assert!(shown(&lods, now));
+        let grid = DrawKey::checked(
+            TileKey {
+                x: -1,
+                level: 2,
+                ..KEY
+            },
+            -640,
+        )
+        .unwrap();
+        let mut below = tile(2, now);
+        below.shown = Some(now);
+        lods.vertical.insert(grid, below);
+        assert!(shown(&lods, now + FADE));
+        assert!(!shown(&lods, now + 2 * FADE));
+        let old = lods.retained.as_mut().unwrap();
+        assert!(old.follow(-128, (0, 0), now));
+        old.index_returning(rim, -192, 640);
+        assert!(
+            old.returned_edges((-1, 0), SectionMask::single(3))
+                .is_empty()
+        );
+        assert_eq!(
+            old.returned_edges((-1, 0), SectionMask::below(40)),
+            SectionMask::single(2)
+        );
+        assert!(old.returning.is_empty());
+    }
+
+    #[test]
+    fn maxless_mixed_donor_cannot_cover_a_complete_previous_island_during_a_shift() {
+        let now = Instant::now();
+        let layout = crate::chunk::ColumnLayout::new(-192, 640).unwrap();
+        let view = Frustum::boxed(Vec3::splat(-4000.), Vec3::splat(4000.));
+        let mut lods = Tiles::default();
+        let grid = TileKey {
+            x: -1,
+            level: 2,
+            ..KEY
+        };
+        // A single mesh spans Y 832..1280. The old floor was 960 and
+        // the new floor is 1088. Keep the snow above the cut sharp while
+        // we wait for the new lower grid.
+        let donor = carried_key(DrawKey::checked(grid, 640).unwrap(), 384).unwrap();
+        let mut mixed = tile(1, now);
+        mixed.bounds.min.y = -192.;
+        mixed.bounds.max.y = 256.;
+        lods.vertical.insert(donor, mixed);
+        let lower = carried_key(DrawKey::checked(grid, -640).unwrap(), 1152).unwrap();
+        lods.vertical.insert(lower, tile(2, now));
+        lods.retain_scene(1280, (0, 0), 2, 128, CONSERVATIVE);
+        let old = lods.retained.as_mut().unwrap();
+        old.previewing = true;
+        old.carried_frame = Some(1152);
+        let drawn = |lods: &Tiles<u32>| {
+            let mut draws = vec![];
+            lods.visible(DVec3::ZERO, &view, now, &mut draws);
+            lods.exclude_resolved(
+                &mut draws,
+                &FxHashMap::default(),
+                layout,
+                DVec3::ZERO,
+                32,
+                now,
+            );
+            draws.iter().any(|v| v.key == donor)
+        };
+        assert!(drawn(&lods));
+        let all: FxHashMap<_, _> = (-4..0)
+            .flat_map(|x| (0..4).map(move |z| ((x, z), SectionMask::below(20))))
+            .collect();
+        let retained = all.keys().copied().collect();
+        lods.keep_previous_detail(&all, &retained);
+        assert!(!drawn(&lods));
+        lods.forget_previous_mesh((-3, 2, 1));
+        assert!(drawn(&lods));
+        lods.keep_previous_detail(&all, &retained);
+        lods.forget_previous_detail(&[(-3, 1)]);
+        assert!(drawn(&lods));
+        lods.keep_previous_detail(&all, &retained);
+        lods.retained
+            .as_mut()
+            .unwrap()
+            .scene
+            .vertical
+            .swap_remove(&lower);
+        assert!(drawn(&lods));
     }
 
     #[test]

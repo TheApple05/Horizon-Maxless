@@ -215,6 +215,10 @@ impl Renderer {
             }
         }
         drop(planning);
+        if keep_edges {
+            self.lods
+                .keep_previous_detail(&self.detail_columns, retained);
+        }
         // Once planned, the detached table owns every mesh. Remap its
         // dense slots while the render thread forgets the old addresses
         // and the client carries over the completed jobs. No arena or
@@ -254,7 +258,9 @@ impl Renderer {
                     }
                 }
                 crate::spans::time("window_remove_columns", || {
-                    self.remove_columns(gone.iter().copied())
+                    // The old frame is still visible. Keep exactly the
+                    // columns that made it through this transfer.
+                    self.remove_column_meshes(gone.iter().copied().collect())
                 });
             },
         );
@@ -274,10 +280,13 @@ impl Renderer {
                 gpu.records.remove(id);
             }
             if let Some(edge) = edge {
-                self.hold_window_edge(old, delta, section, edge, now, &mut released);
+                if self.hold_window_edge(old, delta, section, edge, now, &mut released) {
+                    continue;
+                }
             } else {
                 released.push(section);
             }
+            self.lods.forget_previous_mesh(old);
         }
         // Cull records are gone, so the arena can now take the ranges
         // back incrementally. Bound the queue even for repeated teleports.
