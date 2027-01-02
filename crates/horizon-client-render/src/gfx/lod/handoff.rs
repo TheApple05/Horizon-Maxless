@@ -139,12 +139,15 @@ impl Retained<SectionGpu> {
         let mut donors = std::mem::take(&mut self.donors);
         donors.retain(|&key| {
             let tile = &self.scene.vertical[&key];
-            let covered = covered_bands(key, tile.bounds, frame, min_y, height, |candidate| {
-                self.preview_at(candidate, frame)
-                    && arriving.get(&candidate).is_some_and(|t| {
-                        t.shown
-                            .is_some_and(|s| now.saturating_duration_since(s) >= 2 * super::FADE)
-                    })
+            let covered = receivers(key, tile.bounds, frame, min_y, height).is_some_and(|span| {
+                span.covered(|candidate| {
+                    self.preview_at(candidate, frame)
+                        && arriving.get(&candidate).is_some_and(|t| {
+                            t.shown.is_some_and(|s| {
+                                now.saturating_duration_since(s) >= 2 * super::FADE
+                            })
+                        })
+                })
             });
             if !covered
                 && key.dy.abs_diff(frame) <= (4 * height) as u32
@@ -281,24 +284,27 @@ fn covered_tile(key: DrawKey, drawn: &mut impl FnMut(DrawKey) -> bool) -> bool {
                 .all(|tile| covered_tile(DrawKey { tile, ..key }, drawn)))
 }
 
-// Count only complete replacement sets. The last child to fill in
-// controls the fade, so neither water nor the ground under it snaps.
-fn replacement_fade(
-    key: DrawKey,
-    bounds: Bounds,
-    frame: i32,
-    layout: crate::chunk::ColumnLayout,
-    now: Instant,
-    since: impl Fn(DrawKey) -> Option<Instant>,
-) -> u32 {
-    let mut fade = 64;
-    let ready = covered_bands(
-        key,
-        bounds,
-        frame,
-        layout.min_y(),
-        layout.height(),
-        |next| {
+// The only adjacent bands are -2, -1, +1 and +2. A mesh that intersects
+// the live volume still needs the real columns. Otherwise it can require
+// one adjacent grid or the two on its side of the player.
+#[derive(Clone, Copy, Hash, Eq, PartialEq)]
+struct Receivers {
+    tile: TileKey,
+    first: i32,
+    last: i32,
+}
+
+impl Receivers {
+    fn covered(self, mut drawn: impl FnMut(DrawKey) -> bool) -> bool {
+        let mut whole =
+            |dy| DrawKey::checked(self.tile, dy).is_some_and(|key| covered_grid(key, &mut drawn));
+        whole(self.first) && (self.last == self.first || whole(self.last))
+    }
+
+    // Start retiring the old mesh only after the last child is solid.
+    fn fade(self, now: Instant, since: impl Fn(DrawKey) -> Option<Instant>) -> u32 {
+        let mut fade = 64;
+        let ready = self.covered(|next| {
             let Some(start) = since(next) else {
                 return false;
             };
@@ -308,9 +314,9 @@ fn replacement_fade(
             }
             fade = fade.min(super::fade_out_code(leave, 0, now) - super::HELD);
             true
-        },
-    );
-    if ready { fade } else { 0 }
+        });
+        if ready { fade } else { 0 }
+    }
 }
 
 fn keep_fading(v: &mut Visible, fade: u32) -> bool {
@@ -329,14 +335,13 @@ fn keep_fading(v: &mut Visible, fade: u32) -> bool {
 
 // A boundary can cut through a single island. Require every band
 // intersected by the mesh, including both sides of a flat cut face.
-fn covered_bands(
+fn receivers(
     key: DrawKey,
     bounds: Bounds,
     frame: i32,
     min_y: i32,
     height: i32,
-    mut drawn: impl FnMut(DrawKey) -> bool,
-) -> bool {
+) -> Option<Receivers> {
     let origin = i64::from(key.dy) - i64::from(frame) - i64::from(min_y);
     let lo = origin + bounds.min.y.floor() as i64;
     let hi = origin + bounds.max.y.ceil() as i64;
@@ -344,11 +349,12 @@ fn covered_bands(
     let first = (lo - i64::from(lo == hi)).div_euclid(h);
     let last = (hi - i64::from(lo != hi)).div_euclid(h);
     if hi < lo || first < -2 || last > 2 || (first <= 0 && last >= 0) {
-        return false;
+        return None;
     }
-    (first..=last).all(|band| {
-        DrawKey::checked(key.tile, (band * h) as i32)
-            .is_some_and(|candidate| covered_grid(candidate, &mut drawn))
+    Some(Receivers {
+        tile: key.tile,
+        first: (first * h) as i32,
+        last: (last * h) as i32,
     })
 }
 
@@ -358,10 +364,11 @@ impl<M> Retained<M> {
     }
 
     fn preview_at(&self, key: DrawKey, frame: i32) -> bool {
-        // Preserve the high-detail core while the two windows overlap.
-        // Once a full window away, even a straight climb or dive needs
-        // the moving preview directly above or below the original center.
+        // The trailing band can already contain the sea while the top of
+        // the old window is still live. Start drawing it under the center
+        // as well, including in a straight climb or dive.
         frame.unsigned_abs() >= 640
+            || (frame != 0 && frame.signum() == -key.dy.signum())
             || (i64::from(frame) + i64::from(key.dy)).unsigned_abs() > 1280
             || distance(key.tile, self.first_center) > 512
     }
@@ -525,14 +532,12 @@ impl<M> Tiles<M> {
                     }
                     if backed < ground && old.previewing {
                         bounds.min.y = bounds.min.y.max((layout.max_y() - key.dy) as f32);
-                        backed = backed.max(replacement_fade(
-                            key,
-                            bounds,
-                            old.shift,
-                            layout,
-                            now,
-                            |next| self.adjacent_since(old, next),
-                        ));
+                        if let Some(span) =
+                            receivers(key, bounds, old.shift, layout.min_y(), layout.height())
+                        {
+                            backed =
+                                backed.max(span.fade(now, |next| self.adjacent_since(old, next)));
+                        }
                     }
                     backed.min(ground)
                 }
@@ -556,41 +561,6 @@ impl<M> Tiles<M> {
         })
     }
 
-    // The previous far scene can stay resident through many shifts. Once
-    // its entire 640-block volume has moved outside the live window, the
-    // same sky, shore and water can also appear on the new adjacent grid.
-    // Switch one complete footprint at a time. Newly carried tiles keep
-    // covering it across the next shift, even before the first new upload.
-    fn original_fade(
-        &self,
-        old: &Retained<M>,
-        tile: TileKey,
-        layout: crate::chunk::ColumnLayout,
-        now: Instant,
-    ) -> u32 {
-        let bounds = Bounds {
-            min: Vec3::Y * layout.min_y() as f32,
-            max: Vec3::Y * layout.max_y() as f32,
-        };
-        let current = replacement_fade(tile.into(), bounds, old.shift, layout, now, |next| {
-            self.adjacent_since(old, next)
-        });
-        if current == 64 {
-            return current;
-        }
-        let Some(frame) = old.carried_frame else {
-            return current;
-        };
-        current.max(replacement_fade(
-            tile.into(),
-            bounds,
-            frame,
-            layout,
-            now,
-            |next| old.scene.vertical.get(&carried_key(next, frame)?)?.shown,
-        ))
-    }
-
     /// A donor can move *into* the live volume during a long approach.
     /// Its sampled surface (including the cut at the old window edge)
     /// must not cover the actual blocks. Check the complete footprint of
@@ -608,29 +578,45 @@ impl<M> Tiles<M> {
         let Some(old) = &self.retained else { return };
         let center = crate::gfx::resident::camera_column(camera);
         let height = layout.height();
-        let outside = old.previewing
-            && old.shift.unsigned_abs() >= height as u32
-            && (old.shift.unsigned_abs() <= 2 * height as u32
-                || old
-                    .carried_frame
-                    .is_some_and(|frame| frame.unsigned_abs() <= 2 * height as u32));
+        let preview =
+            old.previewing && old.shift != 0 && old.shift.unsigned_abs() < 3 * height as u32;
         let mut coverage = FxHashMap::default();
         visible.retain_mut(|v| {
             let key = v.key;
             if key.incoming {
                 return true;
             }
-            if outside && !key.carried && (key.section || key.dy == 0) && key.tile.level <= 5 {
-                // Thousands of held sections can belong to a few hundred
-                // four-chunk footprints. Resolve each footprint only once.
-                let mut tile = key.tile;
-                while tile.level < 2 {
-                    tile = tile.parent();
+            if preview && !key.carried && (key.section || key.dy == 0) && key.tile.level <= 5 {
+                // A low shore can leave the active slab hundreds of blocks
+                // before an island above it. Only test the mesh actually
+                // drawn, including the section's offset in the old frame.
+                let bounds = self.visible_tile(v).drawn_bounds();
+                let footprint = |frame| {
+                    let mut span = receivers(key, bounds, frame, layout.min_y(), height)?;
+                    while span.tile.level < 2 {
+                        span.tile = span.tile.parent();
+                    }
+                    Some(span)
+                };
+                if let Some(span) = footprint(old.shift) {
+                    // Thousands of held sections share the same few hundred
+                    // four-chunk footprints. Share a result only for the
+                    // same set of bands, never across the live boundary.
+                    let mut fade = *coverage
+                        .entry((span, false))
+                        .or_insert_with(|| span.fade(now, |next| self.adjacent_since(old, next)));
+                    if fade < 64
+                        && let Some(frame) = old.carried_frame
+                        && let Some(prior) = footprint(frame)
+                    {
+                        fade = fade.max(*coverage.entry((prior, true)).or_insert_with(|| {
+                            prior.fade(now, |next| {
+                                old.scene.vertical.get(&carried_key(next, frame)?)?.shown
+                            })
+                        }));
+                    }
+                    return keep_fading(v, fade);
                 }
-                let fade = *coverage
-                    .entry(tile)
-                    .or_insert_with(|| self.original_fade(old, tile, layout, now));
-                return keep_fading(v, fade);
             }
             if key.section {
                 return true;
@@ -640,10 +626,9 @@ impl<M> Tiles<M> {
                 // A high-resolution mesh can include both the mainland
                 // and deep caves. The caves may now be on a coarser grid.
                 let bounds = self.visible_tile(v).drawn_bounds();
-                let fade = replacement_fade(key, bounds, old.shift, layout, now, |next| {
-                    self.adjacent_since(old, next)
-                });
-                if !keep_fading(v, fade) {
+                if let Some(span) = receivers(key, bounds, old.shift, layout.min_y(), height)
+                    && !keep_fading(v, span.fade(now, |next| self.adjacent_since(old, next)))
+                {
                     return false;
                 }
             }
@@ -1244,6 +1229,59 @@ mod tests {
     }
 
     #[test]
+    fn maxless_shore_yields_before_the_original_island_leaves_the_live_window() {
+        let now = Instant::now();
+        let layout = crate::chunk::ColumnLayout::new(-192, 640).unwrap();
+        let view = Frustum::boxed(Vec3::splat(-2000.), Vec3::splat(2000.));
+        let piece = TileKey { level: 2, ..KEY };
+        let mut lods = Tiles::default();
+        // Three upward shifts put the live floor at 192. The water is
+        // entirely below it. Part of the island in the same column is not.
+        let mut shore = tile(1, now);
+        shore.bounds.min.y = -192.;
+        shore.bounds.max.y = 73.;
+        lods.insert(piece, shore);
+        lods.vertical
+            .insert(edge_key((0, 15, 0), 48, 128, 128), tile(2, now));
+        lods.vertical
+            .insert(edge_key((0, 24, 0), 192, 128, 128), tile(3, now));
+        let mut cut = tile(4, now);
+        cut.bounds.min.y = 157.;
+        cut.bounds.max.y = 205.;
+        lods.insert(piece.children()[3], cut);
+        lods.retain_scene(384, (0, 0), 4, 128, CONSERVATIVE);
+        lods.retained.as_mut().unwrap().previewing = true;
+        let inspect = |lods: &Tiles<u32>, at| {
+            let mut visible = Vec::new();
+            lods.visible(DVec3::ZERO, &view, at, &mut visible);
+            lods.exclude_resolved(
+                &mut visible,
+                &FxHashMap::default(),
+                layout,
+                DVec3::ZERO,
+                32,
+                at,
+            );
+            let mut slots = visible
+                .iter()
+                .map(|v| lods.visible_tile(v).cull_slot)
+                .collect::<Vec<_>>();
+            slots.sort_unstable();
+            slots
+        };
+        assert_eq!(inspect(&lods, now), [1, 2, 3, 4]);
+        let mut incoming = tile(5, now);
+        incoming.shown = Some(now);
+        lods.vertical
+            .insert(DrawKey::checked(piece, -640).unwrap(), incoming);
+        assert_eq!(inspect(&lods, now + FADE), [1, 2, 3, 4, 5]);
+        assert_eq!(inspect(&lods, now + 2 * FADE), [3, 4, 5]);
+        // The same mesh must return if the replacement is evicted.
+        lods.vertical.clear();
+        assert_eq!(inspect(&lods, now + 2 * FADE), [1, 2, 3, 4]);
+    }
+
+    #[test]
     fn maxless_donor_yields_only_to_the_complete_drawn_footprint_and_returns_on_reversal() {
         let now = Instant::now();
         let layout = crate::chunk::ColumnLayout::new(-192, 640).unwrap();
@@ -1412,7 +1450,8 @@ mod tests {
             max: Vec3::new(16., y + 16., 16.),
         };
         let covered = |y, available: &[DrawKey]| {
-            covered_bands(key, at(y), 768, -192, 640, |k| available.contains(&k))
+            receivers(key, at(y), 768, -192, 640)
+                .is_some_and(|span| span.covered(|k| available.contains(&k)))
         };
         let bottom = DrawKey::checked(tile, -1280).unwrap();
         let top = DrawKey::checked(tile, -640).unwrap();
