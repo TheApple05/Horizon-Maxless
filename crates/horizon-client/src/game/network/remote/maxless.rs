@@ -557,12 +557,21 @@ impl Game<'_> {
         // Normal packet ingress replaces these temporary columns with the
         // authoritative snapshots, including all block entities and heightmaps.
         // No empty mesh is needed to replace a mesh we did not move.
-        // Delay recording empty coverage until an authoritative packet.
+        // The overlap can still contain air confirmed by the previous
+        // packet. Keep it separate from the unobserved padding.
         let defer_air = !horizon_client::mesher::has_section_geometry();
+        let carry_air = shift.is_some()
+            && self
+                .renderer
+                .as_ref()
+                .is_some_and(|r| r.lod_handoff().is_some());
         let install = horizon_client::spans::guard("window_install");
-        let columns = overlap
-            .into_iter()
-            .map(|PreparedColumn { chunk, occupied }| {
+        let columns = overlap.into_iter().map(
+            |PreparedColumn {
+                 chunk,
+                 occupied,
+                 known_air,
+             }| {
                 let mut floor = SectionMask::EMPTY;
                 if (chunk.x, chunk.z) == center {
                     // Remesh the floor in the same frame as the coordinate change.
@@ -576,17 +585,23 @@ impl Game<'_> {
                 let dirty = if defer_air {
                     // Include recently emptied sections with a resident mesh.
                     // The transfer only restores bits for sections it moved.
-                    let moved = self
-                        .renderer
-                        .as_ref()
-                        .map(|r| r.window_detail(column))
-                        .unwrap_or_default();
+                    let moved = self.renderer.as_mut().map_or(SectionMask::EMPTY, |r| {
+                        let moved = r.window_detail(column);
+                        // The distant island must not cover the real island
+                        // while the server resends its empty neighbours.
+                        // Only meshes that moved can need rebuilding.
+                        if carry_air && !known_air.is_empty() {
+                            r.confirm_window_air(column, known_air);
+                        }
+                        moved
+                    });
                     moved | occupied
                 } else {
                     SectionMask::below(chunk.sections.len())
                 };
                 (chunk, dirty, floor)
-            });
+            },
+        );
         self.streaming
             .install_window(&mut self.world, clean, columns);
         drop(install);
@@ -910,6 +925,7 @@ fn occupied_sections(chunk: &Chunk, air: u32) -> SectionMask {
 struct PreparedColumn {
     chunk: Arc<Chunk>,
     occupied: SectionMask,
+    known_air: SectionMask,
 }
 
 /// At most one approaching frame. The weak identity check detects both a
@@ -1029,9 +1045,23 @@ impl WindowShift {
     }
 
     fn prepare(&self, chunk: &Chunk, air: u32) -> PreparedColumn {
+        let count = chunk.sections.len();
+        let padding = self.section_offset.unsigned_abs() as usize;
+        let overlap = if chunk.partial_window {
+            // Its empty tail may itself be padding from an earlier step.
+            SectionMask::EMPTY
+        } else if self.section_offset >= 0 {
+            SectionMask::below(count.saturating_sub(padding))
+        } else {
+            SectionMask::below(count).from(padding)
+        };
         let chunk = Arc::new(self.translate(chunk));
         let occupied = occupied_sections(&chunk, air);
-        PreparedColumn { chunk, occupied }
+        PreparedColumn {
+            chunk,
+            occupied,
+            known_air: overlap & !occupied,
+        }
     }
 
     fn translate(&self, chunk: &Chunk) -> Chunk {
@@ -1357,6 +1387,16 @@ mod tests {
             assert_eq!(fresh.chunk.get(8, 128 - step, 3), 4);
             let sy = fresh.chunk.section_index(128 - step).unwrap();
             assert_eq!(fresh.occupied, SectionMask::single(sy));
+            for i in 0..fresh.chunk.sections.len() {
+                let source = i as i32 + step / 16;
+                assert_eq!(
+                    fresh.known_air.contains(i),
+                    (0..fresh.chunk.sections.len() as i32).contains(&source) && i != sy
+                );
+            }
+            // A quick reversal cannot turn padding into confirmed air.
+            let reverse = WindowShift::new(-step).prepare(&fresh.chunk, 0);
+            assert!(reverse.known_air.is_empty());
             let mut before_edit = prepare(&columns);
             Arc::make_mut(columns.get_mut(&key).unwrap()).set(8, 128, 3, 7);
             assert!(before_edit.take(step, &columns[&key]).is_none());
