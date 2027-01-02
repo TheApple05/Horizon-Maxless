@@ -11240,6 +11240,7 @@ impl Renderer {
         self.origins.clear();
         let (sections, retiring) = (&self.sections, &self.lod_retiring);
         laps.lap("r_cameras");
+        let origins = holding_lods.then(|| crate::spans::guard("window_origins"));
         // `LevelRenderer.extractSectionDrawGroups`: each section's `getVisibility`. Once
         // nothing is fading (the usual frame), every section is whole without a lookup.
         let fading_in = self.sections_fading_in(fade_ms, now);
@@ -11281,11 +11282,20 @@ impl Renderer {
                 self.origins.push(section_instance(v.origin, 0, 1.0));
             }
         } else {
-            for v in &visible {
+            // One newly uploaded column can require reading fade state
+            // from every visible section. The order here must still match
+            // the instance numbers used by the solid and water passes.
+            let near_origin = |i: usize| {
+                let v = &visible[i];
                 let section = sections.get(v.slot);
                 let code = fade_code(section, &v.key);
-                self.origins
-                    .push(section_instance(v.origin, code, visibility(section)));
+                section_instance(v.origin, code, visibility(section))
+            };
+            if holding_lods && visible.len() >= 4096 {
+                crate::par::stage_frame(&mut self.origins, visible.len(), &near_origin);
+            }
+            if self.origins.is_empty() {
+                self.origins.extend((0..visible.len()).map(near_origin));
             }
             for v in &visible_lods {
                 self.origins.push(v.instance());
@@ -11315,6 +11325,7 @@ impl Renderer {
                 bytemuck::cast_slice(&self.origins),
             );
         }
+        drop(origins);
         // `[displacement]`: the visible sections' solid quads, nearest first, for its grid to
         // take those it reaches.
         if let Some(n) = &mut self.external {
