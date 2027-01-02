@@ -257,18 +257,20 @@ fn maxless_prepared_facts_do_not_survive_an_edit_or_follow_an_unrelated_slot() {
         .iter()
         .map(|((_, y, _), _)| WindowStep::Move(y + 8))
         .collect::<Vec<_>>();
-    assert_eq!(r.shift_window(&steps).count(), 0);
+    let prepared = r.take_window();
+    assert_eq!(r.shift_window(&steps, &prepared).count(), 0);
     assert_eq!(known(&r, 8), Some(42));
     assert_eq!(known(&r, 11), None);
     assert_eq!(r.find(key(11)), Some(&10));
     r.insert(key(13), 13);
     let steps = [
         WindowStep::Hold,
-        WindowStep::Move(4),
+        WindowStep::Prepared(key(4)),
         WindowStep::Move(3),
         WindowStep::Move(5),
     ];
-    let mut departed = r.shift_window(&steps);
+    let prepared = r.take_window();
+    let mut departed = r.shift_window(&steps, &prepared);
     let ((old, mesh), edge) = departed.next().unwrap();
     assert_eq!((old, *mesh), (key(8), 42));
     assert_eq!(edge.unwrap().cost, Some((42 * 64, 42)));
@@ -321,7 +323,8 @@ fn maxless_shift_keeps_bounds_marks_and_slots_through_reversal() {
                 };
             }
         }
-        for ((old, id), edge) in r.shift_window(&steps) {
+        let prepared = r.take_window();
+        for ((old, id), edge) in r.shift_window(&steps, &prepared) {
             assert_eq!(edge.is_some(), old.0 % 2 == 0);
             assert_eq!(lost.remove(&old), Some(*id));
             if let Some(edge) = edge {

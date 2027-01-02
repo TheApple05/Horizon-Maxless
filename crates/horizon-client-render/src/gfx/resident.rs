@@ -20,8 +20,20 @@ pub(super) struct WindowEdge {
 #[derive(Clone, Copy)]
 pub(super) enum WindowStep {
     Move(i32),
+    /// The metadata was read on approach. The clock and visibility
+    /// passes can use this address without looking up the mesh again.
+    Prepared(SectionKey),
     Hold,
     Release,
+}
+
+impl WindowStep {
+    fn destination(self) -> Option<i32> {
+        match self {
+            Self::Move(y) | Self::Prepared((_, y, _)) => Some(y),
+            Self::Hold | Self::Release => None,
+        }
+    }
 }
 
 /// Immutable facts for an ordinary, non-retiring mesh. Only a Maxless
@@ -283,8 +295,13 @@ impl<T> Resident<T> {
         self.window_cursor = end;
     }
 
-    pub(super) fn window_facts(&self, slot: u32) -> Option<WindowFacts> {
-        self.window.get(slot as usize).copied().flatten()
+    pub(super) fn window_facts(&self, slot: u32) -> Option<&WindowFacts> {
+        self.window.get(slot as usize)?.as_ref()
+    }
+    /// Share the old, stable slot order with every pass until all have
+    /// joined. Reusing a new address must never change an old value.
+    pub(super) fn take_window(&mut self) -> Vec<Option<WindowFacts>> {
+        std::mem::take(&mut self.window)
     }
     /// Make one decision per column while every slot still refers to the
     /// old window. The lists are (section index, slot) in arbitrary order.
@@ -300,8 +317,14 @@ impl<T> Resident<T> {
     /// first because translated keys may overlap the old ones. The caller
     /// supplies a one-to-one translation or a handoff decision for each
     /// slot. Bounds are section-relative and marks travel with the mesh.
-    pub(super) fn shift_window(&mut self, steps: &[WindowStep]) -> Departing<T> {
+    pub(super) fn shift_window(
+        &mut self,
+        steps: &[WindowStep],
+        prepared: &[Option<WindowFacts>],
+    ) -> Departing<T> {
         assert_eq!(self.items.len(), steps.len());
+        debug_assert!(self.window.is_empty());
+        self.window.reserve(prepared.len());
         self.window_cursor = 0;
         self.flight.key = None;
         self.removals += 1;
@@ -313,18 +336,11 @@ impl<T> Resident<T> {
         let mut removed = Vec::with_capacity(self.items.len());
         removed.extend(self.items.extract_if(.., |(key, _)| {
             let old = moved.len();
-            let WindowStep::Move(y) = steps[old] else {
+            let Some(y) = steps[old].destination() else {
                 moved.push((0, u32::MAX));
-                leaving.push(matches!(steps[old], WindowStep::Hold).then(|| {
-                    WindowEdge {
-                        bounds: self.bounds[old],
-                        cost: self
-                            .window
-                            .get(old)
-                            .copied()
-                            .flatten()
-                            .map(|facts| facts.cost),
-                    }
+                leaving.push(matches!(steps[old], WindowStep::Hold).then(|| WindowEdge {
+                    bounds: self.bounds[old],
+                    cost: prepared.get(old).copied().flatten().map(|facts| facts.cost),
                 }));
                 return true;
             };
@@ -337,12 +353,8 @@ impl<T> Resident<T> {
             // The upload time and local face connectivity belong to the
             // mesh. Preserve the prepared prefix, even when a reversal
             // happens before the next preparation walk finishes.
-            if kept != old && kept < self.window.len() {
-                if old < self.window.len() {
-                    self.window[kept] = self.window[old];
-                } else {
-                    self.window.truncate(kept);
-                }
+            if let Some(value) = prepared.get(old) {
+                self.window.push(*value);
             }
             kept += 1;
             false
@@ -350,7 +362,6 @@ impl<T> Resident<T> {
         self.insertions += kept as u64;
         self.bounds.truncate(kept);
         self.marked.truncate(kept);
-        self.window.truncate(kept);
         self.column_marked_bits.fill(0);
         let mut ci = 0;
         while ci < self.columns.len() {

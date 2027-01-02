@@ -5,6 +5,29 @@ use super::resident::{WindowFacts, WindowStep};
 use super::{FadeInputs, MeshFacts, Renderer, SectionKey, SectionMask};
 use crate::fast_hash::FxHashSet;
 
+type WindowMove = (SectionKey, u64, Option<std::time::Instant>);
+
+/// Stream the dense preview in its original order. Only a slot explicitly
+/// moved using its preview can supply metadata. Unscanned sections,
+/// replacements and positions with extra data were read live instead.
+fn transfers<'a>(
+    steps: &'a [WindowStep],
+    prepared: &'a [Option<WindowFacts>],
+    live: &'a [WindowMove],
+) -> impl Iterator<Item = WindowMove> + 'a {
+    steps
+        .iter()
+        .zip(prepared)
+        .filter_map(|(step, facts)| {
+            let WindowStep::Prepared(key) = *step else {
+                return None;
+            };
+            let facts = facts.as_ref().expect("a prepared slot has metadata");
+            Some((key, facts.visibility, facts.uploaded))
+        })
+        .chain(live.iter().copied())
+}
+
 /// Skip the end sections in both views: their outer face and lighting may
 /// have been computed against missing neighbors. Every retained section has
 /// a full one-section halo in both layouts.
@@ -105,7 +128,12 @@ impl Renderer {
         // position-dependent metadata needs temporary storage. The same
         // numeric key can name two different meshes across this change.
         let mut sections = std::mem::take(&mut self.sections);
-        let mut moved = Vec::with_capacity(sections.len());
+        let mut live = Vec::with_capacity(if self.gpu_culling.is_some() {
+            sections.len()
+        } else {
+            0
+        });
+        let mut moved = 0;
         let mut columns = Vec::with_capacity(retained.len());
         let accept_meshes = stable_models && self.upload_retries.is_empty();
         let mut special = Vec::new();
@@ -149,10 +177,8 @@ impl Renderer {
                 if tracing {
                     self.ray_mark(old);
                 }
-                let prepared = sections
-                    .window_facts(slot)
-                    .filter(|_| self.gpu_culling.is_none());
-                if prepared.is_none() && sections.get(slot).leaving.is_some() {
+                let prepared = self.gpu_culling.is_none() && sections.window_facts(slot).is_some();
+                if !prepared && sections.get(slot).leaving.is_some() {
                     continue;
                 }
                 let next = destination(old, stride, count).filter(|_| inside);
@@ -161,20 +187,21 @@ impl Renderer {
                     // new section. Keep its full reach in every direction,
                     // plus the original openings while flying diagonally.
                     if edges.contains(sy as usize)
-                        && (prepared.is_some() || !self.block_entities.contains_key(&old))
+                        && (prepared || !self.block_entities.contains_key(&old))
                     {
                         steps[slot as usize] = WindowStep::Hold;
                         held += 1;
                     }
                     continue;
                 };
-                steps[slot as usize] = WindowStep::Move(new.1);
+                moved += 1;
                 detail.insert(new.1 as usize);
-                if let Some(facts) = prepared {
+                if prepared {
                     candidates.insert(old.1 as usize);
-                    moved.push((new, facts.visibility, facts.uploaded));
+                    steps[slot as usize] = WindowStep::Prepared(new);
                     continue;
                 }
+                steps[slot as usize] = WindowStep::Move(new.1);
                 let section = sections.get(slot);
                 if let (Some(gpu), Some(id)) = (&mut self.gpu_culling, section.gpu_id) {
                     gpu.records.set_section_y(id, new.1);
@@ -209,7 +236,7 @@ impl Renderer {
                         lights.map_or_else(Vec::new, |v| shifted(v, delta)),
                     ));
                 }
-                moved.push((new, visibility, section.uploaded));
+                live.push((new, visibility, section.uploaded));
             }
             if !detail.is_empty() {
                 columns.push((column, detail, candidates));
@@ -224,18 +251,22 @@ impl Renderer {
         // tables. Neither needs the other to finish before translating.
         // Both use the original times so the overlap never fades in again.
         let mut departing = None;
+        let prepared = sections.take_window();
+        let moved_entries = || transfers(&steps, &prepared, &live);
         let mut uploaded = std::mem::take(&mut self.section_uploaded);
         let remap = || {
-            departing = Some(sections.shift_window(&steps));
+            let _remap = crate::spans::guard("window_slot_remap");
+            departing = Some(sections.shift_window(&steps, &prepared));
         };
         let mut timestamps = || {
+            let _times = crate::spans::guard("window_timestamps");
             if whole_view {
                 // Includes over 100,000 empty addresses at distance 32.
                 uploaded.clear();
             } else {
                 uploaded.retain(|&(x, _, z), _| !gone.contains(&(x, z)));
             }
-            for &(key, _, when) in &moved {
+            for (key, _, when) in moved_entries() {
                 if let Some(when) = when {
                     uploaded.insert(key, when);
                 }
@@ -254,7 +285,7 @@ impl Renderer {
                 }
             }
         };
-        let large = moved.len() >= 8192;
+        let large = moved >= 8192;
         // Queue all three independent jobs from the caller. A helper
         // should only do its own pass, never wait on a second helper.
         crate::par::pair(steps.len() >= 8192, remap, || {
@@ -269,7 +300,8 @@ impl Renderer {
                 crate::par::pair(
                     large,
                     || {
-                        for &(key, visibility, _) in &moved {
+                        let _graph = crate::spans::guard("window_connectivity");
+                        for (key, visibility, _) in moved_entries() {
                             occlusion.set(key, visibility);
                         }
                     },
@@ -316,7 +348,7 @@ impl Renderer {
             self.set_column_detail(column, current, current | detail);
         }
         if tracing {
-            for (key, _, _) in moved {
+            for (key, _, _) in moved_entries() {
                 self.ray_mark(key);
             }
         }
@@ -336,6 +368,35 @@ impl Renderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_partial_preview_moves_only_confirmed_slots_and_does_not_overwrite_live_metadata() {
+        let first = std::time::Instant::now();
+        let cached = Some(WindowFacts {
+            visibility: 9,
+            uploaded: Some(first),
+            cost: (64, 1),
+        });
+        let steps = [
+            WindowStep::Hold,
+            WindowStep::Prepared((-2, 2, 3)),
+            WindowStep::Move(3), // Live GPU state overrides the cached slot.
+            WindowStep::Release,
+            WindowStep::Move(4), // Invalidated by an edit.
+            WindowStep::Move(5), // Not scanned when movement started.
+        ];
+        let prepared = [cached, cached, cached, cached, None];
+        let live = [
+            ((-2, 3, 3), 7, None),
+            ((-2, 4, 3), 11, None),
+            ((-2, 5, 3), 13, None),
+        ];
+        let moved: Vec<_> = transfers(&steps, &prepared, &live).collect();
+        assert_eq!(
+            moved,
+            [((-2, 2, 3), 9, Some(first)), live[0], live[1], live[2]]
+        );
+    }
 
     #[test]
     fn transfer_requires_both_halos_and_preserves_world_positions() {
