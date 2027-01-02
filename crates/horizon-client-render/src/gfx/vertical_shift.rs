@@ -139,7 +139,7 @@ impl Renderer {
         let mut special = Vec::new();
         let now = std::time::Instant::now();
         let translate = crate::spans::guard("window_translate_resident");
-        let mut steps = sections.take_steps();
+        let mut steps = vec![WindowStep::Release; sections.len()];
         let mut held = 0;
         let culling = std::mem::take(&mut self.window_culling);
         let keep_edges = stable_models && self.lods.carries_sections(delta, count as usize);
@@ -150,7 +150,7 @@ impl Renderer {
         for (column @ (x, z), slots) in sections.window_columns() {
             if !gone.contains(&column) {
                 for &(sy, slot) in slots {
-                    steps[slot as usize] = WindowStep::Move((x, sy, z));
+                    steps[slot as usize] = WindowStep::Move(sy);
                 }
                 continue;
             }
@@ -201,7 +201,7 @@ impl Renderer {
                     steps[slot as usize] = WindowStep::Prepared(new);
                     continue;
                 }
-                steps[slot as usize] = WindowStep::Move(new);
+                steps[slot as usize] = WindowStep::Move(new.1);
                 let section = sections.get(slot);
                 if let (Some(gpu), Some(id)) = (&mut self.gpu_culling, section.gpu_id) {
                     gpu.records.set_section_y(id, new.1);
@@ -250,9 +250,14 @@ impl Renderer {
         // After planning, mesh handles and upload times are detached
         // tables. Neither needs the other to finish before translating.
         // Both use the original times so the overlap never fades in again.
+        let mut departing = None;
         let prepared = sections.take_window();
         let moved_entries = || transfers(&steps, &prepared, &live);
         let mut uploaded = std::mem::take(&mut self.section_uploaded);
+        let remap = || {
+            let _remap = crate::spans::guard("window_slot_remap");
+            departing = Some(sections.shift_window(&steps, &prepared));
+        };
         let mut timestamps = || {
             let _times = crate::spans::guard("window_timestamps");
             if whole_view {
@@ -281,9 +286,9 @@ impl Renderer {
             }
         };
         let large = moved >= 8192;
-        // Queue the independent jobs from the caller. A helper
+        // Queue all three independent jobs from the caller. A helper
         // should only do its own pass, never wait on a second helper.
-        let removed = sections.shift_window(&steps, &prepared, || {
+        crate::par::pair(steps.len() >= 8192, remap, || {
             crate::par::pair(large, &mut timestamps, || {
                 crate::spans::time("window_remove_columns", || {
                     self.remove_column_meshes(gone.iter().copied().collect())
@@ -305,6 +310,7 @@ impl Renderer {
             });
         });
         self.section_uploaded = uploaded;
+        let removed = departing.expect("the window remap finished");
         drop(translate);
         let edges = crate::spans::guard("window_outgoing_edges");
         self.reserve_window_edges(held, retained.len());
@@ -346,7 +352,6 @@ impl Renderer {
                 self.ray_mark(key);
             }
         }
-        self.sections.recycle_window(steps, prepared);
         for (key, visibility, entities, lights) in special {
             let facts = MeshFacts {
                 visibility,
@@ -375,10 +380,10 @@ mod tests {
         let steps = [
             WindowStep::Hold,
             WindowStep::Prepared((-2, 2, 3)),
-            WindowStep::Move((-2, 3, 3)), // Live GPU state overrides the cached slot.
+            WindowStep::Move(3), // Live GPU state overrides the cached slot.
             WindowStep::Release,
-            WindowStep::Move((-2, 4, 3)), // Invalidated by an edit.
-            WindowStep::Move((-2, 5, 3)), // Not scanned when movement started.
+            WindowStep::Move(4), // Invalidated by an edit.
+            WindowStep::Move(5), // Not scanned when movement started.
         ];
         let prepared = [cached, cached, cached, cached, None];
         let live = [

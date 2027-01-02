@@ -19,7 +19,7 @@ pub(super) struct WindowEdge {
 
 #[derive(Clone, Copy)]
 pub(super) enum WindowStep {
-    Move(SectionKey),
+    Move(i32),
     /// The metadata was read on approach. The clock and visibility
     /// passes can use this address without looking up the mesh again.
     Prepared(SectionKey),
@@ -28,9 +28,9 @@ pub(super) enum WindowStep {
 }
 
 impl WindowStep {
-    fn destination(self) -> Option<SectionKey> {
+    fn destination(self) -> Option<i32> {
         match self {
-            Self::Move(key) | Self::Prepared(key) => Some(key),
+            Self::Move(y) | Self::Prepared((_, y, _)) => Some(y),
             Self::Hold | Self::Release => None,
         }
     }
@@ -142,10 +142,6 @@ pub struct Resident<T> {
     flight: Flight,
     window: Vec<Option<WindowFacts>>,
     window_cursor: usize,
-    // Prep touches the two destination buffers gradually. Only the
-    // current window contains live metadata between crossings.
-    next_window: Vec<Option<WindowFacts>>,
-    window_steps: Vec<WindowStep>,
     /// Sections added or replaced so far: the same for a new mesh in a resident slot.
     insertions: u64,
 }
@@ -166,8 +162,6 @@ impl<T> Default for Resident<T> {
             flight: Flight::default(),
             window: Vec::new(),
             window_cursor: 0,
-            next_window: Vec::new(),
-            window_steps: Vec::new(),
             insertions: 0,
         }
     }
@@ -183,9 +177,7 @@ impl<T> Resident<T> {
     pub fn heap_bytes(&self) -> usize {
         use std::mem::size_of;
         self.flight.candidates.capacity() * size_of::<Visible>()
-            + (self.window.capacity() + self.next_window.capacity())
-                * size_of::<Option<WindowFacts>>()
-            + self.window_steps.capacity() * size_of::<WindowStep>()
+            + self.window.capacity() * size_of::<Option<WindowFacts>>()
             + self.flight.edges.capacity() * size_of::<u32>()
             + self.items.capacity() * size_of::<(SectionKey, Box<T>)>()
             + self.items.len() * size_of::<T>()
@@ -292,18 +284,6 @@ impl<T> Resident<T> {
             self.window.reserve(self.items.len() - self.window.len());
             self.window.resize(end, None);
         }
-        // Commit only a batch of pages on each approach frame. A player
-        // can still cross with a partial scan or change direction.
-        if end > self.next_window.len() {
-            self.next_window
-                .reserve(self.items.len() - self.next_window.len());
-            self.next_window.resize(end, None);
-        }
-        if end > self.window_steps.len() {
-            self.window_steps
-                .reserve(self.items.len() - self.window_steps.len());
-            self.window_steps.resize(end, WindowStep::Release);
-        }
         for (item, saved) in self.items[self.window_cursor..end]
             .iter()
             .zip(&mut self.window[self.window_cursor..end])
@@ -318,27 +298,10 @@ impl<T> Resident<T> {
     pub(super) fn window_facts(&self, slot: u32) -> Option<&WindowFacts> {
         self.window.get(slot as usize)?.as_ref()
     }
-    pub(super) fn take_steps(&mut self) -> Vec<WindowStep> {
-        let mut steps = std::mem::take(&mut self.window_steps);
-        steps.resize(self.items.len(), WindowStep::Release);
-        steps
-    }
     /// Share the old, stable slot order with every pass until all have
     /// joined. Reusing a new address must never change an old value.
     pub(super) fn take_window(&mut self) -> Vec<Option<WindowFacts>> {
-        self.next_window.clear();
-        std::mem::swap(&mut self.window, &mut self.next_window);
-        std::mem::take(&mut self.next_window)
-    }
-    pub(super) fn recycle_window(
-        &mut self,
-        mut steps: Vec<WindowStep>,
-        mut old: Vec<Option<WindowFacts>>,
-    ) {
-        steps.clear();
-        old.clear();
-        self.window_steps = steps;
-        self.next_window = old;
+        std::mem::take(&mut self.window)
     }
     /// Make one decision per column while every slot still refers to the
     /// old window. The lists are (section index, slot) in arbitrary order.
@@ -349,53 +312,23 @@ impl<T> Resident<T> {
             .map(|(h, c)| ((h.x, h.z), c.sections.as_slice()))
     }
 
-    /// The plan specifies a one-to-one translation in old slot order.
-    /// Both the compacted mesh list and its new index keep that order, so
-    /// we can build them independently even when old and new keys overlap.
-    /// The caller can restore other section tables at the same time.
+    /// Move the vertical origin in one pass, keeping the dense storage,
+    /// column allocations and order of the survivors. Clear the key index
+    /// first because translated keys may overlap the old ones. The caller
+    /// supplies a one-to-one translation or a handoff decision for each
+    /// slot. Bounds are section-relative and marks travel with the mesh.
     pub(super) fn shift_window(
         &mut self,
         steps: &[WindowStep],
         prepared: &[Option<WindowFacts>],
-        mut restore: impl FnMut(),
-    ) -> Departing<T>
-    where
-        T: Send,
-    {
+    ) -> Departing<T> {
         assert_eq!(self.items.len(), steps.len());
         debug_assert!(self.window.is_empty());
-        let mut index = std::mem::take(&mut self.slots);
-        let mut departing = None;
-        let remap = || {
-            let _remap = crate::spans::guard("window_slot_remap");
-            departing = Some(self.compact_window(steps, prepared));
-        };
-        let mut reindex = || {
-            let _index = crate::spans::guard("window_slot_index");
-            index.clear();
-            for (slot, key) in steps.iter().filter_map(|s| s.destination()).enumerate() {
-                let previous = index.insert(key, slot as u32);
-                debug_assert!(previous.is_none());
-            }
-        };
-        let large = steps.len() >= 8192;
-        crate::par::pair(large, remap, || {
-            crate::par::pair(large, &mut reindex, &mut restore)
-        });
-        debug_assert_eq!(index.len(), self.items.len());
-        self.slots = index;
-        departing.expect("the window remap finished")
-    }
-
-    fn compact_window(
-        &mut self,
-        steps: &[WindowStep],
-        prepared: &[Option<WindowFacts>],
-    ) -> Departing<T> {
         self.window.reserve(prepared.len());
         self.window_cursor = 0;
         self.flight.key = None;
         self.removals += 1;
+        self.slots.clear();
         let mut moved = Vec::with_capacity(self.items.len());
         let mut leaving = Vec::with_capacity(self.items.len());
         let mut kept = 0;
@@ -403,7 +336,7 @@ impl<T> Resident<T> {
         let mut removed = Vec::with_capacity(self.items.len());
         removed.extend(self.items.extract_if(.., |(key, _)| {
             let old = moved.len();
-            let Some(next) = steps[old].destination() else {
+            let Some(y) = steps[old].destination() else {
                 moved.push((0, u32::MAX));
                 leaving.push(matches!(steps[old], WindowStep::Hold).then(|| WindowEdge {
                     bounds: self.bounds[old],
@@ -411,9 +344,10 @@ impl<T> Resident<T> {
                 }));
                 return true;
             };
-            debug_assert_eq!((key.0, key.2), (next.0, next.2));
-            key.1 = next.1;
-            moved.push((next.1, kept as u32));
+            key.1 = y;
+            let previous = self.slots.insert(*key, kept as u32);
+            debug_assert!(previous.is_none());
+            moved.push((y, kept as u32));
             self.bounds[kept] = self.bounds[old];
             self.marked[kept] = self.marked[old];
             // The upload time and local face connectivity belong to the
@@ -473,8 +407,6 @@ impl<T> Resident<T> {
     pub fn shrink_to_fit(&mut self) {
         self.flight = Flight::default();
         self.window = Vec::new();
-        self.next_window = Vec::new();
-        self.window_steps = Vec::new();
         self.window_cursor = 0;
         self.items.shrink_to_fit();
         self.bounds.shrink_to_fit();
