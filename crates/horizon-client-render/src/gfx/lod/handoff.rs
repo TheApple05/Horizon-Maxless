@@ -126,7 +126,10 @@ impl Retained<SectionGpu> {
     ) {
         if !self.previewing {
             let (x, z) = self.first_center;
-            self.previewing = self.shift.unsigned_abs() >= height as u32 / 2
+            // Give the previews one stride of lead before the midpoint.
+            // On the second 128-block climb the new floor is already at
+            // 64, so the water below it needs its donor on this step.
+            self.previewing = self.shift.unsigned_abs() + delta.unsigned_abs() >= height as u32 / 2
                 || x.abs_diff(self.last_center.0)
                     .max(z.abs_diff(self.last_center.1))
                     >= 8;
@@ -1309,20 +1312,38 @@ mod tests {
             z: 1,
         };
         let mut lods = Tiles::default();
-        let mut shore = tile(1, now);
-        shore.bounds.max.y = 300.;
+        let wet = |slot| {
+            Tile::vertical(
+                crate::gfx::tests::section(1, 1, None),
+                Bounds {
+                    min: Vec3::ZERO,
+                    max: Vec3::new(128., 300., 128.),
+                },
+                slot,
+                now,
+            )
+        };
+        let mut shore = wet(1);
         // Only the stand-in actually on screen has its water below the cut.
         shore.translucent_y = Some([62., 270.]);
         shore.previous = Some(Box::new(super::super::StandIn {
-            mesh: 2,
+            mesh: crate::gfx::tests::section(2, 1, None),
             bounds: shore.bounds,
             translucent_y: Some([62., 63.]),
             since: None,
         }));
         lods.insert(parent, shore);
-        lods.retain_scene(256, (0, 0), 1, 128, CONSERVATIVE);
-        lods.retained.as_mut().unwrap().previewing = true;
-        let water = |lods: &Tiles<u32>, at| {
+        lods.retain_scene(128, (0, 0), 1, 128, CONSERVATIVE);
+        let old = lods.retained.as_mut().unwrap();
+        assert!(old.follow(128, (0, 0), now));
+        old.carry_donors(
+            &mut Tiles::default(),
+            128,
+            layout.min_y(),
+            layout.height(),
+            now,
+        );
+        let water = |lods: &Tiles, at| {
             let mut visible = Vec::new();
             lods.visible(DVec3::ZERO, &view, at, &mut visible);
             lods.exclude_resolved(
@@ -1343,7 +1364,7 @@ mod tests {
         let end = now + 2 * FADE;
         for key in parent.children() {
             assert!(water(&lods, end));
-            let mut piece = tile(3, now);
+            let mut piece = wet(3);
             piece.shown = Some(now);
             lods.vertical
                 .insert(DrawKey::checked(key, -640).unwrap(), piece);
