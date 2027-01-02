@@ -1717,19 +1717,26 @@ mod tests {
         // receivers at the old floor of 704. Only the lower one exists.
         let mixed = carried_key(DrawKey::checked(patch, -640).unwrap(), 768).unwrap();
         let lower = DrawKey::checked(patch, -1280).unwrap();
-        let mut shore = tile(1, start);
-        shore.bounds.min.y = -66.;
-        shore.bounds.max.y = 232.;
+        let wet = |slot, bottom, top| {
+            Tile::vertical(
+                crate::gfx::tests::section(1, 1, None),
+                Bounds {
+                    min: Vec3::new(0., bottom, 0.),
+                    max: Vec3::new(64., top, 64.),
+                },
+                slot,
+                start,
+            )
+        };
+        let mut shore = wet(1, -66., 232.);
         shore.translucent_y = Some([-66., -65.]);
-        let mut ocean = tile(2, start);
-        ocean.bounds.min.y = 446.;
-        ocean.bounds.max.y = 447.;
+        let mut ocean = wet(2, 446., 447.);
         ocean.translucent_y = Some([446., 447.]);
         let mut lods = Tiles::default();
         lods.vertical.insert(mixed, shore);
         lods.retain_scene(896, (0, 0), 1, 128, CONSERVATIVE);
         lods.retained.as_mut().unwrap().previewing = true;
-        let check = |lods: &Tiles<u32>, water| {
+        let check = |lods: &Tiles, water| {
             let mut visible = Vec::new();
             lods.visible(DVec3::ZERO, &view, now, &mut visible);
             lods.exclude_resolved(
