@@ -629,6 +629,13 @@ impl<M> Tiles<M> {
             if key.incoming {
                 return true;
             }
+            // A departing island still has full-resolution block faces.
+            // Give those the same depth priority as an ordinary retiring
+            // near section while a coarser grid comes in behind them.
+            // HELD draws every pixel until the replacement is solid.
+            if key.section && key.carried && v.fade == 0 {
+                v.fade = super::HELD;
+            }
             if (key.section && key.carried)
                 || (preview && !key.carried && (key.section || key.dy == 0) && key.tile.level <= 5)
             {
@@ -1536,9 +1543,9 @@ mod tests {
                 32,
                 at,
             );
-            draws.into_iter().any(|v| v.key == rim)
+            draws.into_iter().find(|v| v.key == rim).map(|v| v.fade)
         };
-        assert!(shown(&lods, now));
+        assert_eq!(shown(&lods, now), Some(super::super::HELD));
         let grid = DrawKey::checked(
             TileKey {
                 x: -1,
@@ -1551,8 +1558,8 @@ mod tests {
         let mut below = tile(2, now);
         below.shown = Some(now);
         lods.vertical.insert(grid, below);
-        assert!(shown(&lods, now + FADE));
-        assert!(!shown(&lods, now + 2 * FADE));
+        assert!(shown(&lods, now + FADE).is_some_and(|f| f > super::super::HELD));
+        assert_eq!(shown(&lods, now + 2 * FADE), None);
         let old = lods.retained.as_mut().unwrap();
         assert!(old.follow(-128, (0, 0), now));
         old.index_returning(rim, -192, 640);
