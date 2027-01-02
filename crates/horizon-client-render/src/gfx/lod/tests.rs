@@ -32,6 +32,42 @@ fn tiles_fade_in_on_their_own_grid() {
 }
 
 #[test]
+fn replaced_and_cancelled_meshes_retire_without_changing_retry_order() {
+    let key = |x| TileKey { x, z: 0, level: 0 };
+    let mesh = |visibility| SectionMesh {
+        visibility,
+        ..Default::default()
+    };
+    let mut pending = Pending::default();
+    assert!(
+        pending
+            .add_retiring(vec![(key(1), mesh(1)), (key(2), mesh(2))], vec![], None)
+            .is_empty()
+    );
+    let retired = pending.add_retiring(
+        vec![(key(1), mesh(11)), (key(3), mesh(3))],
+        vec![key(2)],
+        None,
+    );
+    assert_eq!(
+        retired.iter().map(|m| m.visibility).collect::<Vec<_>>(),
+        [1, 2]
+    );
+    assert!(pending.removed.contains(&key(2)));
+    let (retry, waiting) = pending.pop_next().unwrap();
+    assert_eq!((retry, waiting.visibility), (key(1), 11));
+    // As in upload_lods, put a failed allocation behind the remaining
+    // work. A cancelled entry must not end the batch ahead of the retry.
+    pending.meshes.insert(retry, waiting);
+    pending.order.push_back(retry);
+    let mut drained = std::iter::from_fn(|| pending.pop_next()).map(|(k, m)| (k, m.visibility));
+    assert_eq!(drained.next(), Some((key(3), 3)));
+    assert_eq!(drained.next(), Some((key(1), 11)));
+    assert_eq!(drained.next(), None);
+    assert!(pending.meshes.is_empty());
+}
+
+#[test]
 fn joined_jobs_apply_as_if_in_turn() {
     let key = |x| TileKey { x, z: 0, level: 0 };
     let mut pending = Pending::default();

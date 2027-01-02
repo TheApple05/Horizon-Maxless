@@ -7596,7 +7596,7 @@ impl Renderer {
         self.lod_cutout.clear();
         self.lod_retiring.clear();
         self.lod_leaving.clear();
-        self.lod_pending = None;
+        lod::defer_pending(self.lod_pending.take());
         self.lod_tracker.clear();
         self.detail_columns.clear();
         self.detail_columns.shrink_to_fit();
