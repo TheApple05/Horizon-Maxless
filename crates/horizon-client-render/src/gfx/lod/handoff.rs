@@ -176,16 +176,17 @@ impl Retained<SectionGpu> {
             {
                 if key.section {
                     self.index_returning(key, min_y, height);
-                } else if key.dy.unsigned_abs() < height as u32
+                } else if key.dy.unsigned_abs() <= height as u32
                     && (2..=4).contains(&key.tile.level)
                     && tile
                         .shown
                         .is_some_and(|s| now.saturating_duration_since(s) >= 2 * super::FADE)
                 {
-                    // The donor survived eviction. Only its overlap with
-                    // the original volume can still cover original draws.
-                    let first = key.dy.max(0) / 16;
-                    let end = (height + key.dy.min(0)) / 16;
+                    // A tile can have a skirt a block outside its window.
+                    // Keep one additional section at each end, and only
+                    // cover it with a grid actually spanning that height.
+                    let first = (key.dy + 16).max(0) / 16;
+                    let end = (height + 16 + key.dy.min(16)) / 16;
                     let rows = SectionMask::below(end as usize).from(first as usize);
                     for cell in cells(key.tile) {
                         *backing.entry(cell).or_default() |= rows;
@@ -463,10 +464,10 @@ impl<M> Retained<M> {
     }
 
     fn still_backed(&self, tile: TileKey, offset: i32, bounds: Bounds, height: i32) -> bool {
-        let lo = offset + bounds.min.y.floor() as i32;
-        let hi = offset + bounds.max.y.ceil() as i32;
+        let lo = 16 + offset + bounds.min.y.floor() as i32;
+        let hi = 16 + offset + bounds.max.y.ceil() as i32;
         let start = lo - i32::from(lo == hi);
-        if start < 0 || hi > height || hi <= start {
+        if start < 0 || hi > height + 32 || hi <= start {
             return false;
         }
         let rows = SectionMask::below((hi as usize).div_ceil(16)).from(start as usize / 16);
@@ -727,33 +728,50 @@ impl<M> Tiles<M> {
                     }
                     Some(fade)
                 };
-                if let Some(fade) = progress(tile.drawn_bounds()) {
-                    return keep_fading(v, fade);
+                let whole = progress(tile.drawn_bounds());
+                if whole.is_some_and(|fade| !keep_fading(v, fade)) {
+                    return false;
                 }
-                // The upper island is still live. Drawing the lower sea
-                // twice makes a dark rectangle even where depth agrees.
-                // Keep the draw available for a reversal or a missing child.
+                // An island or a cave can still need its own receiver even
+                // after leaving the live window. Check the water separately
+                // so the opaque part cannot bring back a second ocean.
                 if !key.section && tile.drawn_translucent().and_then(progress) == Some(64) {
                     v.translucent = false;
+                }
+                if whole.is_some() {
+                    return true;
                 }
             }
             if key.section {
                 return true;
             }
             let gap = key.dy.abs_diff(old.shift);
-            if key.carried && gap < 3 * height as u32 && !self.vertical.is_empty() {
+            if key.carried && gap < 3 * height as u32 {
                 // A high-resolution mesh can include both the mainland
                 // and deep caves. The caves may now be on a coarser grid.
                 let tile = self.visible_tile(v);
                 let progress = |bounds| {
                     let span = receivers(key, bounds, old.shift, layout.min_y(), height)?;
-                    Some(span.fade(now, |next| self.adjacent_since(old, next)))
-                };
-                if let Some(fade) = progress(tile.drawn_bounds()) {
-                    if !keep_fading(v, fade) {
-                        return false;
+                    let mut fade = span.fade(now, |next| self.adjacent_since(old, next));
+                    if fade < 64
+                        && let Some(frame) = old.carried_frame
+                        && let Some(prior) = receivers(key, bounds, frame, layout.min_y(), height)
+                    {
+                        fade = fade.max(prior.fade(now, |next| {
+                            // A carried grid is itself part of the previous
+                            // scene. Don't let it hide its own layer, even
+                            // through a parent or a set of children.
+                            let other = carried_key(next, frame)?;
+                            (other.dy != key.dy).then_some(())?;
+                            old.scene.vertical.get(&other)?.shown
+                        }));
                     }
-                } else if tile.drawn_translucent().and_then(progress) == Some(64) {
+                    Some(fade)
+                };
+                if progress(tile.drawn_bounds()).is_some_and(|fade| !keep_fading(v, fade)) {
+                    return false;
+                }
+                if tile.drawn_translucent().and_then(progress) == Some(64) {
                     v.translucent = false;
                 }
             }
@@ -1682,6 +1700,73 @@ mod tests {
         old.shift = 256;
         old.scene.get_mut(&parent).unwrap().previous = None;
         assert!(water(&lods, end));
+    }
+
+    #[test]
+    fn maxless_water_stays_single_under_a_mixed_island_when_grids_roll() {
+        let start = Instant::now();
+        let now = start + 2 * FADE;
+        let layout = crate::chunk::ColumnLayout::new(-192, 640).unwrap();
+        let view = Frustum::boxed(Vec3::splat(-2000.), Vec3::splat(2000.));
+        let patch = TileKey {
+            x: -2,
+            z: 1,
+            level: 2,
+        };
+        // Water at 62..63 and an island at 360 need two different
+        // receivers at the old floor of 704. Only the lower one exists.
+        let mixed = carried_key(DrawKey::checked(patch, -640).unwrap(), 768).unwrap();
+        let lower = DrawKey::checked(patch, -1280).unwrap();
+        let mut shore = tile(1, start);
+        shore.bounds.min.y = -66.;
+        shore.bounds.max.y = 232.;
+        shore.translucent_y = Some([-66., -65.]);
+        let mut ocean = tile(2, start);
+        ocean.bounds.min.y = 446.;
+        ocean.bounds.max.y = 447.;
+        ocean.translucent_y = Some([446., 447.]);
+        let mut lods = Tiles::default();
+        lods.vertical.insert(mixed, shore);
+        lods.retain_scene(896, (0, 0), 1, 128, CONSERVATIVE);
+        lods.retained.as_mut().unwrap().previewing = true;
+        let check = |lods: &Tiles<u32>, water| {
+            let mut visible = Vec::new();
+            lods.visible(DVec3::ZERO, &view, now, &mut visible);
+            lods.exclude_resolved(
+                &mut visible,
+                &FxHashMap::default(),
+                layout,
+                DVec3::ZERO,
+                32,
+                now,
+            );
+            assert!(visible.iter().any(|v| v.key == mixed));
+            assert_eq!(
+                visible
+                    .into_iter()
+                    .filter(|v| v.translucent)
+                    .map(|v| v.key)
+                    .collect::<Vec<_>>(),
+                vec![water]
+            );
+        };
+        check(&lods, mixed);
+        lods.vertical.insert(lower, ocean);
+        check(
+            &lods,
+            DrawKey {
+                incoming: true,
+                ..lower
+            },
+        );
+        let mut old = lods.retained.take().unwrap();
+        assert!(old.follow(128, (-8, 8), now));
+        old.carry_donors(&mut lods, 128, layout.min_y(), layout.height(), now);
+        lods.retained = Some(old);
+        let held = carried_key(lower, 896).unwrap();
+        check(&lods, held);
+        lods.retained.as_mut().unwrap().remove_edge(&held).unwrap();
+        check(&lods, mixed);
     }
 
     #[test]
