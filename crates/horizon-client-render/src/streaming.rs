@@ -487,9 +487,6 @@ pub fn upload_mesh_bytes(mesh: &SectionMesh) -> u64 {
 #[derive(Default)]
 pub struct WindowMeshes {
     clean: crate::world::DirtySections,
-    // Captured once while the upload and worker queues are borrowed for
-    // this transfer. Neither queue is drained until all columns are visited.
-    busy: Option<crate::world::DirtySections>,
     clocks: Vec<((i32, i32, i32), u64)>,
 }
 
@@ -2149,42 +2146,42 @@ impl Streaming {
         world.dirty_sections.insert(key);
     }
 
-    /// Apply the old dirty and waiting masks once per column, before
-    /// retirement clears them. Candidates use the original addresses.
-    pub fn keep_window_meshes(
-        &self,
-        world: &World,
+    /// Borrow just the job clocks and column masks for the handoff. A
+    /// frame worker can check them while the caller clears the old view.
+    /// The caller retires the old jobs only once both are finished.
+    pub fn window_meshes<'a>(
+        &'a self,
+        world: &'a World,
         pending: &PendingUploads,
-        (x, z): (i32, i32),
-        candidates: SectionMask,
         stride: i32,
-        saved: &mut WindowMeshes,
-    ) {
-        // A few jobs in flight used to cause two more hash lookups for
-        // every one of the tens of thousands of resident sections.
-        let busy = saved.busy.get_or_insert_with(|| {
-            saved.clocks.reserve(self.compile_started.len().min(65_536));
-            let mut busy = crate::world::DirtySections::default();
-            for &section in self.meshing.keys().chain(pending.meshes.keys()) {
-                busy.insert(section);
-            }
-            busy
-        });
-        let blocked = world.dirty_sections.column(x, z)
-            | world.immediate_sections.column(x, z)
-            | self.waiting.get(&(x, z)).copied().unwrap_or_default()
-            | busy.column(x, z);
-        let mut clean = SectionMask::EMPTY;
-        for sy in (candidates & !blocked).iter() {
-            let old = (x, sy as i32, z);
-            if let Some(seq) = self.compile_start(old) {
-                let y = sy as i32 - stride;
-                clean.insert(y as usize);
-                saved.clocks.push(((x, y, z), seq));
-            }
+        saved: &'a mut WindowMeshes,
+    ) -> impl FnMut((i32, i32), SectionMask) + Send + 'a {
+        let dirty = &world.dirty_sections;
+        let immediate = &world.immediate_sections;
+        let waiting = &self.waiting;
+        let started = &self.compile_started;
+        saved.clocks.reserve(started.len().min(65_536));
+        let mut busy = crate::world::DirtySections::default();
+        for &section in self.meshing.keys().chain(pending.meshes.keys()) {
+            busy.insert(section);
         }
-        if !clean.is_empty() {
-            saved.clean.insert_column_mask((x, z), clean);
+        move |(x, z), candidates| {
+            let blocked = dirty.column(x, z)
+                | immediate.column(x, z)
+                | waiting.get(&(x, z)).copied().unwrap_or_default()
+                | busy.column(x, z);
+            let mut clean = SectionMask::EMPTY;
+            for sy in (candidates & !blocked).iter() {
+                let old = (x, sy as i32, z);
+                if let Some(&seq) = started.get(&old) {
+                    let y = sy as i32 - stride;
+                    clean.insert(y as usize);
+                    saved.clocks.push(((x, y, z), seq));
+                }
+            }
+            if !clean.is_empty() {
+                saved.clean.insert_column_mask((x, z), clean);
+            }
         }
     }
 
@@ -2197,9 +2194,7 @@ impl Streaming {
         saved: WindowMeshes,
         columns: impl IntoIterator<Item = (Arc<Chunk>, SectionMask, SectionMask)>,
     ) {
-        let WindowMeshes {
-            clean, mut clocks, ..
-        } = saved;
+        let WindowMeshes { clean, mut clocks } = saved;
         let mut started = std::mem::take(&mut self.compile_started);
         let mut columns = columns.into_iter();
         crate::par::pair(
@@ -9283,13 +9278,9 @@ pub(crate) mod reload_tests {
         stream.waiting.insert((-2, 4), SectionMask::single(12));
         stream.meshing.insert((-2, 13, 4), 42);
         pending.meshes.insert((-2, 14, 4), SectionMesh::default());
-        stream.keep_window_meshes(
-            &world,
-            &pending,
+        stream.window_meshes(&world, &pending, 8, &mut saved)(
             (-2, 4),
             SectionMask::below(18).from(10),
-            8,
-            &mut saved,
         );
         let ready = saved.clean.column(-2, 4);
         assert_eq!(ready.iter().collect::<Vec<_>>(), [7, 8]);

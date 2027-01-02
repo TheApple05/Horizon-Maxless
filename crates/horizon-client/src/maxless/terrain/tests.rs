@@ -579,6 +579,45 @@ fn sky_layer_filter_keeps_every_reachable_displaced_belt() {
 }
 
 #[test]
+fn sky_only_far_bands_match_ground_sampling_through_a_climb() {
+    for origin in [
+        BigInt::from(512),
+        BigInt::from(640),
+        (BigInt::from(1) << 512usize) + 128,
+    ] {
+        let settings = crate::maxless::Settings {
+            spacing: 512,
+            ..settings()
+        };
+        let t = Terrain::test_lod(671233, &origin, &settings);
+        let with_roof = crate::maxless::Settings {
+            ceiling: Some(&origin + MAX),
+            ..settings
+        };
+        let capped = Terrain::test_lod(671233, &origin, &with_roof);
+        assert!(t.zero + MAINLAND_REACH < MIN && !t.layers.is_empty());
+        let mut solid = 0;
+        for z in (-256..256).step_by(13) {
+            for x in (-288..288).step_by(11) {
+                let ground = Some(mainland(t.seed, t.zero, x.into(), z.into()));
+                assert_eq!(
+                    capped.geology::<true>(x, z),
+                    capped.project_land::<true>(x, z, ground)
+                );
+                let column = t.geology::<true>(x, z);
+                solid += usize::from(!column.spans.is_empty());
+                assert_eq!(column, t.project_land::<true>(x, z, ground));
+                assert_eq!(
+                    t.geology::<false>(x, z),
+                    t.project_land::<false>(x, z, ground)
+                );
+            }
+        }
+        assert!(solid > 0);
+    }
+}
+
+#[test]
 fn far_slices_build_only_the_fields_their_visible_spans_use() {
     let far = BigInt::from(1) << 32768_usize;
     let config = crate::maxless::Settings {

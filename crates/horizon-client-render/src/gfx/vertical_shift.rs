@@ -105,7 +105,7 @@ impl Renderer {
         retained: &FxHashSet<(i32, i32)>,
         delta: i32,
         whole_view: bool,
-        mut reusable: impl FnMut((i32, i32), SectionMask),
+        mut reusable: impl FnMut((i32, i32), SectionMask) + Send,
     ) {
         // Scene capture requires CPU copies with the original key layout.
         // A capture or an unaligned delta takes the ordinary rebuild path.
@@ -286,27 +286,22 @@ impl Renderer {
             }
         };
         let large = moved >= 8192;
-        // Queue all three independent jobs from the caller. A helper
-        // should only do its own pass, never wait on a second helper.
+        // Start the long passes together. The graph on the caller must
+        // first drop old keys. Compile clocks and uploads are independent.
         crate::par::pair(steps.len() >= 8192, remap, || {
-            crate::par::pair(large, &mut timestamps, || {
-                crate::spans::time("window_remove_columns", || {
-                    self.remove_column_meshes(gone.iter().copied().collect())
-                });
-                // Only after removal can the same keys have their new
-                // face connectivity. The client keeps its completed-job
-                // clocks on the caller, independent of the culling graph.
-                let occlusion = &mut self.occlusion;
-                crate::par::pair(
-                    large,
-                    || {
-                        let _graph = crate::spans::guard("window_connectivity");
-                        for (key, visibility, _) in moved_entries() {
-                            occlusion.set(key, visibility);
+            crate::par::pair(large, &mut clocks, || {
+                crate::par::pair(large, &mut timestamps, || {
+                    crate::spans::time("window_remove_columns", || {
+                        self.remove_column_meshes(gone.iter().copied().collect())
+                    });
+                    let _graph = crate::spans::guard("window_connectivity");
+                    for (key, visibility, _) in moved_entries() {
+                        // Detached columns already see through every face.
+                        if visibility != crate::mesher::ALL_VISIBLE {
+                            self.occlusion.set(key, visibility);
                         }
-                    },
-                    &mut clocks,
-                );
+                    }
+                });
             });
         });
         self.section_uploaded = uploaded;

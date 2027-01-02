@@ -410,16 +410,12 @@ impl Game<'_> {
                         transfer.columns,
                         transfer.dy,
                         self.world.chunks.is_empty(),
-                        |column, candidates| {
-                            self.streaming.keep_window_meshes(
-                                &self.world,
-                                &self.pending_uploads,
-                                column,
-                                candidates,
-                                transfer.dy / 16,
-                                transfer.clean,
-                            );
-                        },
+                        self.streaming.window_meshes(
+                            &self.world,
+                            &self.pending_uploads,
+                            transfer.dy / 16,
+                            transfer.clean,
+                        ),
                     );
                 }
                 None => renderer.remove_columns(gone.iter().copied()),

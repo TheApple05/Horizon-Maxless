@@ -1079,12 +1079,17 @@ impl Terrain {
         {
             return Column::default();
         }
-        let ground = mainland(self.seed, self.zero, i64::from(x), i64::from(z));
-        let spring = (self.zero <= MAX && self.zero + 180 >= MIN)
-            .then(|| self.spring_near(x >> 4, z >> 4))
-            .flatten()
-            .and_then(|site| landmarks::SpringLane::at(site, x, z, ground.top));
-        let (x, z) = (i64::from(x), i64::from(z));
+        // Islands supply their own biomes and materials. Above the entire
+        // surface halo every visible span is above the ground light cutoff.
+        // A bedrock cap still needs the continental biome at this exact XZ.
+        let ground =
+            (self.zero + MAINLAND_REACH >= MIN || self.floor >= MIN || self.ceiling <= MAX)
+                .then(|| mainland(self.seed, self.zero, i64::from(x), i64::from(z)));
+        self.project_land::<VOLUME>(x, z, ground)
+    }
+
+    fn project_land<const VOLUME: bool>(&self, x: i32, z: i32, ground: Option<Land>) -> Column {
+        let lit = ground.map_or(MIN, |g| g.top - 2);
         let mut out = Column {
             spans: Spans::new(),
             surface: None,
@@ -1109,7 +1114,6 @@ impl Terrain {
                     light,
                 });
             };
-            let lit = ground.top - 2;
             if block == Block::Lava {
                 emit(low, high, 0xf000 | self.far_sky.light(low));
             } else {
@@ -1133,55 +1137,61 @@ impl Terrain {
                 });
             }
         };
-        span(self.floor, self.floor, Block::Bedrock, ground.biome);
-        // Sample the same eight-block groups whether or not this slice
-        // contains the surface. A pure surface lookup can skip the caves
-        // when the overlying skin already supplies the highest solid.
-        let spring_base = spring.map_or(i32::MAX, |s| s.base.min(ground.top));
-        let rock_end = MAX.min(ground.top - 3).min(spring_base - 1);
-        if rock_end.min(self.ceiling - 1) >= MIN.max(self.floor + 1)
-            && (VOLUME || ground.top - 2 > MAX)
-        {
-            let caves = self.caves();
-            let line = caves.line(x, z);
-            let mut start = MIN;
-            let mut previous = Block::Air;
-            for low in (MIN..=rock_end).step_by(8) {
-                let y = low + 4;
-                let sample = caves.sample(&line, y, ground.top - y, false);
-                let block = if sample.open() {
-                    Block::Air
-                } else if y < self.zero {
-                    Block::Deepslate
-                } else {
-                    Block::Stone
-                };
-                if block != previous {
-                    if previous != Block::Air {
-                        span(start, low - 1, previous, ground.biome);
+        if let Some(ground) = ground {
+            let spring = (self.zero <= MAX && self.zero + 180 >= MIN)
+                .then(|| self.spring_near(x >> 4, z >> 4))
+                .flatten()
+                .and_then(|site| landmarks::SpringLane::at(site, x, z, ground.top));
+            span(self.floor, self.floor, Block::Bedrock, ground.biome);
+            // Sample the same eight-block groups whether or not this slice
+            // contains the surface. A pure surface lookup can skip the caves
+            // when the overlying skin already supplies the highest solid.
+            let spring_base = spring.map_or(i32::MAX, |s| s.base.min(ground.top));
+            let rock_end = MAX.min(ground.top - 3).min(spring_base - 1);
+            if rock_end.min(self.ceiling - 1) >= MIN.max(self.floor + 1)
+                && (VOLUME || ground.top - 2 > MAX)
+            {
+                let caves = self.caves();
+                let line = caves.line(i64::from(x), i64::from(z));
+                let mut start = MIN;
+                let mut previous = Block::Air;
+                for low in (MIN..=rock_end).step_by(8) {
+                    let y = low + 4;
+                    let sample = caves.sample(&line, y, ground.top - y, false);
+                    let block = if sample.open() {
+                        Block::Air
+                    } else if y < self.zero {
+                        Block::Deepslate
+                    } else {
+                        Block::Stone
+                    };
+                    if block != previous {
+                        if previous != Block::Air {
+                            span(start, low - 1, previous, ground.biome);
+                        }
+                        start = low;
+                        previous = block;
                     }
-                    start = low;
-                    previous = block;
+                }
+                if previous != Block::Air {
+                    span(start, rock_end, previous, ground.biome);
                 }
             }
-            if previous != Block::Air {
-                span(start, rock_end, previous, ground.biome);
+            span(
+                ground.top - 2,
+                ground.top.min(spring_base - 1),
+                ground.skin,
+                ground.biome,
+            );
+            if let Some(s) = spring {
+                span(spring_base, s.top - 1, s.rim, ground.biome);
+                span(s.top, s.top, s.surface, ground.biome);
+            } else {
+                span(ground.top + 1, self.zero + SEA, Block::Water, ground.biome);
             }
         }
-        span(
-            ground.top - 2,
-            ground.top.min(spring_base - 1),
-            ground.skin,
-            ground.biome,
-        );
-        if let Some(s) = spring {
-            span(spring_base, s.top - 1, s.rim, ground.biome);
-            span(s.top, s.top, s.surface, ground.biome);
-        } else {
-            span(ground.top + 1, self.zero + SEA, Block::Water, ground.biome);
-        }
         for layer in &self.layers {
-            if let Some(land) = layer.land(x, z) {
+            if let Some(land) = layer.land(i64::from(x), i64::from(z)) {
                 if let Some((lo, hi)) = land.arch {
                     span(land.bottom, lo - 1, Block::Stone, land.biome);
                     span(hi + 1, land.top - 2, Block::Stone, land.biome);
@@ -1191,7 +1201,9 @@ impl Terrain {
                 span(land.top - 1, land.top, land.skin, land.biome);
             }
         }
-        if self.ceiling != self.floor {
+        if self.ceiling != self.floor
+            && let Some(ground) = ground
+        {
             span(self.ceiling, self.ceiling, Block::Bedrock, ground.biome);
         }
         out
