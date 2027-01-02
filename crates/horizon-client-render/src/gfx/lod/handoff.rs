@@ -693,7 +693,13 @@ impl<M> Tiles<M> {
                     v.translucent = false;
                 }
             }
-            if gap >= height as u32 {
+            // On the step that moves the entire donor outside the window
+            // it can still be covered by the previous frame's real rim.
+            if gap >= height as u32
+                && old
+                    .carried_frame
+                    .is_none_or(|frame| key.dy.abs_diff(frame) >= height as u32)
+            {
                 return true;
             }
             let [x, _, z] = key.tile.origin();
@@ -776,6 +782,20 @@ impl<M> Tiles<M> {
             && let Some(mask) = old.previous_detail.get_mut(&(x, z))
         {
             mask.remove(y as usize);
+        }
+    }
+
+    /// The server fills the new end of the window a few packets at a
+    /// time. Newly discovered terrain there says nothing about an
+    /// already visible island hundreds of blocks away in the same column.
+    pub(in crate::gfx) fn uncover_previous_section(&mut self, (x, y, z): SectionKey) {
+        if let Some(old) = &self.retained
+            && let Some(frame) = old.carried_frame
+        {
+            let prior = y + (old.shift - frame) / 16;
+            if (0..SectionMask::CAPACITY as i32).contains(&prior) {
+                self.forget_previous_mesh((x, prior, z));
+            }
         }
     }
 
@@ -1592,6 +1612,14 @@ mod tests {
         let retained = all.keys().copied().collect();
         lods.keep_previous_detail(&all, &retained);
         assert!(!drawn(&lods));
+        // The new roof and row 12 (old row 20) are above the mixed
+        // donor. Row 11, originally row 19, intersects its top.
+        lods.uncover_previous_section((-3, 39, 1));
+        lods.uncover_previous_section((-3, 12, 1));
+        assert!(!drawn(&lods));
+        lods.uncover_previous_section((-3, 11, 1));
+        assert!(drawn(&lods));
+        lods.keep_previous_detail(&all, &retained);
         lods.forget_previous_mesh((-3, 2, 1));
         assert!(drawn(&lods));
         lods.keep_previous_detail(&all, &retained);
@@ -1605,6 +1633,53 @@ mod tests {
             .vertical
             .swap_remove(&lower);
         assert!(drawn(&lods));
+    }
+
+    #[test]
+    fn maxless_island_at_the_cut_stays_visible_without_a_coarse_cap_in_both_directions() {
+        let now = Instant::now();
+        let layout = crate::chunk::ColumnLayout::new(-192, 640).unwrap();
+        let view = Frustum::boxed(Vec3::splat(-4000.), Vec3::splat(4000.));
+        for direction in [-1, 1] {
+            let mut lods = Tiles::default();
+            let mut island = tile(1, now);
+            // This last slice of the old donor sits entirely inside the
+            // outgoing 128 blocks, beyond the new roof or under the floor.
+            let (base, row) = if direction > 0 {
+                (384., 4)
+            } else {
+                (-128., 36)
+            };
+            island.bounds.min.y = base;
+            island.bounds.max.y = base + 16.;
+            let donor = carried_key(
+                DrawKey::checked(KEY, -640 * direction).unwrap(),
+                1024 * direction,
+            )
+            .unwrap();
+            lods.vertical.insert(donor, island);
+            lods.retain_scene(1024 * direction, (0, 0), 1, 128, CONSERVATIVE);
+            let old = lods.retained.as_mut().unwrap();
+            old.previewing = true;
+            old.carried_frame = Some(896 * direction);
+            old.previous_detail.insert((0, 0), SectionMask::single(row));
+            let shown = |lods: &Tiles<u32>| {
+                let mut draws = vec![];
+                lods.visible(DVec3::ZERO, &view, now, &mut draws);
+                lods.exclude_resolved(
+                    &mut draws,
+                    &FxHashMap::default(),
+                    layout,
+                    DVec3::ZERO,
+                    32,
+                    now,
+                );
+                draws.iter().any(|v| v.key == donor)
+            };
+            assert!(!shown(&lods));
+            lods.forget_previous_mesh((0, row as i32, 0));
+            assert!(shown(&lods));
+        }
     }
 
     #[test]

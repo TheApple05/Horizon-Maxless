@@ -7906,9 +7906,7 @@ impl Renderer {
         if meshed {
             next.insert(key.1 as usize);
         } else {
-            // A rejected upload or corrected air in the overlap invalidates
-            // the previous window's proof for this column as well.
-            self.lods.forget_previous_detail(&[column]);
+            self.lods.uncover_previous_section(key);
             next.remove(key.1 as usize);
         }
         self.set_column_detail(column, mask, next);
