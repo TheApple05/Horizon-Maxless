@@ -590,15 +590,16 @@ impl<M> Tiles<M> {
                 // A low shore can leave the active slab hundreds of blocks
                 // before an island above it. Only test the mesh actually
                 // drawn, including the section's offset in the old frame.
-                let bounds = self.visible_tile(v).drawn_bounds();
-                let footprint = |frame| {
+                let tile = self.visible_tile(v);
+                let footprint = |bounds, frame| {
                     let mut span = receivers(key, bounds, frame, layout.min_y(), height)?;
                     while span.tile.level < 2 {
                         span.tile = span.tile.parent();
                     }
                     Some(span)
                 };
-                if let Some(span) = footprint(old.shift) {
+                let mut progress = |bounds| {
+                    let span = footprint(bounds, old.shift)?;
                     // Thousands of held sections share the same few hundred
                     // four-chunk footprints. Share a result only for the
                     // same set of bands, never across the live boundary.
@@ -607,7 +608,7 @@ impl<M> Tiles<M> {
                         .or_insert_with(|| span.fade(now, |next| self.adjacent_since(old, next)));
                     if fade < 64
                         && let Some(frame) = old.carried_frame
-                        && let Some(prior) = footprint(frame)
+                        && let Some(prior) = footprint(bounds, frame)
                     {
                         fade = fade.max(*coverage.entry((prior, true)).or_insert_with(|| {
                             prior.fade(now, |next| {
@@ -615,7 +616,16 @@ impl<M> Tiles<M> {
                             })
                         }));
                     }
+                    Some(fade)
+                };
+                if let Some(fade) = progress(tile.drawn_bounds()) {
                     return keep_fading(v, fade);
+                }
+                // The upper island is still live. Drawing the lower sea
+                // twice makes a dark rectangle even where depth agrees.
+                // Keep the draw available for a reversal or a missing child.
+                if !key.section && tile.drawn_translucent().and_then(progress) == Some(64) {
+                    v.translucent = false;
                 }
             }
             if key.section {
@@ -625,11 +635,17 @@ impl<M> Tiles<M> {
             if key.carried && gap < 3 * height as u32 && !self.vertical.is_empty() {
                 // A high-resolution mesh can include both the mainland
                 // and deep caves. The caves may now be on a coarser grid.
-                let bounds = self.visible_tile(v).drawn_bounds();
-                if let Some(span) = receivers(key, bounds, old.shift, layout.min_y(), height)
-                    && !keep_fading(v, span.fade(now, |next| self.adjacent_since(old, next)))
-                {
-                    return false;
+                let tile = self.visible_tile(v);
+                let progress = |bounds| {
+                    let span = receivers(key, bounds, old.shift, layout.min_y(), height)?;
+                    Some(span.fade(now, |next| self.adjacent_since(old, next)))
+                };
+                if let Some(fade) = progress(tile.drawn_bounds()) {
+                    if !keep_fading(v, fade) {
+                        return false;
+                    }
+                } else if tile.drawn_translucent().and_then(progress) == Some(64) {
+                    v.translucent = false;
                 }
             }
             if gap >= height as u32 {
@@ -1054,6 +1070,7 @@ mod tests {
     fn tile(id: u32, now: Instant) -> Tile<u32> {
         Tile {
             mesh: Box::new(id),
+            translucent_y: None,
             bounds: Bounds {
                 min: Vec3::ZERO,
                 max: Vec3::splat(16.),
@@ -1279,6 +1296,67 @@ mod tests {
         // The same mesh must return if the replacement is evicted.
         lods.vertical.clear();
         assert_eq!(inspect(&lods, now + 2 * FADE), [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn maxless_water_in_a_mixed_tile_waits_for_every_child_and_returns_on_reversal() {
+        let now = Instant::now();
+        let layout = crate::chunk::ColumnLayout::new(-192, 640).unwrap();
+        let view = Frustum::boxed(Vec3::splat(-2000.), Vec3::splat(2000.));
+        let parent = TileKey {
+            level: 3,
+            x: -1,
+            z: 1,
+        };
+        let mut lods = Tiles::default();
+        let mut shore = tile(1, now);
+        shore.bounds.max.y = 300.;
+        // Only the stand-in actually on screen has its water below the cut.
+        shore.translucent_y = Some([62., 270.]);
+        shore.previous = Some(Box::new(super::super::StandIn {
+            mesh: 2,
+            bounds: shore.bounds,
+            translucent_y: Some([62., 63.]),
+            since: None,
+        }));
+        lods.insert(parent, shore);
+        lods.retain_scene(256, (0, 0), 1, 128, CONSERVATIVE);
+        lods.retained.as_mut().unwrap().previewing = true;
+        let water = |lods: &Tiles<u32>, at| {
+            let mut visible = Vec::new();
+            lods.visible(DVec3::ZERO, &view, at, &mut visible);
+            lods.exclude_resolved(
+                &mut visible,
+                &FxHashMap::default(),
+                layout,
+                DVec3::ZERO,
+                32,
+                at,
+            );
+            // The opaque island remains visible throughout.
+            visible
+                .iter()
+                .find(|v| v.key == parent.into())
+                .unwrap()
+                .translucent
+        };
+        let end = now + 2 * FADE;
+        for key in parent.children() {
+            assert!(water(&lods, end));
+            let mut piece = tile(3, now);
+            piece.shown = Some(now);
+            lods.vertical
+                .insert(DrawKey::checked(key, -640).unwrap(), piece);
+        }
+        assert!(water(&lods, now + FADE));
+        assert!(!water(&lods, end));
+        let old = lods.retained.as_mut().unwrap();
+        old.shift = 128;
+        assert!(water(&lods, end));
+        let old = lods.retained.as_mut().unwrap();
+        old.shift = 256;
+        old.scene.get_mut(&parent).unwrap().previous = None;
+        assert!(water(&lods, end));
     }
 
     #[test]

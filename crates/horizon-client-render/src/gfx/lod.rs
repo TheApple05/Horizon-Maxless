@@ -322,6 +322,9 @@ impl LodTracker {
 pub(super) struct Tile<M = SectionGpu> {
     pub mesh: Box<M>,
     bounds: Bounds,
+    // A shore and a floating island can share a single draw. The water
+    // has its own index range, so it can hand off before the island.
+    translucent_y: Option<[f32; 2]>,
     /// When it began to fade in; none while the rest of its job uploads.
     shown: Option<Instant>,
     /// When its replacements began to fade in; it goes once they have.
@@ -341,7 +344,14 @@ pub(super) struct Tile<M = SectionGpu> {
 struct StandIn<M> {
     mesh: M,
     bounds: Bounds,
+    translucent_y: Option<[f32; 2]>,
     since: Option<Instant>,
+}
+
+fn translucent_y(mesh: &SectionMesh) -> Option<[f32; 2]> {
+    let mut heights = mesh.translucent.iter().map(|v| v.pos[1]);
+    let y = heights.next()?;
+    Some(heights.fold([y, y], |[lo, hi], y| [lo.min(y), hi.max(y)]))
 }
 
 /// How long a tile takes to fade in over the ones it replaces.
@@ -497,7 +507,8 @@ pub(super) struct Visible {
     /// after theirs (`Renderer::render`'s water tiers), so depth leaves it only
     /// where they have none yet.
     pub old: bool,
-    /// Filled by the solid pass from the actual mesh, including stand-ins.
+    /// Allowed by the handoff and then intersected with what the solid
+    /// pass finds on the actual mesh, including stand-ins.
     pub translucent: bool,
 }
 
@@ -555,6 +566,16 @@ impl<M> Tile<M> {
             .map_or(self.bounds, |old| old.bounds)
     }
 
+    fn drawn_translucent(&self) -> Option<Bounds> {
+        let (mut bounds, [lo, hi]) = match &self.previous {
+            Some(prior) => (prior.bounds, prior.translucent_y?),
+            None => (self.bounds, self.translucent_y?),
+        };
+        bounds.min.y = lo;
+        bounds.max.y = hi;
+        Some(bounds)
+    }
+
     /// The box occlusion culling tests (`cull::Cull`), around its origin: its
     /// mesh's bounds grown by a block, while that mesh is the one drawn
     /// whole (no stand-in, no fade). A fading tile's dither moves its depth
@@ -596,7 +617,7 @@ impl<M> Tile<M> {
             origin: origin.as_vec3().to_array(),
             fade,
             old: self.dying.is_some() || self.previous.is_some(),
-            translucent: false,
+            translucent: true,
         })
     }
 
@@ -681,6 +702,7 @@ impl Renderer {
                     Some(Box::new(StandIn {
                         mesh: *old.mesh,
                         bounds: old.bounds,
+                        translucent_y: old.translucent_y,
                         since: None,
                     })),
                 ),
@@ -700,6 +722,7 @@ impl Renderer {
         }
         match bounds {
             Some(bounds) => {
+                let translucent_y = translucent_y(mesh);
                 let mesh = uploaded.unwrap_or_else(|| {
                     self.upload_mesh(mesh, crate::mesher::TILED_UV_STEPS as u16)
                         .expect("prepared LOD replacement")
@@ -712,6 +735,7 @@ impl Renderer {
                     Tile {
                         mesh: Box::new(mesh),
                         bounds,
+                        translucent_y,
                         shown,
                         dying: None,
                         alone: false,

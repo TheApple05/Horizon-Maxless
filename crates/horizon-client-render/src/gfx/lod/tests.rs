@@ -147,6 +147,7 @@ type MockTile = Tile<u32>;
 fn whole_tile(id: u32, shown: Option<Instant>) -> MockTile {
     Tile {
         mesh: Box::new(id),
+        translucent_y: None,
         bounds: Bounds {
             min: Vec3::ZERO,
             max: Vec3::splat(16.0),
@@ -320,6 +321,7 @@ fn cell_walk_matches_individual_mesh_tests_through_replacement_and_removal() {
     tile.bounds.max = Vec3::new(32.0, 96.0, 24.0);
     tile.previous = Some(Box::new(StandIn {
         mesh: 2,
+        translucent_y: None,
         bounds: Bounds {
             min: Vec3::splat(-80.0),
             max: Vec3::splat(192.0),
@@ -400,6 +402,7 @@ fn maxless_pitch_culls_the_drawn_island_until_the_new_mesh_is_published() {
     };
     tile.previous = Some(Box::new(StandIn {
         mesh: 1,
+        translucent_y: None,
         bounds: Bounds {
             min: Vec3::new(0., 320., 0.),
             max: Vec3::new(16., 352., 16.),
@@ -539,6 +542,7 @@ fn tracker_calm_frame_is_o1_and_expires_only_tracked_fades() {
     let standin = lods.get_mut(&standin_key).unwrap();
     standin.previous = Some(Box::new(StandIn {
         mesh: 42,
+        translucent_y: None,
         bounds: standin.bounds,
         since: Some(base),
     }));
@@ -618,6 +622,7 @@ fn finish_batch_matches_full_scan_for_empty_and_non_empty_removals() {
                     old.shown,
                     Some(Box::new(StandIn {
                         mesh: mesh_id,
+                        translucent_y: old.translucent_y,
                         bounds: old.bounds,
                         since: None,
                     })),
@@ -782,6 +787,7 @@ fn tracker_reports_fading_until_dying_and_previous_drain() {
     let mut tile = whole_tile(1, Some(t0));
     tile.previous = Some(Box::new(StandIn {
         mesh: 0,
+        translucent_y: None,
         bounds: tile.bounds,
         since: Some(t0),
     }));

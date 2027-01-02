@@ -41,6 +41,7 @@ impl<M> Tile<M> {
         Self {
             mesh,
             bounds,
+            translucent_y: None,
             // No base tile or full-detail section can stand in for this
             // height. Show it immediately without waiting for their batch.
             shown: Some(now.checked_sub(FADE).unwrap_or(now)),
@@ -103,6 +104,7 @@ impl Renderer {
             copies.tile(draw, mesh);
         }
         let mut tile = Tile::vertical(gpu, bounds, slot, now);
+        tile.translucent_y = super::translucent_y(mesh);
         if let Some(old) = &self.lods.retained
             && old.preview(draw)
         {

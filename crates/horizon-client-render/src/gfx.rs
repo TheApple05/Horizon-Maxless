@@ -11567,7 +11567,7 @@ impl Renderer {
                 tested,
                 translucent,
             } = source;
-            v.translucent = translucent;
+            v.translucent &= translucent;
             let slot = cull::TILE | slot;
             let first_phase = tested.is_none() || cull.as_ref().is_some_and(|c| c.first(slot));
             let (draws, pages) = if first_phase {

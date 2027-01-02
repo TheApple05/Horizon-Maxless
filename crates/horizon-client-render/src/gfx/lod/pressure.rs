@@ -62,6 +62,14 @@ fn read_tile(
     }
     let tile = tile(renderer, key);
     assert_eq!(tile.cull_slot, slot);
+    let water = if drawn {
+        tile.drawn_translucent()
+            .map(|bounds| [bounds.min.y, bounds.max.y])
+    } else {
+        tile.translucent_y
+    };
+    let expected_y = expected.translucent.first().map(|v| [v.pos[1]; 2]);
+    assert_eq!(water, expected_y);
     let (gpu, bounds) = if drawn {
         (tile.drawn(), tile.drawn_bounds())
     } else {
