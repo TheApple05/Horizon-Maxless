@@ -1318,6 +1318,74 @@ mod tests {
     };
 
     #[test]
+    fn maxless_split_visibility_matches_the_whole_walk_through_a_partial_grid() {
+        let start = Instant::now();
+        let layout = crate::chunk::ColumnLayout::new(-192, 640).unwrap();
+        let view = Frustum::boxed(Vec3::splat(-1650.), Vec3::splat(1650.));
+        let camera = DVec3::new(-68.5, 287.25, 73.);
+        let mut lods = Tiles::default();
+        lods.insert(KEY, tile(0, start));
+        for z in -48..48 {
+            for x in -48..48 {
+                let key = edge_key((x, 0, z), 64, 0, 0);
+                let id = 1 + lods.vertical.len() as u32;
+                lods.vertical.insert(key, tile(id, start));
+            }
+        }
+        // An incomplete last part has a mixed island with a complete
+        // replacement for its water. The upper grid covers other cells.
+        let patch = TileKey {
+            x: -2,
+            z: 1,
+            level: 2,
+        };
+        let mixed = carried_key(DrawKey::checked(patch, -640).unwrap(), 768).unwrap();
+        let mut shore = tile(10000, start);
+        shore.bounds.min.y = -66.;
+        shore.bounds.max.y = 232.;
+        shore.translucent_y = Some([-66., -65.]);
+        lods.vertical.insert(mixed, shore);
+        lods.retain_scene(896, (0, 0), 1, 128, CONSERVATIVE);
+        lods.retained.as_mut().unwrap().previewing = true;
+        let lower = DrawKey::checked(patch, -1280).unwrap();
+        let upper = DrawKey::checked(TileKey { x: 3, ..patch }, -640).unwrap();
+        lods.vertical.insert(lower, tile(10001, start));
+        lods.vertical.insert(upper, tile(10002, start));
+        let detail = FxHashMap::default();
+        let signature = |v: &Visible| {
+            (
+                v.key,
+                v.vertical_slot,
+                lods.visible_tile(v).cull_slot,
+                v.distance,
+                v.origin,
+                v.fade,
+                v.old,
+                v.translucent,
+            )
+        };
+        for now in [start + FADE / 2, start + 2 * FADE] {
+            let resolve = |part: &mut Vec<Visible>| {
+                lods.exclude_resolved(part, &detail, layout, camera, 32, now)
+            };
+            let mut whole = Vec::new();
+            lods.visible(camera, &view, now, &mut whole);
+            resolve(&mut whole);
+            let mut split = Vec::new();
+            crate::par::with_test_pool(crate::par::FOUR_THREADS, || {
+                lods.visible_window(camera, &view, now, &mut split, resolve);
+            });
+            assert_eq!(whole.len(), split.len());
+            for (a, b) in whole.iter().zip(&split) {
+                assert_eq!(signature(a), signature(b));
+            }
+            assert_eq!(split.iter().filter(|v| v.key.incoming).count(), 2);
+            let water = split.iter().find(|v| v.key == mixed).unwrap().translucent;
+            assert_eq!(water, now < start + FADE);
+        }
+    }
+
+    #[test]
     fn maxless_covered_mainland_follows_the_eye_and_reappears_on_descent() {
         let now = Instant::now();
         let layout = crate::chunk::ColumnLayout::new(-192, 640).unwrap();

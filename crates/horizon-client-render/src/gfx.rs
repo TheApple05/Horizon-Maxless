@@ -11030,12 +11030,15 @@ impl Renderer {
         let layout = self.layout;
         let mut far = || {
             crate::spans::time("lod_visibility", || {
-                lods.visible(camera, &view, now, &mut visible_lods);
                 if holding_lods {
-                    if let Some(sea) = mainland {
-                        lods.backed_mainland(&mut visible_lods, layout, camera.y, sea, now);
-                    }
-                    lods.exclude_resolved(&mut visible_lods, detail, layout, camera, radius, now);
+                    lods.visible_window(camera, &view, now, &mut visible_lods, |part| {
+                        if let Some(sea) = mainland {
+                            lods.backed_mainland(part, layout, camera.y, sea, now);
+                        }
+                        lods.exclude_resolved(part, detail, layout, camera, radius, now);
+                    });
+                } else {
+                    lods.visible(camera, &view, now, &mut visible_lods);
                 }
             });
             crate::spans::time("lod_order", || {

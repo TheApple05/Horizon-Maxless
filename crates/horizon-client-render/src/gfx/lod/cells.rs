@@ -279,7 +279,14 @@ impl<M> Tiles<M> {
             scene.visible_active(eye, view, now, out);
             let Some(since) = old.transition else {
                 if old.previewing {
-                    self.visible_vertical(camera, view, now, out, |key| old.preview(key), true);
+                    self.visible_vertical(
+                        camera,
+                        view,
+                        now,
+                        out,
+                        0..self.vertical.len(),
+                        Some(old),
+                    );
                 }
                 return;
             };
@@ -306,7 +313,56 @@ impl<M> Tiles<M> {
         self.visible_active(camera, view, now, out);
     }
 
+    /// Once the old cutout takes on the departing sections it can contain
+    /// many more tiles than the new view. Each part sees the same complete
+    /// set of possible replacements, independent of camera pitch. Append
+    /// in resident order and sort just once with the active tiles.
+    pub(in crate::gfx) fn visible_window(
+        &self,
+        camera: DVec3,
+        view: &Frustum,
+        now: Instant,
+        out: &mut Vec<Visible>,
+        resolve: impl Fn(&mut Vec<Visible>) + Sync,
+    ) where
+        M: Sync,
+    {
+        debug_assert!(out.is_empty());
+        let Some(old) = self
+            .retained
+            .as_ref()
+            .filter(|old| old.transition.is_none() && old.scene.vertical.len() >= 8192)
+        else {
+            self.visible(camera, view, now, out);
+            resolve(out);
+            return;
+        };
+        let (scene, eye) = self.presentation(camera);
+        let count = scene.vertical.len();
+        const STEP: usize = 1024;
+        let starts: Vec<_> = (0..count).step_by(STEP).collect();
+        crate::par::extend_frame(&starts, true, out, |batch, part| {
+            let first = batch[0];
+            let end = (first + batch.len() * STEP).min(count);
+            if first == 0 {
+                scene.visible_primary(eye, view, now, part);
+            }
+            scene.visible_vertical(eye, view, now, part, first..end, None);
+            resolve(part);
+        });
+        // Before the transition only the preview comes from the new
+        // scene. Both resolution passes leave incoming tiles alone.
+        if old.previewing {
+            self.visible_vertical(camera, view, now, out, 0..self.vertical.len(), Some(old));
+        }
+    }
+
     fn visible_active(&self, camera: DVec3, view: &Frustum, now: Instant, out: &mut Vec<Visible>) {
+        self.visible_primary(camera, view, now, out);
+        self.visible_vertical(camera, view, now, out, 0..self.vertical.len(), None);
+    }
+
+    fn visible_primary(&self, camera: DVec3, view: &Frustum, now: Instant, out: &mut Vec<Visible>) {
         let whole = now.checked_sub(super::FADE);
         let fine = self.fine.iter().filter_map(|(&coord, group)| {
             group
@@ -320,7 +376,6 @@ impl<M> Tiles<M> {
                 }
             }
         }
-        self.visible_vertical(camera, view, now, out, |_| true, false);
     }
 
     fn visible_vertical(
@@ -329,17 +384,18 @@ impl<M> Tiles<M> {
         view: &Frustum,
         now: Instant,
         out: &mut Vec<Visible>,
-        draw: impl Fn(DrawKey) -> bool,
-        incoming: bool,
+        slots: std::ops::Range<usize>,
+        preview: Option<&super::handoff::Retained<M>>,
     ) {
         let whole = now.checked_sub(super::FADE);
         // The cell broad phase assumes y=0. Test each translated mesh at
         // its own origin, even directly above or below full-detail terrain.
-        for (index, (&key, tile)) in self.vertical.iter().enumerate() {
-            if draw(key)
+        let entries = &self.vertical[slots.clone()];
+        for (index, (&key, tile)) in slots.zip(entries) {
+            if preview.is_none_or(|old| old.preview(key))
                 && let Some(mut v) = tile.visible(key, camera, view, now, whole)
             {
-                v.key.incoming = incoming;
+                v.key.incoming = preview.is_some();
                 v.vertical_slot = u16::try_from(index).unwrap_or(u16::MAX);
                 out.push(v);
             }
