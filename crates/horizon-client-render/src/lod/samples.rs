@@ -56,15 +56,6 @@ impl Samples {
             shard.remove(&key);
         }
     }
-    /// Keeps the tiles `keep` accepts.
-    pub fn retain(&mut self, mut keep: impl FnMut(&TileKey) -> bool) {
-        self.shards.retain(|_, shard| {
-            if !shard.keys().all(&mut keep) {
-                Arc::make_mut(shard).retain(|key, _| keep(key));
-            }
-            !shard.is_empty()
-        });
-    }
     #[cfg(any(test, debug_assertions))]
     pub fn iter(&self) -> impl Iterator<Item = (&TileKey, &Arc<TileColumns>)> {
         self.shards.values().flat_map(|shard| shard.iter())
@@ -105,7 +96,7 @@ mod tests {
         assert!(batch.get(&key(-9, 2, 0)).is_none());
         assert!(Arc::ptr_eq(live.get(&key(0, 0, 0)).unwrap(), &b));
         assert!(live.get(&key(40, -3, 1)).is_none());
-        live.retain(|k| k.x < 0);
+        live.set(key(0, 0, 0), None);
         assert_eq!(
             live.iter().map(|(k, _)| *k).collect::<Vec<_>>(),
             [key(-9, 2, 0)]

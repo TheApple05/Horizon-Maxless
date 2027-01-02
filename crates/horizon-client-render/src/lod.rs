@@ -2405,6 +2405,13 @@ impl Plan {
             nodes: FxHashSet::default(),
             split: FxHashSet::default(),
         };
+        // Crossing a chunk boundary normally changes a thin ring of the
+        // tree. Let the old plan size the new one without copying any tiles.
+        visit.nodes.reserve(previous.nodes.len());
+        visit.split.reserve(previous.split.len());
+        for (level, old) in result.by_level.iter_mut().zip(&previous.by_level) {
+            level.reserve(old.len());
+        }
         for z in (camera[1] - range).div_euclid(size)..=(camera[1] + range).div_euclid(size) {
             for x in (camera[0] - range).div_euclid(size)..=(camera[0] + range).div_euclid(size) {
                 let key = TileKey { x, z, level };
@@ -2429,6 +2436,9 @@ impl Plan {
         }
         if state.nodes.insert(key) {
             self.by_level[key.level as usize].push(key);
+        }
+        if key.level == 0 {
+            return;
         }
         // Keep distant cells small on screen; finest tiles retain individual
         // blocks. Reduced keeps them twice as large (a quarter of the cells).
@@ -2467,10 +2477,9 @@ impl Plan {
             }
         };
         let distance = i64::from(key.distance(state.camera));
-        if key.level > 0
-            && (distance < hold(i64::from(state.detail) * 16 + 16)
-                || distance.max(i64::from(self.elevation))
-                    < if world { hold(threshold) } else { threshold })
+        if distance < hold(i64::from(state.detail) * 16 + 16)
+            || distance.max(i64::from(self.elevation))
+                < if world { hold(threshold) } else { threshold }
         {
             state.split.insert(key);
             for child in key.children() {
@@ -3828,6 +3837,19 @@ impl Lod {
         };
         (complete, active)
     }
+    /// All version, queue and mesh entries belong to active tiles. Drop
+    /// just the exiting tile, after its replacements have been selected.
+    fn retire_selection(&mut self, key: TileKey) {
+        self.sync_sample(key);
+        self.removed_pending.insert(key);
+        self.cancel_mesh(key);
+        self.mesh_version.remove(&key);
+        self.shown_version.remove(&key);
+        self.meshed.remove(&key);
+        self.unmeshed.remove(&key);
+        self.dirty.remove(&key);
+        self.transfer_cutout_wait(key);
+    }
     /// Re-evaluates `key` and its ancestors after its readiness or coverage
     /// changed. Work is O(tree depth), not O(plan), per finished sample.
     fn refresh_path(&mut self, key: TileKey) {
@@ -3846,15 +3868,7 @@ impl Lod {
                     self.removed_pending.remove(&node);
                 } else {
                     self.active.remove(&node);
-                    self.sync_sample(node);
-                    self.removed_pending.insert(node);
-                    self.cancel_mesh(node);
-                    self.mesh_version.remove(&node);
-                    self.shown_version.remove(&node);
-                    self.meshed.remove(&node);
-                    self.unmeshed.remove(&node);
-                    self.dirty.remove(&node);
-                    self.transfer_cutout_wait(node);
+                    self.retire_selection(node);
                 }
             }
             // A pure completion change on an undrawn node changes no mesh;
@@ -4579,6 +4593,7 @@ impl Lod {
         elevation: i32,
         aim: Option<ZoomAim>,
     ) {
+        let build = crate::spans::guard("lod_plan_tree");
         let plan = Plan::with_previous(
             camera,
             detail,
@@ -4588,6 +4603,8 @@ impl Lod {
             self.reduced_detail,
             aim,
         );
+        drop(build);
+        let cache = crate::spans::guard("lod_plan_samples");
         // A tile that leaves the range before it was drawn stops being
         // unknown to its neighbours (`Snapshot::planned_leaf`): they remesh
         // with walls against it, as against any terrain out of range.
@@ -4634,8 +4651,6 @@ impl Lod {
         }
         self.returning = returning;
         self.returned_at = std::time::Instant::now();
-        let nodes = &self.plan.nodes;
-        self.mesh_samples.retain(|key| nodes.contains(key));
         // Queued tiles the view left are not sampled; a running one is dropped (`finish_sample`).
         drop_queued_samples(&self.shared, &mut self.pending, |key| {
             self.plan.nodes.contains(key)
@@ -4657,6 +4672,7 @@ impl Lod {
                 standins.push(key);
             }
         }
+        drop(cache);
         self.rebuild_selection();
         for key in standins {
             self.refresh_path(key);
@@ -4744,51 +4760,48 @@ impl Lod {
     /// Recomputes every active tile after a plan change, then marks only the
     /// tiles whose selection changed (plus their neighbours).
     fn rebuild_selection(&mut self) {
+        let _selection = crate::spans::guard("lod_selection");
         self.reselect = false;
-        let old = std::mem::take(&mut self.active);
         self.complete.clear();
+        self.complete.reserve(self.plan.nodes.len());
+        let mut leaving = Vec::new();
+        let mut entering = Vec::new();
+        self.active.retain(|key| {
+            let kept = self.plan.nodes.contains(key);
+            if !kept {
+                leaving.push(*key);
+            }
+            kept
+        });
         // The plan indexes nodes by level, children before parents. Plans
         // built by tests may not; sort those once.
-        let keys: Vec<TileKey> = if self.plan.by_level.iter().any(|level| !level.is_empty()) {
-            self.plan.by_level.iter().flatten().copied().collect()
-        } else {
-            let mut keys: Vec<_> = self.plan.nodes.iter().copied().collect();
-            keys.sort_unstable_by_key(|key| (key.level, key.x, key.z));
-            keys
-        };
-        for key in keys {
+        let mut unindexed = Vec::new();
+        if self.plan.by_level.iter().all(Vec::is_empty) {
+            unindexed.extend(self.plan.nodes.iter().copied());
+            unindexed.sort_unstable_by_key(|key| (key.level, key.x, key.z));
+        }
+        // Evaluation only reads completion of children, never the old
+        // selection. Wait until the entire selection is known before
+        // moving cutout waits or marking any affected neighbours.
+        for &key in self.plan.by_level.iter().flatten().chain(&unindexed) {
             let (complete, active) = self.evaluate(key);
             self.complete.insert(key, complete);
             if active {
-                self.active.insert(key);
+                if self.active.insert(key) {
+                    entering.push(key);
+                }
+            } else if self.active.remove(&key) {
+                leaving.push(key);
             }
         }
-        self.mesh_version.retain(|key, _| self.active.contains(key));
-        self.shown_version
-            .retain(|key, _| self.active.contains(key));
-        self.dirty.retain(|key, _| self.active.contains(key));
-        self.meshed.retain(|key| self.active.contains(key));
-        self.unmeshed.retain(|key| self.active.contains(key));
-        let inactive_waiting: Vec<_> = self
-            .cutout_waiting
-            .iter()
-            .copied()
-            .filter(|key| !self.active.contains(key))
-            .collect();
-        for key in inactive_waiting {
-            self.transfer_cutout_wait(key);
+        for &key in &leaving {
+            self.retire_selection(key);
         }
-        self.removed_pending
-            .retain(|key| !self.active.contains(key));
-        let changed: Vec<_> = old.symmetric_difference(&self.active).copied().collect();
-        for &key in &changed {
+        for &key in &entering {
+            self.removed_pending.remove(&key);
             self.sync_sample(key);
-            if old.contains(&key) && !self.active.contains(&key) {
-                self.cancel_mesh(key);
-                self.removed_pending.insert(key);
-                self.meshed.remove(&key);
-                self.dirty.remove(&key);
-            }
+        }
+        for key in leaving.into_iter().chain(entering) {
             self.mark_selection_changed(key);
         }
         self.wanted_stale = true;
@@ -8069,6 +8082,46 @@ mod tests {
                 sampling_threads(cores) + meshing_threads(cores) < cores,
                 "{cores} cores leaves nothing for the frame"
             );
+        }
+    }
+
+    #[test]
+    fn diagonal_replans_preserve_complete_coverage_and_retire_only_old_tiles() {
+        let mut lod = Lod::scheduler_for_test();
+        let empty = TileColumns::empty();
+        for camera in [[8, -1], [-17, 23], [-270, 311], [-17, 23], [8, -1]] {
+            lod.replan(camera, 8, 128, 0, None);
+            // Let some children finish out of order. A split parent can
+            // still cover its missing children outside the near seam.
+            for &key in lod.plan.nodes.iter() {
+                if key.level > 1 || (key.x ^ key.z) & 3 != 0 {
+                    lod.ready.entry(key).or_insert_with(|| empty.clone());
+                }
+            }
+            lod.rebuild_selection();
+            let mut expected = Vec::new();
+            for &root in &lod.plan.roots {
+                let complete = lod.plan.select(root, &lod.ready, &mut expected);
+                assert_eq!(lod.complete.get(&root), Some(&complete));
+            }
+            let expected: FxHashSet<_> = expected.into_iter().collect();
+            assert_eq!(lod.active, expected);
+            assert!(lod.removed_pending.is_disjoint(&expected));
+            assert!(lod.cutout_waiting.is_subset(&expected));
+            assert!(lod.dirty.keys().all(|k| expected.contains(k)));
+            assert!(lod.meshed.is_subset(&expected) && lod.unmeshed.is_subset(&expected));
+            assert!(lod.shown_version.keys().all(|k| expected.contains(k)));
+            assert_eq!(lod.mesh_version.len(), expected.len());
+            assert!(lod.mesh_version.keys().all(|k| expected.contains(k)));
+            assert_eq!(lod.mesh_samples.iter().count(), expected.len());
+            for key in expected {
+                assert!(Arc::ptr_eq(
+                    lod.mesh_samples.get(&key).unwrap(),
+                    &lod.ready[&key]
+                ));
+                lod.shown_version.insert(key, lod.mesh_version[&key]);
+                lod.cutout_waiting.insert(key);
+            }
         }
     }
 
