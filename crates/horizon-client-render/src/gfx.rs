@@ -11050,11 +11050,11 @@ impl Renderer {
             if frame.title {
                 visible.clear();
             }
-        } else if holding_lods {
-            // A retained mainland can have as many meshes as the near
-            // window. Both walks use the same immutable camera and cutout.
-            crate::spans::time("window_visibility", || crate::par::pair(true, far, near));
         } else {
+            // The long retained walk distributes its own parts. Launch it
+            // here so a parked helper never has to wake up and then wait
+            // for a second round of work before the frame can continue.
+            let _window = holding_lods.then(|| crate::spans::guard("window_visibility"));
             near();
             far();
         }

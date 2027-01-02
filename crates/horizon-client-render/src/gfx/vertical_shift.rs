@@ -225,7 +225,7 @@ impl Renderer {
         // Both use the original times so the overlap never fades in again.
         let mut departing = None;
         let mut uploaded = std::mem::take(&mut self.section_uploaded);
-        let mut remap = || {
+        let remap = || {
             departing = Some(sections.shift_window(&steps));
         };
         let mut timestamps = || {
@@ -255,10 +255,10 @@ impl Renderer {
             }
         };
         let large = moved.len() >= 8192;
-        crate::par::pair(
-            steps.len() >= 8192,
-            || crate::par::pair(large, &mut timestamps, &mut remap),
-            || {
+        // Queue all three independent jobs from the caller. A helper
+        // should only do its own pass, never wait on a second helper.
+        crate::par::pair(steps.len() >= 8192, remap, || {
+            crate::par::pair(large, &mut timestamps, || {
                 crate::spans::time("window_remove_columns", || {
                     self.remove_column_meshes(gone.iter().copied().collect())
                 });
@@ -275,8 +275,8 @@ impl Renderer {
                     },
                     &mut clocks,
                 );
-            },
-        );
+            });
+        });
         self.section_uploaded = uploaded;
         let removed = departing.expect("the window remap finished");
         drop(translate);
