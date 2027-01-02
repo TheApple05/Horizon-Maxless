@@ -85,6 +85,9 @@ pub(super) struct Retained<M> {
     // A mixed donor can cross the new floor or ceiling. Keep the proof
     // for the previous frame until the adjacent grid replaces it.
     previous_detail: FxHashMap<(i32, i32), SectionMask>,
+    // A diagonal can leave one grid behind while still displaying it.
+    // Rows of the original scene backed by those older, solid grids.
+    backing: FxHashMap<(i32, i32), SectionMask>,
     donors: Vec<DrawKey>,
 }
 
@@ -147,6 +150,8 @@ impl Retained<SectionGpu> {
         self.previous_detail.clear();
         let arriving = std::mem::take(&mut partial.vertical);
         let mut donors = std::mem::take(&mut self.donors);
+        let mut backing = std::mem::take(&mut self.backing);
+        backing.clear();
         self.returning.clear();
         donors.retain(|&key| {
             // A live mesh or confirmed air can replace a returning section
@@ -171,6 +176,20 @@ impl Retained<SectionGpu> {
             {
                 if key.section {
                     self.index_returning(key, min_y, height);
+                } else if key.dy.unsigned_abs() < height as u32
+                    && (2..=4).contains(&key.tile.level)
+                    && tile
+                        .shown
+                        .is_some_and(|s| now.saturating_duration_since(s) >= 2 * super::FADE)
+                {
+                    // The donor survived eviction. Only its overlap with
+                    // the original volume can still cover original draws.
+                    let first = key.dy.max(0) / 16;
+                    let end = (height + key.dy.min(0)) / 16;
+                    let rows = SectionMask::below(end as usize).from(first as usize);
+                    for cell in cells(key.tile) {
+                        *backing.entry(cell).or_default() |= rows;
+                    }
                 }
                 return true;
             }
@@ -182,6 +201,7 @@ impl Retained<SectionGpu> {
             false
         });
 
+        self.backing = backing;
         for (draw, tile) in arriving {
             let Some(key) = carried_key(draw, frame).filter(|_| self.preview_at(draw, frame))
             else {
@@ -207,6 +227,11 @@ impl Retained<SectionGpu> {
 
     fn remove_edge(&mut self, key: &DrawKey) -> Option<Tile> {
         let (index, _, tile) = self.scene.vertical.swap_remove_full(key)?;
+        if !key.section {
+            // The transfer rebuilds this from survivors. Invalidate on
+            // individual removals too, including the outermost child.
+            self.backing.clear();
+        }
         if self.draws.len() > self.scene.vertical.len() {
             self.draws.swap_remove(index);
         } else if index < self.draws.len() {
@@ -277,6 +302,16 @@ fn carried_key(key: DrawKey, frame: i32) -> Option<DrawKey> {
         carried: true,
         ..key
     })
+}
+
+// The smallest adjacent grid spans four chunks. Both sides of a
+// horizontal or vertical boundary must cover the same world cells.
+fn cells(tile: TileKey) -> impl Iterator<Item = (i32, i32)> {
+    debug_assert!((2..=5).contains(&tile.level));
+    let side = 1 << (tile.level - 2);
+    let x = tile.x * side;
+    let z = tile.z * side;
+    (z..z + side).flat_map(move |cz| (x..x + side).map(move |cx| (cx, cz)))
 }
 
 // The surface and the caves can be on different grids. A single
@@ -417,12 +452,25 @@ impl<M> Retained<M> {
     pub(super) fn draw_bytes(&self) -> usize {
         self.draws.capacity() * size_of::<WindowDraw>()
             + self.donors.capacity() * size_of::<DrawKey>()
-            + (self.returning.capacity() + self.previous_detail.capacity())
+            + (self.returning.capacity()
+                + self.previous_detail.capacity()
+                + self.backing.capacity())
                 * (size_of::<((i32, i32), SectionMask)>() + 1)
     }
 
     fn open_sections(&self, column: (i32, i32), count: usize) -> SectionMask {
         self.open_sections_at(column, count, self.shift)
+    }
+
+    fn still_backed(&self, tile: TileKey, offset: i32, bounds: Bounds, height: i32) -> bool {
+        let lo = offset + bounds.min.y.floor() as i32;
+        let hi = offset + bounds.max.y.ceil() as i32;
+        let start = lo - i32::from(lo == hi);
+        if start < 0 || hi > height || hi <= start {
+            return false;
+        }
+        let rows = SectionMask::below((hi as usize).div_ceil(16)).from(start as usize / 16);
+        cells(tile).all(|cell| self.backing.get(&cell).is_some_and(|m| *m & rows == rows))
     }
 
     fn open_sections_at(&self, column: (i32, i32), count: usize, shift: i32) -> SectionMask {
@@ -652,6 +700,15 @@ impl<M> Tiles<M> {
                 };
                 let mut progress = |bounds| {
                     let span = footprint(bounds, old.shift)?;
+                    // Only after leaving the live window. A subsequent
+                    // stride may no longer sample this part of the world,
+                    // even though its actual replacement is still drawn.
+                    if !key.carried
+                        && !old.backing.is_empty()
+                        && old.still_backed(span.tile, key.dy - layout.min_y(), bounds, height)
+                    {
+                        return Some(64);
+                    }
                     // Thousands of held sections share the same few hundred
                     // four-chunk footprints. Share a result only for the
                     // same set of bands, never across the live boundary.
@@ -908,6 +965,15 @@ impl<M> Tiles<M> {
         })
     }
 
+    // A moving island beyond the original window has no primary mesh to
+    // fill an opening in the middle. Even a row hidden from the previous
+    // eye can be exposed from the opposite side of the cut.
+    pub(in crate::gfx) fn carries_islands(&self, delta: i32, count: usize) -> bool {
+        self.retained.as_ref().is_some_and(|old| {
+            old.previewing && delta != 0 && old.shift.abs_diff(delta) / 16 >= count as u32
+        })
+    }
+
     pub(in crate::gfx) fn retained_opening(&self, column: (i32, i32)) -> bool {
         self.retained
             .as_ref()
@@ -966,6 +1032,7 @@ impl<M> Tiles<M> {
             previewing: false,
             carried_frame: None,
             previous_detail: FxHashMap::default(),
+            backing: FxHashMap::default(),
             donors: Vec::new(),
         }));
     }
@@ -1459,6 +1526,22 @@ mod tests {
             assert!(partial.is_empty());
             lods.retained = Some(old);
             assert_eq!(originals(&lods, at), 0);
+            // Cross another two steps diagonally. No newly arrived
+            // tile covers this patch, but all four children are still
+            // drawn at their original world heights.
+            for i in 1..=2 {
+                let mut old = lods.retained.take().unwrap();
+                assert!(old.follow(delta, (-8 * i, 8 * i), at));
+                old.carry_donors(
+                    &mut Tiles::default(),
+                    delta,
+                    layout.min_y(),
+                    layout.height(),
+                    at,
+                );
+                lods.retained = Some(old);
+                assert_eq!(originals(&lods, at), 0);
+            }
             let last = DrawKey::checked(whole.children()[3], -frame).unwrap();
             lods.retained
                 .as_mut()
@@ -1613,6 +1696,8 @@ mod tests {
         lods.retain_scene(1024, (0, 0), 1, 128, CONSERVATIVE);
         lods.retained.as_mut().unwrap().previewing = true;
         assert!(lods.carries_sections(128, 40));
+        assert!(lods.carries_islands(128, 40));
+        assert!(!lods.carries_islands(0, 40));
         let shown = |lods: &Tiles<u32>, at| {
             let mut draws = vec![];
             lods.visible(DVec3::ZERO, &view, at, &mut draws);

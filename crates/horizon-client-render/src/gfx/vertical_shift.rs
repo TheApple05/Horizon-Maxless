@@ -115,6 +115,7 @@ impl Renderer {
         let mut held = 0;
         let culling = std::mem::take(&mut self.window_culling);
         let keep_edges = stable_models && self.lods.carries_sections(delta, count as usize);
+        let keep_islands = keep_edges && self.lods.carries_islands(delta, count as usize);
         let all = SectionMask::below(count as usize);
         let tracing = self.ray_scene.is_some();
         let planning = crate::spans::guard("window_plan_slots");
@@ -130,7 +131,7 @@ impl Renderer {
             // original cutout, even after a diagonal move or a reversal.
             let edges = if !keep_edges {
                 SectionMask::EMPTY
-            } else if inside && !culling {
+            } else if inside && (!culling || keep_islands) {
                 all
             } else {
                 let mut mask = self.lods.required_edges(column, count as usize, delta);
