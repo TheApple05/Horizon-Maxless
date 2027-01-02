@@ -220,49 +220,61 @@ impl Renderer {
             self.lods
                 .keep_previous_detail(&self.detail_columns, retained);
         }
-        // Once planned, the detached table owns every mesh. Remap its
-        // dense slots while the render thread forgets the old addresses
-        // and the client carries over the completed jobs. No arena or
-        // cull record is touched by the helper.
+        // After planning, mesh handles and upload times are detached
+        // tables. Neither needs the other to finish before translating.
+        // Both use the original times so the overlap never fades in again.
         let mut departing = None;
         let mut uploaded = std::mem::take(&mut self.section_uploaded);
+        let mut remap = || {
+            departing = Some(sections.shift_window(&steps));
+        };
+        let mut timestamps = || {
+            if whole_view {
+                // Includes over 100,000 empty addresses at distance 32.
+                uploaded.clear();
+            } else {
+                uploaded.retain(|&(x, _, z), _| !gone.contains(&(x, z)));
+            }
+            for &(key, _, when) in &moved {
+                if let Some(when) = when {
+                    uploaded.insert(key, when);
+                }
+            }
+        };
+        let mut clocks = || {
+            if accept_meshes {
+                let _clocks = crate::spans::guard("window_compile_clocks");
+                for &((x, z), _, candidates) in &columns {
+                    if !candidates.is_empty()
+                        && (-1..=1)
+                            .all(|dx| (-1..=1).all(|dz| retained.contains(&(x + dx, z + dz))))
+                    {
+                        reusable((x, z), candidates);
+                    }
+                }
+            }
+        };
+        let large = moved.len() >= 8192;
         crate::par::pair(
             steps.len() >= 8192,
+            || crate::par::pair(large, &mut timestamps, &mut remap),
             || {
-                departing = Some(sections.shift_window(&steps));
-                // Keep the original upload times. A new timestamp would
-                // fade the already visible overlap in again. Remove old
-                // addresses before inserting any translated keys.
-                if whole_view {
-                    // This includes timestamps for empty sections, often
-                    // over 100,000 old addresses for a 32-chunk view.
-                    uploaded.clear();
-                } else {
-                    uploaded.retain(|&(x, _, z), _| !gone.contains(&(x, z)));
-                }
-                for &(key, _, when) in &moved {
-                    if let Some(when) = when {
-                        uploaded.insert(key, when);
-                    }
-                }
-            },
-            || {
-                if accept_meshes {
-                    let _clocks = crate::spans::guard("window_compile_clocks");
-                    for &((x, z), _, candidates) in &columns {
-                        if !candidates.is_empty()
-                            && (-1..=1)
-                                .all(|dx| (-1..=1).all(|dz| retained.contains(&(x + dx, z + dz))))
-                        {
-                            reusable((x, z), candidates);
-                        }
-                    }
-                }
                 crate::spans::time("window_remove_columns", || {
-                    // The old frame is still visible. Keep exactly the
-                    // columns that made it through this transfer.
                     self.remove_column_meshes(gone.iter().copied().collect())
                 });
+                // Only after removal can the same keys have their new
+                // face connectivity. The client keeps its completed-job
+                // clocks on the caller, independent of the culling graph.
+                let occlusion = &mut self.occlusion;
+                crate::par::pair(
+                    large,
+                    || {
+                        for &(key, visibility, _) in &moved {
+                            occlusion.set(key, visibility);
+                        }
+                    },
+                    &mut clocks,
+                );
             },
         );
         self.section_uploaded = uploaded;
@@ -303,11 +315,10 @@ impl Renderer {
             let current = self.window_detail(column);
             self.set_column_detail(column, current, current | detail);
         }
-        for (key, visibility, _) in moved {
-            if tracing {
+        if tracing {
+            for (key, _, _) in moved {
                 self.ray_mark(key);
             }
-            self.occlusion.set(key, visibility);
         }
         for (key, visibility, entities, lights) in special {
             let facts = MeshFacts {
