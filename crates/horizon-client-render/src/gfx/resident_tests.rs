@@ -255,10 +255,10 @@ fn maxless_prepared_facts_do_not_survive_an_edit_or_follow_an_unrelated_slot() {
     let steps = r
         .items
         .iter()
-        .map(|((_, y, _), _)| WindowStep::Move(y + 8))
+        .map(|((_, y, _), _)| WindowStep::Move(key(y + 8)))
         .collect::<Vec<_>>();
     let prepared = r.take_window();
-    assert_eq!(r.shift_window(&steps, &prepared).count(), 0);
+    assert_eq!(r.shift_window(&steps, &prepared, || {}).count(), 0);
     assert_eq!(known(&r, 8), Some(42));
     assert_eq!(known(&r, 11), None);
     assert_eq!(r.find(key(11)), Some(&10));
@@ -266,11 +266,11 @@ fn maxless_prepared_facts_do_not_survive_an_edit_or_follow_an_unrelated_slot() {
     let steps = [
         WindowStep::Hold,
         WindowStep::Prepared(key(4)),
-        WindowStep::Move(3),
-        WindowStep::Move(5),
+        WindowStep::Move(key(3)),
+        WindowStep::Move(key(5)),
     ];
     let prepared = r.take_window();
-    let mut departed = r.shift_window(&steps, &prepared);
+    let mut departed = r.shift_window(&steps, &prepared, || {});
     let ((old, mesh), edge) = departed.next().unwrap();
     assert_eq!((old, *mesh), (key(8), 42));
     assert_eq!(edge.unwrap().cost, Some((42 * 64, 42)));
@@ -286,10 +286,11 @@ fn maxless_shift_keeps_bounds_marks_and_slots_through_reversal() {
     let mut r = Resident::default();
     let mut model = HashMap::new();
     let bounds = |id: u32| Some([Vec3::splat((id % 9) as f32), Vec3::splat(16.)]);
-    // Interleave columns and cross two bitset word boundaries. Some
-    // columns disappear entirely, including the first and last ones.
+    // Keep enough columns through the first reversal to rebuild the
+    // index in parallel. Some columns disappear entirely, including
+    // the first and last ones.
     for y in [1, 9, 17, 25, 33] {
-        for x in 0..=130 {
+        for x in 0..=2600 {
             if x % 5 == 0 && y != 1 {
                 continue;
             }
@@ -310,12 +311,14 @@ fn maxless_shift_keeps_bounds_marks_and_slots_through_reversal() {
                 lost.insert((x, y, z), value.0);
             }
         }
-        let mut steps = vec![WindowStep::Release; r.len()];
-        for ((x, _), column) in r.window_columns() {
+        r.prepare_window(2048, |_, _| None);
+        let mut steps = r.take_steps();
+        assert!(steps.iter().all(|s| matches!(s, WindowStep::Release)));
+        for ((x, z), column) in r.window_columns() {
             for &(y, slot) in column {
                 let next = y + offset;
                 steps[slot as usize] = if (1..39).contains(&next) {
-                    WindowStep::Move(next)
+                    WindowStep::Move((x, next, z))
                 } else if x % 2 == 0 {
                     WindowStep::Hold
                 } else {
@@ -324,7 +327,13 @@ fn maxless_shift_keeps_bounds_marks_and_slots_through_reversal() {
             }
         }
         let prepared = r.take_window();
-        for ((old, id), edge) in r.shift_window(&steps, &prepared) {
+        let mut restored = 0;
+        let removed = crate::par::with_test_pool(crate::par::FOUR_THREADS, || {
+            r.shift_window(&steps, &prepared, || restored += 1)
+        });
+        assert_eq!(restored, 1);
+        r.recycle_window(steps, prepared);
+        for ((old, id), edge) in removed {
             assert_eq!(edge.is_some(), old.0 % 2 == 0);
             assert_eq!(lost.remove(&old), Some(*id));
             if let Some(edge) = edge {
@@ -396,6 +405,7 @@ fn clear_and_shrink_gives_back_the_peak_capacity() {
             }
         }
     }
+    r.prepare_window(8192, |_, _| None);
     let peak = r.heap_bytes();
     assert!(peak > 1 << 20, "a grown store holds real capacity: {peak}");
     r.clear();
