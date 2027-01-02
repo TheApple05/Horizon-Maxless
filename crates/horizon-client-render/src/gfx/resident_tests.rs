@@ -236,7 +236,10 @@ fn maxless_prepared_facts_do_not_survive_an_edit_or_follow_an_unrelated_slot() {
             cost: (id * 64, id),
         })
     };
-    let known = |r: &Resident<u64>, y| r.window_facts(r.slots[&key(y)]).map(|v| v.visibility);
+    let known = |r: &Resident<u64>, y| {
+        r.window_facts(r.slot(key(y)).unwrap())
+            .map(|v| v.visibility)
+    };
     r.prepare_window(3, prepare);
     assert_eq!(known(&r, 1), Some(1));
     assert_eq!(known(&r, 4), None);

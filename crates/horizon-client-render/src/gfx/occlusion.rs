@@ -1387,12 +1387,18 @@ impl Occlusion {
         self.scratch.along_z.shrink_to_fit();
         self.scratch.queue.shrink_to_fit();
     }
-    /// Whether `key` is visible from the camera. Without a usable graph
-    /// (before the first search lands, or with the camera somewhere the graph
-    /// never reached) every section is.
-    #[inline]
+    #[cfg(test)]
     pub fn contains(&self, key: SectionKey) -> bool {
-        self.graph.as_ref().is_none_or(|g| g.contains_bit(key))
+        self.section_test()(key)
+    }
+
+    /// Share just the read-only graph with a frame helper, leaving the
+    /// search mailbox on the render thread. Until a search reaches the
+    /// camera every section is visible.
+    #[inline]
+    pub(super) fn section_test(&self) -> impl Fn(SectionKey) -> bool + Copy + Send + '_ {
+        let graph = self.graph.as_ref();
+        move |key| graph.is_none_or(|g| g.contains_bit(key))
     }
     /// The same reach as `contains`, in section order, for an entire column.
     /// Outside the old search box a retained cutout must remain open even

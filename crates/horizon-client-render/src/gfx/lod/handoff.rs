@@ -1352,36 +1352,52 @@ mod tests {
         lods.vertical.insert(lower, tile(10001, start));
         lods.vertical.insert(upper, tile(10002, start));
         let detail = FxHashMap::default();
-        let signature = |v: &Visible| {
-            (
-                v.key,
-                v.vertical_slot,
-                lods.visible_tile(v).cull_slot,
-                v.distance,
-                v.origin,
-                v.fade,
-                v.old,
-                v.translucent,
-            )
-        };
-        for now in [start + FADE / 2, start + 2 * FADE] {
-            let resolve = |part: &mut Vec<Visible>| {
-                lods.exclude_resolved(part, &detail, layout, camera, 32, now)
-            };
-            let mut whole = Vec::new();
-            lods.visible(camera, &view, now, &mut whole);
-            resolve(&mut whole);
-            let mut split = Vec::new();
-            crate::par::with_test_pool(crate::par::FOUR_THREADS, || {
-                lods.visible_window(camera, &view, now, &mut split, resolve);
-            });
-            assert_eq!(whole.len(), split.len());
-            for (a, b) in whole.iter().zip(&split) {
-                assert_eq!(signature(a), signature(b));
+        for transitioning in [false, true] {
+            if transitioning {
+                lods.insert(KEY, tile(10003, start));
+                lods.retained.as_mut().unwrap().transition = Some(start);
             }
-            assert_eq!(split.iter().filter(|v| v.key.incoming).count(), 2);
-            let water = split.iter().find(|v| v.key == mixed).unwrap().translucent;
-            assert_eq!(water, now < start + FADE);
+            let signature = |v: &Visible| {
+                (
+                    v.key,
+                    v.vertical_slot,
+                    lods.visible_tile(v).cull_slot,
+                    v.distance,
+                    v.origin,
+                    v.fade,
+                    v.old,
+                    v.translucent,
+                )
+            };
+            for now in [
+                start + FADE / 2,
+                start + FADE,
+                start + 3 * FADE / 2,
+                start + 2 * FADE,
+            ] {
+                let resolve = |part: &mut Vec<Visible>| {
+                    lods.exclude_resolved(part, &detail, layout, camera, 32, now)
+                };
+                let mut whole = Vec::new();
+                lods.visible(camera, &view, now, &mut whole);
+                resolve(&mut whole);
+                let mut split = Vec::new();
+                crate::par::with_test_pool(crate::par::FOUR_THREADS, || {
+                    lods.visible_window(camera, &view, now, &mut split, resolve);
+                });
+                assert_eq!(whole.len(), split.len());
+                for (a, b) in whole.iter().zip(&split) {
+                    assert_eq!(signature(a), signature(b));
+                }
+                assert_eq!(
+                    split.iter().filter(|v| v.key.incoming).count(),
+                    if transitioning { 3 } else { 2 }
+                );
+                if !transitioning {
+                    let water = split.iter().find(|v| v.key == mixed).unwrap().translucent;
+                    assert_eq!(water, now < start + FADE);
+                }
+            }
         }
     }
 

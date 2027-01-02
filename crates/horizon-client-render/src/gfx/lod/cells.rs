@@ -277,40 +277,48 @@ impl<M> Tiles<M> {
             let (scene, eye) = self.presentation(camera);
             let from = out.len();
             scene.visible_active(eye, view, now, out);
-            let Some(since) = old.transition else {
-                if old.previewing {
-                    self.visible_vertical(
-                        camera,
-                        view,
-                        now,
-                        out,
-                        0..self.vertical.len(),
-                        Some(old),
-                    );
-                }
-                return;
-            };
-            // Overlap the two scenes. A pixel only leaves the old scene
-            // once the incoming one has had a full fade to cover it.
-            let leaving = since + super::FADE;
-            for v in &mut out[from..] {
-                v.old = true;
-                if now >= leaving {
-                    v.fade = super::fade_out_code(leaving, super::window_level(v.key), now);
-                }
-            }
-            let to = out.len();
+            Self::fade_previous(&mut out[from..], old.transition, now);
+            self.append_incoming(old, camera, view, now, out);
+        } else {
             self.visible_active(camera, view, now, out);
-            for v in &mut out[to..] {
-                v.key.incoming = true;
-                if v.fade == 0 && now < leaving && !(v.key.dy != 0 && old.preview(v.key)) {
-                    v.fade =
-                        super::fade_code(Some(since), super::window_level(v.key), now).unwrap();
-                }
+        }
+    }
+
+    // A pixel only leaves the old scene once the incoming one has had
+    // a full fade to cover it. Apply this before any local coverage fade.
+    fn fade_previous(draws: &mut [Visible], since: Option<Instant>, now: Instant) {
+        let Some(since) = since else { return };
+        let leaving = since + super::FADE;
+        for v in draws {
+            v.old = true;
+            if now >= leaving {
+                v.fade = super::fade_out_code(leaving, super::window_level(v.key), now);
+            }
+        }
+    }
+
+    fn append_incoming(
+        &self,
+        old: &super::handoff::Retained<M>,
+        camera: DVec3,
+        view: &Frustum,
+        now: Instant,
+        out: &mut Vec<Visible>,
+    ) {
+        let Some(since) = old.transition else {
+            if old.previewing {
+                self.visible_vertical(camera, view, now, out, 0..self.vertical.len(), Some(old));
             }
             return;
-        }
+        };
+        let from = out.len();
         self.visible_active(camera, view, now, out);
+        for v in &mut out[from..] {
+            v.key.incoming = true;
+            if v.fade == 0 && now < since + super::FADE && !(v.key.dy != 0 && old.preview(v.key)) {
+                v.fade = super::fade_code(Some(since), super::window_level(v.key), now).unwrap();
+            }
+        }
     }
 
     /// Once the old cutout takes on the departing sections it can contain
@@ -331,7 +339,7 @@ impl<M> Tiles<M> {
         let Some(old) = self
             .retained
             .as_ref()
-            .filter(|old| old.transition.is_none() && old.scene.vertical.len() >= 8192)
+            .filter(|old| old.scene.vertical.len() >= 8192)
         else {
             self.visible(camera, view, now, out);
             resolve(out);
@@ -348,13 +356,12 @@ impl<M> Tiles<M> {
                 scene.visible_primary(eye, view, now, part);
             }
             scene.visible_vertical(eye, view, now, part, first..end, None);
+            Self::fade_previous(part, old.transition, now);
             resolve(part);
         });
-        // Before the transition only the preview comes from the new
-        // scene. Both resolution passes leave incoming tiles alone.
-        if old.previewing {
-            self.visible_vertical(camera, view, now, out, 0..self.vertical.len(), Some(old));
-        }
+        // Neither coverage pass changes incoming draws. Keep this order
+        // when the incoming tree joins the preview for the two fades.
+        self.append_incoming(old, camera, view, now, out);
     }
 
     fn visible_active(&self, camera: DVec3, view: &Frustum, now: Instant, out: &mut Vec<Visible>) {

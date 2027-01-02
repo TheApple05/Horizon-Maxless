@@ -10970,7 +10970,12 @@ impl Renderer {
             None
         };
         let mainland = island_frame.and_then(|_| self.islands.mainland(frame.distance, camera.y));
-        let reachable = &self.occlusion;
+        let section_test = self.occlusion.section_test();
+        let generation = self
+            .occlusion
+            .reach()
+            .filter(|_| culling)
+            .map(|g| g.generation);
         let cutout = &self.lod_cutout;
         let lods = &self.lods;
         let holding_lods = self.lod_handoff().is_some();
@@ -10982,25 +10987,28 @@ impl Renderer {
         let leaving = &self.lod_leaving_scratch;
         let mut visible = std::mem::take(&mut self.visible);
         visible.clear();
+        let split_views =
+            holding_lods && self.sections.len() >= 8192 && !crate::par::serial_frame();
+        let title = frame.title;
+        let reachable = |k| !culling || section_test(k);
         let mut near = || {
             crate::spans::time("visibility", || {
                 // The ordinary CPU walk can carry its candidates between frames. A mirror,
                 // world warp, far terrain or a marked-only GPU walk needs its own tests.
                 if !gpu_frame
-                    && !frame.title
+                    && !title
                     && mirror.is_none()
                     && view.warp.is_none()
                     && cutout.is_empty()
                     && !holding_lods
                     && leaving.is_empty()
                 {
-                    let generation = reachable.reach().filter(|_| culling).map(|g| g.generation);
                     self.sections.walk_camera(
                         camera,
                         radius,
                         &view,
                         generation,
-                        |k| !culling || reachable.contains(k),
+                        reachable,
                         &mut visible,
                     );
                     return;
@@ -11012,7 +11020,7 @@ impl Renderer {
                     camera,
                     radius,
                     &Frusta(view, mirror),
-                    |k| !culling || reachable.contains(k),
+                    reachable,
                     |x, z| {
                         (!cutout.is_empty() && cutout.contains(&(x, z)))
                             || lods.retained_opening((x, z))
@@ -11051,12 +11059,11 @@ impl Renderer {
                 visible.clear();
             }
         } else {
-            // The long retained walk distributes its own parts. Launch it
-            // here so a parked helper never has to wake up and then wait
-            // for a second round of work before the frame can continue.
+            // The near walk and sort are serial. Start them on one helper
+            // while the caller shares out the retained scene itself. No
+            // worker needs to block waiting on a second batch of work.
             let _window = holding_lods.then(|| crate::spans::guard("window_visibility"));
-            near();
-            far();
+            crate::par::pair(split_views, near, &mut far);
         }
         #[cfg(debug_assertions)]
         assert!(

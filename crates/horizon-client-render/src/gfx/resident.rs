@@ -96,6 +96,7 @@ impl Column {
             }
             low = low.min(y);
             high = high.max(y);
+            debug_assert!(!sections[..kept].iter().any(|s| s.0 == y));
             sections[kept] = (y, slot);
             if kept != i {
                 bounds[kept] = bounds[i];
@@ -129,7 +130,6 @@ pub struct Resident<T> {
     /// Per slot, whether the section is marked: within the render distance,
     /// `walk` lists only those when `marked_only_near`.
     marked: Vec<bool>,
-    slots: FxHashMap<SectionKey, u32>,
     column_headers: Vec<ColumnHeader>,
     /// One bit per column: whether `columns[ci].marked` is non-empty, checked
     /// in L1 before touching `columns` or testing the frustum on GPU-culled frames.
@@ -153,7 +153,6 @@ impl<T> Default for Resident<T> {
             items: Vec::new(),
             bounds: Vec::new(),
             marked: Vec::new(),
-            slots: FxHashMap::default(),
             column_headers: Vec::new(),
             column_marked_bits: Vec::new(),
             columns: Vec::new(),
@@ -183,7 +182,6 @@ impl<T> Resident<T> {
             + self.items.len() * size_of::<T>()
             + self.bounds.capacity() * size_of::<Option<[Vec3; 2]>>()
             + self.marked.capacity() * size_of::<bool>()
-            + self.slots.capacity() * (size_of::<(SectionKey, u32)>() + 1)
             + self.column_headers.capacity() * size_of::<ColumnHeader>()
             + self.column_marked_bits.capacity() * size_of::<u64>()
             + self.columns.capacity() * size_of::<Column>()
@@ -198,8 +196,26 @@ impl<T> Resident<T> {
                 .sum::<usize>()
             + self.column_index.capacity() * (size_of::<((i32, i32), u32)>() + 1)
     }
+    /// The column walk already maintains each (y, slot) pair. Use the
+    /// same list for point queries so shifting the origin never rebuilds
+    /// a second index for every surviving section.
+    #[inline]
+    fn locate(&self, (x, y, z): SectionKey) -> Option<(usize, usize, u32)> {
+        let c = *self.column_index.get(&(x, z))? as usize;
+        let header = &self.column_headers[c];
+        if y < header.low || y > header.high {
+            return None;
+        }
+        let sections = &self.columns[c].sections;
+        let at = sections.iter().position(|s| s.0 == y)?;
+        Some((c, at, sections[at].1))
+    }
+    #[inline]
+    fn slot(&self, key: SectionKey) -> Option<u32> {
+        self.locate(key).map(|(_, _, slot)| slot)
+    }
     pub fn contains(&self, key: SectionKey) -> bool {
-        self.slots.contains_key(&key)
+        self.slot(key).is_some()
     }
     pub fn values(&self) -> impl Iterator<Item = &T> {
         self.items.iter().map(|(_, v)| v.as_ref())
@@ -220,16 +236,15 @@ impl<T> Resident<T> {
     /// Whether the section at `key` is marked (`insert_marked`).
     #[cfg(any(test, debug_assertions))]
     pub fn is_marked(&self, key: SectionKey) -> bool {
-        self.slots
-            .get(&key)
-            .is_some_and(|&slot| self.marked[slot as usize])
+        self.slot(key)
+            .is_some_and(|slot| self.marked[slot as usize])
     }
     /// `key`'s value, when it is resident.
     pub fn find(&self, key: SectionKey) -> Option<&T> {
-        self.slots.get(&key).map(|&slot| self.get(slot))
+        self.slot(key).map(|slot| self.get(slot))
     }
     pub fn find_mut(&mut self, key: SectionKey) -> Option<&mut T> {
-        let slot = *self.slots.get(&key)?;
+        let slot = self.slot(key)?;
         // Removal of a column can start a fade and clear its upload
         // timestamp even when the GPU allocation stays in place.
         if let Some(value) = self.window.get_mut(slot as usize) {
@@ -313,10 +328,9 @@ impl<T> Resident<T> {
     }
 
     /// Move the vertical origin in one pass, keeping the dense storage,
-    /// column allocations and order of the survivors. Clear the key index
-    /// first because translated keys may overlap the old ones. The caller
-    /// supplies a one-to-one translation or a handoff decision for each
-    /// slot. Bounds are section-relative and marks travel with the mesh.
+    /// column allocations and order of the survivors. The caller supplies
+    /// a one-to-one translation or a handoff decision for each slot.
+    /// Bounds are section-relative and marks travel with the mesh.
     pub(super) fn shift_window(
         &mut self,
         steps: &[WindowStep],
@@ -328,7 +342,6 @@ impl<T> Resident<T> {
         self.window_cursor = 0;
         self.flight.key = None;
         self.removals += 1;
-        self.slots.clear();
         let mut moved = Vec::with_capacity(self.items.len());
         let mut leaving = Vec::with_capacity(self.items.len());
         let mut kept = 0;
@@ -345,8 +358,6 @@ impl<T> Resident<T> {
                 return true;
             };
             key.1 = y;
-            let previous = self.slots.insert(*key, kept as u32);
-            debug_assert!(previous.is_none());
             moved.push((y, kept as u32));
             self.bounds[kept] = self.bounds[old];
             self.marked[kept] = self.marked[old];
@@ -395,7 +406,6 @@ impl<T> Resident<T> {
         self.items.clear();
         self.bounds.clear();
         self.marked.clear();
-        self.slots.clear();
         self.column_headers.clear();
         self.column_marked_bits.clear();
         self.columns.clear();
@@ -411,7 +421,6 @@ impl<T> Resident<T> {
         self.items.shrink_to_fit();
         self.bounds.shrink_to_fit();
         self.marked.shrink_to_fit();
-        self.slots.shrink_to_fit();
         self.column_headers.shrink_to_fit();
         self.column_marked_bits.shrink_to_fit();
         self.columns.shrink_to_fit();
@@ -460,19 +469,13 @@ impl<T> Resident<T> {
         self.flight.key = None;
         self.insertions += 1;
         let resolved = resolve_bounds(bounds);
-        if let Some(&slot) = self.slots.get(&key) {
+        if let Some((c, at, slot)) = self.locate(key) {
             if let Some(saved) = self.window.get_mut(slot as usize) {
                 *saved = None;
             }
             *self.items[slot as usize].1 = value;
             self.bounds[slot as usize] = bounds;
-            let c = self.column_index[&(key.0, key.2)] as usize;
             let col = &mut self.columns[c];
-            let at = col
-                .sections
-                .iter()
-                .position(|s| s.1 == slot)
-                .expect("section in its column");
             col.section_bounds[at] = resolved;
             if self.marked[slot as usize] == marked {
                 if marked {
@@ -502,7 +505,6 @@ impl<T> Resident<T> {
         self.items.push((key, value));
         self.bounds.push(bounds);
         self.marked.push(marked);
-        self.slots.insert(key, slot);
         let c = match self.column_index.get(&(key.0, key.2)) {
             Some(&c) => c as usize,
             None => {
@@ -541,7 +543,7 @@ impl<T> Resident<T> {
     }
     /// Marks or unmarks the section at `key`, if it is resident.
     pub fn set_marked(&mut self, key: SectionKey, marked: bool) {
-        if let Some(&slot) = self.slots.get(&key) {
+        if let Some(slot) = self.slot(key) {
             self.mark_slot(slot, marked);
         }
     }
@@ -588,7 +590,6 @@ impl<T> Resident<T> {
         {
             self.bounds.clear();
             self.marked.clear();
-            self.slots.clear();
             self.column_headers.clear();
             self.column_marked_bits.clear();
             self.columns.clear();
@@ -601,7 +602,6 @@ impl<T> Resident<T> {
         let items = std::mem::take(&mut self.items);
         let bounds = std::mem::take(&mut self.bounds);
         let marked = std::mem::take(&mut self.marked);
-        self.slots.clear();
         self.column_headers.clear();
         self.column_marked_bits.clear();
         self.columns.clear();
@@ -623,7 +623,7 @@ impl<T> Resident<T> {
     /// Transfer ownership to a retained scene without copying or
     /// reallocating the mesh. Bounds travel with the same slot.
     pub(super) fn detach(&mut self, key: SectionKey) -> Option<(Box<T>, Option<[Vec3; 2]>)> {
-        let slot = self.slots.remove(&key)?;
+        let (c, at, slot) = self.locate(key)?;
         if self.window.len() == self.items.len() {
             self.window.swap_remove(slot as usize);
         } else if let Some(saved) = self.window.get_mut(slot as usize) {
@@ -632,13 +632,7 @@ impl<T> Resident<T> {
         self.flight.key = None;
         self.removals += 1;
         self.mark_slot(slot, false);
-        let c = self.column_index[&(key.0, key.2)] as usize;
         let column = &mut self.columns[c];
-        let at = column
-            .sections
-            .iter()
-            .position(|s| s.1 == slot)
-            .expect("section in its column");
         column.sections.swap_remove(at);
         column.section_bounds.swap_remove(at);
         if column.sections.is_empty() {
@@ -663,11 +657,10 @@ impl<T> Resident<T> {
         let bounds = self.bounds.swap_remove(slot as usize);
         let _ = self.marked.swap_remove(slot as usize);
         let (_, value) = self.items.swap_remove(slot as usize);
-        // The last item now sits in `slot`: point its key and column, and its
-        // column's marked list if it is marked, at it.
+        // The last item now sits in `slot`. Update its column and, if
+        // marked, the column's marked list as well.
         if let Some(&(moved, _)) = self.items.get(slot as usize) {
             let last = self.items.len() as u32;
-            self.slots.insert(moved, slot);
             let column = &mut self.columns[self.column_index[&(moved.0, moved.2)] as usize];
             let entry = column
                 .sections

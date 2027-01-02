@@ -44,9 +44,10 @@ impl Renderer {
     /// A new upload releases the old mesh but keeps its fade.
     pub(super) fn before_mesh(&mut self, key: SectionKey, mesh: &MeshFacts) -> Option<Instant> {
         self.set_mesh_facts(key, mesh);
-        let was_resident = self.sections.contains(key);
-        self.shrink_gate.mesh_arrived(Instant::now(), was_resident);
-        let fading = match self.sections.find(key) {
+        let resident = self.sections.find(key);
+        self.shrink_gate
+            .mesh_arrived(Instant::now(), resident.is_some());
+        let fading = match resident {
             Some(old) => old.fading,
             // A retained scene is still drawing behind this section while
             // the next window starts up. Fading from fog here flashes sky.
